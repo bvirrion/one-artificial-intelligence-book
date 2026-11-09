@@ -1,0 +1,404 @@
+\chapter{Extracting Clean Text}\label{ch:pre:extracting-clean-text}
+
+A crawl holds pages, and a model reads text. Between the two sits a program that decides, for every character a server sent, whether it belongs to the document. It is easy to write one that seems to work. A regular expression strips the tags from a page and hands back the stylesheet. A real parser keeps the words and the menus. A two-column PDF comes out with its columns braided line by line, and every word is there. A doubled decoding turns each apostrophe into three characters, and the model trained on them writes them back.
+
+This chapter builds an extractor for the crawl of chapter~2 and for a PDF of our own, and measures each version against the text the generator put in the pages. The measurements matter more than the extractor: every failure below passes a casual look.
+
+\begin{remark}[Synthetic numbers]\label{rem:pre:extracting-clean-text:synthetic}
+Every page, PDF and loss in this chapter comes from data we made: the generated crawl of \texttt{lab/crawl.py}, whose truth file records the text it put in each page, and the One Course books. The extractor uses only Python's standard library.
+\end{remark}
+
+\section{Tags are not structure}\label{sec:pre:extracting-clean-text:tags}
+
+\begin{definition}[Text extraction]\label{def:pre:extracting-clean-text:extraction}
+\emph{Text extraction}\index{text extraction} is the step of a data pipeline that turns a fetched document (an HTML page, a PDF, a scanned image) into the plain text a tokeniser will read. It decides which characters belong to the document, in what order, and with what line and paragraph breaks.
+\end{definition}
+
+An HTML page is text with tags in angle brackets. The first idea is to delete the tags.
+
+\omcode{code/pretraining/03-extracting-clean-text/steps/s01_regex.py}{1}{20}{A new file: the first HTML page of the crawl, with everything between \texttt{<} and \texttt{>} deleted.}\label{lst:pre:extracting-clean-text:regex}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s01_regex.txt}{Of 3\,212 characters, 2\,427 are left, and the first 300 of them are a stylesheet and a script.}
+
+The tags are gone and their contents are not. A \texttt{<style>} element holds CSS and a \texttt{<script>} element holds JavaScript, and both are text between tags. The page's words follow, run together: \texttt{OKHomeTeamNewsEvents} is a button and four menu items that had no space between them, because the tags between them were the only separators. Tags carry structure, and deleting them deletes it.
+
+The page also has comments, \texttt{<!-{}- like this -{}->}, which may hold tags of their own. A pattern for comments is the next patch.
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s02_hang.py}{1-1,13-36}{Add a pattern that deletes comments first, a watchdog that runs a function in another process and gives up after five seconds, and a second, broken copy of the page.}\label{lst:pre:extracting-clean-text:hang}
+
+\begin{failure}{hangs}{A pattern that backtracks without end}\label{brk:pre:extracting-clean-text:hang}
+\omoutput[10-11]{code/pretraining/03-extracting-clean-text/outputs/s02_hang.txt}{The clean page takes milliseconds. The broken one is still running when the watchdog stops it after 5 seconds.}
+The broken page has lost one dash, so a comment opened by \texttt{<!-{}-} is closed by \texttt{->}, which is not a close, and the crawler cut the page short. The pattern \texttt{(.|\textbackslash s)*?} can match a space in two ways, as \texttt{.} and as \texttt{\textbackslash s}. When no \texttt{-->} follows, the regular expression engine tries every way of matching the rest of the page before it gives up: two choices for each space, so a number of attempts that doubles with every space. A page of a few hundred spaces would outlast the universe. A pipeline without a watchdog would simply stop on this page, a week into the crawl.
+\end{failure}
+
+The watchdog runs the function in a separate process, which can be killed; a thread cannot be. Every stage of a real pipeline needs one, because the inputs are written by strangers. But the cure here is not a better pattern. HTML has a grammar, and Python ships a parser for it.
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s03_parser.py}{1-3,13-35,56-56}{Replace the patterns by \texttt{html.parser}: a parser class that keeps the text outside \texttt{<script>} and \texttt{<style>}. Add a check that the article's second sentence survived.}\label{lst:pre:extracting-clean-text:parser}
+
+\begin{failure}{wrong}{A parser that returns quickly and loses the article}\label{brk:pre:extracting-clean-text:parser}
+\omoutput[10-13]{code/pretraining/03-extracting-clean-text/outputs/s03_parser.txt}{The clean page loses its stylesheet and script. The broken page now returns at once, with 215 characters and without the article.}
+The parser does not hang, and it does not complain. It reads \texttt{<!-{}-}, finds no proper close, and treats the rest of the page as a comment, so it returns the menus and nothing after them. Speed hid a worse failure than the hang: a stopped job gets noticed, and 215 characters of menu do not. The only defence is to count what came out against what should have, which is what the rest of this chapter does.
+\end{failure}
+
+The parsed text still runs blocks together. HTML separates a paragraph from the next one by the element, not by a newline, and the HTML standard's rendering rules say which elements a browser displays as blocks: \texttt{p}, \texttt{div}, \texttt{footer}, \texttt{main}, \texttt{pre} and others get \texttt{display: block}, an \texttt{li} is a list item, and \texttt{head}, \texttt{script}, \texttt{style} and \texttt{template} are not displayed at all.
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s04_blocks.py}{1-6,13-46}{Delete the watchdog and the broken page. Add a set of block elements, skip \texttt{<head>}, start a new line at every block boundary, and collapse white space within each line.}\label{lst:pre:extracting-clean-text:blocks}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s04_blocks.txt}{1\,856 characters in 15 lines: a cookie banner, four menu items, the title, six paragraphs of the article, a newsletter box, a button and a footer.}
+
+This is what a browser shows, and for a reader it is fine: the eye skips the menu. A model does not skip anything. Of the 15 lines, seven are the article and its title.
+
+\section{Measuring an extractor}\label{sec:pre:extracting-clean-text:measuring}
+
+Looking at one page told us what was wrong with it. To choose between extractors we need a number over all pages, and for that we need to know what each page should give. On the real web, someone has to write it by hand for a sample of pages. Our generator recorded it: the truth file holds, for each article, the text it wrapped in the template.
+
+\begin{definition}[Extraction recall]\label{def:pre:extracting-clean-text:recall}
+Given a set of documents with \emph{gold text}, the text a careful human would keep, the \emph{extraction recall}\index{extraction recall} of an extractor is the share of the gold text that its output contains, and its precision is the share of its output that is gold. Both depend on the unit of comparison: lines, words, pairs of adjacent words. Units are counted as multisets, so a line kept twice counts once against one gold copy.
+\end{definition}
+
+Our unit is the line, after white space is collapsed: the generator writes one paragraph per line, so a line is a paragraph.
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s05_gold.py}{1-3,50-70}{Add three imports, and at the end score every article of the crawl: its lines against the title and the gold text, as multisets, with the most frequent false lines.}\label{lst:pre:extracting-clean-text:gold}
+\omoutput[18-26]{code/pretraining/03-extracting-clean-text/outputs/s05_gold.txt}{Recall 0.944 and precision 0.414: nearly every gold line is kept, and more than half of what is kept is not gold.}
+
+Recall is high and precision is not. Of 62\,716 lines extracted, 25\,937 are gold; the rest are the template, and the top six alone, \texttt{Archive}, \texttt{Related posts} and four menu items, appear more than 1\,100 times each. Recall is not 1 either, and we will meet the missing lines on the way.
+
+For a \omterm{def:pre:anatomy-of-a-pretraining-run:pretraining}{pretraining} corpus precision is the number to watch. A lost paragraph is one paragraph fewer among billions. A menu item kept on every page of a site is the same few tokens again and again, and \cref{brk:pre:where-training-text-comes-from:footer} showed what a model makes of that.
+
+\section{Boilerplate}\label{sec:pre:extracting-clean-text:boilerplate}
+
+\begin{definition}[Boilerplate]\label{def:pre:extracting-clean-text:boilerplate}
+\emph{Boilerplate}\index{boilerplate} is the text of a page that belongs to its site rather than to the document: menus, headers and footers, cookie and newsletter boxes, lists of related links, buttons, copyright lines. It is written once by the site's template and repeated on every page.
+\end{definition}
+
+Menus are lists of links. A paragraph of an article has few links or none. That suggests a measure per block.
+
+\begin{definition}[Link density]\label{def:pre:extracting-clean-text:link-density}
+The \emph{link density}\index{link density} of a block of text is the number of its characters that sit inside \texttt{<a>} elements divided by its total number of characters. A menu has a link density near 1; a paragraph of prose near 0.
+\end{definition}
+
+Kohlschütter, Fankhauser and Nejdl showed in 2010 that a classifier on a few shallow features of each block, such as how many words it holds and how much of it is links, separates \omterm{def:pre:extracting-clean-text:boilerplate}{boilerplate} from content well. Trafilatura, a widely used open-source extractor described by Barbaresi in 2021, combines rules of this kind with others. We try \omterm{def:pre:extracting-clean-text:link-density}{link density} alone first, at several thresholds.
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s06_density.py}{17-54}{Change the parser to collect blocks, each with its characters inside links, and give \texttt{strip\_tags} a maximum \omterm{def:pre:extracting-clean-text:link-density}{link density}.}\label{lst:pre:extracting-clean-text:density}
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s06_density.py}{64-89}{Replace the scoring with a function of the threshold, which also scores the lines of the pages' reference lists, and print seven thresholds.}\label{lst:pre:extracting-clean-text:thresholds}
+\omoutput[18-25]{code/pretraining/03-extracting-clean-text/outputs/s06_density.txt}{Any threshold below 1 lifts precision from 0.414 to about 0.707, and drops every reference list.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.4cm,height=5.4cm,xmode=log,xmin=0.015,xmax=1.3,ymin=0,ymax=1.05,
+  xtick={0.02,0.05,0.1,0.2,0.5,1},xticklabels={0.02,0.05,0.1,0.2,0.5,1},
+  xlabel={largest link density kept},ylabel={share},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},ymajorgrids,grid style={gray!25},
+  legend style={font=\footnotesize,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left,
+  table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=threshold,y=precision]{figdata/pretraining/03-extracting-clean-text/threshold.csv};
+\addplot[omThm,thick,mark=square*,mark size=1.6pt] table[x=threshold,y=recall]{figdata/pretraining/03-extracting-clean-text/threshold.csv};
+\addplot[omExo,thick,dashed,mark=triangle*,mark size=1.8pt] table[x=threshold,y=refs]{figdata/pretraining/03-extracting-clean-text/threshold.csv};
+\addplot[black!60,densely dotted,thick,domain=0.015:1.3,samples=2] {0.934};
+\legend{precision,recall,reference lists kept,precision of \cref{lst:pre:extracting-clean-text:site}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Line precision and recall of the link-density rule over every article of the crawl, against the threshold. Precision is flat from 0.9 down to 0.02 while recall falls: what the rule can remove, it removes at once, and what is left is \omterm{def:pre:extracting-clean-text:boilerplate}{boilerplate} without links. Data: \texttt{fig\_extract.py}, from the output of \cref{lst:pre:extracting-clean-text:thresholds}.}\label{fig:pre:extracting-clean-text:threshold}
+\end{omfigure}
+
+\begin{failure}{wrong}{A threshold that drops the reference list}\label{brk:pre:extracting-clean-text:refs}
+Some of our articles end with a list headed \texttt{Further reading}, whose items are titles of other works, each a link. To a reader they are part of the article; to the rule they are a menu, with a \omterm{def:pre:extracting-clean-text:link-density}{link density} of 1, and they go at every threshold. Lowering the threshold does not buy precision either (\cref{fig:pre:extracting-clean-text:threshold}): below 0.1 it starts dropping paragraphs whose few inline links are a tenth of their characters, and the false lines that remain are a cookie banner, a newsletter box and a footer, which have no links at all. A threshold chosen on one page would have looked perfect.
+\end{failure}
+
+Two more signals help. The first is the page's own markup: an \texttt{<article>} element says where the document is, and a list of links inside it is content. The second is the site: a block that appears, word for word, on many pages of one site belongs to its template. Neither needs a model, and both are in \texttt{lab/extract.py}, the lab's extractor, frozen with this chapter. Its \texttt{html\_blocks} returns each block with its tag, its link characters and whether it sits inside \texttt{<article>}; \texttt{repeated\_blocks} finds the texts a site repeats on three or more pages, counting only blocks with \omterm{def:pre:extracting-clean-text:link-density}{link density} at most 0.5, so that a list of the site's titles does not make every page's title a repeat.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize,
+  blk/.style={draw,rounded corners=1.5pt,minimum height=0.42cm,anchor=west,inner sep=2pt,align=left},
+  kept/.style={blk,draw=omDef,fill=omDef!14,text width=5.8cm},
+  drop/.style={blk,draw=black!45,fill=black!6,text=black!60,text width=6.0cm},
+  why/.style={font=\scriptsize,text=black!70,anchor=west}]
+\draw[black!50,rounded corners=3pt] (0,0) rectangle (6.4,-7.15);
+\node[drop] at (0.2,-0.4) {We use cookies to improve your experience.};
+\node[drop] at (0.2,-1.0) {Home \quad Team \quad News \quad Events};
+\draw[omDef,dashed,rounded corners=2pt] (0.12,-1.35) rectangle (6.28,-5.15);
+\node[font=\scriptsize\ttfamily,text=omDef,anchor=north east] at (6.26,-1.37) {<article>};
+\node[kept] at (0.3,-1.95) {\textbf{The sun's continuous spectrum}};
+\node[kept] at (0.3,-2.65) {The Sun's spectrum is most intense near 500\,nm.};
+\node[kept] at (0.3,-3.35) {A gas at low pressure glows in a few lines.};
+\node[kept] at (0.3,-4.05) {Further reading};
+\node[kept] at (0.3,-4.65) {\underline{A title} \quad \underline{Another title}};
+\node[drop] at (0.2,-5.55) {Related posts: \underline{one} \quad \underline{two} \quad \underline{three}};
+\node[drop] at (0.2,-6.15) {Subscribe to our newsletter};
+\node[drop] at (0.2,-6.75) {\copyright{} 2026 Humble Field. Privacy \textbar{} Terms};
+\node[why] at (6.6,-0.4) {repeated on the site: dropped};
+\node[why] at (6.6,-1.0) {link density 1: dropped};
+\node[why] at (6.6,-1.95) {the title: kept};
+\node[why] at (6.6,-3.0) {link density 0: kept};
+\node[why] at (6.6,-4.05) {a heading: kept, unless the site repeats it};
+\node[why] at (6.6,-4.65) {link density 1, inside \texttt{<article>}: kept};
+\node[why] at (6.6,-5.55) {link density 1: dropped};
+\node[why] at (6.6,-6.15) {repeated on the site: dropped};
+\node[why] at (6.6,-6.75) {repeated on the site: dropped};
+\end{tikzpicture}
+
+\omcaption{A page of the crawl as blocks, and the rule that keeps or drops each one in \cref{lst:pre:extracting-clean-text:site}. Coloured blocks are kept. \omterm{def:pre:extracting-clean-text:link-density}{Link density} catches menus and related posts; the site's repeats catch the banner, the newsletter and the footer, which have no links; the \texttt{<article>} element saves the reference list. The heading \texttt{Further reading} is lost on sites where it heads lists on three or more pages.}\label{fig:pre:extracting-clean-text:blocks}
+\end{omfigure}
+
+\omcode{code/pretraining/03-extracting-clean-text/steps/s07_site.py}{1}{37}{A new file: the lab's extractor over the whole crawl, with \omterm{def:pre:extracting-clean-text:link-density}{link density} alone, then keeping links inside \texttt{<article>}, then also dropping the text each site repeats.}\label{lst:pre:extracting-clean-text:site}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s07_site.txt}{The site's repeats lift precision to 0.934 at a recall of 0.903; the article rule brings back 53.5\,\% of the reference lists.}
+
+The site rule does what no threshold could: precision rises from 0.735 to 0.934 for 0.023 of recall. The article rule keeps 53.5\,\% of the reference lists, not all of them, because only some sites wrap their articles in \texttt{<article>}; on the others a reference list looks exactly like a menu, and no rule on one page can tell them apart. Recall stays near 0.90, and the missing tenth has three causes that we planted. Headings such as \texttt{Further reading} are lost on sites where they head lists on several pages, which makes them repeats. Some sites mangle their characters, which is the subject of \cref{sec:pre:extracting-clean-text:encodings}. And a line such as a mirror's ``Repost'' note is gold on one page and template on the next. What precision still misses is mostly footers on mirror sites, which have too few pages for a repeat to show.
+
+\section{PDFs are drawings}\label{sec:pre:extracting-clean-text:pdf}
+
+A web page is text with markup. A PDF is a program that draws a page, and its text is whatever strings that program happens to draw. Our crawl's PDFs are one column long and never braid, so we make a harder one: two chapters of the physics books, typeset in two columns by \texttt{lab.crawl.make\_pdf}, which writes a valid PDF~1.4 with no library.
+
+\omcode{code/pretraining/03-extracting-clean-text/steps/s08_pdf_make.py}{1}{20}{A new file: two physics chapters as a two-column PDF, saved with their text, and the file's first lines.}\label{lst:pre:extracting-clean-text:pdfmake}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s08_pdf_make.txt}{12\,686 characters become a PDF of 8\,860 bytes and three pages. The objects are readable; the page itself is compressed.}
+
+A PDF is a set of numbered objects: a catalogue, a page tree, a font, and for each page a content stream compressed with Flate, which is zlib. Inside the stream, text is drawn by operators. The PDF standard (ISO~32000-1, section~9.4) defines \texttt{Tm}, which sets the text matrix and so the position of what follows, \texttt{Tj}, which shows a string, and \texttt{TJ}, which shows an array of strings and numbers, each number a shift ``expressed in thousandths of a unit of text space''.
+
+\omcode{code/pretraining/03-extracting-clean-text/steps/s09_pdf_read.py}{1}{35}{A new file: decompress each page's content stream and read every string drawn after a text matrix, with its page and position.}\label{lst:pre:extracting-clean-text:pdfread}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s09_pdf_read.txt}{258 positioned strings. The second line of the page is a \texttt{TJ} array with a kerning number between two halves of the line.}
+
+\begin{definition}[Reading order]\label{def:pre:extracting-clean-text:reading-order}
+The \emph{reading order}\index{reading order (of a PDF)} of a PDF page is the sequence in which a reader takes its text. It is not stored in the file unless the PDF is tagged: the content stream records only the order in which the producer drew the strings, which may or may not coincide with it, and an extractor must rebuild it from positions.
+\end{definition}
+
+The standard says as much for tagged files: the order of the content stream and the logical order ``are logically distinct and may or may not coincide''. Most files in a crawl are not tagged. The obvious rebuild is to read the page as a person reads a single column: top to bottom, and left to right on each line.
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s10_braid.py}{3-3,28-47}{Add the import of \texttt{Counter} and a function of three recalls: words, adjacent pairs of words, and whole sentences. Sort the strings top to bottom, then left to right, and score the result against the PDF's text.}\label{lst:pre:extracting-clean-text:braid}
+
+\begin{failure}{wrong}{Columns braided line by line}\label{brk:pre:extracting-clean-text:braid}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s10_braid.txt}{Word recall 0.993. Pair recall 0.886. Sentences whole: 0.083.}
+Every word is there, and the text is nonsense: a line of the left column, then the line of the right column at the same height, then the next line on the left. Word recall says 0.993 because a bag of words cannot see order. Pair recall sees it, a little: within a line the pairs are right, and only the pair across each line end is wrong, about one pair in nine. Whole sentences see it clearly: 8\,\% of them survive, the ones short enough to fit on one line. An extractor scored on words alone would pass this with honours.
+\end{failure}
+
+The repair uses the positions. Lines of one column share an x coordinate, and a gap of more than 100 points between distinct x values starts a new column. The running header at the top and the page number at the bottom are dropped by their height.
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s11_columns.py}{41-47}{Change the \omterm{def:pre:extracting-clean-text:reading-order}{reading order}: drop strings above 800 points and below 40, find where columns start from the x positions, and sort by page, column, then height.}\label{lst:pre:extracting-clean-text:columns}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s11_columns.txt}{Two columns found. Pair recall 0.987 and 89.2\,\% of sentences whole; 16 lines end with a hyphen.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize,
+  ln/.style={anchor=west,inner sep=1pt,font=\tiny\ttfamily},
+  num/.style={circle,draw,inner sep=0.3pt,minimum size=0.3cm,font=\tiny}]
+\foreach \dx in {0,6.8} {
+  \begin{scope}[xshift=\dx cm]
+  \draw[black!50,rounded corners=2pt] (0,0) rectangle (6.2,-3.3);
+  \node[ln,text=black!50] at (0.5,-0.3) {Rays, mirrors and thin lenses};
+  \foreach \y/\l/\r in {1/{A straw standing in a}/{vertical, so h' = h/n.},2/{glass of water looks}/{A pool 2.0 m deep looks},3/{broken at the surface;}/{1.5 m deep; a fish sees},4/{a swimmer looking up}/{the fisherman higher}} {
+    \node[ln] at (0.5,-0.3-0.6*\y) {\l};
+    \node[ln] at (3.5,-0.3-0.6*\y) {\r};
+  }
+  \node[ln,text=black!50] at (3.0,-3.1) {1};
+  \end{scope}}
+\foreach \y/\a/\b in {1/1/2,2/3/4,3/5/6,4/7/8} {
+  \node[num,draw=omThm,text=omThm] at (0.25,-0.3-0.6*\y) {\a};
+  \node[num,draw=omThm,text=omThm] at (3.25,-0.3-0.6*\y) {\b};
+}
+\foreach \y/\a/\b in {1/1/5,2/2/6,3/3/7,4/4/8} {
+  \node[num,draw=omDef,text=omDef] at (7.05,-0.3-0.6*\y) {\a};
+  \node[num,draw=omDef,text=omDef] at (10.05,-0.3-0.6*\y) {\b};
+}
+\node[font=\footnotesize,text=omThm,anchor=north] at (3.1,-3.4) {top to bottom, left to right: braided};
+\node[font=\footnotesize,text=omDef,anchor=north] at (9.9,-3.4) {column by column: the text};
+\end{tikzpicture}
+
+\omcaption{The same page read in two orders. A PDF stores each line as a string at a position (x, y); it does not say which string comes next. Sorting by height alone interleaves the two columns, so line 2 of the reading is the right column's first line. Finding the columns from the x positions restores the order. Lines shortened for the figure.}\label{fig:pre:extracting-clean-text:pdforder}
+\end{omfigure}
+
+What remains are words broken across lines with a hyphen: \texttt{refrac-} at one line end and \texttt{tion} at the start of the next. Deleting every line-end hyphen would join them, and would also turn a compound broken at its own hyphen, such as \texttt{time-} and \texttt{varying}, into a word that does not exist. The usual rule asks a vocabulary: join when the joined word is known.
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s12_hyphen.py}{5-5,40-47,57-62}{Add a function that joins a word broken at a line end when the joined word is known, and a vocabulary taken from every other document of the books.}\label{lst:pre:extracting-clean-text:hyphen}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s12_hyphen.txt}{All 16 broken words are known and joined. Word, pair and sentence recall are 1.000.}
+
+The vocabulary comes from the other documents of the corpus, not from the PDF's own text, which in a real pipeline we would not have. Our generator breaks only plain words, never at a compound's own hyphen, so the vocabulary rule is never tested here; \cref{exo:pre:extracting-clean-text:5} builds a typesetter that does, and counts what each rule loses.
+
+Two things a PDF often holds are missing from ours. A formula is drawn as glyphs at positions, with superscripts higher and fractions stacked, and an extractor that reads lines turns it into a run of symbols in the wrong order. A table is drawn as strings in a grid, and read line by line its cells lose their columns. No \omterm{def:pre:extracting-clean-text:reading-order}{reading order} rebuilds either. The choice is to keep them as they come out, to mark them so that a later stage can drop them or send them elsewhere, or to drop the page region they occupy. Large pipelines now send hard pages to a model that reads the rendered image instead.
+
+\begin{dated}{2026-11}{PDFs read by a vision language model}\label{dat:pre:extracting-clean-text:olmocr}
+olmOCR (Poznanski et al., arXiv:2502.18443, first version February 2025) opens with the claim that PDF documents ``have the potential to provide trillions of novel, high-quality tokens for training language models''. It converts PDFs to plain text with a fine-tuned vision language model of 7 billion parameters, which reads each rendered page, and its authors put the cost at 176 dollars per million pages, against more than 6\,240 dollars with a large commercial model. Costs and models of this kind change quickly; read the current version before relying on either number.
+\end{dated}
+
+\section{Encodings and invisible characters}\label{sec:pre:extracting-clean-text:encodings}
+
+A page is bytes, and the text is what those bytes mean under an encoding. UTF-8 (Book~5, chapter~4) is the encoding nearly every new page uses, and the WHATWG Encoding Standard requires it for new formats. But when a program reads UTF-8 bytes as if they were Windows-1252, the single-byte encoding of older Windows systems, every character outside ASCII becomes two or three wrong ones.
+
+\begin{definition}[Mojibake]\label{def:pre:extracting-clean-text:mojibake}
+\emph{Mojibake}\index{mojibake} is text decoded with the wrong encoding, so that each multi-byte character appears as a run of unrelated characters. The common case is UTF-8 read as Windows-1252: the right single quotation mark, U+2019, is the three bytes \texttt{E2 80 99} in UTF-8, which Windows-1252 reads as \^{a}, \texteuro{} and \texttrademark{}.
+\end{definition}
+
+The damage is reversible when it happened once: encode the wrong characters back to the Windows-1252 bytes they came from, and decode those bytes as UTF-8. The lab's \texttt{repair\_mojibake} does this for each run that has the shape of a broken UTF-8 sequence, and leaves the run alone when the round trip does not give valid UTF-8. A second fault looks similar and is not: a page whose bytes really are Windows-1252, served with a header that says UTF-8. Decoded as UTF-8, its curly quotes are invalid bytes and become U+FFFD, the replacement character, and nothing can bring them back. The defence is at decoding time: bytes that are not valid UTF-8 are read as Windows-1252.
+
+\begin{dated}{2026-11}{The encoding labels a browser obeys}\label{dat:pre:extracting-clean-text:encoding}
+The WHATWG Encoding Standard, which browsers follow (last updated 19 October 2026 when read), maps the labels \texttt{iso-8859-1}, \texttt{latin1}, \texttt{ascii} and \texttt{us-ascii} to the encoding \texttt{windows-1252}. A page that declares any of them is decoded by a browser as Windows-1252. For new protocols and formats, the standard says they ``must use the UTF-8 encoding exclusively''.
+\end{dated}
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s13_mojibake.py}{1-14,19-19,32-50}{In the file of \cref{lst:pre:extracting-clean-text:site}, add a decoder that falls back to Windows-1252, then replace the scoring: count the pages each fault changes, the most common broken sequences, and the line recall of each group of pages before and after the repair.}\label{lst:pre:extracting-clean-text:mojibake}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s13_mojibake.txt}{The repair changes 152 pages, all planted. On the \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} pages it lifts line recall from 0.600 to 0.802; the other groups do not move.}
+
+The repair changes no page that was not broken, and finds 152 of the 202 broken ones; the other 50 have no character outside ASCII, so they had nothing to break. The table of sequences reads like a catalogue of the fault: \^{a}\texteuro\texttrademark{} for an apostrophe 453 times, \^{a}\texteuro\oe{} and \^{a}\texteuro{} with \texttt{\textbackslash x9d} for opening and closing quotes. The second line, \^{A} followed by an \omterm{def:pre:extracting-clean-text:invisible}{invisible character}, is a soft hyphen that was itself broken. Of the 16 pages that lie about their charset, 14 are not valid UTF-8 and are caught by the decoder; the other two are plain ASCII, where the lie costs nothing.
+
+But the recall of the \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} pages stops at 0.802, and pages of two other groups are worse than broken pages: 0.403 and 0.513. Something on those pages is still wrong, and it does not show when the text is printed.
+
+\begin{definition}[Invisible character]\label{def:pre:extracting-clean-text:invisible}
+An \emph{invisible character}\index{invisible character} is a code point that a renderer displays as nothing, or as an ordinary space, but that is a different character to a program: the soft hyphen U+00AD, which marks where a word may break; the zero-width space U+200B; the word joiner U+2060; the byte-order mark U+FEFF; and the no-break space U+00A0, which looks like a space.
+\end{definition}
+
+Editors and content systems insert them for layout: a soft hyphen in long words, a no-break space between a number and its unit, a zero-width space after a slash so that a long path can wrap. To a tokeniser they are characters like any other. The obvious cure is a Unicode normalisation form (Book~5, chapter~4), and NFKC, the more aggressive one, is often applied to \omterm{def:pre:anatomy-of-a-pretraining-run:pretraining}{pretraining} text.
+
+\omcodes{code/pretraining/03-extracting-clean-text/steps/s14_invisible.py}{2-2,6-6,44-54}{Add the imports of \texttt{unicodedata} and \texttt{strip\_invisible}. Count three \omterm{def:pre:extracting-clean-text:invisible}{invisible characters} in the HTML, in the extraction and after NFKC, and add two columns to the table: NFKC after the repair, and stripping after the repair.}\label{lst:pre:extracting-clean-text:invisible}
+\omoutput[8-16]{code/pretraining/03-extracting-clean-text/outputs/s14_invisible.txt}{NFKC removes none of the 2\,007 soft hyphens or 458 zero-width spaces. Stripping them lifts the invisible pages from 0.513 to 0.946.}
+
+Three lessons sit in this table. NFKC does not remove soft hyphens or zero-width spaces: they are not compatibility characters, so normalisation leaves them where they are, and the column \texttt{+ NFKC} equals the column before it. The 213 no-break spaces in the HTML were already gone from the extraction, removed by a line we did not think about: Python's \texttt{str.split} treats U+00A0 as white space, and the extractor collapses white space. And stripping must not be done with a broad brush: \texttt{lab.extract.strip\_invisible} removes the soft hyphen, the zero-width space, the word joiner and the byte-order mark, but keeps the zero-width non-joiner and joiner, U+200C and U+200D, which Persian, the scripts of India and emoji sequences need to be spelled right.
+
+After both repairs every group is within 0.11 of the clean pages' 0.974. The rest of the gap on the \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} pages is not an encoding problem: those sites carry reference lists, whose headings the site rule removes.
+
+\section{Bugs that wait}\label{sec:pre:extracting-clean-text:wait}
+
+None of these defects stops a pipeline. What does each cost downstream? The first cost is tokens. Our tokeniser (Book~5, chapter~6) was trained on the books' plain ASCII text, and it has no merges for bytes it never saw.
+
+\omcode{code/pretraining/03-extracting-clean-text/steps/s15_tokens.py}{1}{30}{A new file: 38 documents of the books' validation split, as an editor writes them and damaged in five ways, tokenised; the extra tokens and the byte tokens of each.}\label{lst:pre:extracting-clean-text:tokens}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s15_tokens.txt}{Curly quotes cost 0.7\,\% more tokens; \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} 2.3\,\%, \omterm{def:pre:extracting-clean-text:invisible}{invisible characters} 2.5\,\%, entities left as text 2.0\,\%. A wrong charset costs nothing in tokens.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.4cm,height=5.0cm,xbar,xmin=0,xmax=3.1,ymin=-0.6,ymax=6.6,y dir=reverse,
+  ytick={0,1,2,3,4,5,6},yticklabels={plain ASCII (corpus),as written,mojibake,invisible characters,entities left as text,wrong charset,line-end hyphens kept},
+  xlabel={extra tokens against the plain text (\%)},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},xmajorgrids,grid style={gray!25},
+  nodes near coords,nodes near coords style={font=\scriptsize},point meta=x,
+  table/col sep=comma]
+\addplot[fill=omDef!55,draw=omDef,bar width=8pt] table[x=extra,y=i]{figdata/pretraining/03-extracting-clean-text/tokens.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Tokens added by each kind of damage to 187\,764 characters of the books, with the tokeniser of Book~5. The costs are small because the damaged characters are few; per damaged character they are large. The wrong charset adds nothing: U+FFFD is three bytes in UTF-8, as the curly quote it replaced was. Data: \texttt{fig\_extract.py}, from the output of \cref{lst:pre:extracting-clean-text:tokens}.}\label{fig:pre:extracting-clean-text:tokens}
+\end{omfigure}
+
+Token counts measure the cheap part. The tokeniser never saw a curly quote, so each one, like each en dash, becomes three byte tokens, 936 of them in this sample, and \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} makes it 2\,422. A model spends capacity on these sequences. The row of the wrong charset shows the limit of the measure: it costs nothing in tokens and destroys every quote, because the replacement character takes as many bytes as what it replaced. The second cost is what the model learns, and it is the one that waits.
+
+\omcode{code/pretraining/03-extracting-clean-text/steps/s16_waits.py}{1}{35}{A new file: the books with curly apostrophes, three trainings of the G3 model of 2\,000 steps each, two on clean text with two seeds and one with \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} on one document in four, and the apostrophes in 64 samples of 1\,000 tokens.}\label{lst:pre:extracting-clean-text:waits}
+
+\begin{failure}{wrong}{Mojibake trains happily and is written back}\label{brk:pre:extracting-clean-text:waits}
+\omoutput{code/pretraining/03-extracting-clean-text/outputs/s16_waits.txt}{The validation loss on clean text: 3.143 and 3.138 for two seeds, 3.148 with \omterm{def:pre:extracting-clean-text:mojibake}{mojibake}. In the samples, 17.8\,\% of the apostrophes the model writes are \omterm{def:pre:extracting-clean-text:mojibake}{mojibake}.}
+The loss curve gives no alarm. With a quarter of its documents broken, the model's loss on clean validation text is 3.148, against 3.143 and 3.138 for two seeds of the clean run: a difference of the size of the noise between seeds. Then the model writes, and 23 of its 129 apostrophes are \^{a}\texteuro\texttrademark. It learned that an apostrophe is sometimes three strange characters, because in its data it was. A model trained this way will put \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} into code comments, e-mails and answers months later, long after anyone remembers the crawl, and no amount of post-training on a few clean examples is guaranteed to remove a habit learned from billions of tokens.
+\end{failure}
+
+The defence is the one this chapter has used throughout: measure the extraction against gold text, by a unit that sees what you care about, and check the output of each stage for the defects the stage can create. Chapter~4 turns the same habit to quality.
+
+\begin{method}[Audit an extractor before a crawl]\label{met:pre:extracting-clean-text:audit}
+Before running an extractor over a crawl, write gold text for a few hundred pages drawn from many sites, and include PDFs and pages in each language you keep. Score line precision and recall, word recall and adjacent-pair recall, and count, in the output, replacement characters, \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} sequences, \omterm{def:pre:extracting-clean-text:invisible}{invisible characters} and entities left as text. Put every stage under a watchdog with a time limit, and count the pages each stage drops, by site. Rerun the audit whenever the extractor changes.
+\end{method}
+
+\begin{omsources}
+\item C.~Kohlschütter, P.~Fankhauser and W.~Nejdl, ``Boilerplate detection using shallow text features'', in \emph{Proceedings of the Third ACM International Conference on Web Search and Data Mining (WSDM)}, 2010, pp.~441--450.
+\item A.~Barbaresi, ``Trafilatura: a web scraping library and command-line tool for text discovery and extraction'', in \emph{Proceedings of ACL-IJCNLP 2021: System Demonstrations}, 2021, pp.~122--131.
+\item J.~Poznanski et al., ``olmOCR: unlocking trillions of tokens in PDFs with vision language models'', arXiv:2502.18443, 2025.
+\item ISO~32000-1:2008, \emph{Document management --- Portable document format --- Part 1: PDF 1.7}, sections 9.4 and 14.8.2.3 (Adobe's public copy).
+\item WHATWG, \emph{Encoding Standard}, living standard.
+\item WHATWG, \emph{HTML Standard}, section 15.3, ``Non-replaced elements''.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pre:extracting-clean-text:1}
+From \cref{lst:pre:extracting-clean-text:site}, compute the F1 score of each of the three rules. Which rule wins on F1, and is F1 the right figure of merit for a \omterm{def:pre:anatomy-of-a-pretraining-run:pretraining}{pretraining} corpus? Say what you would weigh instead.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:extracting-clean-text:2}
+Write the right double quotation mark, U+201D, in UTF-8 bytes, then as Windows-1252 reads those bytes. Why does the third byte appear as \texttt{\textbackslash x9d} in the output of \cref{lst:pre:extracting-clean-text:mojibake} and not as a character? What happens to the text if the damage is done twice?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:extracting-clean-text:3}
+In \cref{lst:pre:extracting-clean-text:pdfread}, the second line is drawn as a \texttt{TJ} array with the number $-14$ between two strings, in a font of 9 points. By how many points does it move the second string, and in which direction? Above what size of shift would an extractor have to insert a space, and why does \texttt{lab.extract.pdf\_strings} never need to?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:extracting-clean-text:4}
+Run \texttt{exercises/double\_mojibake.py}. It breaks a sentence one, two and three times, counts the repairs needed to undo it, and runs the repair on the books' paragraphs in all eight languages. How many repairs does each case need? Does the repair change any clean text, in any script? What would a pipeline that repairs only once leave behind?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:extracting-clean-text:5}
+Run \texttt{exercises/compound\_hyphen.py}. It wraps 120 documents of the books at 52 characters, breaking a hyphenated word after its own hyphen when it does not fit, and rejoins the lines in two ways. How many compounds does each way damage, and which ones does the careful rule get wrong? Propose a rule that would get those right.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:extracting-clean-text:6}
+Run \texttt{exercises/link\_density\_bins.py}. It counts every block of every article page by \omterm{def:pre:extracting-clean-text:link-density}{link density}, and how many are gold. Where are the gold blocks with a \omterm{def:pre:extracting-clean-text:link-density}{link density} above 0.9, and how many of them sit inside \texttt{<article>}? How many blocks with no link at all are not gold, and what are they likely to be? What does this say about \omterm{def:pre:extracting-clean-text:link-density}{link density} as the only signal?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:extracting-clean-text:7}
+Run \texttt{exercises/pdftotext\_compare.py} if Poppler's \texttt{pdftotext} is installed. It reads the PDF of \cref{lst:pre:extracting-clean-text:pdfmake} in its default, \texttt{-layout} and \texttt{-raw} modes, rejoins broken words, and scores the three recalls. Which mode keeps the \omterm{def:pre:extracting-clean-text:reading-order}{reading order}, and which braids? Explain the result of \texttt{-layout} from what the mode is for. If pdftotext is not installed, answer from the definitions of the three modes in its manual page.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:extracting-clean-text:8}
+Run \texttt{exercises/mojibake\_detector.py}. It flags pages in two ways, by whether the repair changes them and by a rate of suspicious character pairs, scores both against the truth file, measures their speed, and runs them on the clean paragraphs of eight languages. How do they compare? Design a detector for a crawl of a billion pages: what it computes per page, what it stores, and how you would set its threshold without a truth file.
+\end{exercise}
+
+\section{Problem: The extractor's damage table}
+
+\begin{problem}[{Weekend problem --- The extractor's damage table}]\label{pb:pre:extracting-clean-text:1}
+A team audits its extraction pipeline on a sample of 1\,000 documents with gold text: 800 HTML pages and 200 PDFs, 2\,000\,000 gold words in all, of which 1\,600\,000 are on the HTML pages. The pipeline has four defects, each found by the audit and each measured on the documents it touches:
+
+\medskip
+\begin{tabular}{@{}lrrrr@{}}
+defect & documents & word recall & pair recall & extra tokens \\ \hline
+A: menus and footers kept (HTML) & 800 & 1.00 & 0.99 & +18\,\% \\
+B: two-column PDFs braided & 60 & 1.00 & 0.85 & 0\,\% \\
+C: \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} on one site (HTML) & 40 & 0.97 & 0.94 & +2.5\,\% \\
+D: open comment, page cut (HTML) & 8 & 0.10 & 0.10 & $-90$\,\% \\
+\end{tabular}
+\medskip
+
+The 60 braided PDFs hold 180\,000 gold words; the 40 \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} pages, 80\,000; the 8 cut pages, 16\,000. Defect A's extra tokens are \omterm{def:pre:extracting-clean-text:boilerplate}{boilerplate}, 18\,\% on top of the gold tokens of the HTML pages. Assume the tokeniser gives 1.3 tokens per word on clean text.
+
+\medskip\noindent\textbf{Part I --- Reading the table.}
+\begin{enumerate}
+\item For each defect, compute the number of gold words lost and the number of gold adjacent pairs lost (take the number of pairs as equal to the number of words).
+\item Compute the pipeline's overall word recall and pair recall over the 2\,000\,000 gold words, with all four defects present and assuming they touch disjoint words.
+\item Which defect would an audit by word recall alone rank last? Which would it miss entirely?
+\item Compute the number of tokens of \omterm{def:pre:extracting-clean-text:boilerplate}{boilerplate} defect A adds, and what share of the output tokens it represents.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Precision as tokens.}
+\begin{enumerate}[resume]
+\item Define the output's token precision as the share of output tokens that come from gold text, ignoring the small change of tokens from \omterm{def:pre:extracting-clean-text:mojibake}{mojibake}. Compute it with all defects present.
+\item Fixing A costs a site rule like that of \cref{lst:pre:extracting-clean-text:site}, which removes 90\,\% of defect A's \omterm{def:pre:extracting-clean-text:boilerplate}{boilerplate} and loses 3\,\% of the gold words on the HTML pages. Compute the new word recall and token precision, counting the words it loses apart from those already lost.
+\item The team trains on 100 billion tokens of output in either state. How many tokens of \omterm{def:pre:extracting-clean-text:boilerplate}{boilerplate} does it train on before and after the fix?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- What each defect costs later.}
+\begin{enumerate}[resume]
+\item Defect B leaves every word and breaks one pair in nine. Explain why the cost to a language model is larger than one pair in nine suggests.
+\item Defect C adds 2.5\,\% of tokens on 4\,\% of the documents. Using \cref{brk:pre:extracting-clean-text:waits}, explain why its cost is not measured in tokens at all, and estimate the share of apostrophes a model trained on this output would write as \omterm{def:pre:extracting-clean-text:mojibake}{mojibake}.
+\item Defect D touches 8 pages of 1\,000. In a crawl of 2 billion pages, how many pages is that? Which stage of the pipeline should have caught it, and with what check?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The named result.}
+\begin{enumerate}[resume]
+\item Define the \emph{extractor's damage table} as, for each defect, the gold words lost, the gold pairs lost, the \omterm{def:pre:extracting-clean-text:boilerplate}{boilerplate} tokens added and the documents touched, each as a share of the sample. Write it for the four defects.
+\item Rank the defects by the order in which you would fix them, and justify the order with the table and one consideration it does not contain.
+\item State which column of the damage table a word-recall audit would have filled, and which defects it would have let through.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, applied}]\label{iq:pre:extracting-clean-text:1}
+Why is a regular expression a poor tool for extracting text from HTML? Give two ways it fails, one of them silent.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, evals}]\label{iq:pre:extracting-clean-text:2}
+Your extractor has a word recall of 0.99 against gold text on PDFs. Why is that not enough to ship it, and what would you measure instead?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:pre:extracting-clean-text:3}
+How would you find \omterm{def:pre:extracting-clean-text:mojibake}{mojibake} in a crawl of a billion pages, without a truth file, and what would you do with what you find?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, applied}]\label{iq:pre:extracting-clean-text:4}
+What do you do with a table in a PDF or a web page when you extract text for \omterm{def:pre:anatomy-of-a-pretraining-run:pretraining}{pretraining}? Keep, mark or drop, and why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, research}]\label{iq:pre:extracting-clean-text:5}
+Should you apply NFKC normalisation to \omterm{def:pre:anatomy-of-a-pretraining-run:pretraining}{pretraining} text? What does it fix, what does it break, and what does it leave alone?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{pretraining, research}]\label{iq:pre:extracting-clean-text:6}
+A defect in extraction changes the validation loss by less than the noise between seeds. Argue that it can still matter, and design an experiment that would show whether it does.
+\end{interviewq}

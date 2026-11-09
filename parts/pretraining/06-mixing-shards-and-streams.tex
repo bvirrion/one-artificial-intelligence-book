@@ -1,0 +1,392 @@
+\chapter{Mixing, Shards and Streams}\label{ch:pre:mixing-shards-and-streams}
+
+Train a small model on seven domains mixed by fixed weights, and for 1\,300 steps nothing looks wrong: every domain's held-out loss falls. Then the loss on code stops falling. At the end of the run it is 3.568, against 3.305 for the same model trained on the same weights by a sampler that does one thing differently, while the six other domains end where they would have anyway. Nothing crashed and the training loss kept going down. The smallest domain ran out at two thirds of the run, and the sampler carried on without it.
+
+The chapters before this one made a corpus: pages crawled, extracted, filtered and deduplicated. This one feeds it to a model. The corpus is cut into files of tokens, the files are read as a stream of windows, the windows are shuffled and mixed by domain, and the stream records where it is, so that a run stopped in the middle of a file resumes exactly. Each of these steps has a way to fail that no error message reports.
+
+\begin{remark}[Synthetic numbers]\label{rem:pre:mixing-shards-and-streams:synthetic}
+The data of this chapter are the books' own text, six domains of the base corpus of Book~5, and a small sample of code written for the lab. No public corpus is used. The losses, mixes and timings measure our methods on our text, with a model of about 170\,000 parameters; the papers quoted measure theirs on public corpora at scale.
+\end{remark}
+
+\section{From one array to shards}\label{sec:pre:mixing-shards-and-streams:shards}
+
+Book~5 trained on one array of token ids, held in memory, from which random windows were cut. We start there, with seven domains: the six of the base corpus, and 280 pieces of code.
+
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s01_array.py}{1}{21}{A new file: the training documents of the base corpus and the code sample, tokenised into one tensor; its size in memory, and what the same tensor would take for larger corpora.}\label{lst:pre:mixing-shards-and-streams:array}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s01_array.txt}{3\,846\,230 tokens in 1\,500 documents take 29.3\,MiB as 64-bit integers. Fifteen trillion tokens would take about 112\,000\,GiB, or 27\,940\,GiB as 16-bit integers.}
+
+Our corpus fits in memory a thousand times over. A corpus of $10^{12}$ tokens, small for a frontier run, needs 1\,863\,GiB even at two bytes a token, and no machine of a training cluster holds that in RAM, let alone once per process. Random access into one array is not the design to keep. The data must live on disk, in files that a process opens when it needs them, and the files need an index.
+
+\begin{definition}[Shard (of training data)]\label{def:pre:mixing-shards-and-streams:shard}
+A \emph{shard}\index{shard} of training data is one file of a corpus split into many: here, a fixed number of token ids stored as unsigned integers, one after the other, with documents separated by a delimiter. A shard is the unit that is copied, verified, assigned to a reader and shuffled; its size is chosen so that there are many more shards than readers and each is read in one long sequential pass.
+\end{definition}
+
+\begin{definition}[Shard manifest]\label{def:pre:mixing-shards-and-streams:manifest}
+A \emph{shard manifest}\index{shard manifest} is the index of a sharded corpus: one record per \omterm{def:pre:mixing-shards-and-streams:shard}{shard} with its file name, its domain, its number of tokens and documents, and a checksum of its bytes, together with the data type of the ids. Readers trust the manifest, not a listing of the directory, and verify a \omterm{def:pre:mixing-shards-and-streams:shard}{shard} against its checksum before trusting its bytes.
+\end{definition}
+
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s02_write.py}{1}{38}{A new file: documents to \omterm{def:pre:mixing-shards-and-streams:shard}{shards} of 32\,768 uint16 ids, one domain per file, each document followed by a blank line, and a manifest with each file's domain, counts and SHA-256.}\label{lst:pre:mixing-shards-and-streams:write}
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s02_write.py}{41}{49}{Add the writing of the corpus and a summary of what was written.}\label{lst:pre:mixing-shards-and-streams:write-run}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s02_write.txt}{122 \omterm{def:pre:mixing-shards-and-streams:shard}{shards}, from 5 for code to 46 for quant. The files hold exactly two bytes per token. The last \omterm{def:pre:mixing-shards-and-streams:shard}{shard} of a domain is short.}
+
+The tokenizer has 528 ids, so every id fits in 16 bits; a tokenizer of a hundred thousand ids would need 32. One domain per file is a choice: it lets the mixer, later in the chapter, choose a domain without opening a file to find out what is in it. A document may run on from one \omterm{def:pre:mixing-shards-and-streams:shard}{shard} into the next, so the manifest counts the documents that start in each \omterm{def:pre:mixing-shards-and-streams:shard}{shard}. The sizes are those of our corpus: a production \omterm{def:pre:mixing-shards-and-streams:shard}{shard} holds hundreds of megabytes, not 64\,KB, so that a reader spends its time reading and not opening files, and the count of files stays in the thousands.
+
+\section{Reading shards}\label{sec:pre:mixing-shards-and-streams:reading}
+
+A \omterm{def:pre:mixing-shards-and-streams:shard}{shard} is read by mapping it into memory. The operating system then loads the pages of the file that the program touches, and no more: mapping the whole corpus reads nothing.
+
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s03_read.py}{1}{39}{A new file: every \omterm{def:pre:mixing-shards-and-streams:shard}{shard} mapped with \texttt{np.memmap}, and 20\,000 windows read two ways, at random places in random \omterm{def:pre:mixing-shards-and-streams:shard}{shards} and one after the other, counting the 1\,MiB blocks of files each way touches.}\label{lst:pre:mixing-shards-and-streams:read}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s03_read.txt}{Random windows touch a new block each time, 20\,000 in all; windows in order touch 40. The times, a fraction of a second either way, are of one run on a laptop, with every file in the page cache.}
+
+On a laptop whose page cache holds the whole corpus, both ways are fast, and random access costs two or three times as much. The count of blocks is the number that matters at scale. A cluster reads its \omterm{def:pre:mixing-shards-and-streams:shard}{shards} from network storage, where each request costs far more than the bytes it returns, and a request per window is a request per 130 bytes. Reading a \omterm{def:pre:mixing-shards-and-streams:shard}{shard} from start to end turns 20\,000 requests into 40. Training wants windows in a random order and storage wants them in file order; the rest of the chapter reconciles the two.
+
+\section{A stream in order}\label{sec:pre:mixing-shards-and-streams:stream}
+
+\begin{definition}[Token stream]\label{def:pre:mixing-shards-and-streams:stream}
+A \emph{token stream}\index{token stream} is a reader that yields training windows one after another, from \omterm{def:pre:mixing-shards-and-streams:shard}{shards} it opens in turn, without holding the corpus in memory and without random access across files. Its order is decided by its design: \omterm{def:pre:mixing-shards-and-streams:shard}{shard} order, shuffling, mixing; a model trained from it sees the data in that order, not as independent draws.
+\end{definition}
+
+The simplest stream reads the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} in the order of the manifest and cuts each into windows of 65 tokens, one window every 64. We train G3 on it with the recipe of chapter~5: 2\,000 steps of 16 windows, which is 32\,000 windows, about half an epoch. Every 200 steps we record the training loss and the loss on 128 held-out windows of each domain, taken from the validation split and, for code, from pieces the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} do not contain.
+
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s04_order.py}{1}{24}{A new file: the \omterm{def:pre:mixing-shards-and-streams:shard}{shards}' manifest, and 8\,193 held-out tokens of each domain.}\label{lst:pre:mixing-shards-and-streams:order-one}
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s04_order.py}{27}{64}{Add the G3 recipe with a record of each domain's held-out loss, and a stream that reads the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} in the manifest's order.}\label{lst:pre:mixing-shards-and-streams:order}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s04_order.txt}{Each domain's loss falls in turn, as the stream reaches its \omterm{def:pre:mixing-shards-and-streams:shard}{shards}: chemistry from 3.656 to 3.229 between steps 1\,200 and 1\,400. Code, never reached, ends at 5.478.}
+
+The table is the order of the manifest, read off the losses. Math falls first, physics next, biology by step 800, chemistry at 1\,400, earth sciences at the end; quant falls slowly throughout, from what it shares with the others, and code is never reached. The training loss, measured on the domain being read, is the least informative column: it reports how well the model predicts the text it is reading now. Book~5 drew the windows of one array at random, which this stream does not do. A run on such a stream is a sequence of runs on single domains, and what it ends with depends on which came last.
+
+\begin{failure}{wrong}{Shards read with the wrong data type}\label{brk:pre:mixing-shards-and-streams:bytes}
+\omcodes{code/pretraining/06-mixing-shards-and-streams/steps/s05_bytes.py}{53-53,61-61}{Change the data type of the map to \texttt{np.uint8}, and the run to 600 steps.}\label{lst:pre:mixing-shards-and-streams:bytes}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s05_bytes.txt}{The training loss falls to 2.229, below that of the correct run, while every held-out loss rises above 10.}
+Read as bytes, every id of the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} becomes two ids: its low byte, then its high byte, which is 0, 1 or 2 since the vocabulary has 528 ids. All of them are valid ids, so nothing fails. Half the targets are a high byte, which is nearly always 0 or 1 and easy to predict, and the model learns that well: the training loss is lower than in the correct run. On real text, which never has that pattern, it is worse than a model that knows nothing, $\ln 528 = 6.27$. NumPy's \texttt{memmap} reads bytes unless told otherwise, and a manifest that records its data type, checked by the reader, is the guard.
+\end{failure}
+
+\section{Shuffling with a buffer}\label{sec:pre:mixing-shards-and-streams:buffer}
+
+A stream cannot draw any window of the corpus at random; it can hold some windows and emit them in a random order.
+
+\begin{definition}[Shuffle buffer]\label{def:pre:mixing-shards-and-streams:buffer}
+A \emph{shuffle buffer}\index{shuffle buffer} of size $M$ holds $M$ items of a stream. Each time an item is wanted, it emits one of them chosen uniformly at random and puts the next item of the stream in its place. An item leaves the buffer after a geometric number of draws of mean $M$, so the buffer mixes items that arrived within a few times $M$ of each other, and no further.
+\end{definition}
+
+To measure how well it mixes, we take the domain of each window of one epoch, 59\,979 windows, and ask how often a window has the domain of the window before it. If windows were drawn independently, that would happen with probability $\sum_d p_d^2 = 0.220$, where $p_d$ is the share of domain $d$.
+
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s06_buffer.py}{1}{40}{A new file: the domain of each window of an epoch in \omterm{def:pre:mixing-shards-and-streams:shard}{shard} order, passed through \omterm{def:pre:mixing-shards-and-streams:buffer}{shuffle buffers} of 1 to 16\,384 windows, and how often two consecutive windows share a domain.}\label{lst:pre:mixing-shards-and-streams:buffer}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s06_buffer.txt}{With a buffer of 1\,024 windows, 87.6\,\% of windows follow one of their own domain. Even at 16\,384 the share is 0.353, and code first appears at window 40\,454.}
+
+A buffer of 1\,024 windows changes almost nothing, and a buffer of 16\,384, a quarter of the epoch, still leaves the start of the epoch without code. The domains are long runs in the manifest, thousands of windows each, and a buffer only mixes within its own size. The cheap fix is a second level of shuffling: shuffle the order of the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} first, so that the runs to be mixed are one \omterm{def:pre:mixing-shards-and-streams:shard}{shard} long.
+
+\omcodes{code/pretraining/06-mixing-shards-and-streams/steps/s07_shuffled.py}{32-32}{Change the order of the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} to a random permutation.}\label{lst:pre:mixing-shards-and-streams:shuffled}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s07_shuffled.txt}{With the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} shuffled first, a buffer of 1\,024 brings the share down to 0.386, and 16\,384 to 0.227, within 0.007 of independent draws.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=9.0cm,height=5.4cm,xmin=0.7,xmax=25000,ymin=0,ymax=1.05,
+  xtick={1,16,256,4096},xticklabels={1,16,256,4\,096},
+  xlabel={buffer size, in windows},ylabel={P(same domain as previous)},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},grid=major,grid style={gray!25},
+  legend style={font=\footnotesize,at={(0.03,0.03)},anchor=south west,draw=none,fill=white,fill opacity=0.85,text opacity=1},
+  legend cell align=left,table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.8pt] table[x=buffer,y=inorder]{figdata/pretraining/06-mixing-shards-and-streams/buffer.csv};
+\addplot[omThm,thick,mark=square*,mark size=1.8pt] table[x=buffer,y=shuffled]{figdata/pretraining/06-mixing-shards-and-streams/buffer.csv};
+\addplot[black!55,dashed,domain=0.7:25000,samples=2] {0.220};
+\legend{shards in manifest order,shards shuffled first,independent windows}
+\end{semilogxaxis}
+\end{tikzpicture}
+
+\omcaption{How often a window has the domain of the window before it, against the size of the \omterm{def:pre:mixing-shards-and-streams:buffer}{shuffle buffer}. In manifest order, each domain is one run of thousands of windows and the buffer barely mixes it. With the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} shuffled first, a run is one \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, 511 windows, and a buffer a few times that size reaches the value for independent windows. Data: \texttt{fig\_mix.py}, from the outputs of \cref{lst:pre:mixing-shards-and-streams:buffer,lst:pre:mixing-shards-and-streams:shuffled}.}\label{fig:pre:mixing-shards-and-streams:buffer}
+\end{omfigure}
+
+The shuffled curve has a simple shape. A window in a buffer of $M$ arrived, on average, $M$ windows ago, so the buffer mixes about $M/L + 1$ \omterm{def:pre:mixing-shards-and-streams:shard}{shards} of $L$ windows each. Until $M$ is several times $L$, consecutive windows often come from one \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, and their domain is shared for that reason. A small buffer is not an error that anything reports: the training loss saw-tooths as the stream moves from \omterm{def:pre:mixing-shards-and-streams:shard}{shard} to \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, and the curve of \cref{fig:pre:mixing-shards-and-streams:buffer} is the only direct measurement. The weekend problem turns the shape into a formula, from which the buffer is chosen.
+
+\section{Mixing domains}\label{sec:pre:mixing-shards-and-streams:mixing}
+
+Shuffling decides the order; it does not decide how much of each domain the model reads. Read the corpus as it is and code is 3.5\,\% of it. A run that wants more code, or less of a large domain, sets weights.
+
+\begin{definition}[Domain mixture]\label{def:pre:mixing-shards-and-streams:mixture}
+A \emph{domain mixture}\index{domain mixture} is the set of weights $w_d \ge 0$, summing to 1, with which a stream draws its windows from the domains of a corpus: each window comes from domain $d$ with probability $w_d$. Weights above a domain's share of the corpus repeat it; weights below leave some of it unread. The mixture is stated in tokens or windows, not in documents, since documents differ in length.
+\end{definition}
+
+The mixer below keeps one generator of windows per domain, each reading its domain's \omterm{def:pre:mixing-shards-and-streams:shard}{shards} in a random order, and draws a domain for each window. Code gets weight 0.1, almost three times its share; the six other domains share 0.9 in proportion to their size.
+
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s08_mix.py}{1}{37}{A new file: the weights, one pass over each domain's \omterm{def:pre:mixing-shards-and-streams:shard}{shards} in a random order, and a mixer that draws a domain by its weight for each window and drops a domain that runs out.}\label{lst:pre:mixing-shards-and-streams:mix}
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s08_mix.py}{40}{46}{Add the share of each domain in each block of 4\,000 windows, over the 32\,000 windows of a run.}\label{lst:pre:mixing-shards-and-streams:mix-run}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s08_mix.txt}{Code is read at 0.094 to 0.102 for five blocks, 0.034 in the sixth, and never after. The other domains rise to fill its place.}
+
+For 20\,000 windows the mixture is what was asked. Then code's generator raises \texttt{StopIteration}, the mixer drops it, and the other six domains take its tenth, each in proportion to its weight. The mixer did what its docstring says. Code has 2\,094 windows; at weight 0.1 of 16 windows a step, it is exhausted after $2\,094 / 1.6 \approx 1\,309$ steps, at about two thirds of the run.
+
+\begin{definition}[Mixture drift]\label{def:pre:mixing-shards-and-streams:drift}
+\emph{Mixture drift}\index{mixture drift} is a difference between the \omterm{def:pre:mixing-shards-and-streams:mixture}{domain mixture} a stream was configured with and the one it delivers, over some stretch of training: a domain exhausted and dropped, a domain whose \omterm{def:pre:mixing-shards-and-streams:shard}{shards} failed to load, a weight renormalised over the domains that remain. It is measured by counting the domains of the windows actually read, over windows of the run, against the weights.
+\end{definition}
+
+\begin{dated}{2026-11}{Epochs per component in a public mixture}\label{dat:pre:mixing-shards-and-streams:pile}
+The Pile (Gao et al., arXiv:2101.00027, 2020), an 825.18\,GiB corpus of 22 components, published its mixture as a weight per component, the share of bytes of the final dataset, and the number of passes over each component in one epoch of the whole. Pile-CC, 227.12\,GiB of web text, had weight 18.11\,\% and 1.0 epoch; PubMed Central 14.40\,\% and 2.0; OpenWebText2 10.01\,\% and 2.0; ArXiv 8.96\,\% and 2.0; GitHub, 95.16\,GiB, 7.59\,\% and 1.0; English Wikipedia, 6.38\,GiB, 1.53\,\% and 3.0. With repetition the 825.18\,GiB became 1\,254.20\,GiB. The authors raised the weights of components they judged of higher quality. Corpora released since state their mixtures in other ways; read each one's own report.
+\end{dated}
+
+\section{Running out}\label{sec:pre:mixing-shards-and-streams:running-out}
+
+What drift does to a model takes one more run. The next step trains G3 on the mixer of \cref{lst:pre:mixing-shards-and-streams:mix}, recording every 200 steps the share of code among the windows just read.
+
+\begin{failure}{wrong}{The smallest domain runs out}\label{brk:pre:mixing-shards-and-streams:ran-out}
+\omcodes{code/pretraining/06-mixing-shards-and-streams/steps/s09_ran_out.py}{3-3,20-24,57-77}{Add to \cref{lst:pre:mixing-shards-and-streams:order} the weights and the mixer of \cref{lst:pre:mixing-shards-and-streams:mix}.}\label{lst:pre:mixing-shards-and-streams:ran-out}
+\omcodes{code/pretraining/06-mixing-shards-and-streams/steps/s09_ran_out.py}{80-94}{In place of the stream in \omterm{def:pre:mixing-shards-and-streams:shard}{shard} order, batches from the mixer, with a record of the domains read and the share of code in each row.}\label{lst:pre:mixing-shards-and-streams:ran-out-run}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s09_ran_out.txt}{Code is read at 0.094 to 0.103 until step 1\,200, at 0.067 in the next 200 steps, then not at all. Its held-out loss stops at 3.529 and ends at 3.568.}
+The other domains fall throughout. Code's loss falls with them until step 1\,400, then stays where it was, a little above. Nothing in the training loss shows it: the model is trained on fewer domains, each of which it predicts at least as well as before. Only two measurements show it: the mixture read, and the per-domain held-out loss. A run of a trillion tokens with a small domain exhausted at two thirds has spent its last third without that domain, and its final evaluation is the first to notice.
+\end{failure}
+
+The fix is to let each domain run out on its own and start again: a domain that has read all its \omterm{def:pre:mixing-shards-and-streams:shard}{shards} starts its next epoch, in a new random order. The mixture then stays as configured, and a weight above a domain's share repeats it, which is what the weight was set to do.
+
+\omcodes{code/pretraining/06-mixing-shards-and-streams/steps/s10_cycle.py}{1-1,58-65}{Change one pass over a domain to as many as are needed, each in an order drawn from the domain's seed and its epoch.}\label{lst:pre:mixing-shards-and-streams:cycle}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s10_cycle.txt}{Code is read at about 0.1 to the end. Its held-out loss falls to 3.305, 0.26 below the run in which it ran out. The other domains end within 0.03 of that run.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[name=read,width=6.6cm,height=5.0cm,xmin=0,xmax=2100,ymin=-0.005,ymax=0.12,
+  ytick={0,0.05,0.1},yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2},
+  xlabel={step},ylabel={share of code read},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},grid=major,grid style={gray!25},
+  legend style={font=\footnotesize,at={(0.03,0.03)},anchor=south west,draw=none},legend cell align=left,
+  table/col sep=comma]
+\addplot[omThm,thick,mark=*,mark size=1.5pt] table[x=step,y=readbroken]{figdata/pretraining/06-mixing-shards-and-streams/runs.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.5pt] table[x=step,y=readfixed]{figdata/pretraining/06-mixing-shards-and-streams/runs.csv};
+\legend{drops code,cycles code}
+\end{axis}
+\begin{axis}[at={(read.east)},anchor=west,xshift=1.6cm,width=6.6cm,height=5.0cm,xmin=0,xmax=2100,ymin=3.2,ymax=4.9,
+  xlabel={step},ylabel={held-out loss},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},grid=major,grid style={gray!25},
+  legend style={font=\footnotesize,at={(0.97,0.97)},anchor=north east,draw=none},legend cell align=left,
+  table/col sep=comma]
+\addplot[omThm,thick,mark=*,mark size=1.5pt] table[x=step,y=codebroken]{figdata/pretraining/06-mixing-shards-and-streams/runs.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.5pt] table[x=step,y=codefixed]{figdata/pretraining/06-mixing-shards-and-streams/runs.csv};
+\addplot[omThm,dashed,mark=o,mark size=1.4pt,mark options={solid}] table[x=step,y=booksbroken]{figdata/pretraining/06-mixing-shards-and-streams/runs.csv};
+\addplot[omDef,dashed,mark=square,mark size=1.4pt,mark options={solid}] table[x=step,y=booksfixed]{figdata/pretraining/06-mixing-shards-and-streams/runs.csv};
+\legend{{code, drops it},{code, cycles it},{six books, drops code},{six books, cycles code}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Two runs with the same weights, one whose mixer drops a domain that runs out and one whose domains each cycle. Left: the share of code among the windows read in each stretch of 200 steps. Right: held-out loss on code, solid, and the mean over the six book domains, dashed. The two runs agree until code runs out near step 1\,309; from there code's loss stays flat in one and falls in the other, while the books' curves barely separate. Data: \texttt{fig\_mix.py}, from the outputs of \cref{lst:pre:mixing-shards-and-streams:ran-out-run,lst:pre:mixing-shards-and-streams:cycle}.}\label{fig:pre:mixing-shards-and-streams:runs}
+\end{omfigure}
+
+Cycling has its own trap. A domain with a weight and no \omterm{def:pre:mixing-shards-and-streams:shard}{shards}, a source dropped from the corpus but not from the configuration, has an epoch that ends as soon as it starts, and a loop that starts the next one.
+
+\begin{failure}{hangs}{A weight on a domain with no shards}\label{brk:pre:mixing-shards-and-streams:empty}
+\omcodes{code/pretraining/06-mixing-shards-and-streams/steps/s11_empty.py}{3-3,5-5,94-107}{Add a weight for a domain whose files were never written, a watchdog of 10 seconds on the run, and in place of the table, the function the watchdog interrupted.}\label{lst:pre:mixing-shards-and-streams:empty}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s11_empty.txt}{No batch arrives. After 10 seconds the watchdog interrupts the generator of the empty domain, with 16 windows read.}
+The first time the mixer draws the empty domain, its generator permutes zero files, yields nothing, and moves to the next epoch, for ever, without yielding or raising. The job holds its GPUs and logs nothing. The watchdog's exception says where it was: in \texttt{domain\_windows}, between \texttt{itertools.count} and an empty permutation, after one batch of 16 windows: the first batch happened not to draw the empty domain, and the second did. A stream should refuse at construction a positive weight on a domain with no data, and a training loop should have a watchdog on the time between batches.
+\end{failure}
+
+\section{Choosing the mix}\label{sec:pre:mixing-shards-and-streams:choosing}
+
+Cycling makes any weights possible; it does not say which to choose. More code helps code and costs the other domains some of their steps. We measure the trade on a grid of five weights for code, each with the books in proportion to their size, and fit a curve to each domain's loss: Ye et al.\ fit a domain's loss as $L(w) = c + k\,e^{t w}$ in its own weight $w$, and found that small runs predicted larger ones. A sixth weight, 0.3, is left out of the fit to test it.
+
+\omcodes{code/pretraining/06-mixing-shards-and-streams/steps/s12_law.py}{15-15,83-85,88-105}{Add to \cref{lst:pre:mixing-shards-and-streams:cycle} the law, and in place of one run, six runs with code at weights from 0 to 0.4, about six minutes, and fits on the five points and on the four without 0.}\label{lst:pre:mixing-shards-and-streams:law}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s12_law.txt}{Code's loss falls from 5.253 at weight 0 to 2.876 at 0.4; the books' mean rises from 3.349 to 3.553. Fitted without the point at 0, the law predicts code at 0.3 within 0.002, and books within 0.002.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.0cm,height=5.8cm,xmin=-0.01,xmax=0.43,ymin=2.7,ymax=5.4,
+  xtick={0,0.05,0.1,0.2,0.3,0.4},xticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2},
+  xlabel={weight of code},ylabel={held-out loss at step 2\,000},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},grid=major,grid style={gray!25},
+  legend style={font=\footnotesize,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left,
+  table/col sep=comma]
+\addplot[omDef,only marks,mark=*,mark size=2pt] table[x=weight,y=code]{figdata/pretraining/06-mixing-shards-and-streams/law.csv};
+\addplot[omThm,only marks,mark=square*,mark size=2pt] table[x=weight,y=books]{figdata/pretraining/06-mixing-shards-and-streams/law.csv};
+\addplot[omDef,thick,no marks] table[x=weight,y=codefour]{figdata/pretraining/06-mixing-shards-and-streams/lawfit.csv};
+\addplot[omDef,dashed,no marks] table[x=weight,y=codefive]{figdata/pretraining/06-mixing-shards-and-streams/lawfit.csv};
+\addplot[omThm,thick,no marks] table[x=weight,y=booksfour]{figdata/pretraining/06-mixing-shards-and-streams/lawfit.csv};
+\legend{code,{six books, mean},{code, fit without 0},{code, fit with 0},{books, fit without 0}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Held-out loss at the end of a run against the weight of code, with the books in proportion to their size. Points are measured; the point at 0.3 was left out of every fit. Solid lines are the law $c + k\,e^{t w}$ fitted on the four points with code present. The dashed line is the same law fitted with the point at 0 as well, which it cannot follow: a domain never read is not on the curve of the domains read a little. Data: \texttt{fig\_mix.py}, from the output of \cref{lst:pre:mixing-shards-and-streams:law}.}\label{fig:pre:mixing-shards-and-streams:law}
+\end{omfigure}
+
+The two curves are the trade. Going from weight 0.05 to 0.1 lowers code's loss by 0.216 and raises the books' by 0.046; from 0.2 to 0.4, code gains 0.190 and the books lose 0.104. Which weight is best depends on what the run is for, which the curves cannot say: a weighted sum of the losses, one weight for each domain's importance, turns the trade into a minimum, and \cref{exo:pre:mixing-shards-and-streams:8} finds it.
+
+The fit is worth as much as its range. With the point at 0, the law bends to pass through 5.253 and misses the measured point at 0.3 by 0.06; without it, it predicts 0.3 almost exactly, and says 3.8 at weight 0, where the measured loss is 5.253. Reading a domain a little is a different regime from never reading it, and a law fitted where the domain is present says nothing about where it is absent. The same holds at the other end: fitted on weights up to 0.4, the law says nothing reliable about 0.8.
+
+A grid of runs costs as many runs as points. Albalak et al.\ adjust the mixture during the single run instead. Their sampler is a bandit: each domain is an arm, the reward of an arm is the training loss on the windows just drawn from it, divided by the probability of drawing it and smoothed over time, and the policy favours the domains whose loss is highest, with a decaying share of exploration. A domain the model already predicts well is drawn less.
+
+\omcodes{code/pretraining/06-mixing-shards-and-streams/steps/s13_online.py}{34-34,45-48}{Change the training loop of \cref{lst:pre:mixing-shards-and-streams:cycle} to compute the loss of each window and hand it to an observer.}\label{lst:pre:mixing-shards-and-streams:observe}
+\omcodes{code/pretraining/06-mixing-shards-and-streams/steps/s13_online.py}{85-119}{Add the online mixer, and in place of one run, the fixed and the online mixture with two seeds each, about five minutes.}\label{lst:pre:mixing-shards-and-streams:online}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s13_online.txt}{The online mixture lowers the mean over the seven domains from 3.404 and 3.376 to 3.344 and 3.338. It ends with code at 0.14, and quant is worse with both seeds.}
+
+With both seeds, the online mixture beats the fixed one on the mean over the seven domains, by 0.060 and 0.038, more than the 0.028 between the two seeds of the fixed mixture. It does so by moving weight: code ends at 0.14, and the domains with the highest loss gain, while quant, the largest domain and the easiest to predict, loses 0.10 and 0.17. The verdict depends on the mean. The unweighted mean over domains is what the online mixer pursues, since its reward is each domain's loss, and it is the measure Albalak et al.\ report. Weighted instead by the fixed mixture, which counts quant for 36\,\%, the online mixture wins by 0.017 with one seed and loses by 0.015 with the other: no difference that two seeds can resolve. An online mixer does not find a better mixture in general; it finds the mixture that is best for its reward, and that choice is made when the reward is written.
+
+\begin{paperfile}{Albalak et al.\ 2023, ``Efficient online data mixing for language model pre-training''}\label{pap:pre:mixing-shards-and-streams:albalak}
+\sfield{The problem} The weights of a \omterm{def:pre:anatomy-of-a-pretraining-run:pretraining}{pretraining} mixture are usually fixed before the run, by hand or by a separate search with proxy models, and they cannot follow what the model needs as it trains.
+\sfield{The key idea} Treat each domain as an arm of a multi-armed bandit and draw each batch's domain from the policy of Exp3, whose reward for a domain is the training loss just measured on it, so that the domains with the most left to learn are drawn more, at no extra forward or backward pass.
+\sfield{The derivation} The policy is a mixture of a Gibbs distribution over the estimated rewards and a uniform one, $\pi_i = (1 - K E_t)\,e^{E_{t-1} \hat R_i} / \sum_j e^{E_{t-1} \hat R_j} + E_t$, with exploration $E_t = \min\bigl(1/K, \sqrt{\ln K / (K t)}\bigr)$. The reward estimate is a moving average of the importance-weighted loss, $\hat R_i \leftarrow \alpha \hat R_i + (1 - \alpha) R_i / \pi_i$, rather than Exp3's cumulative sum, because recent losses matter more. The policy is held fixed for a warmup of 1\,\% of the steps.
+\sfield{What actually mattered} On The Pile's 22 domains with a 1-billion-parameter model trained on 50 billion tokens, the online mixture reached the final validation perplexity of the published Pile weights with 30\,\% fewer iterations, and that of the next best method with 19\,\% fewer; it improved 5-shot MMLU by 1.9\,\% relative to that method, for an overhead of 0.000007\,\% of wall-clock time.
+\sfield{What superseded it} Mixtures are now chosen by several methods side by side: proxy-model searches, fitted mixing laws, and online schemes; none is settled. A reward equal to the loss favours a domain that is hard to predict whether or not there is anything left to learn in it, such as noise, a limit every scheme driven by the training loss shares.
+\sfield{A small reproduction} \Cref{lst:pre:mixing-shards-and-streams:online} is the sampler on seven domains with a model of 170\,000 parameters, against the fixed mixture it starts from, with two seeds.
+\end{paperfile}
+
+\section{State}\label{sec:pre:mixing-shards-and-streams:state}
+
+A run of weeks is stopped many times: by a failure, a preemption, a change of machines. Chapter~13 saves the model and the optimiser; this section saves the data. A run that restarts its stream from the beginning reads its first \omterm{def:pre:mixing-shards-and-streams:shard}{shards} twice and its last never, and a run that restarts at a random place reads some data twice and some never. The stream must be able to say where it is.
+
+\begin{definition}[Stream state]\label{def:pre:mixing-shards-and-streams:state}
+The \emph{stream state}\index{stream state} of a \omterm{def:pre:mixing-shards-and-streams:stream}{token stream} is everything needed to continue it exactly: for each domain, its epoch, its position in that epoch's order of \omterm{def:pre:mixing-shards-and-streams:shard}{shards} and its offset in the current \omterm{def:pre:mixing-shards-and-streams:shard}{shard}; the windows held in the \omterm{def:pre:mixing-shards-and-streams:buffer}{shuffle buffer}, as references to \omterm{def:pre:mixing-shards-and-streams:shard}{shards} and offsets rather than as tokens; and the state of the random generator. Restored into a new process, it makes the stream yield the same windows it would have yielded had it never stopped.
+\end{definition}
+
+The lab's \texttt{lab/shards.py} puts the chapter together: \texttt{write\_shards} and a \texttt{Manifest} with \texttt{verify}, and a \texttt{ShardStream} whose domains each cycle in an order drawn from the seed, the domain and the epoch, mixed by weight through a buffer of references, with \texttt{state}, \texttt{load\_state} and \texttt{for\_rank}. Its constructor refuses a weight on a domain with no \omterm{def:pre:mixing-shards-and-streams:shard}{shards}. The last step uses it.
+
+\omcode{code/pretraining/06-mixing-shards-and-streams/steps/s14_state.py}{1}{32}{A new file: the lab's stream on the chapter's \omterm{def:pre:mixing-shards-and-streams:shard}{shards}, saved after 1\,500 batches as JSON, restored into a new stream, and compared for 100 batches; a weight on a missing domain; and the code \omterm{def:pre:mixing-shards-and-streams:shard}{shards} of four ranks.}\label{lst:pre:mixing-shards-and-streams:state}
+\omoutput{code/pretraining/06-mixing-shards-and-streams/outputs/s14_state.txt}{The state is 25\,804 bytes of JSON, and the 100 batches after a restore are identical. A weight on a missing domain is refused at once. Four ranks get 2, 1, 1 and 1 code \omterm{def:pre:mixing-shards-and-streams:shard}{shards}.}
+
+The state is small because the buffer holds references: four numbers per window, not 65 tokens. It is also exact only if the stream is a function of its state. Every choice the stream makes comes from one generator whose state is saved, or from an order computed from the seed, the domain and the epoch, so nothing depends on how long the process has been running. Ranks of a data-parallel run, which Book~8 builds, each take every fourth \omterm{def:pre:mixing-shards-and-streams:shard}{shard} of each domain and their own seed; with five code \omterm{def:pre:mixing-shards-and-streams:shard}{shards} and four ranks, one rank holds two of them. With five ranks, one would hold only the 50-window tail of code and read it ten times as often as the others read theirs, which \cref{exo:pre:mixing-shards-and-streams:3} measures.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  sh/.style={draw=black!50,minimum width=0.42cm,minimum height=0.34cm,inner sep=0pt},
+  box/.style={draw=black!60,rounded corners=2pt,align=center,inner sep=3pt}]
+\foreach \i/\c in {0/omDef,1/omDef,2/omDef,3/omDef} {\node[sh,fill=\c!25] at (0.48*\i,0) {};}
+\foreach \i in {0,1,2} {\node[sh,fill=omThm!25] at (0.48*\i,-0.75) {};}
+\foreach \i in {0,1} {\node[sh,fill=omMeth!25] at (0.48*\i,-1.5) {};}
+\node[anchor=east] at (-0.35,0) {quant};
+\node[anchor=east] at (-0.35,-0.75) {earth};
+\node[anchor=east] at (-0.35,-1.5) {code};
+\node[align=center] at (0.72,0.62) {shards of each domain};
+\node[box] (c1) at (3.6,0) {cursor: epoch,\\shard, offset};
+\node[box] (c2) at (3.6,-0.75) {cursor};
+\node[box] (c3) at (3.6,-1.5) {cursor};
+\draw[-{Stealth}] (1.75,0) -- (c1.west);
+\draw[-{Stealth}] (1.3,-0.75) -- (c2.west);
+\draw[-{Stealth}] (0.85,-1.5) -- (c3.west);
+\node[box,minimum height=2.0cm,text width=1.5cm] (mix) at (6.0,-0.75) {draw a\\domain\\by weight};
+\draw[-{Stealth}] (c1.east) -- (mix.west |- c1.east);
+\draw[-{Stealth}] (c2.east) -- (mix.west |- c2.east);
+\draw[-{Stealth}] (c3.east) -- (mix.west |- c3.east);
+\node[box,minimum height=2.0cm,text width=1.7cm] (buf) at (8.3,-0.75) {buffer of\\$M$ window\\references};
+\draw[-{Stealth}] (mix) -- (buf);
+\node[box] (bat) at (11.0,-0.75) {$B$ windows,\\drawn at\\random};
+\draw[-{Stealth}] (buf) -- (bat);
+\node[align=center,text width=7.0cm,anchor=north] at (3.6,-2.0) {each domain starts a new epoch, in a new order of shards, when it reaches the end of its shards};
+\end{tikzpicture}
+
+\omcaption{The lab's stream. Each domain has a cursor into its \omterm{def:pre:mixing-shards-and-streams:shard}{shards}, read in an order drawn from the seed, the domain and the epoch. A domain is drawn by weight for each window, the window's reference enters the buffer, and the batch takes references from the buffer at random. The \omterm{def:pre:mixing-shards-and-streams:state}{stream state} is the cursors, the buffer's references and the generator's state.}\label{fig:pre:mixing-shards-and-streams:stream}
+\end{omfigure}
+
+\begin{method}[A stream for pretraining]\label{met:pre:mixing-shards-and-streams:stream}
+Store the corpus as \omterm{def:pre:mixing-shards-and-streams:shard}{shards} of token ids of one domain each, with a manifest of counts, checksums and the data type, and verify \omterm{def:pre:mixing-shards-and-streams:shard}{shards} against it. Read each domain's \omterm{def:pre:mixing-shards-and-streams:shard}{shards} in an order drawn from the seed, the domain and the epoch, cycle every domain on its own, mix by weight, and shuffle through a buffer several \omterm{def:pre:mixing-shards-and-streams:shard}{shards} long. Log the mixture actually read and the epochs of each domain, refuse a weight on a domain without data, and save the \omterm{def:pre:mixing-shards-and-streams:state}{stream state} with every checkpoint. Choose the weights with small runs on a grid and a fitted law, within the range of the grid, and check them on the run's own per-domain held-out losses.
+\end{method}
+
+\begin{omsources}
+\item L.~Gao, S.~Biderman, S.~Black, L.~Golding, T.~Hoppe, C.~Foster, J.~Phang, H.~He, A.~Thite, N.~Nabeshima, S.~Presser and C.~Leahy, ``The Pile: an 800GB dataset of diverse text for language modeling'', arXiv:2101.00027, 2020.
+\item A.~Albalak, L.~Pan, C.~Raffel and W.~Y.~Wang, ``Efficient online data mixing for language model pre-training'', arXiv:2312.02406, 2023.
+\item J.~Ye, P.~Liu, T.~Sun, J.~Zhan, Y.~Zhou and X.~Qiu, ``Data mixing laws: optimizing data mixtures by predicting language modeling performance'', arXiv:2403.16952, 2024.
+\item N.~Muennighoff, A.~M.~Rush, B.~Barak, T.~Le~Scao, A.~Piktus, N.~Tazi, S.~Pyysalo, T.~Wolf and C.~Raffel, ``Scaling data-constrained language models'', arXiv:2305.16264, 2023.
+\item NumPy documentation, \texttt{numpy.memmap}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pre:mixing-shards-and-streams:1}
+A tokenizer has $V$ ids. What is the smallest unsigned integer type that holds them for $V = 528$, $50\,257$, $128\,256$ and $200\,000$, and how many bytes does a corpus of $15 \times 10^{12}$ tokens take in each case? What happens, for each of the four, if a reader maps the files with \texttt{np.uint16}, and which of these mistakes does a check of the file size against the manifest catch?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:mixing-shards-and-streams:2}
+Run \texttt{exercises/temperature.py}. It sets the weights of the seven domains in proportion to their number of windows raised to $1/\tau$, for $\tau = 1, 2, 5$ and $\infty$, and prints the epochs of each domain in a run of 2\,000 steps and the step at which the first domain ends its first epoch. What does $\tau$ do to the small domains and to quant? At which $\tau$ would the mixer of \cref{lst:pre:mixing-shards-and-streams:mix} drift inside the run?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:mixing-shards-and-streams:3}
+Run \texttt{exercises/ranks.py}. It splits each domain's \omterm{def:pre:mixing-shards-and-streams:shard}{shards} among 1, 2, 4, 5 and 8 data-parallel ranks, every $n$-th \omterm{def:pre:mixing-shards-and-streams:shard}{shard} to each, and prints the code each rank holds and the step at which its first epoch of code ends. Which rank repeats its code most often in each case, and why is the split by five the worst one that works? What would you change in the corpus or the split so that every rank sees code at the same rate?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:mixing-shards-and-streams:4}
+Run \texttt{exercises/check\_mixer.py}. It draws 32\,000 windows from the lab's stream and from the mixer of \cref{lst:pre:mixing-shards-and-streams:mix}, counts the domains in blocks of 4\,000, and compares each block with the weights by a chi-square test. Which blocks fail, and is one $p$-value of 0.025 in eight blocks a reason for concern? Write the test you would put in a mixer's test suite: what it draws, what it asserts, and how you keep it from failing by chance.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:mixing-shards-and-streams:5}
+Run \texttt{exercises/shard\_size.py}. With the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} shuffled first and a buffer of 1\,024 windows, it measures how often a window shares its predecessor's domain when the corpus is cut into \omterm{def:pre:mixing-shards-and-streams:shard}{shards} of 4\,096, 32\,768 and 262\,144 tokens, and what the buffer holds in memory as tokens and as references. Explain the three values with the run lengths of \cref{sec:pre:mixing-shards-and-streams:buffer}. Small \omterm{def:pre:mixing-shards-and-streams:shard}{shards} mix better; what do they cost?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:mixing-shards-and-streams:6}
+Run \texttt{exercises/same\_order.py}. With code at weight 0.4, read about six times in the run, it trains once with a new order of code \omterm{def:pre:mixing-shards-and-streams:shard}{shards} every epoch and once with the same order for every epoch, as a seed that ignores the epoch would give. Does the order matter here? Name a corpus and a \omterm{def:pre:mixing-shards-and-streams:shard}{shard} size for which it would.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:mixing-shards-and-streams:7}
+Run \texttt{exercises/repeat\_code.py}. With code at weights 0.4 and 0.8, it prints every 200 steps the epochs of code read so far, the training loss on the code windows of those steps, and the held-out loss on code. When does the gap between the two open, and after how many epochs? What does this say about the highest weight worth giving a small domain, and how would you measure it for a large model?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:mixing-shards-and-streams:8}
+Take the two laws fitted without the point at 0 in the output of \cref{lst:pre:mixing-shards-and-streams:law}. Find the weight of code that minimises $(L_{\text{code}} + 6 L_{\text{books}})/7$, the mean over the seven domains, and the one that minimises $(L_{\text{code}} + L_{\text{books}})/2$. Show that the minimum satisfies $k_c t_c e^{t_c w} + a\,k_b t_b e^{t_b w} = 0$ for the right $a$, and say for each answer whether it lies inside the range the laws were fitted on.
+\end{exercise}
+
+\section{Problem: The stream designer's sheet}
+
+\begin{problem}[{Weekend problem --- The stream designer's sheet}]\label{pb:pre:mixing-shards-and-streams:1}
+A team prepares the stream of a run of $D = 10^{12}$ tokens, in windows of $T = 4\,096$ tokens and batches of $B = 1\,024$ windows. The corpus has five domains:
+
+\medskip
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+domain & tokens & weight \\
+\midrule
+web & $600 \times 10^9$ & 0.60 \\
+code & $150 \times 10^9$ & 0.20 \\
+books & $40 \times 10^9$ & 0.08 \\
+papers & $25 \times 10^9$ & 0.08 \\
+encyclopedia & $8 \times 10^9$ & 0.04 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\medskip
+\noindent \omterm{def:pre:mixing-shards-and-streams:shard}{Shards} hold $2^{28}$ tokens of one domain. Ignore the tokens lost at the ends of \omterm{def:pre:mixing-shards-and-streams:shard}{shards}.
+
+\medskip\noindent\textbf{Part I --- Epochs.}
+\begin{enumerate}
+\item How many steps does the run have? How many windows does each domain hold, and how many \omterm{def:pre:mixing-shards-and-streams:shard}{shards}?
+\item How many epochs of each domain does the run read? Which domains are repeated, and which are not read in full?
+\item A domain with $N_d$ windows and weight $w_d$ ends its first epoch, on average, at step $N_d / (w_d B)$. Compute this for each domain, as a step and as a fraction of the run.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The buffer.}
+\begin{enumerate}[resume]
+\item With the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} shuffled first and no mixer, as in \cref{lst:pre:mixing-shards-and-streams:shuffled}, the stream before the buffer reads one \omterm{def:pre:mixing-shards-and-streams:shard}{shard} for $L$ windows, then another. Compute $L$.
+\item Model the buffer: an item in a buffer of $M$ leaves it after a geometric number of draws of mean $M$, so a window drawn from it arrived $x$ windows ago with density about $e^{-x/M}/M$, and two consecutive outputs are nearly independent draws. Suppose first that the stream has just started a \omterm{def:pre:mixing-shards-and-streams:shard}{shard}. Show that two consecutive outputs come from one \omterm{def:pre:mixing-shards-and-streams:shard}{shard} with probability about $\rho = (1 - a)/(1 + a)$, $a = e^{-L/M}$, and that they share a domain with probability about $\rho + (1 - \rho)\sum_d p_d^2$, $p_d$ the share of domain $d$ among the \omterm{def:pre:mixing-shards-and-streams:shard}{shards}.
+\item Check the formula against \cref{lst:pre:mixing-shards-and-streams:shuffled}: $L = 511$, $\sum_d p_d^2 = 0.220$, and buffers of 256, 1\,024, 4\,096 and 16\,384. Where is it good? Now let the stream be at a uniform position $u \in [0, L)$ of its current \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, so that the newest \omterm{def:pre:mixing-shards-and-streams:shard}{shard} covers only the last $u$ windows, and average over $u$. Check the corrected formula at 256 and 1\,024.
+\item The team wants the share of consecutive windows from one \omterm{def:pre:mixing-shards-and-streams:shard}{shard} below 1\,\%. Show that both formulas give $\rho \approx L/(2M)$ for $M \gg L$. What buffer is needed, in windows, and how much memory does it take as windows of $T + 1$ tokens of two bytes, and as references of 16 bytes?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Drift.}
+\begin{enumerate}[resume]
+\item The mixer drops a domain that runs out. Which domain is dropped first, at what step, and what are the weights of the others afterwards? Which is dropped next, and when?
+\item The run's evaluation shows that loss on encyclopedia text stopped improving at a certain step. Which step do you expect, and what two logs would you read to confirm it?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The named result.}
+\begin{enumerate}[resume]
+\item State the \emph{exhaustion step}: for a domain of $n_d$ tokens and weight $w_d$, in a run of batches of $B$ windows of $T$ tokens, the expected step at which it ends its $e$-th epoch is $s_d(e) = e\,n_d / (w_d B T)$, and the run of $S$ steps reads $S w_d B T / n_d$ epochs of it. Show that the first domain to run out is the one with the smallest $n_d / w_d$, whatever $B$ and $T$.
+\item What weight of encyclopedia text keeps it to at most four epochs in this run? Where would you put the weight removed, and what does that do to the epochs of the domain that receives it?
+\item Write the sheet the team hands the run: for each domain, its weight, epochs and exhaustion step; the \omterm{def:pre:mixing-shards-and-streams:shard}{shard} order and buffer size; and the two numbers to log at every evaluation.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, infra}]\label{iq:pre:mixing-shards-and-streams:1}
+Your corpus is 20\,TB of tokens and a training process has 64\,GB of RAM. How do you shuffle it well enough for training? What do you shuffle, at what level, and how do you know it is enough?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, infra}]\label{iq:pre:mixing-shards-and-streams:2}
+Why store a \omterm{def:pre:anatomy-of-a-pretraining-run:pretraining}{pretraining} corpus as files of token ids with a manifest, rather than as text tokenised on the fly? What goes in the manifest?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:pre:mixing-shards-and-streams:3}
+How would you test a data mixer? Name the tests you would write, and the property each one checks.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:pre:mixing-shards-and-streams:4}
+A training job is preempted halfway through a \omterm{def:pre:mixing-shards-and-streams:shard}{shard} and restarted on other machines. How do you make it read exactly the data it would have read without the interruption? What must be saved, and what must not depend on the machine?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, research}]\label{iq:pre:mixing-shards-and-streams:5}
+Late in a run, the held-out loss of one domain stops falling while the total keeps falling. What do you check first, and what would each answer look like in the logs?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, pretraining}]\label{iq:pre:mixing-shards-and-streams:6}
+You must choose the \omterm{def:pre:mixing-shards-and-streams:mixture}{domain mixture} of a large run with a budget of small runs. How do you spend it? What can go wrong when the chosen weights are carried from the small runs to the large one?
+\end{interviewq}

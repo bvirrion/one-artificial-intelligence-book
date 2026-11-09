@@ -1,0 +1,52 @@
+import itertools
+
+import numpy as np
+
+# The occasionally dishonest casino, with our numbers. State 0 is the fair die, state 1 the loaded one.
+START = np.array([2 / 3, 1 / 3])
+A = np.array([[0.95, 0.05],  # A[i, j] = P(next state j | state i)
+              [0.10, 0.90]])
+B = np.array([[1 / 6] * 6,  # B[i, k] = P(face k + 1 | state i)
+              [0.1] * 5 + [0.5]])
+
+
+def sample(T, seed=0):
+    """Generated rolls: walk the states with A, draw each face from the current state's row of B."""
+    rng = np.random.default_rng(seed)
+    z = np.empty(T, dtype=int)
+    z[0] = rng.choice(2, p=START)
+    for t in range(1, T):
+        z[t] = rng.choice(2, p=A[z[t - 1]])
+    x = np.array([rng.choice(6, p=B[s]) for s in z])
+    return x, z
+
+
+
+def forward(x):
+    """alpha[t, j] = P(x_1..x_t, z_t = j). Each step: the previous row times A, times the emission."""
+    alpha = np.empty((len(x), len(START)))
+    alpha[0] = START * B[:, x[0]]
+    for t in range(1, len(x)):
+        alpha[t] = (alpha[t - 1] @ A) * B[:, x[t]]
+    return alpha
+
+
+def by_enumeration(x):
+    """P(x): the sum over all 2^T state paths of the path's joint probability."""
+    total = 0.0
+    for z in itertools.product((0, 1), repeat=len(x)):
+        p = START[z[0]] * B[z[0], x[0]]
+        for t in range(1, len(x)):
+            p *= A[z[t - 1], z[t]] * B[z[t], x[t]]
+        total += p
+    return total
+
+
+if __name__ == "__main__":
+    x, z = sample(2000)
+    print("rolls :", "".join(str(f + 1) for f in x[:60]))
+    print("states:", "".join("FL"[s] for s in z[:60]))
+    print(f"2000 rolls: {z.mean():.3f} of them loaded; sixes {np.mean(x == 5):.3f} overall,"
+          f" {np.mean(x[z == 1] == 5):.3f} on the loaded die")
+    short = x[:12]
+    print(f"first 12 rolls: forward {forward(short)[-1].sum():.6e}, all 4096 paths {by_enumeration(short):.6e}")

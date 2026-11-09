@@ -1,0 +1,267 @@
+\chapter{When a Run Goes Wrong}\label{ch:pre:when-a-run-goes-wrong}
+
+\Cref{fig:pre:when-a-run-goes-wrong:panels} shows eight runs, each broken on purpose in one way: a poisoned batch, a junk \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, a learning rate typed with the wrong exponent, a guard that skips bad updates, a warmup that never stops, a schedule that ends too early, a loader stuck on one batch, and half a model left out of its optimiser. The charts carry no names. Before reading on, try to name each fault from its chart alone, as the person on call reads a run at night. Some announce themselves. Two of the eight look healthier than the healthy run, and two look almost exactly like it.
+
+\Cref{ch:pre:reading-a-training-run} learned what a healthy run looks like. This chapter breaks runs, one fault at a time, and asks of each: which signal shows it first, which shows nothing, and what to check next. It then builds the table that leads from a symptom to a first check, tries a rollback, and gives the lab a watch that raises alarms on the faults and stays quiet on healthy runs.
+
+\begin{remark}[What these runs are]\label{rem:pre:when-a-run-goes-wrong:scale}
+Every run of this chapter is G3 with the book's recipe, as in \cref{ch:pre:reading-a-training-run}, shortened to 1\,000 updates with 50 of warmup, about forty seconds each on this laptop. Each logs, at every update, the training loss, the rate, the gradient norm before the clip, the update ratio of each of the two blocks and a counter of skipped updates, and every 100 updates the held-out loss on 16\,384 tokens. Every fault is planted in the running code; no chart is drawn from a formula.
+\end{remark}
+
+\begin{omfigure}\begin{tikzpicture}
+\begin{groupplot}[group style={group size=4 by 2,horizontal sep=0.35cm,vertical sep=1.05cm,
+    yticklabels at=edge left,xticklabels at=edge bottom},
+  width=4.3cm,height=3.7cm,xmin=0,xmax=1000,ymin=3,ymax=6,unbounded coords=jump,
+  xtick={0,500,1000},xticklabels={0,500,1k},ytick={3,4,5,6},tick label style={font=\scriptsize},
+  title style={font=\footnotesize,yshift=-1.5ex},ymajorgrids,grid style={gray!25},table/col sep=comma]
+\pgfplotsforeachungrouped \run/\name in {zero_lr/A,poison/B,frozen/C,shard/D,typo/E,one_batch/F,guarded/G,uncapped/H}{
+  \edef\next{\noexpand\nextgroupplot[title={\name}]
+  \noexpand\addplot[gray,dashed] table[x=mid,y=healthy]{figdata/pretraining/15-when-a-run-goes-wrong/faults.csv};
+  \noexpand\addplot[omDef,thick] table[x=mid,y=\run]{figdata/pretraining/15-when-a-run-goes-wrong/faults.csv};
+  \noexpand\addplot[omProp,only marks,mark=*,mark size=1.2pt] table[x=update,y=\run_val]{figdata/pretraining/15-when-a-run-goes-wrong/faults.csv};}
+  \next}
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Eight broken runs, A to H: the median training loss of each 100 updates (solid), the held-out loss every 100 updates (dots) and the healthy run's training loss (dashed), all clipped to the range 3 to 6. Which fault is which is revealed in \cref{sec:pre:when-a-run-goes-wrong:cause}. Data: \texttt{fig\_faults.py}, from the outputs of this chapter's listings.}\label{fig:pre:when-a-run-goes-wrong:panels}
+\end{omfigure}
+
+\section{A harness that breaks runs}\label{sec:pre:when-a-run-goes-wrong:harness}
+
+The first listing is the chapter's harness: one training run with a place to plant each kind of fault. A \texttt{Fault} names what it changes, the batch an update trains on, the rate it uses, the parameters the optimiser holds, the clip, or a guard, and every field left at its default changes nothing.
+
+\omcode{code/pretraining/15-when-a-run-goes-wrong/steps/s01_harness.py}{1}{40}{A new file: the base corpus, the held-out tokens, G3, a fault as five optional changes, and the update ratio of a list of parameters.}\label{lst:pre:when-a-run-goes-wrong:fault}
+\omcode{code/pretraining/15-when-a-run-goes-wrong/steps/s01_harness.py}{43}{79}{Add the run: the book's recipe for 1\,000 updates with the fault planted, logging every update through \texttt{lab.runlog}.}\label{lst:pre:when-a-run-goes-wrong:run}
+\omcode{code/pretraining/15-when-a-run-goes-wrong/steps/s01_harness.py}{81}{95}{Add the run's charts in numbers, and the healthy run.}\label{lst:pre:when-a-run-goes-wrong:harness}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s01_harness.txt}{The healthy run: the held-out loss falls from 4.270 at update 100 to 3.495 at 1\,000, the norm falls to 0.413 and climbs to 0.649, and the update ratios fall with the rate, from about 0.02 to 0.002.}
+
+Each step of this chapter adds one fault function and one run to this file. The summary prints what a dashboard draws, the median of each hundred updates; a chart of medians, like the dashboard's, leaves out the values that are not finite.
+
+\section{A spike}\label{sec:pre:when-a-run-goes-wrong:spike}
+
+\begin{definition}[Loss spike]\label{def:pre:when-a-run-goes-wrong:spike}
+A \emph{loss spike}\index{loss spike} is a jump of the training loss far above its recent level, on one update or a few, after which the loss returns towards where it was or settles higher. A spike lies far outside the batch-to-batch noise of \cref{ch:pre:reading-a-training-run}: several times its robust spread above the recent median.
+\end{definition}
+
+The commonest cause of a single spike is the batch, not the model. The next listing feeds the run a batch of one token repeated, every 200 updates: a \omterm{def:pre:mixing-shards-and-streams:shard}{shard} of padding, a document of one character repeated, the kind of text that extraction lets through when a page is broken.
+
+\begin{definition}[Poison batch]\label{def:pre:when-a-run-goes-wrong:poison}
+A \emph{poison batch}\index{poison batch} is a batch whose content is unlike the training distribution in a way the model can fit at once, such as one token repeated, a document of padding or a block of binary, so that the update it drives moves the weights away from everything else the run learns.
+\end{definition}
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s02_poison.py}{95-110}{Change \cref{lst:pre:when-a-run-goes-wrong:harness}: every 200th batch is one token repeated; print the loss and the norm of each poisoned update and of the updates after it.}\label{lst:pre:when-a-run-goes-wrong:poison}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s02_poison.txt}{The poisoned updates' norms are 14.67, 15.27 and 14.14, against about 0.43 for the next update. The poisoned batch's own loss is 5.437 at update 200, 4.537 at 400, and 3.365 at 600, below its neighbours'. The run ends 0.028 above the healthy one.}
+
+Each poisoned update shows twice in the log, in its loss and in its norm, and the norm is the clearer: 14.67, 15.27 and 14.14, about 35 times the norm of the updates around it. The loss shows the first poisoned batch as a spike, 5.437 where the run was near 4.0, the second less, 4.537, and the third not at all: 3.365, below the loss of the updates around it. The model learned the poison. A batch of one token repeated is the easiest text there is, and after two doses the model predicts it better than real text, so a dashboard that watches the loss for spikes misses the third poisoned batch, and one that watches the norm sees all three. The clip held each poisoned update to the size of an ordinary one, and the run recovered at once: the next update's loss and norm are back in line, and the held-out loss ends 0.028 above the healthy run's. The medians of a hundred updates, which the summary and a dashboard draw, hide all of it: the poisoned run's chart is the healthy run's, panel~B of \cref{fig:pre:when-a-run-goes-wrong:panels}. To find a \omterm{def:pre:when-a-run-goes-wrong:poison}{poison batch}, log the norm at every update, and keep with each update the identity of its batch, its \omterm{def:pre:mixing-shards-and-streams:shard}{shard} and its offset, so that the batch behind a spike can be read back.
+
+A spike that does not come back is a different fault. The next listing adds a junk \omterm{def:pre:mixing-shards-and-streams:shard}{shard} to the stream from update 600: four windows of each batch are random tokens, as when a \omterm{def:pre:mixing-shards-and-streams:shard}{shard} of binary or of another tokenizer's ids enters the mix.
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s03_shard.py}{95-107}{Change \cref{lst:pre:when-a-run-goes-wrong:harness}: from update 600, four windows of each batch are random tokens.}\label{lst:pre:when-a-run-goes-wrong:shard}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s03_shard.txt}{The training loss steps from 3.780 to 4.520 at update 600 and stays up; the held-out loss keeps falling, and ends at 3.582, 0.087 above the healthy run's.}
+
+The training loss steps up by 0.74 at update 600 and stays up: a step, not a spike, which a rule that waits for the loss to come back will not call a spike. The held-out loss does not step. It keeps falling, more slowly, and ends 0.087 above the healthy run. That pair, a training loss that rises while the held-out loss falls, says that the run's data changed and not the model: the held-out set holds no junk. The norm says little; it is even lower than the healthy run's, 0.420 against 0.491 for updates 601 to 700, and the update ratios fall faster. The first check is the data: which \omterm{def:pre:mixing-shards-and-streams:shard}{shards} entered the stream at update 600, and the loss on each domain or \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, which \cref{ch:pre:reading-a-training-run} logs and in which a \omterm{def:pre:mixing-shards-and-streams:shard}{shard} of random tokens stands above 6.
+
+\section{NaN}\label{sec:pre:when-a-run-goes-wrong:nan}
+
+The textbook way to break a run is a learning rate typed with the wrong exponent, $8 \times 10^{-1}$ for $8 \times 10^{-3}$. The textbook result is a loss of NaN within a few updates. The next listing types it.
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s04_lr.py}{95-99}{Change \cref{lst:pre:when-a-run-goes-wrong:harness}: the rate a hundred times the recipe's at every update.}\label{lst:pre:when-a-run-goes-wrong:typo}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s04_lr.txt}{No value is ever NaN. The loss climbs to 33.41 at update 143, falls back, and ends near 5.31, stuck there.}
+
+\begin{failure}{nolearn}{A learning rate with the wrong exponent}\label{brk:pre:when-a-run-goes-wrong:typo}
+With the rate at $8 \times 10^{-1}$, the loss climbs to 33.41 at update 143, falls back, and settles near 5.31 by update 600, where it stays. The held-out loss ends at 5.315, worse than the healthy run's after its first hundred updates, 4.270. No value is ever NaN, so no alarm on non-finite values fires, and a run that only stops on NaN trains to the end. The reason is AdamW: each weight moves by about the rate times a number at most one, whatever its gradient, and the clip bounds the gradient besides, so a rate of 0.8 moves each weight by up to 0.8 an update, which scrambles the model and overflows nothing. The typo shows in the first hundred updates, in the norm, 2.12 and then 6.86 where the healthy run has 0.53 and 0.45, and in the update ratios, near 0.067 against 0.025. The check that finds it costs nothing: log the rate, and compare it with the configuration's at the first update.
+\end{failure}
+
+A NaN needs a value that arithmetic cannot carry: an overflow in 16-bit arithmetic, which Book~7 treats, the logarithm of zero, or a division by zero. The next listing makes the last one. Its loss averages each window's loss over the window's tokens that are not padding, the right loss when some windows are short; a corrupt \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, read from update 300, empties one window in 500 into padding, and an empty window's loss is 0/0. Forward hooks on every module note the first output that is not finite.
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s05_nan_where.py}{35-45,59-60,75-75}{Change \cref{lst:pre:when-a-run-goes-wrong:harness}: a setup field for hooks, and a loss that averages each window over its tokens that are not padding.}\label{lst:pre:when-a-run-goes-wrong:masked}
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s05_nan_where.py}{108-143}{Add a corrupt \omterm{def:pre:mixing-shards-and-streams:shard}{shard} of empty windows from update 300, and hooks that note the first output that is not finite.}\label{lst:pre:when-a-run-goes-wrong:nanwhere}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s05_nan_where.txt}{The first empty window comes at update 333; that update's loss is NaN, and every loss after it. The first module whose output is not finite is the token embedding, at update 334.}
+
+One empty window at update 333 makes that update's loss NaN, and the run never recovers: all 668 losses from there to the end are NaN, and the run does not stop, since nothing in the loop checks. The hooks point at the wrong place. The update's forward pass was finite in every module; the NaN was made by the loss, from 0/0, the backward pass carried it into every gradient, and the update wrote it into every weight. The first module to give a NaN is then the first one called, the token embedding, at the next update: a forward hook finds the first victim, not the cause. \Cref{exo:pre:when-a-run-goes-wrong:5} finds the cause with PyTorch's anomaly detection, which checks the backward pass. Large runs usually do something else with a NaN: they skip it.
+
+\begin{definition}[NaN guard]\label{def:pre:when-a-run-goes-wrong:guard}
+A \emph{NaN guard}\index{NaN guard} is a check in the training loop that skips an update whose loss or gradient is not finite, so that one bad batch does not turn every weight into NaN. It keeps the run alive and hides why it needed to; it must count what it skips.
+\end{definition}
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s06_guard.py}{117-123}{Change \cref{lst:pre:when-a-run-goes-wrong:nanwhere}, dropping its hooks: the same corrupt \omterm{def:pre:mixing-shards-and-streams:shard}{shard} with the guard on, against a healthy run with the same loss.}\label{lst:pre:when-a-run-goes-wrong:guard}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s06_guard.txt}{With the guard on, 18 updates are skipped and every median is finite. The run ends at 3.509, 0.014 above a healthy run with the same loss function.}
+
+\begin{failure}{wrong}{A NaN guard that hides a corrupt shard}\label{brk:pre:when-a-run-goes-wrong:guard}
+The guard skips the 18 updates whose batch held an empty window, and the run goes on. Every chart of medians looks like the healthy run's, panel~G of \cref{fig:pre:when-a-run-goes-wrong:panels}: the held-out loss ends 0.014 higher and the finite training losses 0.013 higher, both within what a seed moves, 0.026 in \cref{ch:pre:reading-a-training-run}. By its charts, the run is healthy. But the stream holds a corrupt \omterm{def:pre:mixing-shards-and-streams:shard}{shard} from update 300 to the end, and its empty windows are only the part of the damage that is not finite: a \omterm{def:pre:mixing-shards-and-streams:shard}{shard} that empties some windows has probably damaged others in finite ways. The guard turned a fault into a cost, and made the cost too small to see. Treat each skip as an event: the counter of skipped updates on every line of the log, an alarm on the first, and with each skip the batch's \omterm{def:pre:mixing-shards-and-streams:shard}{shard} and offset, so that the \omterm{def:pre:mixing-shards-and-streams:shard}{shard} can be found and removed. A guard is right for a rare overflow; it is wrong as the only part of the run that knows.
+\end{failure}
+
+\section{Divergence}\label{sec:pre:when-a-run-goes-wrong:divergence}
+
+\begin{definition}[Divergence]\label{def:pre:when-a-run-goes-wrong:divergence}
+A run \emph{diverges}\index{divergence (of a run)} when its loss, after falling, rises and keeps rising, or becomes infinite or NaN, because its updates make the model worse faster than the data makes it better: a rate too high for the point the run has reached, without a clip or a warmup to hold it.
+\end{definition}
+
+A hand-written warmup is a line of code: the rate is the peak times the update over the warmup's length. The next listing forgets to stop it, so the rate keeps rising by the same step for the whole run, to twenty times the peak at the end.
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s07_diverge.py}{95-107}{Change \cref{lst:pre:when-a-run-goes-wrong:harness}: a warmup with no end, and where the training and held-out losses are lowest.}\label{lst:pre:when-a-run-goes-wrong:uncapped}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s07_diverge.txt}{The training loss is lowest at updates 501 to 550, 4.080, at a rate of 0.084, and the held-out loss at update 700, 4.110; both climb after, to 4.189 and 4.190. The update ratio of the first block rises from 0.028 to 0.047.}
+
+The run falls for 300 updates, then stops improving, and in its last 300 updates it climbs, by 0.08 on the held-out loss: a divergence, but a slow one, which ends 0.7 above the healthy run. It never explodes. With AdamW, each weight moves by about the rate whatever its gradient, so a rate that keeps rising makes each update a larger random step, and the run settles where the steps undo what each batch teaches, then loses ground as they grow. The clearest sign is not the loss but the update ratio: from updates 101--200 to the end, the healthy run's falls more than eightfold with the schedule, from 0.0177 to 0.0021 in the first block, and this run's rises, from 0.028 to 0.047. An update ratio that rises while the schedule should fall means the rate is not the one intended. The loss of a run at this size that is merely too hot, at four times the peak, falls and never climbs, as \cref{exo:pre:when-a-run-goes-wrong:6} shows: a rate too high here costs quality before it costs stability.
+
+\section{Stalls}\label{sec:pre:when-a-run-goes-wrong:stalls}
+
+\begin{definition}[Stall]\label{def:pre:when-a-run-goes-wrong:stall}
+A run \emph{stalls}\index{stall (of a run)} when its loss stops falling long before its schedule ends, with no error and no spike: the updates are zero, or touch only part of the model, or cannot reduce the loss any more on the data they see.
+\end{definition}
+
+A schedule kept from a trial is a common stall: a cosine of 400 updates, written for a short test, left in a run of 1\,000, with a floor of 0.
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s08_zero_lr.py}{95-101}{Change \cref{lst:pre:when-a-run-goes-wrong:harness}: the schedule of a 400-update trial, which gives a rate of 0 from update 400.}\label{lst:pre:when-a-run-goes-wrong:zerolr}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s08_zero_lr.txt}{From update 401 the update ratios are exactly 0. The held-out loss is 3.858 at update 400 and at every evaluation after it; the norm stays near 0.45.}
+
+The run learns normally for 300 updates, slows, and stops at update 400: the training loss is flat at 3.84 for the rest of the run, and the held-out loss reads 3.858 at seven evaluations in a row, to the last digit. A held-out loss that does not change in its third decimal is not a plateau; it is a model that does not change. The update ratios say so directly, exactly 0 from update 401, and the norm says it in its own way: it stays at 0.45, where the healthy run's rises to 0.649, because a model that does not move keeps the gradient it had. The check is the rate in the log: 0 from update 400 to the end.
+
+The second kind of stall touches only part of the model. The next listing leaves the second block out of the optimiser, as a parameter list built before a block was added, or filtered by a name that changed, does.
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s10_frozen.py}{95-97}{Change \cref{lst:pre:when-a-run-goes-wrong:harness}: the optimiser is given every parameter except the second block's.}\label{lst:pre:when-a-run-goes-wrong:frozen}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s10_frozen.txt}{The second block's update ratio is 0 at every update, and the norm sits near 0.98 throughout. The held-out loss ends at 3.433, below the healthy run's 3.495.}
+
+\begin{failure}{wrong}{A block left out of the optimiser}\label{brk:pre:when-a-run-goes-wrong:frozen}
+The second block is never updated: its update ratio is 0 from the first update to the last. The run should stall; it does the opposite, and ends at 3.433 against the healthy run's 3.495, the best held-out loss of the chapter. At this size and length, a model whose second block stays at its initial weights learns no worse; the cost of the missing block is not in 1\,000 updates of G3, and a reader who compares losses would call this run an improvement and keep the bug. Two signals show it. The update ratio of each part, which \cref{ch:pre:reading-a-training-run} logs, is 0 for one part: no part of a healthy run has a ratio of 0. And the norm has lost its shape: 0.97 to 0.99 at every point, where the healthy run's falls to 0.41 and climbs back, because the frozen block's gradient is never followed and never shrinks. The first check is the count of parameters the optimiser holds, against the model's: here 121\,536 of 171\,264. Print both at the start of every run.
+\end{failure}
+
+\section{Silent stops}\label{sec:pre:when-a-run-goes-wrong:silent}
+
+A data loader is the part of a run most likely to fail without an error. Its workers read \omterm{def:pre:mixing-shards-and-streams:shard}{shards} in the background and hand batches to the training loop through a queue, and when a worker dies the loop either waits for ever, which \cref{exo:pre:when-a-run-goes-wrong:8} stages, or, worse, keeps receiving what is left in a buffer. The next listing serves the same batch from update 300 on, as a queue refilled with one item does.
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s09_one_batch.py}{95-106}{Change \cref{lst:pre:when-a-run-goes-wrong:harness}: from update 300 the loader serves the same batch for ever.}\label{lst:pre:when-a-run-goes-wrong:onebatch}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s09_one_batch.txt}{From update 301 the training loss falls to 0.0019, the norm to 0.0018 and the update ratios to $8 \times 10^{-5}$, while the held-out loss jumps to 9.105 and stays above 9.}
+
+\begin{failure}{wrong}{A loader stuck on one batch}\label{brk:pre:when-a-run-goes-wrong:onebatch}
+From update 300 the loader serves one batch. The training loss falls to 0.031 within a hundred updates and to 0.0019 by the end, the best training loss of the chapter by three orders of magnitude, and the norm and the update ratios fall towards zero with it: by every training signal, the run converged. The held-out loss says what happened. It jumps from 3.955 to 9.105, worse than the untrained model, and stays above 9: the model memorised sixteen windows and forgot the language. A run that logs only its training loss would report its best result ever. The gap between the training loss and the held-out loss is the signal, and the cheaper one is in the data: a hash of each batch, or the loader's position in the stream, logged with each update; a position that stops moving is a loader that stopped.
+\end{failure}
+
+\section{From chart to cause}\label{sec:pre:when-a-run-goes-wrong:cause}
+
+The eight panels of \cref{fig:pre:when-a-run-goes-wrong:panels} are, in order: A the schedule that ends at update 400, B the poisoned batches, C the frozen block, D the junk \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, E the rate typo, F the stuck loader, G the guarded run with its corrupt \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, H the warmup with no end. Two lessons run through the eight. The loss is the last signal to show most faults and the only one that hides some: the frozen block and the stuck loader have the best losses of the chapter, the guarded run's loss is the healthy run's, and the poisoned batches vanish from a chart of medians. And each fault has a cheap check that names it outright, usually a number the run already has: the rate, the optimiser's parameter count, the skipped counter, the position of the loader. \Cref{fig:pre:when-a-run-goes-wrong:table} collects them.
+
+\begin{omfigure}
+\small
+\begin{tabular}{p{1.9cm}p{4.2cm}p{3.6cm}p{3.1cm}}
+fault & what the log shows first & first check & the cause, here \\
+\hline
+\omterm{def:pre:when-a-run-goes-wrong:poison}{poison batch} & a norm 35 times its neighbours' on one update; the \omterm{def:pre:when-a-run-goes-wrong:spike}{loss spikes} only until the model learns the poison & the batch behind the update: its \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, its offset, its tokens & one token repeated, every 200 updates\\
+junk \omterm{def:pre:mixing-shards-and-streams:shard}{shard} & training loss steps up by 0.74 and stays; held-out loss keeps falling & the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} that entered the stream; the loss per domain or \omterm{def:pre:mixing-shards-and-streams:shard}{shard} & random tokens from update 600\\
+rate typo & a norm 4 to 20 times the healthy run's in the first 300 updates; no NaN & the logged rate against the configuration & $8 \times 10^{-1}$ for $8 \times 10^{-3}$\\
+\omterm{def:pre:when-a-run-goes-wrong:guard}{NaN guard} & nothing in the loss; the skipped counter rises from update 333 & the batches that were skipped, and why & a mean over an empty window\\
+uncapped warmup & update ratio rising while the schedule should fall & the logged rate & a warmup with no end\\
+zero rate & update ratios exactly 0; held-out loss identical to three decimals & the logged rate & a 400-update schedule in a 1\,000-update run\\
+one batch & training loss towards 0, held-out loss above 9 & a hash of each batch; the loader's position & a queue refilled with one batch\\
+frozen block & one block's update ratio 0; a norm with no shape & the optimiser's parameter count & block~1 left out of the optimiser\\
+\end{tabular}
+
+\omcaption{From symptom to first check, for the eight faults of this chapter, with the signal that showed each first in its log.}\label{fig:pre:when-a-run-goes-wrong:table}
+\end{omfigure}
+
+\section{What to do at 3 a.m.}\label{sec:pre:when-a-run-goes-wrong:night}
+
+A fault found, the person on call has three choices: continue, roll back to a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} from before the fault and remove its cause, or stop. The next listing prices them for the junk \omterm{def:pre:mixing-shards-and-streams:shard}{shard} of \cref{lst:pre:when-a-run-goes-wrong:shard}, found at update 800: continue with the \omterm{def:pre:mixing-shards-and-streams:shard}{shard}; drop it at 800 and continue; or roll back to a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} at update 600 and redo 200 updates without it. With the complete \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoints} of \cref{ch:pre:checkpoints-and-determinism}, the rolled-back run is exactly the healthy run, at the price of the 200 updates redone.
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s12_rollback.py}{95-112}{Change \cref{lst:pre:when-a-run-goes-wrong:harness}: a junk \omterm{def:pre:mixing-shards-and-streams:shard}{shard} between two updates, and three choices at update 800.}\label{lst:pre:when-a-run-goes-wrong:rollback}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s12_rollback.txt}{Continuing ends at 3.582. Dropping the \omterm{def:pre:mixing-shards-and-streams:shard}{shard} at update 800 ends at 3.553. Rolling back to update 600 and redoing 200 updates without it ends at 3.495, the healthy run, for a fifth more updates.}
+
+Removing the cause is not enough. The run that drops the \omterm{def:pre:mixing-shards-and-streams:shard}{shard} at update 800 ends 0.058 above the rolled-back one: 200 updates of junk left a mark that the last 200 clean updates did not erase, because by then the schedule's rate is too low to repair it. The rollback buys that 0.058 back for 200 updates redone. Whether it is worth it is a comparison of two numbers the run already has. The damage that remains is 0.058, more than twice the 0.026 that separates healthy seeds, so it is real and not noise. The cost is the updates redone, here a fifth of the run; on a large run, with a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} every few thousand updates out of a few hundred thousand, it is a percent or less, and a rollback is the default for any damage outside the band. That is the decision the weekend problem turns into a rule. \Cref{ch:pre:what-public-logbooks-teach} reads how published runs made it.
+
+The last listing gives the lab its watch. \texttt{lab.runlog.Watch} takes each update's metrics as the \omterm{def:pre:reading-a-training-run:runlog}{run logs} them and returns the alarms they raise: a metric that is not finite, a skipped update, a loss more than six robust deviations above the median of the last 100 updates, a norm more than three times its recent median, an update ratio over the rate that falls below a fifth of its median since warmup or reaches zero, and a held-out loss above its best by 0.05. The rules come from \cref{ch:pre:reading-a-training-run}'s healthy runs, and they must pass the test that matters as much as catching faults: five healthy seeds, no alarm. The listing watches the smaller of the two blocks' update ratios.
+
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s13_watch.py}{13-13,54-54,90-92}{Change \cref{lst:pre:when-a-run-goes-wrong:guard}: the run checks each update's metrics with a watch and keeps the first update that raised each alarm.}\label{lst:pre:when-a-run-goes-wrong:watchrun}
+\omcodes{code/pretraining/15-when-a-run-goes-wrong/steps/s13_watch.py}{120-152}{Add the eight faults of the chapter, and run each with a watch, then five healthy seeds.}\label{lst:pre:when-a-run-goes-wrong:watch}
+\omoutput{code/pretraining/15-when-a-run-goes-wrong/outputs/s13_watch.txt}{Every fault raises an alarm, all but one within a few updates of its start; the uncapped warmup is caught at update 426. The five healthy seeds raise none.}
+
+The watch catches all eight faults and stays silent on five healthy seeds. The norm rule catches the poison, on the same update as the loss rule, and the typo first; the loss rule alone catches the junk \omterm{def:pre:mixing-shards-and-streams:shard}{shard}, on the update it enters; the counters catch the guarded run at its first skip, update 333; the stall rule catches the zero rate at update 401, the frozen block at the first update after the watch's warmup, and the stuck loader at update 366, when its update ratio over the rate has fallen below a fifth of its median, before the held-out loss rises at update 400. The slowest catch is the uncapped warmup: its rate rises smoothly, nothing looks like a spike until update 426, and the signal that named it in \cref{lst:pre:when-a-run-goes-wrong:uncapped}, an update ratio that rises, is not a rule of the watch. The rules were chosen for shapes, not causes, and each catches more than one fault. Two limits remain. The watch is silent during its warmup of 100 updates, when the typo's norm was already four times the healthy run's; and five healthy seeds are a small sample of its false alarms, which \cref{exo:pre:when-a-run-goes-wrong:7} measures. A watch raises alarms; deciding what to do about them is the method below.
+
+\begin{method}[Diagnosing a run]\label{met:pre:when-a-run-goes-wrong:diagnose}
+Read the log in this order. First the counters: non-finite values and skipped updates, which are faults however healthy the loss looks. Then the update ratio of each part against the rate: zero anywhere is a stall, a ratio that rises while the schedule falls is a rate that is not the one intended. Then the gradient norm against its band: a jump on one update points to that update's batch; a norm that leaves the band for good points to the model or the rate. Then the training loss against the held-out loss: a gap that opens means the run sees different data from the held-out set, too little of it, or the wrong data. Only then the loss's level. For each finding, check the cheapest cause first: the rate the run used, the parameter count of the optimiser, the batch behind the update. Decide between continuing, rolling back and stopping by what each costs, and remove the cause before resuming.
+\end{method}
+
+\begin{omsources}
+\item PyTorch, \texttt{torch.autograd.detect\_anomaly}, in the documentation of the automatic differentiation package, version 2.15; the installed version is 2.14.0.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pre:when-a-run-goes-wrong:1}
+In \cref{lst:pre:when-a-run-goes-wrong:guard} each window from update 300 on is empty with probability 0.002, and a batch holds 16 windows. How many of the last 700 updates do you expect the guard to skip, and is the count in the output consistent with it? How many would a \omterm{def:pre:mixing-shards-and-streams:shard}{shard} that empties 2\,\% of windows give, and would the guard still hide it?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:when-a-run-goes-wrong:2}
+From update 600 in \cref{lst:pre:when-a-run-goes-wrong:shard}, four of each batch's sixteen windows are random tokens from a vocabulary of 528. A model can do no better on a random token than $\ln 528$. Predict the training loss just after update 600 from its mean over updates 501 to 600, and compare with the output. What does the difference say?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:when-a-run-goes-wrong:3}
+A run of 200\,000 updates writes a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} every 2\,000 updates and takes 1.2\,s an update. A junk \omterm{def:pre:mixing-shards-and-streams:shard}{shard} enters the stream at update 121\,300 and is found at update 124\,900. How long does a rollback that removes the \omterm{def:pre:mixing-shards-and-streams:shard}{shard} cost in redone updates and in hours? How much would \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoints} every 500 updates save, and what would they cost if a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} takes 40\,s to write?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:when-a-run-goes-wrong:4}
+Run \texttt{exercises/poison\_rate.py}, which poisons one batch in 1\,000, in 200 and in 50. How does the held-out loss at the end change with the rate of poisoning? Why does the clip keep each poisoned update small, and why does it not make many of them harmless?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:when-a-run-goes-wrong:5}
+Run \texttt{exercises/anomaly.py}, which repeats the run of \cref{lst:pre:when-a-run-goes-wrong:nanwhere} with \texttt{torch.autograd.detect\_anomaly} around each backward pass. Which operation does it name, and at which update does it stop the run? Compare with what the forward hooks found. Why did the hooks name the embedding, one update later?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:when-a-run-goes-wrong:6}
+Run \texttt{exercises/hot\_clip.py}: the healthy run at four times its peak, with the clip and without it. Does either diverge? Compare with \cref{lst:pre:when-a-run-goes-wrong:uncapped} and explain, from how AdamW sizes each step, why a rate that is too hot here makes a run worse without making it explode.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:when-a-run-goes-wrong:7}
+Run \texttt{exercises/watch\_tune.py}, which replays the logs of \cref{lst:pre:when-a-run-goes-wrong:watch} through watches with a loss-spike threshold of 3, 4, 6 and 8 robust deviations. How many healthy runs raise a false alarm at each threshold, and how many faults are still caught? Choose a threshold, and say what it costs: which fault would it let through, and what other alarm catches that fault?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:when-a-run-goes-wrong:8}
+Run \texttt{exercises/stuck\_queue.py}, where a data worker dies after six batches. Why does the training loop not learn of the worker's exception, and what would it do without the timeout? Change the worker so that the loop learns of its death at the next batch it asks for, and say which numbers of the \omterm{def:pre:reading-a-training-run:runlog}{run log} of \cref{ch:pre:reading-a-training-run} would show a loader that slows down before it stops.
+\end{exercise}
+
+\section{Problem: The night shift}
+
+\begin{problem}[{Weekend problem --- The night shift}]\label{pb:pre:when-a-run-goes-wrong:1}
+You are on call for a run of 200\,000 updates at 1.5\,s an update, with a complete \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} every 2\,000 updates and a \omterm{def:pre:reading-a-training-run:band}{health band} whose held-out width is 0.02. Six things happen in one night.
+\begin{enumerate}
+\item[23:10] Update 81\,240. The norm of update 81\,237 was 41, against 0.6 for its neighbours; that update's loss was 6.1 and the next update's 2.71, as before. The held-out loss at 81\,000 was in the band.
+\item[00:30] Update 84\,400. The training loss stepped from 2.70 to 3.15 at update 83\,100 and stays there. The held-out loss still falls, but at 84\,000 it is 0.03 above the band. The stream's \omterm{def:pre:mixing-shards-and-streams:shard}{shard} index shows a new \omterm{def:pre:mixing-shards-and-streams:shard}{shard} from update 83\,100.
+\item[01:50] Update 87\,600. The skipped-update counter reads 4; it read 0 until update 86\,000. Loss and held-out loss are in their bands.
+\item[02:40] Update 89\,700. The run restarted at 88\,000 after a machine failed. Since then every part's update ratio is 0, the loss is flat, and the held-out loss at 89\,000 equals that at 88\,000 to four decimals.
+\item[04:10] Update 93\,300. Since 92\,300 the training loss has fallen from 2.66 to 1.2, and the held-out loss at 93\,000 is 0.09 above its best.
+\item[05:30] Update 95\,300. A spike like the first, at update 95\,237, two thousand updates after another at 93\,237 and four after 91\,237, which nobody had flagged; each time the loss was back at the next update.
+\end{enumerate}
+\begin{enumerate}
+\item For each event, name the fault of this chapter it most resembles and the first check you would make.
+\item For each, compute in hours what a rollback costs now: the updates from the last \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} before the fault began to the present, redone. Say what continuing risks.
+\item Choose continue, roll back or stop for each, and justify the choice with the numbers.
+\item At 00:30 a colleague drops the \omterm{def:pre:mixing-shards-and-streams:shard}{shard} and continues instead. From \cref{lst:pre:when-a-run-goes-wrong:rollback}, what do you expect at the end of the run, and how would you check it without waiting for the end?
+\item Write the rule you used in four lines.
+\end{enumerate}
+The named result is \emph{the rollback rule}: when to continue, roll back or stop, and what a rollback costs.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, infra}]\label{iq:pre:when-a-run-goes-wrong:1}
+The training loss just spiked. What do you check first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:pre:when-a-run-goes-wrong:2}
+Your run's loss became NaN at step 10\,000. How do you find the first bad tensor?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining}]\label{iq:pre:when-a-run-goes-wrong:3}
+What does a data loader stuck on a few batches look like in the training charts?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:pre:when-a-run-goes-wrong:4}
+Your training loop skips any update whose gradient is not finite. Is that a good idea?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining}]\label{iq:pre:when-a-run-goes-wrong:5}
+A fault damaged the model for 2\,000 updates before anyone saw it. Do you roll back or continue?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining}]\label{iq:pre:when-a-run-goes-wrong:6}
+The loss has been flat for 5\,000 steps, with no error. How do you find out why?
+\end{interviewq}

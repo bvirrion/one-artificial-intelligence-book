@@ -1,0 +1,418 @@
+\chapter{Quantisation}\label{ch:inf:quantisation}
+
+Round every weight of the base model to eight bits, and it loses almost nothing: six ten-thousandths of a nat per token, for a quarter of the memory. Four bits cost more, and two bits leave a model worse than one that guesses at random. Where the knee falls depends on how the rounding is laid out, and we move it by a whole bit without changing the number of bits. Then we ask for speed, and the first answer is the wrong way round: PyTorch's integer path runs our model slower than float. Instrumenting it shows why, and a small C++ kernel shows that the honest ratio depends on two compiler flags.
+
+\section{Numbers as a scale and an integer}
+
+A float32 weight takes four bytes. If we accept an error, we can store an integer of a few bits instead, and one real number for a whole group of weights that says how large a step between integers is.
+
+\begin{definition}[Quantisation, quantisation scale, zero point]\label{def:inf:quantisation:quantisation}
+\emph{Quantisation}\index{quantisation} replaces real numbers $x$ by integers $q$ of $b$ bits and a map back, $\hat x = s\,(q - z)$. The real number $s > 0$ is the \emph{quantisation scale}\index{quantisation scale}, the size of one integer step. The integer $z$ is the \emph{zero point}\index{zero point}: the integer that stands for the real number 0, which is therefore represented exactly. Rounding is $q = \mathrm{round}(x/s) + z$, clamped to the $b$-bit range.
+\end{definition}
+
+\begin{definition}[Symmetric and asymmetric quantisation]\label{def:inf:quantisation:symmetric}
+\emph{Symmetric quantisation}\index{symmetric quantisation} takes $z = 0$ and integers in $[-(2^{b-1} - 1), 2^{b-1} - 1]$, with $s = \max|x| / (2^{b-1} - 1)$: the levels are the same on both sides of 0. \emph{Asymmetric quantisation}\index{asymmetric quantisation} takes integers in $[0, 2^b - 1]$, $s = (\max x - \min x)/(2^b - 1)$ and $z = \mathrm{round}(-\min x / s)$: the levels cover exactly the range the values occupy.
+\end{definition}
+
+\omterm{def:inf:quantisation:symmetric}{Symmetric quantisation} leaves out one integer, $-2^{b-1}$, so that the range is the same both ways. \Cref{fig:inf:quantisation:line} draws both maps for three numbers, and the first listing does them by hand.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=6cm,y=1cm,font=\footnotesize]
+\draw[->] (-0.98,0) -- (1.05,0) node[right] {$x$};
+\foreach \k in {-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7} \draw[omDef] (\k*0.128571,0.12) -- (\k*0.128571,-0.12);
+\node[omDef,above] at (0.9,0.15) {$q = 7$};
+\node[omDef,above] at (0,0.15) {$q = 0$};
+\node[omDef,above] at (-0.9,0.15) {$q = -7$};
+\draw[<->,omDef] (0.128571,-0.3) -- (0.257143,-0.3) node[midway,below] {$s$};
+\node[left] at (-1.0,0) {symmetric};
+\draw[->] (-0.98,-1.6) -- (1.05,-1.6) node[right] {$x$};
+\foreach \k in {-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7,8,9,10} \draw[ocRed] (\k*0.093333,-1.48) -- (\k*0.093333,-1.72);
+\node[ocRed,above] at (-0.466667,-1.45) {$q = 0$};
+\node[ocRed,above] at (0.933333,-1.45) {$q = 15$};
+\draw[ocRed,thick] (0,-1.6) circle (0.07cm);
+\node[ocRed,below] at (0,-1.75) {$q = z = 5$};
+\node[left] at (-1.0,-1.6) {asymmetric};
+\foreach \v in {-0.5,0.1234,0.9} { \fill (\v,0) circle (0.05cm); \fill (\v,-1.6) circle (0.05cm); }
+\end{tikzpicture}
+
+\omcaption{Four-bit levels for values between $-0.5$ and $0.9$ (dots). Symmetric: the scale is set by $\max|x| = 0.9$, the 15 levels run from $-7$ to $7$ steps around 0, and the levels below $-0.5$ are never used. Asymmetric: 16 levels with a step of $1.4/15$ span the range, shifted by a fraction of a step so that the \omterm{def:inf:quantisation:quantisation}{zero point}, $z = \mathrm{round}(0.5/s) = 5$, falls exactly on 0.}\label{fig:inf:quantisation:line}
+\end{omfigure}
+
+\omcode{code/inference/03-quantisation/steps/s01_one_number.py}{1}{20}{A new file: three numbers to 8 bits, both ways, and back.}\label{lst:inf:quantisation:one}
+\omoutput{code/inference/03-quantisation/outputs/s01_one_number.txt}{Symmetric uses 127 for 0.9 and only $-71$ for $-0.5$; asymmetric uses all 256 integers, so its step is smaller.}
+
+The symmetric map wastes the integers from $-127$ to $-72$: no value is that negative. The asymmetric one uses the whole range, so its step is 0.00549 against 0.00709, and each number comes back closer. The price is the \omterm{def:inf:quantisation:quantisation}{zero point}, which every product must subtract; we will see where that costs in \cref{sec:inf:quantisation:integer}. For weights, which are spread roughly evenly about 0, the waste is small and symmetric is the usual choice.
+
+\section{Rounding weights, bit by bit}
+
+Now one real matrix: the query projection of block 0, at five widths, with one scale for the whole tensor.
+
+\omcode{code/inference/03-quantisation/steps/s02_tensor.py}{1}{19}{A new file: one weight matrix, quantised symmetrically at 8 to 2 bits.}\label{lst:inf:quantisation:tensor}
+\omoutput{code/inference/03-quantisation/outputs/s02_tensor.txt}{The error grows about four times for every two bits removed, and at 2 bits it is nearly as large as the weights themselves.}
+
+At 8 bits the matrix uses 227 of its 255 levels and the error is under one per cent. Each bit removed halves the number of levels and doubles the step, so the error roughly doubles. At 2 bits there are three levels, $-s$, 0 and $s$, and most weights become 0. What the model makes of it is the next question.
+
+\begin{definition}[Post-training quantisation, weight-only quantisation]\label{def:inf:quantisation:ptq}
+\emph{Post-training quantisation}\index{post-training quantisation} quantises a model that has already been trained, with no further training, using at most a small calibration set. \emph{Weight-only quantisation}\index{weight-only quantisation} quantises the weights and leaves the activations in floating point: the integers are expanded back to floats before or during each product, so it saves memory and memory traffic, not arithmetic.
+\end{definition}
+
+The lab's \texttt{lab.quant} does it for a whole model. \texttt{quantised\_copy(model, bits)} rounds every matrix (the Linear weights and the two embedding tables) and keeps biases and norms in float32, which is what practice does, since they are a small fraction of the parameters. The copy holds the rounded values as floats. It measures what rounding does to the loss, and nothing about time. \texttt{size\_bytes} counts what the rounded copy would take in memory: the packed bits, four bytes per scale, and the rest in float32.
+
+\omcode{code/inference/03-quantisation/steps/s03_sweep.py}{1}{11}{A new file: the whole model at seven widths, with one scale per tensor; held-out loss and size.}\label{lst:inf:quantisation:sweep}
+\omoutput{code/inference/03-quantisation/outputs/s03_sweep.txt}{Flat to 6 bits, a small step at 5, then a cliff: at 2 bits the loss is above that of a uniform guess.}
+
+Eight bits change the loss by 0.0006 nats per token for 25\,\% of the bytes, and that is the chapter's first claim. Six bits cost 0.016, which is small. At 4 bits the loss rises by 0.38, more than seven times BASE's whole margin over a 5-gram model. At 2 bits it is 6.44 nats, worse than the 6.27 of a model that gives every one of the head's 528 outputs the same probability. Rounding has turned a trained model into something worse than no model. The bytes go down by a constant amount per bit, since nearly all of the 3.8~MB is matrices. Float16 and bfloat16, two bytes per value (Book~7, chapter~6), would halve the float32 size with no measurable change here; we start the integer sweep from float32 because that is what the base model is.
+
+\section{One weight sets the scale}
+
+With one scale per tensor, the largest weight decides the step for all the others. The matrix with the widest range relative to its spread is the second feed-forward layer of block 3, and its largest weight is far out.
+
+\omcode{code/inference/03-quantisation/steps/s04_outlier.py}{1}{17}{A new file: one matrix at 4 bits, as it is, clipped at its 99.9th percentile, and with one scale per row.}\label{lst:inf:quantisation:outlier}
+\omoutput{code/inference/03-quantisation/outputs/s04_outlier.txt}{One weight 11 standard deviations out leaves the others 12 levels, most of them nearly empty. Clipping or a scale per row halves the error.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=10.5cm,height=5cm,ybar=0pt,bar width=4.5pt,xlabel={4-bit level $q$},ylabel={weights},
+  xmin=-7.8,xmax=7.8,ymin=0.4,ymax=2e5,xtick={-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7},log origin=infty,
+  tick label style={font=\small},label style={font=\small},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.5,-0.32)},anchor=north,draw=none,legend columns=2},
+  table/col sep=comma]
+\addplot[fill=ocRed!70,draw=none] table[x=level,y=plain]{figdata/inference/03-quantisation/levels.csv};
+\addplot[fill=omDef!70,draw=none] table[x=level,y=clipped]{figdata/inference/03-quantisation/levels.csv};
+\legend{one scale for the tensor,clipped at the 99.9th percentile}
+\end{semilogyaxis}
+\end{tikzpicture}
+
+\omcaption{The 65\,536 weights of block 3's second feed-forward matrix, by 4-bit level, on a log scale. With the full range, 48\,357 weights (74\,\%) fall on level 0 and the outer levels hold a handful each. Clipping the 66 largest weights, a tenth of a per cent, spreads the rest over all 15 levels. Data: \texttt{fig\_quant.py}.}\label{fig:inf:quantisation:levels}
+\end{omfigure}
+
+\Cref{fig:inf:quantisation:levels} shows the waste. Clipping trades a large error on a few dozen weights for a smaller step on all the others, and the total error falls from 0.33 to 0.19. A scale per row gets the same gain without clipping anything: each output channel gets the range of its own weights, so one large weight only coarsens its own row. That costs one scale per row, 512 bytes here.
+
+\begin{definition}[Per-channel quantisation]\label{def:inf:quantisation:per-channel}
+\emph{Per-channel quantisation}\index{per-channel quantisation} gives each output channel of a weight matrix, one row of a Linear weight, its own scale (and \omterm{def:inf:quantisation:quantisation}{zero point}), instead of one for the whole tensor. Finer groups, such as blocks of 32 or 128 weights within a row, are the same idea taken further.
+\end{definition}
+
+\section{Per-tensor against per-channel}
+
+The whole model again, both ways. The listing grows from \cref{lst:inf:quantisation:sweep}.
+
+\omcode{code/inference/03-quantisation/steps/s05_per_channel.py}{8}{14}{In the file of \cref{lst:inf:quantisation:sweep}, replace the loop: each width with one scale per tensor and with one per row, and the size with per-row scales.}\label{lst:inf:quantisation:perrow}
+\omoutput{code/inference/03-quantisation/outputs/s05_per_channel.txt}{Per row, 4 bits cost 0.089 instead of 0.381, for 23\,060 more bytes; 3 bits cost 0.64 instead of 2.24. Two bits are hopeless either way.}
+
+A scale per row is worth a little less than one more bit: 4 bits per row cost 0.089, against 0.066 for 5 bits per tensor, and 3 bits per row cost 0.64, against 0.38 for 4 per tensor and 2.24 for 3. The extra scales are 4.7\,\% of the 4-bit size. At 2 bits the per-row model is even slightly worse than the per-tensor one. With three levels the question is no longer how to place them; there are just too few.
+
+Which part of the model is fragile? We round one part at a time, per row, and leave the rest in float.
+
+\omcode{code/inference/03-quantisation/steps/s08_which_layers.py}{1}{23}{A new file: each part of the model alone at 4, 3 and 2 bits per row; then the head alone at 2 bits with one scale, and what it writes.}\label{lst:inf:quantisation:parts}
+\omoutput{code/inference/03-quantisation/outputs/s08_which_layers.txt}{The feed-forward layers and the token table cost the most at 4 and 3 bits. Per weight, the token table is by far the most sensitive.}
+
+The feed-forward layers hold more than half of the weights, so they cost the most at 2 bits. The token table holds an eighth as many but costs as much at 4 and 3 bits: per weight, it is about eight times as sensitive. That is reasonable: an embedding row is the only thing the model knows about its token, while a feed-forward weight is one of 512 contributions to a sum. The position table is the least sensitive part. \Cref{fig:inf:quantisation:parts} shows all five parts at every width. Their changes nearly add up: the sum at 4 bits is 0.084, against 0.089 when everything is rounded at once.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=9cm,height=5.4cm,xlabel={bits, one scale per row},ylabel={change in loss, nats},x dir=reverse,
+  xmin=1.8,xmax=8.2,ymin=5e-5,ymax=5,xtick={2,3,4,5,6,8},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(1.03,0.5)},anchor=west,draw=none},table/col sep=comma]
+\addplot[ocRed,thick,mark=*,mark size=1.2pt] table[x=bits,y=token]{figdata/inference/03-quantisation/parts.csv};
+\addplot[gray,thick,mark=triangle*,mark size=1.4pt] table[x=bits,y=position]{figdata/inference/03-quantisation/parts.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.2pt] table[x=bits,y=attention]{figdata/inference/03-quantisation/parts.csv};
+\addplot[omMeth,thick,mark=diamond*,mark size=1.5pt] table[x=bits,y=feed_forward]{figdata/inference/03-quantisation/parts.csv};
+\addplot[black,thick,dashed,mark=o,mark size=1.2pt] table[x=bits,y=head]{figdata/inference/03-quantisation/parts.csv};
+\legend{token table,position table,attention,feed-forward,head}
+\end{semilogyaxis}
+\end{tikzpicture}
+
+\omcaption{Each part of BASE rounded alone, one scale per row, the rest in float; change in held-out loss on 65\,536 validation tokens, on a log scale (changes below $10^{-4}$ are drawn at $10^{-4}$). Every part is harmless at 6 bits and breaks between 4 and 2. Data: \texttt{fig\_quant.py}.}\label{fig:inf:quantisation:parts}
+\end{omfigure}
+
+The last line of the output is a mistake worth making on purpose.
+
+\begin{failure}{wrong}{Two bits on the head}\label{brk:inf:quantisation:head}
+The head is one matrix, 528 rows by 128, and it decides every probability. At 2 bits with one scale for the tensor, its weights become $-s$, 0 and $s$, with $s$ set by the single largest weight. Nearly every weight is 0, and the rest are $\pm s$. The loss is 5.75, against 6.27 for a uniform guess, and greedy decoding of our usual prompt, the last line, writes fragments of frequent words with no spaces. Nothing fails. The program runs at its usual speed, the output is made of letters, and only the loss tells you that 2.43 has become 5.75. Per row the same 2 bits cost 0.90 instead of 3.32, which is still not a usable model. Measure the loss, on held-out text, after every change to the numbers a model computes with.
+\end{failure}
+
+\section{Activations and calibration}
+
+Weights are fixed, so their ranges are known before the first request. Activations, the inputs to each layer, change with every token. To multiply in integers, they must be quantised too, and their scale must be chosen either per input as it arrives or once and for all from sample data.
+
+\begin{definition}[Dynamic and static quantisation, quantisation calibration]\label{def:inf:quantisation:dynamic}
+In \emph{dynamic quantisation}\index{dynamic quantisation} the weights are quantised once, and each activation tensor is given its scale at run time, from its own range, just before the product. In \emph{static quantisation}\index{static quantisation} the activation scales are fixed in advance. Choosing them is \emph{quantisation calibration}\index{quantisation calibration}: run the float model on a calibration set of representative inputs, record each layer's input range (or a percentile of it), and freeze the scales.
+\end{definition}
+
+Static is cheaper at run time: no range to compute, and the next layer can be told its input scale. It is only as good as the calibration set. We calibrate one layer, the input of block 3's second feed-forward layer, which is the output of a GELU and so mostly positive, on 32 windows of training text, and evaluate on the validation text.
+
+\omcode{code/inference/03-quantisation/steps/s06_activations.py}{1}{34}{A new file: record one layer's input range on calibration data, then round that input to 8 bits over that range.}\label{lst:inf:quantisation:activations}
+\omoutput{code/inference/03-quantisation/outputs/s06_activations.txt}{The input runs from $-0.17$ to 8.42. Rounded to 8 bits over that range, the loss is the same to four decimals.}
+
+The range is lopsided, as a GELU's output must be: nothing below $-0.17$, and a long tail on the right. A symmetric map would waste half of its levels below zero, and the asymmetric one in \texttt{quantise\_input} does not. Large activations of this kind have a name, and in large models they decide what is possible.
+
+\begin{definition}[Activation outlier]\label{def:inf:quantisation:outlier}
+An \emph{activation outlier}\index{activation outlier} is an activation value far larger than the typical values of its tensor, usually concentrated in a few feature dimensions that are large for most tokens. Under a single scale it stretches the range and leaves the typical values a few levels.
+\end{definition}
+
+Dettmers and colleagues found such feature dimensions in large transformers and kept them in 16 bits while multiplying everything else in 8, which they called LLM.int8(). Xiao and colleagues' SmoothQuant moves the difficulty into the weights instead: dividing an input channel by a factor and multiplying the matching weight column by it changes nothing mathematically, and makes both easier to quantise. Our model is too small to have outliers of that kind, so we state these from the papers' abstracts and do not reproduce them. What we can do is calibrate badly.
+
+\begin{failure}{wrong}{Calibrating on one sentence}\label{brk:inf:quantisation:calibration}
+Now every Linear input in the model, 25 of them, is rounded to 8 bits, and the calibration set shrinks: 32 windows of training text, then the sentence of chapter~1, then the single token ``The''.
+\omcodes{code/inference/03-quantisation/steps/s07_bad_calibration.py}{8-25,35-44}{In the file of \cref{lst:inf:quantisation:activations}, take every Linear layer and record all their ranges in one pass; replace the end by three calibrations, each evaluated on the same validation text.}\label{lst:inf:quantisation:badcal}
+\omoutput{code/inference/03-quantisation/outputs/s07_bad_calibration.txt}{Good calibration costs 0.001. One sentence costs ten times as much, and one token 0.061: more than BASE's whole margin over a 5-gram model.}
+No warning and no error: the model runs, and the clamp in \texttt{quantise\_input} silently flattens every activation outside the narrow range. One token has seen only position 0, where attention has a single key to look at. Its ranges are too small for the rest of the text, the head's input most of all, $-5.6$ to $3.9$ against $-8.6$ to $8.1$, and the loss rises by 0.061 nats per token. That is more than the 0.05 by which BASE beats a 5-gram model, lost to one calibration choice. Calibration data must look like the requests the model will serve: the same lengths and positions, the same kinds of text.
+\end{failure}
+
+Is ``the same kinds of text'' as important as the length? \Cref{exo:inf:quantisation:4} calibrates on Python code, French and Hindi, none of which is in the evaluation text, and finds them all within 0.0006 nats of training text. Here, the norm layers do most of the work: most layers' inputs come straight out of a layer norm, whose scale does not depend on the text. A text of 4\,096 tokens of any kind reaches roughly the same extremes. A short calibration does not.
+
+\section{Integer multiplication}\label{sec:inf:quantisation:integer}
+
+Rounding the inputs saves nothing by itself: the products in \cref{lst:inf:quantisation:badcal} are still float products of rounded values. The point of quantising both sides of a product is to do the product in integers. Take one Linear layer, $y = Wx + c$, with $W$ quantised symmetrically per row, scales $s_i$, and $x$ symmetrically with one scale $s_x$. Then
+\[
+y_i = \sum_j W_{ij} x_j + c_i \approx \sum_j s_i q^W_{ij}\, s_x q^x_j + c_i = s_i s_x \sum_j q^W_{ij} q^x_j + c_i.
+\]
+The sum is integers only. It is followed by one float multiply per output, and the bias. With \omterm{def:inf:quantisation:quantisation}{zero points}, the product $(q^W - z^W)(q^x - z^x)$ expands into four terms. Three of them can be computed ahead or once per input, and that bookkeeping is the cost of asymmetric activations.
+
+\omcode{code/inference/03-quantisation/steps/s09_int_matmul.py}{1}{23}{A new file: one row of real input through block 0's first feed-forward layer, in int8 with integer sums, against the float layer.}\label{lst:inf:quantisation:intmm}
+\omoutput{code/inference/03-quantisation/outputs/s09_int_matmul.txt}{The integer path is within 0.6\,\% of the float one. Its sums reach 104\,797, more than 16 bits can hold.}
+
+The sums need more bits than their terms. Each product of two int8 values fits in 16 bits, but 128 of them added up reach 104\,797 here, and could reach 2\,064\,512. So integer kernels accumulate in 32 bits, which hold sums of about 133\,000 products at the extreme values: enough for any layer width in use. We meet the 16-bit mistake in C++ below.
+
+\begin{paperfile}{Jacob et al., 2018, Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference}\label{pap:inf:quantisation:jacob}
+\sfield{The problem} Run a convolutional network on a phone's processor with integer arithmetic only, with as little accuracy lost as possible, and actually faster, not just smaller.
+\sfield{The key idea} The affine map $r = S(q - Z)$, with $Z$ the integer that represents real 0 exactly, so that zero padding is exact. In a product of two quantised matrices into a third, the only real number left is $M = S_1 S_2 / S_3$, which they write as $2^{-n} M_0$ with $M_0$ in $[0.5, 1)$ and apply as a fixed-point integer multiply and a shift. Products of 8-bit values accumulate in 32 bits, and the bias is stored as a 32-bit integer at scale $S_1 S_2$.
+\sfield{The derivation} Expanding $(q_1 - Z_1)(q_2 - Z_2)$ gives the integer product plus correction terms that cost $O(N^2)$ against the product's $O(N^3)$. Activation ranges are learned during training with simulated \omterm{def:inf:quantisation:quantisation}{quantisation}, rounding in the forward pass and passing the gradient straight through, with moving averages of the observed ranges.
+\sfield{What actually mattered} The integer-only pipeline with exact zero, which is still the shape of every int8 inference path, including the one PyTorch's \omterm{def:inf:quantisation:dynamic}{dynamic quantisation} uses below; and the training with rounding in the loop, which became \omterm{def:inf:quantisation:qat}{quantisation-aware training}. The paper itself warns that the speed gain depends on the relative speed of float and integer arithmetic on the hardware. That is our measurement of the next section.
+\sfield{What superseded it} For large language models, post-training methods that need no training: GPTQ and its successors for weights (below), LLM.int8() and SmoothQuant for activations. Hardware formats with a scale per block of values, such as the microscaling formats of the dated box.
+\sfield{A small reproduction} \Cref{lst:inf:quantisation:intmm}: one layer of our model in int8 with integer accumulation and one float rescale per output, within 0.6\,\% of float. We used symmetric activations and a float rescale, not their \omterm{def:inf:quantisation:quantisation}{zero points} and fixed-point multiplier. Their phone results were not reproduced.
+\end{paperfile}
+
+\begin{definition}[Quantisation-aware training]\label{def:inf:quantisation:qat}
+\emph{Quantisation-aware training}\index{quantisation-aware training} trains, or fine-tunes, a model with the rounding of weights and activations simulated in the forward pass, typically passing gradients through the rounding unchanged, so that the weights adapt to the levels they will be stored at.
+\end{definition}
+
+Book~10 does only \omterm{def:inf:quantisation:ptq}{post-training quantisation}: the base model is trained by Book~5's recipe and we do not retrain it.
+
+\section{Does it get faster?}
+
+PyTorch ships dynamic int8 \omterm{def:inf:quantisation:quantisation}{quantisation} for Linear layers. We try it on the whole model, and time 100 tokens of greedy decoding with the cache of chapter~2.
+
+\begin{failure}{wrong}{Assuming eight bits are faster}\label{brk:inf:quantisation:slower}
+\omcode{code/inference/03-quantisation/steps/s10_torch_dynamic.py}{1}{32}{A new file: PyTorch's dynamic int8 \omterm{def:inf:quantisation:quantisation}{quantisation} of every Linear, its warnings, its loss and its speed against float32.}\label{lst:inf:quantisation:dynamic}
+\omoutput{code/inference/03-quantisation/outputs/s10_torch_dynamic.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the int8 model loses 0.004 nats and is slower than float32, in every run we made.}
+The model is a quarter of the size in its Linear layers, it loses 0.004 nats, and it is slower. The first line is the other surprise: in torch 2.14, the whole \texttt{torch.ao.quantization} package warns that it is deprecated, and its message names version 2.10 for the removal, which has already passed. The supported path is now the separate \texttt{torchao} library; the old one still runs. A slower model with a smaller file is easy to ship by mistake if you measure only the size. Before saying why it is slower, we measure where.
+\end{failure}
+
+The dynamic layer does more work than a float one before it multiplies anything. It finds the range of its input, rounds the input to int8, calls an integer kernel, and converts the result back. If those fixed costs are larger than the multiplication itself, int8 loses. So time one layer alone, at our size and at a much larger one, with one row of input (a decode step) and 128 (a prefill).
+
+\omcode{code/inference/03-quantisation/steps/s11_why_slower.py}{1}{33}{A new file: one Linear layer in float32 and in dynamic int8, at two shapes and two batch sizes.}\label{lst:inf:quantisation:whyslow}
+\omoutput{code/inference/03-quantisation/outputs/s11_why_slower.txt}{Measured on the same laptop: at our width with one row, int8 takes more than twice as long; at 4\,096 by 4\,096, less than half the time.}
+
+At our layer's shape, the float layer reads 256~KB of weights and does 65\,536 multiplies in about 9~$\mu$s, and the int8 one spends more than that on its fixed work. Our model's decode step is 25 Linear layers of about this size, each with one row of input: the shape where int8 loses most. With 128 rows, or with a layer of 4\,096 by 4\,096 (64~MiB of float weights, 16~MiB in int8), the integer path wins, by more than a factor of two on one row. One row of a wide layer is limited by reading the weights from memory, and int8 reads a quarter of the bytes. So the measurement says: int8 pays when the weights are large and the fixed cost per call is small against them. On this model, through this path, it does not.
+
+To see the kernel without PyTorch's overheads, write it. A matrix of 512 by 128 times a vector, in float32 and in int8 with an int32 accumulator, timed over 20\,000 calls; then the same int8 sums in an int16 accumulator. The harness compiles every C++ step with \texttt{-O2}.
+
+\omcode{code/inference/03-quantisation/steps/s12_cpp_int8.cpp}{1}{33}{A new file: the C++ benchmark, part 1, with the timer and the data, made by a fixed generator; 0.01 and 0.02 are the scales.}\label{lst:inf:quantisation:cpp1}
+\omcode{code/inference/03-quantisation/steps/s12_cpp_int8.cpp}{34}{66}{The C++ benchmark, part 2: the two kernels, then the 16-bit accumulator compared with the 32-bit one.}\label{lst:inf:quantisation:cpp2}
+\omoutput{code/inference/03-quantisation/outputs/s12_cpp_int8.txt}{Measured on the laptop's Core Ultra 7 155H, one thread, \texttt{g++} 11.4, \texttt{-O2}: the two kernels take about the same time. The 16-bit sums are wrong in 315 of 512 rows.}
+
+\begin{failure}{wrong}{An accumulator that wraps}\label{brk:inf:quantisation:wrap}
+The int16 line is the one to read. Row 0's sum, 25\,802, fits in 16 bits, and it is right. 315 of the 512 sums do not fit, and they are wrong, with no signal at all. The program compiles without a warning under \texttt{-Wall -Wextra}, and runs to the end without a crash. Since C++20, converting an integer to a narrower signed type is defined to wrap modulo $2^{16}$, so this is not even undefined behaviour: it is the language working as specified. A model built on this kernel would give wrong logits and still write text, much like the head of \cref{brk:inf:quantisation:head}. So this failure belongs with the wrong answers, not the crashes. The largest true sum here is 204\,625, which fits easily in 32 bits; widen before you add, and test an integer kernel against the float one, as \cref{lst:inf:quantisation:intmm} does.
+\end{failure}
+
+The two kernels ran at the same speed at \texttt{-O2}. The harness's flags are not the only ones, so build the same file three ways.
+
+\omcode{code/inference/03-quantisation/steps/s13_flags.sh}{1}{8}{A new file: build the file of \cref{lst:inf:quantisation:cpp1} with three sets of flags and keep the first line of each run.}\label{lst:inf:quantisation:flags}
+\omoutput{code/inference/03-quantisation/outputs/s13_flags.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: with \texttt{-O3 -march=native}, int8 is about four times faster than float; adding \texttt{-ffast-math} makes float faster than int8 again.}
+
+Three answers from one source file. At \texttt{-O2}, GCC 11 does not vectorise, and both kernels do one multiply-add at a time. At \texttt{-O3 -march=native} it vectorises both loops (its \texttt{-fopt-info-vec} report says so). But the float sum still ends in a chain of scalar additions, in source order, because reordering a float sum changes its rounding and the compiler may not do that unasked. The integer sum has no such constraint, since integer addition is associative, so it is computed 32 bytes at a time. \texttt{-ffast-math} lets the compiler reorder the float sum too, and float wins again, since a float multiply-add needs no widening from 8 to 32 bits. The int8 kernel's real advantage is that its weights are 64~KB instead of 256~KB. Both fit in this machine's caches, so at this size that advantage is invisible. So which is faster depends on the flags, the shape and the hardware, and a claim that int8 is $k$ times faster means nothing without them. Book~7, chapter~2 explains SIMD and vectorisation, and chapter~13 builds the quantised kernels that serious engines use.
+
+\Cref{fig:inf:quantisation:formats} puts the formats side by side for the whole model.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\pgfplotsset{formats/.style={width=6.2cm,height=4.6cm,xbar,bar width=7pt,xmin=0,enlarge y limits=0.18,
+  symbolic y coords={int8 dynamic,4-bit rounded,8-bit rounded,float32},ytick=data,
+  tick label style={font=\small},label style={font=\small},xmajorgrids,grid style={gray!25},table/col sep=comma}}
+\begin{axis}[formats,name=size,xlabel={megabytes of weights},xmax=4.5]
+\addplot[fill=omDef!70,draw=none] table[x=megabytes,y=format]{figdata/inference/03-quantisation/measured_formats.csv};
+\end{axis}
+\begin{axis}[formats,at={($(size.east)+(0.5cm,0)$)},anchor=west,yticklabels={},xlabel={ms per token}]
+\addplot[fill=ocRed!70,draw=none] table[x=ms_per_token,y=format]{figdata/inference/03-quantisation/measured_formats.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{BASE in four formats: size of the weights (left) and time per token (right), median of 7 runs of 100 greedy tokens with the cache, measured on the laptop's Core Ultra 7 155H, one core, torch 2.14. The two rounded copies run as float32 and are sized by \texttt{size\_bytes}, as an 8-bit or 4-bit store would take; the int8 dynamic model is sized as torch holds it, with its embeddings still in float32. Held-out losses: 2.4267, 2.4273, 2.5157 and 2.4304. Data: \texttt{bench\_quant.py}.}\label{fig:inf:quantisation:formats}
+\end{omfigure}
+
+\section{Quantising the KV cache}
+
+Chapter~2 found that a long context's cache can outweigh the weights. It can be quantised too: round each key and value vector as it is stored, with one scale per head and position, and attend with the rounded values. \texttt{lab.kv.forward\_cached} looks up \texttt{attend} by name at each call, so a replacement reroutes every layer.
+
+\omcode{code/inference/03-quantisation/steps/s14_quant_kv.py}{1}{18}{A new file: the quantised cache, part 1, which rounds keys and values with one symmetric scale per head and position.}\label{lst:inf:quantisation:kv1}
+\omcode{code/inference/03-quantisation/steps/s14_quant_kv.py}{19}{44}{Part 2: \texttt{lab.kv.attend} with the two stores rounded, a full-block prefill of every validation window, and the bytes per token, scales included.}\label{lst:inf:quantisation:kv2}
+\omoutput{code/inference/03-quantisation/outputs/s14_quant_kv.txt}{Eight bits cost nothing measurable for 28\,\% of the bytes; 4 bits cost 0.009 for 16\,\%; 3 bits 0.053.}
+
+This is a trade we can measure, and it is a good one. The cache at 8 bits loses nothing at four decimals, and at 4 bits it loses 0.009, a tenth of what 4-bit weights cost. Each key is used only in dot products with queries, and each value only in a weighted average, and rounding errors in a sum of many terms partly cancel. \Cref{exo:inf:quantisation:8} separates the two: keys are the more sensitive.
+
+\section{A second model}
+
+Is the knee a property of BASE or of \omterm{def:inf:quantisation:quantisation}{quantisation}? We repeat the sweep on SMALL, a model with a fifth of the parameters and a block of 64.
+
+\omcode{code/inference/03-quantisation/steps/s15_second_model.py}{1}{14}{A new file: the sweep of \cref{lst:inf:quantisation:perrow} on BASE and then on SMALL, as changes in loss.}\label{lst:inf:quantisation:second}
+\omoutput{code/inference/03-quantisation/outputs/s15_second_model.txt}{SMALL loses more at nearly every width; per tensor it already loses 0.21 at 5 bits, where BASE loses 0.07.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=9cm,height=5.4cm,xlabel={bits},ylabel={change in loss, nats},x dir=reverse,
+  xmin=1.8,xmax=8.2,ymin=1e-4,ymax=10,xtick={2,3,4,5,6,8},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(1.03,0.5)},anchor=west,draw=none},table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=bits,y=base_tensor]{figdata/inference/03-quantisation/loss_bits.csv};
+\addplot[omDef,thick,dashed,mark=o,mark size=1.2pt] table[x=bits,y=base_row]{figdata/inference/03-quantisation/loss_bits.csv};
+\addplot[ocRed,thick,mark=square*,mark size=1.2pt] table[x=bits,y=small_tensor]{figdata/inference/03-quantisation/loss_bits.csv};
+\addplot[ocRed,thick,dashed,mark=square,mark size=1.2pt] table[x=bits,y=small_row]{figdata/inference/03-quantisation/loss_bits.csv};
+\legend{BASE per tensor,BASE per row,SMALL per tensor,SMALL per row}
+\end{semilogyaxis}
+\end{tikzpicture}
+
+\omcaption{Change in held-out loss against bits for two models, every matrix rounded, on a log scale. The curves have the same shape: flat, then a cliff between 4 and 2 bits, moved about a bit to the right by a scale per row. The smaller model sits higher at most widths. Data: \texttt{fig\_quant.py}.}\label{fig:inf:quantisation:bits}
+\end{omfigure}
+
+The shape holds, as \cref{fig:inf:quantisation:bits} shows. SMALL loses between 1.7 and 3.2 times as much as BASE at 5 and 4 bits. One possible reason is that each of its outputs sums 64 terms instead of 128, so independent rounding errors average out less; we have not tested it. Per tensor, SMALL's cliff starts a bit earlier, at 5 bits instead of 4. Per row, both lose less than 0.2 at 4 bits and 0.6 or more at 3. Two models say nothing about a trend with size. They do say that the layout moves the knee as much as the model does.
+
+\section{Formats you will meet}
+
+Rounding to the nearest level, as we have done, is not the best one can do. GPTQ chooses the integers so that the layer's outputs, not its weights, change as little as possible.
+
+\begin{paperfile}{Frantar et al., 2022, GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers}\label{pap:inf:quantisation:gptq}
+\sfield{The problem} Quantise models of 100 billion parameters and more to 3 or 4 bits, after training, on one accelerator in hours, without the collapse that round-to-nearest suffers at 3 bits.
+\sfield{The key idea} For each layer, minimise $\lVert WX - \hat W X\rVert^2$ on calibration inputs $X$ rather than $\lVert W - \hat W\rVert$. Quantise the input columns one at a time, and after each one, update the columns not yet quantised to compensate for its rounding error, through the inverse of $H = 2XX^\top$. The update is that of Optimal Brain \omterm{def:inf:quantisation:quantisation}{Quantisation}. GPTQ's changes make it fast: the same column order for every row, updates applied in lazy blocks, and a Cholesky factor of $H^{-1}$ computed once for numerical stability.
+\sfield{The derivation} With the other weights free, the best change after rounding weight $q$ is $\delta = -\frac{w_q - \mathrm{quant}(w_q)}{[H^{-1}]_{qq}} (H^{-1})_{:,q}$. Removing column $q$ from $H^{-1}$ is one step of Gaussian elimination, which is why the Cholesky rows give all the updates in order.
+\sfield{What actually mattered} That error feedback through the calibration statistics is enough: no training and no gradient, 128 segments of 2\,048 tokens as calibration, and a 175-billion-parameter model at 3 or 4 bits in about four GPU hours. The paper reports small perplexity losses at 4 bits on the largest models, where round-to-nearest loses much more, and usable 3-bit models where round-to-nearest collapses. It made weight-only 4-bit models practical.
+\sfield{What superseded it} AWQ, which picks the salient weight channels from activation statistics and scales them before rounding, with no reconstruction; formats with a scale per block of weights; and quantisation-aware fine-tuning when the budget allows. GPTQ itself remains in common use.
+\sfield{A small reproduction} The script \texttt{gptq\_small.py} applies the column loop of Algorithm~1, without the lazy blocks, to every Linear of BASE with one scale per row, from 32 windows of training text, with each layer's inputs recorded once on the float model, not layer by layer as the paper does. At 4 bits: round-to-nearest 2.4785, GPTQ 2.4562; at 3 bits, 2.7568 and 2.6294; the mean relative output error falls by a third. Ours is a model of a million parameters, and none of the paper's numbers are reproduced.
+\end{paperfile}
+
+\begin{dated}{2026-11}{Low-bit formats in public use (not reproduced)}\label{dat:inf:quantisation:formats}
+The GGUF file format of the llama.cpp project, as Hugging Face's documentation lists its types, stores weights in blocks with their own scales: Q8\_0 and Q4\_0 put 32 weights and one scale in a block, with $w = q \times \text{scale}$. The ``K'' types group blocks into super-blocks with small quantised scales: Q4\_K comes to 4.5 bits per weight and Q2\_K to 2.625. The table also lists types that use an importance matrix from calibration data, and an MXFP4 type. The Open Compute Project's Microscaling (MX) specification, version 1.0 of September 2023, written by engineers from Microsoft, AMD, Arm, Intel, Meta, NVIDIA and others, defines MXFP8, MXFP6, MXFP4 and MXINT8. Each block of 32 elements shares one 8-bit power-of-two scale. These are formats for hardware and file storage; this chapter has used none of them.
+\end{dated}
+
+A scale per block of 32 is the per-channel idea taken one step further: \cref{lst:inf:quantisation:outlier} showed that a finer scale contains an outlier's damage. At one 16-bit scale per 32 four-bit weights, the scales add half a bit per weight: 4.5 bits, which is also what Q4\_K comes to with its smaller scales and minima.
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here, on one model.} Rounding all matrices to 8 bits costs 0.0006 nats; a scale per row moves the knee by about a bit; the token table is the most sensitive part per weight; one-token calibration costs 0.061; an 8-bit cache costs nothing measurable, a 4-bit one 0.009; GPTQ beats round-to-nearest at 4 and 3 bits on BASE.
+\item \textbf{Measured, and only on this laptop.} PyTorch's dynamic int8 is slower than float on BASE, and faster on a layer of 4\,096 by 4\,096; a hand-written int8 kernel is as fast as float, four times faster, or slower, depending on two flags.
+\item \textbf{Not measured here.} Accelerators' integer and low-bit float units, the formats of the dated box, and the \omterm{def:inf:quantisation:outlier}{activation outliers} of large models, which our model is too small to have. Book~7, chapter~13 is where quantised kernels are built and timed.
+\end{itemize}
+
+\begin{omsources}
+\item B.~Jacob et al., ``Quantization and training of neural networks for efficient integer-arithmetic-only inference'', CVPR 2018, arXiv 1712.05877, read in full: the affine scheme, the integer pipeline, the remark on hardware.
+\item E.~Frantar, S.~Ashkboos, T.~Hoefler and D.~Alistarh, ``GPTQ: accurate post-training quantization for generative pre-trained transformers'', ICLR 2023, arXiv 2210.17323, read in full: the objective, Algorithm~1, the calibration set and the run time.
+\item T.~Dettmers et al., ``LLM.int8(): 8-bit matrix multiplication for transformers at scale'', 2022, arXiv 2208.07339, abstract.
+\item G.~Xiao et al., ``SmoothQuant: accurate and efficient post-training quantization for large language models'', ICML 2023, arXiv 2211.10438, abstract.
+\item J.~Lin et al., ``AWQ: activation-aware weight quantization for LLM compression and acceleration'', 2023, arXiv 2306.00978, abstract.
+\item Hugging Face Hub documentation, GGUF, \omterm{def:inf:quantisation:quantisation}{quantisation} types table; Open Compute Project, OCP Microscaling Formats (MX) Specification, version 1.0, 2023. Both accessed 2026-11-07.
+\item The warnings of torch 2.14.0 itself, as captured in \cref{lst:inf:quantisation:dynamic}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:quantisation:1}
+Redo \cref{lst:inf:quantisation:one} by hand for $0.1234$: the scale, the integer and the value back, both ways. What is each error, and what is the largest error any value in $[-0.5, 0.9]$ can have under each map?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:quantisation:2}
+BASE has 942\,848 parameters, of which 937\,984 are in 27 matrices: the token table ($528\times128$), the position table ($128\times128$), four attention matrices of $128\times128$ and two feed-forward matrices of $512\times128$ and $128\times512$ per block, and the head ($528\times128$). Check the 8-bit size of \cref{lst:inf:quantisation:sweep}, 957\,548 bytes, and the 4-bit per-row size of \cref{lst:inf:quantisation:perrow}, 511\,616.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:quantisation:3}
+The input of \cref{lst:inf:quantisation:activations} runs from $-0.170$ to $8.421$. Give its 8-bit scale under the symmetric map and under the asymmetric one. How many of the symmetric map's 255 integers can its values ever take?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:quantisation:4}
+Calibrate \cref{lst:inf:quantisation:badcal} on 4\,096 tokens of Python code (\texttt{load\_text} with \texttt{code}), of French and of Hindi (\texttt{load\_language}), none of which the evaluation text contains. Predict the loss first, then measure it. Which property of the model explains the result, and which layers' inputs would you expect to be the exception?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:quantisation:5}
+For a layer of width $d$, what is the largest possible sum of $d$ products of two values in $[-127, 127]$? Up to which $d$ does an int32 accumulator never overflow? In \cref{lst:inf:quantisation:cpp2}, why is row 0's 16-bit sum right while 315 others are wrong? Give a one-line change to the loop that would catch the problem in a debug build.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:quantisation:6}
+Round every matrix to 4 bits per row except one part, kept at 8 bits. From the output of \cref{lst:inf:quantisation:parts}, predict which part is the best one to keep and what the loss change will be; then measure all five choices. How good is the forecast that adds up each part's change?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:quantisation:7}
+Implement GPTQ's column loop (the paper file's Algorithm~1 without its lazy blocks) for every Linear layer of BASE, with one scale per row and the dampening $\lambda = 0.01$ times the mean of $H$'s diagonal, using 32 windows of training text as calibration. Compare with round-to-nearest at 4 and 3 bits: the mean relative output error per layer and the held-out loss. Where does your version simplify the paper's procedure, and in which direction should that bias the result?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:quantisation:8}
+Give keys and values different widths in \cref{lst:inf:quantisation:kv2}: keys at 3 bits and values at 8, the reverse, and the same at 2 bits. Which is more sensitive? Explain it from what each is used for. A scheme rounds keys with one scale per channel over many positions and values with one scale per position. Why might that suit what you found?
+\end{exercise}
+
+\section{Problem: An eight-bit budget}
+
+\begin{problem}[{Weekend problem --- An eight-bit budget}]\label{pb:inf:quantisation:1}
+You must ship BASE in under 600\,000 bytes of weights, as fast as possible, with a loss at most 0.05 nats above float. This problem goes from one histogram to the choice, using only numbers this chapter printed.
+
+\medskip\noindent\textbf{Part I --- One matrix.}
+\begin{enumerate}
+\item In \cref{fig:inf:quantisation:levels}, what fraction of the weights is on level 0 with one scale for the tensor, and with clipping? Use the caption and the counts: 48\,357 and 39\,372 of 65\,536.
+\item The largest weight is 0.948 and lies 11.0 standard deviations out. Give the standard deviation, and the 4-bit symmetric step it would have with one scale.
+\item What step would make the standard deviation two steps wide? Which largest value does that step allow at 4 bits?
+\item Explain in two sentences why per-row scales reduce the error as much as clipping does here, without losing the large weight.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The table.}
+\begin{enumerate}[resume]
+\item From \cref{lst:inf:quantisation:perrow}, list every width and layout that meets the loss limit of 0.05.
+\item Which of them also meet the size limit of 600\,000 bytes?
+\item The 5-bit per-row model is 628\,864 bytes. By how much does it miss? How many of its bytes are per-row scales, and how many are biases and norms kept in float32? (Use \cref{exo:inf:quantisation:2}.)
+\item Keeping the token table at 8 bits and the rest at 4 per row costs 0.061 in \cref{exo:inf:quantisation:6}. Does it meet the loss limit?
+\item Now put the feed-forward matrices at 4 bits per row and every other matrix at 5. Compute its size by hand, and forecast its loss change by adding the five parts' changes of \cref{fig:inf:quantisation:parts}: the feed-forward at 4 bits, the others at 5 (0.0072, 0.0014, 0.0023 and 0.0028 for the token table, the position table, attention and the head). Does it meet both limits? The script \texttt{pb\_budget.py} measures it.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Where each part breaks.}
+\begin{enumerate}[resume]
+\item From \cref{fig:inf:quantisation:parts}, at which width does each part first cost more than 0.01 nats, alone?
+\item The feed-forward layers hold 524\,288 weights. Give the cost per million weights at 3 bits for the feed-forward layers and the token table. Which part would you give an extra bit first?
+\item At 2 bits per row, which part costs least in total, and which costs most per weight? What does that say about ranking parts by total cost alone?
+\item The head alone at 2 bits per tensor gives 5.75. Compare with a uniform guess, and say what greedy decoding showed.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Speed.}
+\begin{enumerate}[resume]
+\item Which of the models in \cref{fig:inf:quantisation:formats} would be faster than float32 on this laptop? Explain why the rounded copies cannot be.
+\item From \cref{lst:inf:quantisation:whyslow}, a decode step of BASE runs 25 Linear layers with one row each. Estimate the extra time per token of the dynamic int8 path from the 128 by 512 row, and compare it with \cref{lst:inf:quantisation:dynamic}.
+\item At which shape and batch size did int8 win, and by how much? What does that say about the model size at which int8 starts to pay on this machine?
+\item Your model must run in C++. From \cref{lst:inf:quantisation:flags}, which flags would you ship with an int8 kernel, and which test would you add, given \cref{brk:inf:quantisation:wrap}?
+\item An 8-bit \omterm{def:inf:the-kv-cache:cache}{KV cache} costs nothing measurable. For 64 sequences of 128 tokens, how many bytes does it save against float32?
+\item Write the final choice: format per part, total size, expected loss, and which of those numbers are measured and which are estimates.
+\item Which numbers in your choice would change on a different machine, and which would not?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, research}]\label{iq:inf:quantisation:1}
+Symmetric or \omterm{def:inf:quantisation:symmetric}{asymmetric quantisation}: which would you use for weights and which for the output of a GELU, and why?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:quantisation:2}
+You quantised a model to int8 and it got slower. Give three reasons that can happen, and how you would find which one applies.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, evals}]\label{iq:inf:quantisation:3}
+What must a calibration set for static activation \omterm{def:inf:quantisation:quantisation}{quantisation} look like? What goes wrong if it is too small or too narrow, and how would you notice?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, research}]\label{iq:inf:quantisation:4}
+Why does a scale per channel, or per block of 32 weights, help so much at 4 bits? What does it cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:quantisation:5}
+Should you quantise the \omterm{def:inf:the-kv-cache:cache}{KV cache}, and to how many bits? Which of keys and values is more sensitive, and how would you test it on your model?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:inf:quantisation:6}
+Explain what GPTQ minimises and how it differs from rounding to the nearest level. Why does it need calibration data?
+\end{interviewq}

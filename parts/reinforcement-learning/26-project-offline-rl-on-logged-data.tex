@@ -1,0 +1,296 @@
+\chapter{Project: Offline RL on Logged Data}\label{ch:rl:project-offline-rl-on-logged-data}
+
+You receive three files: the logs of a pole-balancing controller, run at three levels of care, and a request for a better controller by Friday. You may never run a policy before shipping it, except once, at the end of this project, to see whether you were right. The method that fits the best log most closely, with a Bellman loss of 0.000, balances the pole for 9.5 steps where the logger managed 500. The reason is in the log, and it can be read before any training. This project builds the pipeline that reads it: an audit, three methods, a selector that never touches the environment, and one locked door.
+
+\section{The goal and the acceptance test}
+
+The task is offline RL (\cref{def:rl:offline-rl:offline}) on CartPole, from \texttt{lab/rl\_control.py}: push left or right, 1 point per step the pole stays up, at most 500. Every tool comes from earlier chapters: \omterm{def:rl:imitation-learning:bc}{behavioural cloning} (\cref{def:rl:imitation-learning:bc}), \omterm{def:rl:deep-q-learning:dqn}{DQN} (\cref{def:rl:deep-q-learning:dqn}) trained on a fixed log, CQL (\cref{def:rl:offline-rl:cql}), and fitted Q evaluation from \cref{ch:rl:offline-rl}. What is new is the discipline. As in \cref{ch:rl:project-a-gridworld-lab}, we write the test first, and it states what shipping means.
+
+\omcode{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s01_acceptance.py}{1}{21}{A new file: the acceptance test, written before any method, and run on invented numbers to check that it can fail.}\label{lst:rl:project-offline-rl-on-logged-data:accept}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s01_acceptance.txt}{The test passes a good result, fails it with the roles swapped, and fails a chosen policy no better than the naive one where the naive one was predicted to fail.}
+
+The chosen policy must do at least as well as the controller that wrote the log, and where the audit of Stage~2 predicts that the naive method fails, it must beat the naive method by more than the noise. The true returns come from the environment, from reset seeds that no log uses, and only in Stage~7.
+
+\begin{omfigure}
+\begin{tikzpicture}[box/.style={draw,rounded corners,minimum width=2.3cm,minimum height=0.85cm,font=\small,align=center},every path/.style={-stealth,thick}]
+\node[box,fill=omMeth!12] (log) at (0,0) {three logs\\Stage 1};
+\node[box] (audit) at (3.2,0) {audit\\Stage 2};
+\node[box] (train) at (6.4,0) {cloning, naive,\\CQL: Stages 3--5};
+\node[box] (fqe) at (9.6,0) {FQE selects\\Stage 6};
+\node[box,fill=omDef!12,very thick] (door) at (9.6,-2.2) {the environment\\Stage 7 only};
+\node[box] (ship) at (5.2,-2.2) {acceptance test};
+\draw (log) -- (audit);
+\draw (audit) -- (train);
+\draw (train) -- (fqe);
+\draw (fqe) -- node[right,font=\footnotesize]{once} (door);
+\draw (door) -- (ship);
+\draw[dashed] (audit.south) |- node[left,pos=0.3,font=\footnotesize,align=right]{predicts\\naive failure} (ship.west);
+\end{tikzpicture}\par
+\omcaption{The offline pipeline. Everything in the top row uses the logs alone; the environment is opened once, after the choice is written down, and its returns go only to the acceptance test.}\label{fig:rl:project-offline-rl-on-logged-data:pipeline}
+\end{omfigure}
+
+\section{Stage 1: logs of three qualities}
+
+The logger is the hand-written balancer of \cref{ch:rl:offline-rl}: push towards the side the pole leans to. With probability \texttt{noise} it pushes at random instead. Three logs, at noise 1.0, 0.5 and 0.05, follow D4RL's idea of datasets of graded quality, random, medium and expert. Each holds whole episodes, about 10\,000 transitions.
+
+\omcodes{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s02_logs.py}{2-3,17-51}{In \cref{lst:rl:project-offline-rl-on-logged-data:accept}'s file, add the imports, the controller and the logs; replace the last lines: the three logs.}\label{lst:rl:project-offline-rl-on-logged-data:logs}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s02_logs.txt}{The random log holds 456 short episodes, each ending in a fall; the medium log 63 episodes with returns from 77 to 220 in their middle half; the expert log 20 episodes of 500 steps and not one fall.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5cm,ybar,bar width=4pt,xtick=data,xticklabels from table={figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/logs.csv}{label},x tick label style={font=\scriptsize,rotate=30,anchor=east},ylabel={share of episodes},xlabel={episode return},ymin=0,ymax=1.05,legend style={font=\small,at={(0.5,0.97)},anchor=north},legend columns=-1,table/col sep=comma]
+\addplot[fill=omThm!60,draw=omThm] table[x=bin,y=random]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/logs.csv};
+\addplot[fill=gray!40,draw=gray] table[x=bin,y=medium]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/logs.csv};
+\addplot[fill=omDef!60,draw=omDef] table[x=bin,y=expert]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/logs.csv};
+\legend{random,medium,expert}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{The returns of the episodes in each log, from \texttt{fig\_logs.py}. The random log's episodes almost all end before 50 steps; the medium log spreads from under 25 to 500; every expert episode reaches 500.}\label{fig:rl:project-offline-rl-on-logged-data:logs}
+\end{omfigure}
+
+\section{Stage 2: audit the log}
+
+Before any training, ask what the log can teach.
+
+\begin{definition}[Log audit]\label{def:rl:project-offline-rl-on-logged-data:audit}
+A \emph{log audit}\index{log audit} is a set of checks run on an offline dataset before any training: how often each action appears, which parts of the state space are covered, what share of transitions end an episode, and whether anything the final evaluation will use leaks into the data. Its output is a prediction of which methods can work on the log.
+\end{definition}
+
+\omcode{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s03_audit.py}{46}{59}{Add the audit; replace the last lines: the audit of each log.}\label{lst:rl:project-offline-rl-on-logged-data:audit}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s03_audit.txt}{Both pushes appear about equally in every log. The expert log has no terminal transition, and its pole never leans past 0.093 rad; a fall needs 0.209, 12 degrees. No evaluation seed appears in any log.}
+
+The expert log has no fall in it. A Q-learner on it never sees a target without the bootstrap term: every target is $1 + 0.99\, Q(s', a')$, and the log offers no transition that says what falling costs, nor any state near a fall. Whatever value the learner puts on leaning far, the data cannot correct it. The audit predicts that the naive method fails on the expert log, and the acceptance test holds us to that prediction. On the other two logs, with falls in them, it predicts nothing.
+
+\section{Stage 3: a baseline that cannot embarrass you}
+
+\omterm{def:rl:imitation-learning:bc}{Behavioural cloning} copies the logger. On a log that is good, it is good; on one that is not, it says so, by copying the noise.
+
+\omcodes{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s04_clone.py}{5-5,56-78,83-86}{Add the network, cloning, and the share of logged pushes a policy matches; replace the last lines: cloning on each log, checked on a second log of the same controller.}\label{lst:rl:project-offline-rl-on-logged-data:clone}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s04_clone.txt}{Cloning matches 0.513, 0.739 and 0.938 of the logged pushes, and almost as much on held-out logs. A perfect copy of the balancer would match $1 - \text{noise}/2$, 0.5, 0.75 and 0.975: the pushes that came from the balancer, and the random ones that happened to agree with it.}
+
+Cloning recovers the balancer behind each log where the balancer had the majority: on the medium log, three pushes in four are the balancer's, and the network learns to follow them. On the random log there is nothing to follow. The expert log's 0.938 falls short of 0.975, and exercise~1 finds why: the copy agrees with the balancer itself on only 0.964 of the expert log's states, against 0.985 of the medium log's.
+
+\section{Stage 4: the naive method}
+
+Naive offline \omterm{def:rl:deep-q-learning:dqn}{DQN} is \omterm{def:rl:deep-q-learning:dqn}{DQN} on the fixed log: sample transitions, fit the Bellman target with a \omterm{def:rl:deep-q-learning:target}{target network}, never collect anything. The same function, with a weight $\alpha > 0$, adds CQL's penalty.
+
+\omcodes{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s05_naive.py}{81-109,113-118}{Add offline \omterm{def:rl:deep-q-learning:dqn}{DQN} with CQL's penalty, and a report of its Q-values; replace the last lines: the naive method, $\alpha = 0$, on each log, two seeds.}\label{lst:rl:project-offline-rl-on-logged-data:naive}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s05_naive.txt}{On the expert log the Bellman loss falls to 0.000 and 0.001, the best fit of all. The Q-values sit between 25.9 and 35.3 everywhere, and the two pushes are valued alike.}
+
+The textbook account of offline failure is overestimation: Q-values at actions the log never took drift upward. Here they do not. The values stay near 30, well under the 100 that $1/(1-\gamma)$ allows, because 3\,000 updates with a target copied every 100 cannot carry them further; and both actions are in every log. What the Q-function lacks on the expert log is not a bound but a contrast: no transition says that one push leads to a fall and the other does not. We will see the effect in Stage~7. On a task built to show overestimation, Stage~8 shows it.
+
+\section{Stage 5: pessimism}
+
+CQL lowers the values of all actions and raises those of the logged ones, which pulls its greedy policy towards the logger's.
+
+\omcodes{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s06_cql.py}{114-116,118-122}{Replace the last lines of \cref{lst:rl:project-offline-rl-on-logged-data:naive}'s file: CQL at $\alpha = 1$ and 5 on each log, and how often its greedy push matches the log and cloning.}\label{lst:rl:project-offline-rl-on-logged-data:cql}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s06_cql.txt}{On the expert log CQL values the logged pushes about 1.3 to 2.1 above the others, and its policy agrees with cloning on 0.967 and 0.983 of the log's states.}
+
+\begin{failure}{nolearn}{A penalty so strong it becomes cloning}\label{brk:rl:project-offline-rl-on-logged-data:clone}
+At $\alpha = 5$, CQL's greedy push matches cloning's on 0.983 of the expert log's states and 0.897 of the medium log's. Raised further, the penalty makes the Q-function a classifier of the logged action, and the method can do no better than the logger. That is a fair outcome where the logger is good, and it is what the penalty is for: when the data cannot say what an unlogged action is worth, do what the logger did. It means CQL with a large $\alpha$ is not worth its cost over cloning unless the log holds something to improve on.
+\end{failure}
+
+\section{Stage 6: choosing without running}
+
+We have three candidates per log, the naive method and CQL at $\alpha = 1$ and 5, and no environment. Fitted Q evaluation, from \cref{ch:rl:offline-rl}, fits the Q-function of each fixed candidate policy on the log and reads off its value at the logged start states. Paine and colleagues found this, with the estimate at the initial states as the statistic, good enough to rank hyperparameters offline on their tasks, with methods that stay close to the logger. Its targets are copied every 10 updates, so that values can reach the horizon within 3\,000 updates. One check comes free: no policy can earn more than $1/(1-\gamma) = 100$ in \omterm{def:rl:markov-decision-processes:return}{discounted return}, so an estimate above 100 is evidence that the evaluator, too, has left the data.
+
+\omcodes{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s07_select.py}{112-140,145-152}{Add fitted Q evaluation and its estimate at the start states; replace the last lines: each candidate's estimate on each log, and the choice: the highest credible estimate, or the most conservative candidate if none is credible.}\label{lst:rl:project-offline-rl-on-logged-data:select}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s07_select.txt}{On the random log every estimate is impossible, 328.0 to 679.9, and the rule falls back on CQL 5. On the medium log all three are credible and CQL 1 leads by 0.3. On the expert log the naive method's 203.6 is impossible, and CQL 5 is chosen.}
+
+\begin{failure}{wrong}{Selecting $\alpha$ in the real environment}\label{brk:rl:project-offline-rl-on-logged-data:leak}
+The estimates of \cref{lst:rl:project-offline-rl-on-logged-data:select} are uncomfortable: impossible on one log, separated by 0.3 on another. The easy fix is to run each candidate in the environment and keep the best. That is no longer offline RL: Paine and colleagues note that online selection breaks the offline assumption, and where running a policy is possible we would not need the log. It also spoils the reveal. The returns used to choose are then the returns reported, and the best of several noisy measurements is biased upward. Our selection rule was written down, frozen in \texttt{CHOSEN}, before the door opened.
+\end{failure}
+
+\section{Stage 7: the reveal}
+
+Now the environment, once: every method trained on every log, its greedy policy run for ten episodes from reset seeds 10\,000 and up, and the acceptance test applied to the choice.
+
+\omcodes{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s08_reveal.py}{143-166,170-174}{Add the frozen choice, the locked door, and the training of every method; replace the last lines: the true returns and the acceptance test on each log.}\label{lst:rl:project-offline-rl-on-logged-data:reveal}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s08_reveal.txt}{The chosen policy passes on all three logs: 268.4 against a log mean of 22.0, 390.2 against 160.6, and 500.0 against 500.0 where the naive method balances for 9.5 steps.}
+
+\begin{failure}{wrong}{The best fit on the best log}\label{brk:rl:project-offline-rl-on-logged-data:naive}
+On the expert log, naive offline \omterm{def:rl:deep-q-learning:dqn}{DQN} reaches a Bellman loss of 0.000, lower than on any other log, and its greedy policy holds the pole for 9.5 steps of a possible 500, against the logger's 500. Every target in the log was fitted; none of them said anything about falling, because the expert never fell. The policy pushes one way until the pole is past any state in the log, and there its values are guesses. A low training loss in offline RL means the targets were fitted, not that they meant anything. The audit predicted this from one number, the share of terminal transitions, before any training.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xtick={0,1,2},xticklabels={random,medium,expert},xmin=-0.5,xmax=2.5,ymin=0,ymax=530,ylabel={true return},legend style={font=\small,at={(1.03,0.5)},anchor=west},legend cell align=left,table/col sep=comma]
+\addplot[only marks,mark=square*,gray,error bars/.cd,y dir=both,y explicit] table[x=x,y=mean,y error plus=above,y error minus=below]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/reveal_cloning.csv};
+\addplot[only marks,mark=*,omThm,error bars/.cd,y dir=both,y explicit] table[x=x,y=mean,y error plus=above,y error minus=below]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/reveal_naive.csv};
+\addplot[only marks,mark=triangle*,omDef,error bars/.cd,y dir=both,y explicit] table[x=x,y=mean,y error plus=above,y error minus=below]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/reveal_cql1.csv};
+\addplot[only marks,mark=diamond*,black,error bars/.cd,y dir=both,y explicit] table[x=x,y=mean,y error plus=above,y error minus=below]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/reveal_cql5.csv};
+\legend{cloning,naive,CQL 1,CQL 5}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{True return of every method on every log over five seeds, from \texttt{fig\_reveal.py}: the mean, and bars from the worst seed to the best. Over five seeds CQL 5 averages 488.2 on the medium log and CQL 1 423.9, from 236.9 to 500; the naive method there ranges from 146.3 to 477.6.}\label{fig:rl:project-offline-rl-on-logged-data:reveal}
+\end{omfigure}
+
+The reveal has surprises the audit did not predict. Cloning is the worst method on the random log, 12.1 against the log's own 22.0: a deterministic copy of a coin is worse than the coin. On the medium log cloning balances for the full 500 steps, better than the CQL policy we chose, 390.2; the selector picked CQL 1 by 0.3 of estimated value, a margin it could not resolve, and over five seeds CQL 5 does better there, 488.2 against 423.9. And the naive method does well on the random log, 269.4: with 456 falls in it, every Q-target near a fall is anchored.
+
+How far was each method's own belief from the truth? The question has a name.
+
+\begin{definition}[Pessimism gap]\label{def:rl:project-offline-rl-on-logged-data:gap}
+The \emph{pessimism gap}\index{pessimism gap} of an offline method on a log is its own estimate of its policy's value at the start states minus the policy's true \omterm{def:rl:markov-decision-processes:return}{discounted return}. A negative gap means the method undervalues its policy, the direction CQL is built to err in; a positive gap means it overvalues it, and its estimate cannot be used to certify the policy.
+\end{definition}
+
+\omcode{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s09_gap.py}{170}{177}{Replace the last lines of \cref{lst:rl:project-offline-rl-on-logged-data:reveal}'s file: each candidate's true \omterm{def:rl:markov-decision-processes:return}{discounted return}, and its gap by its own Q and by FQE.}\label{lst:rl:project-offline-rl-on-logged-data:gap}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s09_gap.txt}{Every own-Q gap is negative, $-52.4$ to $-72.0$, except the naive method's on the expert log, $+24.1$. FQE's gaps are within 7 of zero for CQL on the medium and expert logs, and far above it elsewhere.}
+
+The own-Q values are all near 30, so most of their gaps measure the training budget, not the method. The sign is what carries information: the one positive own-Q gap belongs to the one policy that fails. FQE is accurate where the evaluated policy stays on the data, CQL on the two logs with a balancer behind them, and wildly optimistic where it does not.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=7cm,height=6cm,xlabel={true discounted return},ylabel={own estimate at the start},xmin=0,xmax=105,ymin=0,ymax=105,legend style={font=\small,at={(1.03,0.5)},anchor=west},legend cell align=left,table/col sep=comma]
+\addplot[gray,dashed,domain=0:105] {x};
+\addplot[only marks,mark=*,omThm,mark size=1.6pt] table[x=truth,y=own]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/gap_naive.csv};
+\addplot[only marks,mark=triangle*,omDef,mark size=1.8pt] table[x=truth,y=own]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/gap_cql1.csv};
+\addplot[only marks,mark=diamond*,black,mark size=1.8pt] table[x=truth,y=own]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/gap_cql5.csv};
+\legend{estimate = truth,naive,CQL 1,CQL 5}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Own estimate against truth for every Q-method, log and seed, from \texttt{fig\_reveal.py}. Points below the diagonal have a negative \omterm{def:rl:project-offline-rl-on-logged-data:gap}{pessimism gap}. The five above it are the naive method on the expert log: estimates from 31.2 to 96.9 for policies that earn 8.8 to 9.1.}\label{fig:rl:project-offline-rl-on-logged-data:gapfig}
+\end{omfigure}
+
+The acceptance test has to catch a wrong choice, and we check that it does, as with any test: feed it the mutants.
+
+\omcode{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s10_mutants.py}{169}{177}{Replace the last lines of \cref{lst:rl:project-offline-rl-on-logged-data:reveal}'s file: on the expert log, the test applied to the right choice, to $\alpha = 0$, and to CQL trained on a log whose actions were shuffled.}\label{lst:rl:project-offline-rl-on-logged-data:mutants}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s10_mutants.txt}{The right choice passes at 500.0; $\alpha = 0$ fails at 9.5, and the shuffled log's policy fails at 17.8.}
+
+The test is weaker than it looks on the other logs. Where the audit predicts nothing, it only asks for the log's mean: on the medium log the naive method, at 167.2 against 160.6, would have passed it.
+
+\section{Stage 8: a log that must be stitched}
+
+CartPole's logs contain both actions everywhere, so they could not show the classic fault of offline \omterm{def:rl:q-learning-and-sarsa:q}{Q-learning} in plain view. A log that must be stitched can. D4RL describes the property: given trajectories from A to B and from B to C, an agent can form one from A to C, and its maze tasks test it. Ours is a $7 \times 7$ grid with a cost of 1 a step and the goal in the bottom right corner. Logger A starts at the top left, walks to the centre, then on to the empty bottom left corner; logger B starts at the centre and walks to the goal. No logged episode goes from the start to the goal.
+
+\omcode{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s11_maze.py}{1}{36}{A new file: the maze, the two loggers, and a collector with 10\% random moves.}\label{lst:rl:project-offline-rl-on-logged-data:maze}
+\omcode{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s11_maze.py}{37}{72}{Counts per pair, \omterm{def:rl:offline-rl:fqi}{fitted Q-iteration} on the table with CQL's tabular update from \cref{ch:rl:offline-rl}, and the greedy path's length.}\label{lst:rl:project-offline-rl-on-logged-data:mazeq}
+\omcode{code/reinforcement-learning/26-project-offline-rl-on-logged-data/steps/s11_maze.py}{74}{85}{The rest of the file: 60 episodes of logger A, 20 of logger B, and three methods.}\label{lst:rl:project-offline-rl-on-logged-data:mazerun}
+\omoutput{code/reinforcement-learning/26-project-offline-rl-on-logged-data/outputs/s11_maze.txt}{No episode from the top left reaches the goal. Naive fitted Q values the untried pairs at 0.00 and the tried ones at $-1.27$ on average, and never arrives; cloning never arrives; CQL takes the shortest path, 12 steps.}
+
+\begin{failure}{wrong}{Unseen actions overvalued in plain view}\label{brk:rl:project-offline-rl-on-logged-data:unseen}
+Every step costs 1, so every true value in the maze is negative. A pair the log never tried keeps its initial 0, the best value on the board, and the greedy policy heads for it: naive fitted Q walks off the data within a few steps and wanders until the 30 steps run out. The mean over tried pairs, $-1.27$, against 0.00 over untried ones, is the overestimation of \cref{def:rl:offline-rl:extrapolation} printed in two numbers. CQL lowers what the log did not do, and its path follows logger A to the centre and logger B from there.
+\end{failure}
+
+Cloning fails for the opposite reason: at the centre the log turns down 57 times and right 23 times, so the copy follows the majority, logger A, to the empty corner. Stitching needs values, and values off the data need pessimism.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=6.4cm,height=6.4cm,xmin=-0.5,xmax=6.5,ymin=-0.5,ymax=6.5,axis equal image,xtick=\empty,ytick=\empty,axis on top,colormap={visits}{color=(white) color=(omMeth!70)},colorbar,colorbar style={width=0.25cm,font=\scriptsize,ylabel={visits}},point meta min=0,point meta max=90,legend style={font=\small,at={(0.5,-0.04)},anchor=north},legend columns=-1,legend cell align=left,table/col sep=comma]
+\addplot[matrix plot*,mesh/cols=7,point meta=explicit] table[x=col,y=row,meta=visits]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/maze_counts.csv};
+\addplot[omThm,very thick,mark=*,mark size=1pt] table[x=col,y=row]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/maze_clone.csv};
+\addplot[omDef,very thick,dashed,mark=*,mark size=1pt] table[x=col,y=row]{figdata/reinforcement-learning/26-project-offline-rl-on-logged-data/maze_cql.csv};
+\legend{,cloning,CQL}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{The maze log's visits per cell, with the greedy paths from the top left corner, from \texttt{fig\_maze.py}; the colours stop at 90 visits, and the empty corner, where logger A waits out its episodes, holds 880. Cloning follows logger A down and left to the empty corner; CQL follows A to the centre, then B right and down to the goal in 12 steps.}\label{fig:rl:project-offline-rl-on-logged-data:maze}
+\end{omfigure}
+
+\section{Limits}
+
+Three logs of one task, one network size, one training budget: the ranking of methods here is a property of these logs, not a law. Our Q-values stayed between 16.6 and 35.3, because the training was short; with longer training the naive method's values on the expert log would climb, as \cref{ch:rl:offline-rl} measured at 5\,000 updates, and the overestimation story would be visible on CartPole too. FQE with its targets copied every 10 updates was accurate only for policies near the data; the selector's fallback rule did the work on the random log. The brief planned a Pendulum extension with soft \omterm{def:rl:actor-critic-and-gae:ac}{actor-critic} (\cref{def:rl:continuous-control:sac}) and CQL as a cached reference run; it was not run.
+
+\begin{omsources}
+\item J.~Fu, A.~Kumar, O.~Nachum, G.~Tucker and S.~Levine, ``D4RL: Datasets for Deep Data-Driven Reinforcement Learning'', arXiv:\allowbreak 2004.07219v4: Sections 1, 4 and 5.
+\item T.~L.~Paine et al., ``Hyperparameter Selection for Offline Reinforcement Learning'', arXiv:\allowbreak 2007.09055: Sections 1 to 3 and 7.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:rl:project-offline-rl-on-logged-data:1}
+If the logger pushes at random with probability \texttt{noise} and otherwise follows the balancer, what share of logged pushes should a perfect copy of the balancer match? Compare with \cref{lst:rl:project-offline-rl-on-logged-data:clone}'s three numbers.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:rl:project-offline-rl-on-logged-data:2}
+An episode of CartPole earns at most 500. What is the largest \omterm{def:rl:markov-decision-processes:return}{discounted return} at $\gamma = 0.99$, and how close is it to the bound of 100 used in Stage~6? Which of \cref{lst:rl:project-offline-rl-on-logged-data:select}'s estimates are impossible, and by how much?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:rl:project-offline-rl-on-logged-data:3}
+From \cref{lst:rl:project-offline-rl-on-logged-data:mazerun}'s output, explain why cloning goes down at the centre. How many more episodes of logger B would make it turn right there, if logger A's 60 stay?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:rl:project-offline-rl-on-logged-data:4}
+Two logs are concatenated and a learner builds each next state from the following row instead of the stored one. Count the targets that cross into another episode on the expert log, train CQL at $\alpha = 5$ on the shifted log, and run it. Why does the loss not show the bug?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:rl:project-offline-rl-on-logged-data:5}
+Keep only the first 1\,000 transitions of the expert log, two episodes. Do cloning and CQL at $\alpha = 5$ still balance? What did the other 9\,000 transitions add?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:rl:project-offline-rl-on-logged-data:6}
+On the maze, sweep CQL's $\alpha$ over 0.01, 0.1, 1 and 10, and add fitted Q restricted to the moves the log tried. Which settings stitch the two loggers?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:rl:project-offline-rl-on-logged-data:7}
+The audit blamed the missing falls. Test it: add about 100, then about 500, transitions of the random controller to the expert log, so that it holds a few falls, and train the naive method on two seeds. Does it now balance?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:rl:project-offline-rl-on-logged-data:8}
+Run FQE on CQL 1's policy from the medium log with its target copied every 100 updates, as in training, and every 10. Compare both with the true \omterm{def:rl:markov-decision-processes:return}{discounted return}. Why does the copy rate set the largest value FQE can reach in 3\,000 updates?
+\end{exercise}
+
+\section{Problem: The pessimism gap as a shipping rule}
+
+\begin{problem}[{Weekend problem --- A second team's offline claim}]\label{pb:rl:project-offline-rl-on-logged-data:1}
+A second team trained on the same three logs and sends a table: for each Q-method and log, its own estimate of the policy's value at the start states, over five seeds, and the audit of \cref{lst:rl:project-offline-rl-on-logged-data:audit}. They ask to ship the method with the highest estimate on the expert log. \texttt{weekend.py} prints their table, which is our \texttt{fig\_reveal.py} data, and, for Part~IV only, the true returns.
+
+\medskip\noindent\textbf{Part I --- What the estimate cannot know.}
+\begin{enumerate}
+\item Which method has the highest estimate on the expert log? Which audit line should make you doubt it?
+\item What would a transition have to look like for the expert log to teach a Q-learner what falling costs?
+\item Without the environment, can any estimate on the expert log tell a policy that balances from one that falls after ten steps? Why might the naive method's estimate be high exactly when its policy is bad?
+\item Which estimates in the table are impossible on their face?
+\item With a target copied every 100 of 3\,000 updates, training performs about 30 backups. What value do 30 exact backups of a reward of 1 a step reach, and what does that say about every estimate in the table?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The policy's support.}
+\begin{enumerate}[resume]
+\item The expert log's pole never leans past 0.093 rad. Over what states is any value in the table backed by data?
+\item A policy that agrees with the logger on 0.98 of logged states: where can it disagree, and what happens if it does?
+\item Why does cloning's agreement bound how far a policy can stray from the log in the states the log covers, but not beyond them?
+\item What would you add to the audit to estimate how often the policy leaves the covered states, without running it?
+\item Why does CQL's penalty act on the support and not on the states?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Ship or not.}
+\begin{enumerate}[resume]
+\item Write a rule that ships a policy only if a pessimistic estimate of its value beats the logger's value. Why must the estimate be pessimistic for the rule to be safe?
+\item Apply it to the table with the logger's discounted value on each log. Which methods qualify on each log?
+\item The rule refuses the naive method on the expert log. Does it refuse it for the right reason?
+\item On the random log, would the rule ship anything? What would you do there?
+\item What does the rule cost on the medium log, where cloning turned out best?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The \omterm{def:rl:project-offline-rl-on-logged-data:gap}{pessimism gap}.}
+\begin{enumerate}[resume]
+\item \texttt{weekend.py} now prints the true \omterm{def:rl:markov-decision-processes:return}{discounted returns}. Compute the mean \omterm{def:rl:project-offline-rl-on-logged-data:gap}{pessimism gap} of each method on each log.
+\item Which method's gap changes sign across logs, and on which log?
+\item For which methods would the rule of item~11 have been safe on all three logs?
+\item Name the result.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied}]\label{iq:rl:project-offline-rl-on-logged-data:1}
+Your offline RL model has a near-zero Bellman loss on a log from an excellent controller, and fails in deployment within seconds. What happened?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied, evals}]\label{iq:rl:project-offline-rl-on-logged-data:2}
+What would you check in a logged dataset before training any offline RL method on it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, evals}]\label{iq:rl:project-offline-rl-on-logged-data:3}
+How would you choose a hyperparameter of an offline RL method without running any policy? What can go wrong?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:rl:project-offline-rl-on-logged-data:4}
+When does offline RL beat \omterm{def:rl:imitation-learning:bc}{behavioural cloning}, and when does it not?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, research}]\label{iq:rl:project-offline-rl-on-logged-data:5}
+A team fine-tunes a language model with a learned reward on a fixed set of logged responses, and reports a large gain in the reward model's score. What would you ask before believing it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:rl:project-offline-rl-on-logged-data:6}
+Design an acceptance test for an offline RL project that cannot be passed by a policy no better than the data, and explain how you would check that the test itself works.
+\end{interviewq}

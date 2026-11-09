@@ -1,0 +1,45 @@
+# 25. Approximate Inference --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson
+- **Hook.** A small posterior: two weights, thirty points. We can compute it exactly on a grid, so we can catch every approximation lying. Laplace is quick and misses the skew. A Markov chain gets it right after thousands of evaluations, if tuned. Variational inference, in between, is sure of itself, and too narrow by a factor we can derive.
+- **Sections.** A posterior we can check; The Laplace approximation; Markov chain Monte Carlo; Diagnosing a chain; Variational inference; Three answers compared.
+- **Defines.** Laplace approximation; Markov chain Monte Carlo; Metropolis-Hastings; burn-in; mixing; variational inference; mean-field approximation; coordinate ascent variational inference.
+- **Uses (defined elsewhere).** Book 1 ch. 9: Markov chain, stationary distribution; Book 1 ch. 20: Monte Carlo estimate, effective sample size, proposal distribution; Book 1 ch. 14: Hessian, Newton's method; Book 1 ch. 24: KL divergence; Book 1 ch. 18: Gaussians; ch. 7: logistic regression; ch. 21: evidence, evidence lower bound; ch. 24: posterior predictive distribution; forward pointers: reparameterisation (Book 12 ch. 3) as the way to do this with gradients at scale, MCMC training (Book 12 ch. 9), control as inference (Book 4 ch. 22).
+- **Listing arc.** s01 new file: logistic regression with a Gaussian prior on 2 weights, 30 points; the posterior on a grid; the true evidence; s02 add Laplace: Newton to the MAP; the Hessian checked numerically; means, spreads and evidence against the grid; s03 random-walk Metropolis; acceptance rate, first means; s04 step size sweep (failure below); trace printed; s05 effective sample size from autocorrelation; s06 an asymmetric proposal with no Hastings correction (failure below): the chain settles on the wrong distribution; compare against the grid; s07 new file: a Gaussian with correlation rho: coordinate ascent: mean-field variance 1 - rho^2 of the truth: proposition, proof, numbers; s08 new file: mean-field Gaussian for s01's posterior, with Gauss-Hermite quadrature for the expected log-likelihood and scipy's L-BFGS. The bound against the grid's evidence: the gap is the KL; s09 too narrow (failure below): coverage of the VI interval; s10 a mixture target (failure below): VI and a short chain each find one mode; s11 predictive probability from all three on one test point far from the data; s12 table: evaluations of the likelihood, error in mean, spread and evidence, against the grid
+- **Staged failures.** nolearn: step size wrong: acceptance 0.99 or 0.01, chain crawling or stuck, while its mean looks plausible over a short run; wrong: asymmetric proposal without the correction converges smoothly to the wrong posterior; wrong: variational posterior too narrow, by the factor derived; wrong: a two-mode posterior reported as one, by both methods
+- **Paper files.** Blei, Kucukelbir and McAuliffe, 2017, Variational Inference: A Review for Statisticians, arXiv:1601.00670. Reproduction: CAVI on a 1D mixture of Gaussians as in its section 3, with bound monotone. What superseded it: amortised and gradient-based methods, recalled in Book 12 ch. 3
+- **Figures.** contours: grid truth, Laplace, VI; chain samples on top; trace plots for three step sizes; mean-field against truth for growing rho; cost against error for the three methods
+- **Lab components.** none
+- **Data.** synthetic
+- **Weekend problem.** Three answers to one posterior. Named result: the mean-field variance ratio 1 - rho^2, derived and matched by coordinate ascent at rho = 0.5, 0.9, 0.99; and how many likelihood evaluations MCMC needs to beat it on the same grid measure.
+- **Facts to verify.** Metropolis et al. 1953; Hastings 1970; Geyer 1992 on effective sample size; Blei et al. 2017 (arXiv:1601.00670), section numbers read from the paper; Bishop 2006 ch. 10 on mean-field variance
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Blei, Kucukelbir and McAuliffe, Variational inference: a review for statisticians, JASA 2017, arXiv:1601.00670. Section 1: MCMC more intensive and asymptotically exact, VI faster, suited to large data; VI generally underestimates the posterior variance, a consequence of its objective. Section 2.5: CAVI reaches a local optimum, sensitive to initialisation; Figure 2, ten random initialisations calibrated to the data's mean and variance, each reaching a different value; held-out predictive not guaranteed to increase; label switching, one mode sufficient for clusters or prediction. Section 3: the model (unit-variance components, means N(0, sigma^2), uniform assignments), ELBO (21), updates (26) and (34), Algorithm 2, predictive (35). Figure 1: mean-field approximation to a 2-D Gaussian, 2-sigma ellipses. Sections 5.3 and 5.4: black-box VI, other divergences, mean field worsens local optima and variance underestimation | arXiv (authors' preprint) | https://arxiv.org/abs/1601.00670 | 2026-11-06 | PDF read (sections 1, 2.4, 2.5, 3, 5.3, 5.4; Figures 1-3) | VI section; paper file; s13; omsources; iq 7 |
+| F2 | Metropolis, Rosenbluth, Rosenbluth, Teller and Teller, Equation of state calculations by fast computing machines, J. Chem. Phys. 21(6):1087-1092, 1953 | Crossref record | https://api.crossref.org/works/10.1063/1.1699114 | 2026-11-06 | bibliographic record only | MCMC section; omsources |
+| F3 | Hastings, Monte Carlo sampling methods using Markov chains and their applications, Biometrika 57(1):97-109, 1970: a generalisation of the sampling method of Metropolis et al. (1953) | publisher's abstract page | https://academic.oup.com/biomet/article/57/1/97/284580 | 2026-11-06 | abstract read | MCMC section; omsources |
+| F4 | Geyer, Practical Markov chain Monte Carlo, Statistical Science 7(4):473-483, 1992: Monte Carlo error by time-series methods, new variance estimators | Crossref record with abstract | https://api.crossref.org/works/10.1214/ss/1177011137 | 2026-11-06 | record and abstract read; the paper itself not read (Project Euclid page returned nothing) | Diagnosing a chain; omsources |
+| F5 | Stan reference manual, effective sample size: autocorrelations summed in pairs (lags 2t and 2t+1), paired sums positive modulo noise, Geyer's initial positive and initial monotone sequences; R-hat as the square root of ((N-1)/N W + B/N) / W | Stan documentation | https://mc-stan.org/docs/reference-manual/analysis.html | 2026-11-06 | page read | Diagnosing a chain (s05); exercise 5 |
+| F6 | Gelman and Rubin, Inference from iterative simulation using multiple sequences, Statistical Science 7(4):457-472, 1992: several independent sequences from overdispersed starts | Crossref record with abstract | https://api.crossref.org/works/10.1214/ss/1177011136 | 2026-11-06 | record and abstract read | exercise 5; omsources |
+| F7 | scipy 1.15.3 minimize: with jac None the gradient is estimated by 2-point finite differences | scipy documentation | https://docs.scipy.org/doc/scipy-1.15.3/reference/generated/scipy.optimize.minimize.html | 2026-11-06 | page read | dat:cml:approximate-inference:scipy |
+| F8 | NumPy 2.2 hermegauss: weight exp(-x^2/2) on the real line, exact for polynomials of degree 2 deg - 1 | NumPy documentation | https://numpy.org/doc/2.2/reference/generated/numpy.polynomial.hermite_e.hermegauss.html | 2026-11-06 | page read | dat:cml:approximate-inference:scipy; s08 |
+
+## EXCLUDED
+
+- Bishop 2006, chapter 10, on the mean-field variance: not read; the proposition is derived in the text instead.
+- Blei et al.'s 2-D simulation and image study: not reproduced; the reproduction is 1-D, seven groups.
+
+## What the steps changed
+
+- The paper file's reproduction first used three groups (-4, 0, 5): every one of ten starts reached the same bound, so local optima were invisible. Five groups 3 apart gave one bad start in 30; seven groups 4 apart give three different optima in ten starts, which the step uses. The held-out predictive's falls are counted above 1e-6, since smaller ones are round-off at convergence.
+- The two-mode failure first used bumps of unit spread at -3 and 3: a chain crossed between them, and 20-node quadrature let L-BFGS stop at spurious wide solutions. Spread 0.6 and 60 nodes fixed both; starts at the exact centre are a symmetric saddle and are not used.
+- The far-point predictive was first at x = -4, where every method gives under 0.004; x = -3 shows the differences in readable digits.
+- The VI-too-narrow failure needed a correlated posterior: the centred data give only 0.322. Shifting x by 1 gives -0.779 with 7.5e-4 of the mass on the grid's edge; shifts of 2 and 3 put 1e-2 there and were not used.
+- Burn-in: one chain's mean is too noisy to show the start's pull (single chains landed on either side of the truth); exercise 4 averages twenty.
+- A probe of exercise 6 with n = 1000 was killed by the 4 GB cap (the grid holds 192,881 x 1000 values per array); n stops at 300.
+- s04 first printed the slope at chain[200 + k], one state off the labelled steps; fixed to the exact states.

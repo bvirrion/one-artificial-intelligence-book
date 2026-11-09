@@ -1,0 +1,329 @@
+\chapter{NumPy for Deep Learning}\label{ch:dl:numpy-for-deep-learning}
+
+A loop over a batch of images takes a few seconds. One line of array code gets the same answer a few hundred times faster. A third version, just as short, returns 0.499 the first time you call it and 0.002 the second. Nothing has crashed, and the data is now wrong.
+
+This book builds neural networks from the arrays up, and everything in it stands on what this chapter shows: what an array is in memory, when two arrays are secretly the same array, and what a line of array code costs. You already know the mathematics from Book~1, chapters~4 and~8: matrix products, broadcasting and \texttt{einsum}. Here we watch them run. Set \texttt{OMP\_NUM\_THREADS=1} before you run anything in this book, so that your timings and ours both describe one processor thread.
+
+\section{From loops to arrays}
+
+We start with something every image pipeline does: the mean brightness of each image in a batch. The images are random, so no download is needed.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s01_loop.py}{1}{19}{A new file: the mean of each image, with three nested loops.}\label{lst:dl:numpy-for-deep-learning:loop}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s01_loop.txt}{About 17 million pixels, one Python step at a time, on this laptop.}
+
+\texttt{mean} takes the axes to average away. Asking for axes 1 and 2 leaves one number per image.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s02_array.py}{21}{25}{The same means in one call. Add these lines at the end.}\label{lst:dl:numpy-for-deep-learning:array}
+\omoutput[1-1,5-6]{code/deep-learning/01-numpy-for-deep-learning/outputs/s02_array.txt}{A few hundred times faster on this laptop. The two answers differ in the fifteenth decimal: the additions come in another order, and rounding depends on the order (\cref{exo:dl:numpy-for-deep-learning:6}).}
+
+The usual explanation is that Python is slow and C is fast. Let us look at where a loop really spends its time. Each \texttt{a[i]} has to build a new Python object to hold the number it read, so we time that separately.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s03_why.py}{1}{28}{Cost per element of four ways to read and add a million numbers. A new file.}\label{lst:dl:numpy-for-deep-learning:why}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s03_why.txt}{Nanoseconds per element, on this laptop.}
+
+Three things stand out. Reading an array element by element is \emph{slower} than reading a plain list, because the list already holds its Python objects, while the array has to make one each time. The reading alone costs more than the adding. And \texttt{a.sum()} is about a hundred times faster than either loop, as its inner loop runs in compiled code over raw numbers, with no object per element.
+
+\begin{definition}[Vectorised code]\label{def:dl:numpy-for-deep-learning:vectorised}
+\emph{Vectorised code}\index{vectorised code} expresses a computation as operations on whole arrays, so that the loops over elements run in compiled code inside the library and not in the interpreter.
+\end{definition}
+
+The same idea carries a whole formula. Here is the softmax of Book~2, chapter~7, over a batch of 256 rows of 10 scores. Divide each row of exponentials by that row's total.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s04_softmax.py}{1}{16}{A softmax over a batch, by loop and by array. A new file.}\label{lst:dl:numpy-for-deep-learning:softmax}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s04_softmax.txt}{The total keeps its axis as a 1, so it lines up with the rows.}
+
+Recall the rule of broadcasting from Book~1, chapter~4. Shapes are compared from the right, and two sizes are compatible when they are equal or one of them is 1. The \texttt{keepdims=True} makes the totals \texttt{(256, 1)}, which divides each row by its own total. Without it the totals are \texttt{(256,)}, and \cref{exo:dl:numpy-for-deep-learning:4} shows that this crashes only if you are lucky.
+
+Now a job that looks as if it needs two loops: the squared distance between every pair of points, which nearest-neighbour search and contrastive losses both need.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s05_pairs_loop.py}{1}{15}{All pairwise squared distances, with two loops. A new file: a thousand points in 64 dimensions.}\label{lst:dl:numpy-for-deep-learning:pairsloop}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s05_pairs_loop.txt}{A million pairs, on this laptop.}
+
+There are two ways to vectorise this. The first inserts axes, so that \texttt{x[:, None]} of shape \texttt{(N, 1, d)} minus \texttt{x[None, :]} of shape \texttt{(1, N, d)} broadcasts to \texttt{(N, N, d)}. The second expands the square, $\|a - b\|^2 = \|a\|^2 + \|b\|^2 - 2\,a\cdot b$, and gets every dot product from one matrix product. We measure time and peak memory for both, with the standard library's \texttt{tracemalloc}, which NumPy reports its allocations to.
+
+\omcodes{code/deep-learning/01-numpy-for-deep-learning/steps/s06_pairs_array.py}{2-2,19-38}{Two vectorised versions, with time and peak memory. Insert line 2 and add the rest at the end.}\label{lst:dl:numpy-for-deep-learning:pairsarray}
+\omoutput[1-1,4-9]{code/deep-learning/01-numpy-for-deep-learning/outputs/s06_pairs_array.txt}{Time and peak memory on this laptop. Look at the smallest entries.}
+
+The first form is faster than the loops but holds an array of \texttt{(N, N, d)} doubles, 488\,MiB here. The second is many times faster again and needs 16\,MiB, since it never builds the differences. It has a price of its own.
+
+\begin{failure}{wrong}{A distance whose square is negative}\label{brk:dl:numpy-for-deep-learning:negative}
+The expansion form returned $-1.14\times10^{-13}$ as a squared distance, and the square root turned 371 entries of the matrix into \texttt{nan}, all on the diagonal. The diagonal should be exactly $\|a\|^2 + \|a\|^2 - 2\,a\cdot a = 0$. Yet $\|a\|^2$ and the entry of \texttt{x @ x.T} are computed by different code, adding in different orders, so they differ by rounding. The answer may come out on either side of zero. NumPy prints a warning once and carries on. A loss built on these roots is \texttt{nan} from that step on. Clip with \texttt{np.clip(d2, 0.0, None)} before the root; \cref{exo:dl:numpy-for-deep-learning:5} shows what that leaves behind when two different points coincide.
+\end{failure}
+
+\section{Views and copies}
+
+That third version comes from a habit that works for Python lists. For a list, \texttt{b = a[:]} makes a copy. Here is the same line on an array, in a preprocessing function, inside the simplest training loop we can write: linear regression, with a gradient by hand.
+
+\begin{failure}{wrong}{A slice that writes through}\label{brk:dl:numpy-for-deep-learning:view}
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s07_view_bug.py}{1}{27}{A new file. The function looks harmless.}\label{lst:dl:numpy-for-deep-learning:viewbug}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s07_view_bug.txt}{No error. The same call returns 0.49897 and then 0.00196, the data shrinks by 255 each epoch, and the loss stops falling.}
+A slice of an array is not a copy, so \texttt{out /= 255.0} divides the training set in place. The first epoch is correct, as each batch is seen once, so a one-epoch smoke test passes. From the second epoch on, the inputs shrink towards zero, and with them the gradient, which is proportional to the inputs. The weights stop moving, and what still moves in the printed loss is the fresh sample it is measured on.
+\end{failure}
+
+The fix is to write the division without the assignment operator, which makes a new array.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s08_view_fix.py}{9}{10}{Replace the body of \texttt{preprocess} by one line.}\label{lst:dl:numpy-for-deep-learning:viewfix}
+\omoutput[1-1,3-6,10-10]{code/deep-learning/01-numpy-for-deep-learning/outputs/s08_view_fix.txt}{Same first epoch, 0.1307. Then the loss falls to 0.0000 in six epochs, and \texttt{X} never changes.}
+
+\begin{definition}[View of an array]\label{def:dl:numpy-for-deep-learning:view}
+A \emph{view}\index{view (of an array)} is an array object that reads and writes the memory of another array. It has its own shape and its own way of stepping through that memory, but no numbers of its own.
+\end{definition}
+
+\Cref{fig:dl:numpy-for-deep-learning:views} draws two \omterm{def:dl:numpy-for-deep-learning:view}{views} and a copy. An array object is a small header: where to start, the shape, and how many bytes to step along each axis. That is why slicing costs next to nothing, whatever the size of the array, and it is also why a write through a slice reaches the parent.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,
+  head/.style={draw=omDef,fill=omDef!8,rounded corners=2pt,align=left,inner sep=3pt},
+  headc/.style={draw=omThm,fill=omThm!8,rounded corners=2pt,align=left,inner sep=3pt}]
+\foreach \i in {0,...,11} {
+  \draw[gray,fill=gray!8] (\i*0.72,0) rectangle ++(0.72,0.5);
+  \node at (\i*0.72+0.36,0.25) {\i};
+}
+\node[anchor=east] at (-0.1,0.25) {memory};
+\node[head,anchor=south west] (t) at (-0.2,1.3) {\texttt{x.T}\quad start 0\\shape \texttt{(4, 3)}\\strides \texttt{(8, 32)}};
+\node[head,anchor=south west] (x) at (2.6,1.3) {\texttt{x}\quad start 0\\shape \texttt{(3, 4)}\\strides \texttt{(32, 8)}};
+\node[head,anchor=south west] (y) at (5.4,1.3) {\texttt{x[1:]}\quad start 32\\shape \texttt{(2, 4)}\\strides \texttt{(32, 8)}};
+\draw[->] (t.south) -- (0.2,0.52);
+\draw[->] (x.south) -- (0.52,0.52);
+\draw[->] (y.south) -- (3.24,0.52);
+\node[headc,anchor=north west] (z) at (-0.2,-0.5) {\texttt{x[[1, 2]]}\quad start 0, shape \texttt{(2, 4)}, strides \texttt{(32, 8)}};
+\foreach \i [count=\k from 0] in {4,...,11} {
+  \draw[omThm,fill=omThm!8] (\k*0.72,-1.75) rectangle ++(0.72,0.5);
+  \node at (\k*0.72+0.36,-1.5) {\i};
+}
+\node[anchor=west] at (5.9,-1.5) {a second buffer};
+\draw[->] (z.south -| 0.36,0) -- (0.36,-1.23);
+\end{tikzpicture}
+
+\omcaption{Three headers, each with its start in bytes, over one block of memory, and a fancy index with a buffer of its own. A write through any of the blue headers shows through the other two; a write through the red one reaches nobody.}\label{fig:dl:numpy-for-deep-learning:views}
+\end{omfigure}
+
+Which operations give a \omterm{def:dl:numpy-for-deep-learning:view}{view}? The rule in NumPy's documentation is that a \omterm{def:dl:numpy-for-deep-learning:view}{view} is possible when the elements can be addressed with offsets and strides, which we define in the next section. Basic indexing always gives one, and advanced indexing never does. Do not memorise a list; ask. \texttt{np.shares\_memory} answers.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s09_views.py}{1}{19}{Which expressions return a \omterm{def:dl:numpy-for-deep-learning:view}{view}. A new file.}\label{lst:dl:numpy-for-deep-learning:views}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s09_views.txt}{\texttt{ravel} gives a \omterm{def:dl:numpy-for-deep-learning:view}{view} on one array and a copy on its transpose. That is why the documentation offers no one-line rule for it, and why you should ask.}
+
+\section{Layout in memory}
+
+A two-dimensional array sits in one line of memory, and the header decides how to walk it. Filling an array with \texttt{np.arange} makes that visible: each element's value is its position in memory.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s10_strides.py}{1}{12}{Strides on four arrays over the same memory, then a sliding window. A new file.}\label{lst:dl:numpy-for-deep-learning:strides}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s10_strides.txt}{Every stride is in bytes. Slicing with a step multiplies one, and reversing makes one negative.}
+
+\begin{definition}[Array stride, row-major order]\label{def:dl:numpy-for-deep-learning:stride}
+The \emph{array stride}\index{array stride} of an axis is the number of bytes between two elements whose indices differ by one on that axis. The element at index $(n_0, \dots, n_{k-1})$ lies at byte offset $\sum_j n_j s_j$ from the array's start, where $s_j$ is the stride of axis $j$. An array is in \emph{row-major order}\index{row-major order}, also called C order, when its last axis is contiguous in memory and each stride is the product of the element size and all the later sizes: $s_j = b \prod_{i > j} d_i$ for shape $(d_0, \dots, d_{k-1})$ and $b$ bytes per element. NumPy creates arrays in this order unless told otherwise. Fortran order, or column-major, is the mirror image, with the first axis contiguous.
+\end{definition}
+
+Check it on the printed \texttt{a}: 8 bytes per element and 4 columns give strides \texttt{(32, 8)}. The element \texttt{a[1, 2]} lies at $1\times32 + 2\times8 = 48$ bytes, the seventh slot, and its value is 6. A transpose only swaps the strides, and copies nothing. \Cref{fig:dl:numpy-for-deep-learning:layout} shows both orders.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,x=0.62cm,y=0.5cm]
+\foreach \r in {0,1,2} { \foreach \c in {0,1,2,3} {
+  \pgfmathtruncatemacro{\v}{\r*4+\c}
+  \draw[gray] (\c,-\r) rectangle ++(1,-1);
+  \node at (\c+0.5,-\r-0.5) {\v};
+}}
+\node[anchor=south] at (2,0.1) {the array};
+\draw[->,omDef,thick] (4.3,-0.5) -- (6.6,-0.5);
+\node[anchor=west,omDef] at (6.7,-0.5) {C order: next column +8, next row +32};
+\foreach \v [count=\i from 0] in {0,1,2,3,4,5,6,7,8,9,10,11} {
+  \draw[omDef,fill=omDef!8] (\i+6.7,-2.6) rectangle ++(1,1);
+  \node at (\i+7.2,-2.1) {\v};
+}
+\node[anchor=west,omThm] at (6.7,-3.3) {F order: next row +8, next column +24};
+\foreach \v [count=\i from 0] in {0,4,8,1,5,9,2,6,10,3,7,11} {
+  \draw[omThm,fill=omThm!8] (\i+6.7,-5.4) rectangle ++(1,1);
+  \node at (\i+7.2,-4.9) {\v};
+}
+\draw[->,omThm,thick] (4.3,-1.5) to[out=-30,in=180] (6.6,-3.3);
+\end{tikzpicture}
+
+\omcaption{The same $3\times4$ array of 8-byte numbers in two layouts. Each number is the array's value at that place in memory, so C order reads straight along the rows and F order straight down the columns. The strides of the F-order copy are \texttt{(8, 24)}.}\label{fig:dl:numpy-for-deep-learning:layout}
+\end{omfigure}
+
+The sliding window at the end of the listing is the same trick used on purpose. It makes a two-dimensional \omterm{def:dl:numpy-for-deep-learning:view}{view} of six numbers, with \texttt{strides (8, 8)}: moving to the next window and moving within a window both step one element. So four windows of three share six numbers. A write would change several windows at once, so the \omterm{def:dl:numpy-for-deep-learning:view}{view} is read-only unless you ask otherwise.
+
+Does layout matter for speed? Common advice says to traverse an array along its fast axis, so let us time it, in Python and with \texttt{sum}.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s11_traversal.py}{1}{29}{Rows against columns, on the same numbers in both orders. A new file.}\label{lst:dl:numpy-for-deep-learning:traversal}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s11_traversal.txt}{Nanoseconds per element on this laptop.}
+
+Slicing out one line at a time, the layout matters a great deal: about an order of magnitude between walking with the memory and walking against it. In F order the two swap, as they should. But \texttt{sum(axis=0)} and \texttt{sum(axis=1)} show no such gap on either array. The advice is about how you write your loop. NumPy is free to choose the order in which a reduction walks the memory, and the table shows that it follows the memory in both cases.
+
+\Cref{fig:dl:numpy-for-deep-learning:traversal} repeats the slicing loops at several sizes. On a small array the two cost the same, and the cost is high, as each short line pays for a slice and a call. As the array grows, the fixed cost is spread over more elements and the row walk keeps getting cheaper, while the column walk starts getting dearer once the array is too big for the fast levels of memory. The processor reads memory one cache line at a time and keeps recent lines close, so in a column walk almost every element is a new line. Book~7, chapter~2 owns the memory hierarchy and cache lines, and it measures them. We stop at the fact that the gap grows with the array.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=9.8cm,height=5.4cm,xlabel={$n$, for an $n\times n$ array of doubles in C order},ylabel={ns per element},tick label style={font=\small},
+  label style={font=\small},xmin=64,xmax=8192,grid=major,grid style={gray!25},log basis x=2,
+  xtick={64,256,1024,4096},xticklabels={64,256,1\,024,4\,096},ytick={1,2,5,10,20},yticklabels={1,2,5,10,20},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.03,0.04)},anchor=south west,draw=none,fill=white},table/col sep=comma]
+\addplot[omDef,very thick,mark=*,mark size=1.3pt] table[x=n,y=rows]{figdata/deep-learning/01-numpy-for-deep-learning/measured_traversal.csv};
+\addplot[omThm,very thick,mark=square*,mark size=1.3pt] table[x=n,y=columns]{figdata/deep-learning/01-numpy-for-deep-learning/measured_traversal.csv};
+\legend{one row at a time,one column at a time}
+\end{loglogaxis}
+\end{tikzpicture}
+
+\omcaption{Time per element to sum an array through Python-level slices, on this laptop, logarithmic axes. The gap between the two walks opens as the array grows. Data: \texttt{bench\_traversal.py}, on one thread.}\label{fig:dl:numpy-for-deep-learning:traversal}
+\end{omfigure}
+
+What a number is matters as much as where it lives. NumPy's default is \texttt{float64}, and neural networks mostly use \texttt{float32}.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s12_dtype.py}{1}{17}{Bytes, the time of a matrix product and where the digits run out, for two float types. A new file.}\label{lst:dl:numpy-for-deep-learning:dtype}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s12_dtype.txt}{On this laptop \texttt{float32} takes half the memory and about half the time. It has run out of exact integers at $2^{24}$.}
+
+Half the time, in this one case. A matrix product runs in a library tuned for it, BLAS, whose inner loops handle several numbers per instruction with SIMD registers, and a register holds twice as many \texttt{float32}; half the bytes also have to travel. We have not separated those two effects here. Book~7, chapters~2 and~12 own SIMD and BLAS, and do. Rounding is the subject of Book~1, chapter~1, and the next chapter shows how fast it grows in a long running sum.
+
+\section{When arrays bite}
+
+The failures so far came from memory shared between arrays. The rest of the common ones come from a type or a shape that NumPy accepts without comment, and they give the wrong number.
+
+\begin{failure}{wrong}{Image arithmetic in \texttt{uint8}, and a float that becomes an integer}\label{brk:dl:numpy-for-deep-learning:uint8}
+Images arrive as \texttt{uint8}, which cannot hold a negative number. We take the difference of two frames, then fill a gradient for parameters that happen to be integers.
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s13_uint8.py}{1}{20}{Arithmetic in the wrong type, with no error. A new file.}\label{lst:dl:numpy-for-deep-learning:uint8}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s13_uint8.txt}{$10 - 20$ gives 246, so the mean difference is 85.33 and not 6.67. Yet $a - 300$ raises an error. The gradients 0.7, 0.2 and $-1.9$ are stored as 0, 0 and $-1$.}
+Integer arithmetic in NumPy is modular: the result wraps around, and no error is raised. The one exception printed here is a Python integer too large for the type at all. And an assignment into an integer array truncates towards zero. Here \texttt{zeros\_like} inherited \texttt{int64} from parameters written as \texttt{[1, 2, 3]}, so a training step built on these gradients would barely move. Convert images to a float type on the first line that touches them. Write parameters with a decimal point, or give the type explicitly.
+\end{failure}
+
+\begin{failure}{wrong}{A residual of shape \texttt{(N, N)}: regression trains to the mean}\label{brk:dl:numpy-for-deep-learning:broadcast}
+Book~1, chapter~4 stated this bug. Here is what it does to a fit. The features are \texttt{(N, 1)}, as most code stores them, and the targets are \texttt{(N,)}.
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s14_broadcast_bug.py}{1}{21}{The same fit with the two target shapes. A new file.}\label{lst:dl:numpy-for-deep-learning:broadcastbug}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s14_broadcast_bug.txt}{The true line is $w = 3$, $b = 1$. With targets of shape \texttt{(N,)} the fit returns $w = 0$, $b = $ the mean of $y$, at a loss equal to the variance of $y$.}
+The residual compares each prediction with every target, so the loss is $\frac1{N^2}\sum_i\sum_j (p_i - y_j)^2$. For a fixed $i$ the inner mean is $(p_i - \bar y)^2 + \operatorname{Var}(y)$, which needs no assumption on the data, so the best the model can do is predict the mean everywhere. \Cref{exo:dl:numpy-for-deep-learning:8} proves this and tries it on uncentred features. The training curve falls and flattens like a real one. The only sign is the flat loss, equal to $\operatorname{Var}(y)$: the fit explains none of the variance.
+\end{failure}
+
+The cure is to assert a shape where two arrays meet, \texttt{assert pred.shape == y.shape}, as chapter~14 does in its checklist for a sick network. At large $N$ the same bug announces itself.
+
+\begin{failure}{crashes}{The same line at a million points}\label{brk:dl:numpy-for-deep-learning:memory}
+The first line of this step caps the process at 2\,GiB of address space, so that it fails at once and harms nothing on a shared machine.
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s15_memory_error.py}{1}{11}{A new file. \texttt{broadcast\_shapes} tells us the shape without allocating it.}\label{lst:dl:numpy-for-deep-learning:memoryerror}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s15_memory_error.txt}{$10^{12}$ doubles are 8 terabytes, printed as 7.28 TiB.}
+This is the good kind of failure. Read the shape in the message: \texttt{(1000000, 1000000)} is a shape nobody meant to ask for.
+\end{failure}
+
+The last tool is \texttt{einsum}, which Book~1, chapter~8 taught. Take one common batched form, the bilinear form $a_n^{\top} M b_n$ for each row $n$. Here are three ways to write it, one of them with a switch, and they differ in cost.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s16_einsum.py}{1}{21}{A batched bilinear form, written four ways. A new file.}\label{lst:dl:numpy-for-deep-learning:einsum}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s16_einsum.txt}{All four agree, at very different costs, on this laptop.}
+
+A plain \texttt{einsum} is the clearest to read and the slowest to run here, by more than a factor of 10. It loops over all three indices together, while the matrix product goes through BLAS. Asked with \texttt{optimize=True}, it splits the work into two contractions first, and it comes close. So a good rule is to write \texttt{einsum} when the shape is the hard part, and to check the time if it sits on a hot path.
+
+We end with a helper every training loop needs. Its only state is one seeded generator, and since \texttt{X[idx]} is a fancy index, the batch it selects is a copy, safe to change in place.
+
+\omcode{code/deep-learning/01-numpy-for-deep-learning/steps/s17_minibatches.py}{1}{13}{Minibatch indices from a seeded generator. A new file.}\label{lst:dl:numpy-for-deep-learning:minibatches}
+\omoutput{code/deep-learning/01-numpy-for-deep-learning/outputs/s17_minibatches.txt}{Each epoch covers all seven indices once, in a new order, and the last batch is short.}
+
+\begin{method}[Before you trust a line of array code]\label{met:dl:numpy-for-deep-learning:trust}
+Print the shape of each result the first time it runs. Assert the shape where two arrays meet. If a function changes its argument, say so in its name; otherwise never use an in-place operator on something you did not create. Convert \texttt{uint8} at the door. Compute the memory of a broadcast as a product of sizes before you run it.
+\end{method}
+
+\begin{dated}{2026-11}{What this book's NumPy does}\label{dat:dl:numpy-for-deep-learning:versions}
+This chapter ran with NumPy 2.2.6. Since NumPy 2.0 a Python number takes the type of the array it meets (NEP~50), so \texttt{frame\_a - 20} stays \texttt{uint8} and \texttt{frame\_a - 300} raises an error, as printed above. Older code can behave differently for mixed types. Also since 2.0, \texttt{np.array(x, copy=False)} raises an error if a copy is needed. Use \texttt{np.asarray}, or \texttt{copy=None}, to mean ``copy only if necessary''.
+\end{dated}
+
+\begin{omsources}
+\item NumPy documentation, version 2.2: ``Copies and views'', ``Broadcasting'', ``The N-dimensional array'' (the strided indexing scheme), \texttt{numpy.sum} (partial pairwise summation), \texttt{numpy.einsum}, \texttt{sliding\_window\_view}.
+\item NumPy Enhancement Proposal 50, ``Promotion rules for Python scalars'', and the NumPy 2.0.0 release notes.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dl:numpy-for-deep-learning:1}
+A batch holds 256 colour images of $224\times224$ pixels with 3 channels. How many MiB does it take as \texttt{uint8}, as \texttt{float32} and as \texttt{float64}? How many gigabytes does a dataset of a million such images take as \texttt{uint8}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dl:numpy-for-deep-learning:2}
+Let \texttt{x = np.arange(12.0).reshape(3, 4)}. Which of these return a \omterm{def:dl:numpy-for-deep-learning:view}{view}: \texttt{x[1:, ::2]}, \texttt{x[[1, 2]]}, \texttt{x[x > 5]}, \texttt{x.reshape(-1)}, \texttt{x.T.reshape(-1)}, \texttt{x[1]}? Decide, then check with \texttt{np.shares\_memory}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dl:numpy-for-deep-learning:3}
+For a C-order \texttt{float32} array of shape \texttt{(4, 5, 6)}, give the strides and the byte offset of the element \texttt{[2, 3, 4]}. Then give the shape and strides of its \texttt{transpose(2, 0, 1)}, and the index at which the same element is found there.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dl:numpy-for-deep-learning:4}
+Delete \texttt{keepdims=True} from the softmax of \cref{lst:dl:numpy-for-deep-learning:softmax}, and run it for a batch of shape \texttt{(256, 10)} and a batch of shape \texttt{(10, 10)}. (\texttt{exercises/keepdims.py} has the reference run.) What happens in each case? In the second, what does each entry of the result hold?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dl:numpy-for-deep-learning:5}
+Make the second half of the points in \cref{lst:dl:numpy-for-deep-learning:pairsarray} equal to the first half, then run the expansion form (\texttt{exercises/near\_duplicates.py}). Where are the \texttt{nan}s now? Clip the squared distances at zero before the root. What value do you get for a distance that should be 0, and why is it so much larger than the error in the squared distance?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dl:numpy-for-deep-learning:6}
+\texttt{exercises/summation\_error.py} adds a million random numbers one at a time and with \texttt{a.sum()}, and compares both with \texttt{math.fsum}, in both float types. Which is closer, and by how much? NumPy's documentation describes partial pairwise summation, whose worst-case error grows with the logarithm of the number of terms $n$, against $n$ for a running sum. What ratio does that suggest at $n = 10^6$? If the rounding errors behave instead like a random walk, what ratio would you expect, and which fits the run?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dl:numpy-for-deep-learning:7}
+Find out why the difference form in \cref{lst:dl:numpy-for-deep-learning:pairsarray} is so much slower than the expansion form. Run \texttt{exercises/pairs\_stages.py}, which times each stage, and a version that handles 50 rows at a time. How much of the gap is memory and how much is the library? What is the flaw in saying ``the expansion form does fewer multiplications''?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dl:numpy-for-deep-learning:8}
+Prove that $\frac{1}{N^2}\sum_{i,j}(p_i - y_j)^2 = \frac1N\sum_i (p_i - \bar y)^2 + \operatorname{Var}(y)$. Deduce that for a fit $p_i = wx_i + b$ with any features that are not all equal, the minimum is at $w = 0$, $b = \bar y$. Check it with features of mean 2, on three seeds (\texttt{exercises/trains\_to\_mean.py}). Which single number should a training log show to catch this bug?
+\end{exercise}
+
+\section{Problem: The notebook that ran all night}
+
+\begin{problem}[{Weekend problem --- The notebook that ran all night}]\label{pb:dl:numpy-for-deep-learning:1}
+A colleague finds each point's nearest neighbour among $N = 100\,000$ embeddings of $d = 64$ floats, stored as \texttt{float64}, with the two loops of \cref{lst:dl:numpy-for-deep-learning:pairsloop}. The script keeps only the data and one best index per point. You are asked to replace it on a machine with 16\,GiB of memory. Use these round rates, close to what this chapter measured. Yours will differ. Two loops cost 2\,\textmu s per ordered pair, the difference form 500\,ns, and the expansion form 10\,ns.
+
+\medskip\noindent\textbf{Part I --- The bill for the loops.}
+\begin{enumerate}
+\item How many ordered pairs are there?
+\item How long does the script take, in hours?
+\item What is the largest $N$ that finishes in an 8-hour night?
+\item How many bytes does the script hold: the data, and one 8-byte index per point?
+\item A loop can visit only $i < j$ and update both points. How long does it then take? Which of the two array forms could use that saving?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- All pairs at once.}
+\begin{enumerate}[resume]
+\item How many GiB would the full $N \times N$ result take? Does it fit?
+\item The difference form holds an array of $(N, N, d)$ and the result. Write its peak in bytes as a function of $N$ for $d = 64$. What is the largest $N$ that fits in 16\,GiB?
+\item The expansion form holds two $N\times N$ arrays at its peak. Check this against the 16\,MiB of \cref{lst:dl:numpy-for-deep-learning:pairsarray}'s output. What is the largest $N$ that fits?
+\item Show that the ratio of those two $N$ is $\sqrt{(d + 1)/2}$, and evaluate it.
+\item At the assumed rates, how many seconds does each form take at its own largest $N$?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Blocks.} Handle $B$ rows against all $N$ at a time, keeping only each row's best index. Set a memory budget of 8\,GiB for the block.
+\begin{enumerate}[resume]
+\item Write the block's peak in bytes for the expansion form. What is the largest $B$ at $N = 100\,000$?
+\item Take $B = 5\,000$. How many blocks, how many bytes per block in GB, and what total time?
+\item What is the largest $B$ for the difference form with the same budget, how many blocks does it need, and what total time do the rates give?
+\item The diagonal holds each point's distance to itself. What must the code do about it before \texttt{argmin}? What goes wrong if it only clips at zero?
+\item Must the block use \texttt{x @ x.T} as printed? Say which line changes when it holds rows \texttt{i} to \texttt{i + B}.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The dividend.}
+\begin{enumerate}[resume]
+\item The \emph{vectorisation dividend} is the ratio of loop time to array time for the same result. What is it for the expansion form with blocks?
+\item What is its memory price: the ratio of the peak of the block version, with data and indices, to the loop's peak?
+\item Can you keep the dividend and drop the price, by taking $B = 1$? Run \texttt{exercises/block\_rate.py}, which measures the rate per pair for several $B$. What does it show on your machine?
+\item The rate of 10\,ns is not a law. Name two things in this chapter that would lower or raise it.
+\item State the result for your colleague: hours before, minutes after, gigabytes of working memory, and the dividend.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied}]\label{iq:dl:numpy-for-deep-learning:1}
+What is the difference between \texttt{b = a[1:]} and \texttt{b = a[[1, 2, 3]]} for a NumPy array? How would you test which one you have?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied, pretraining}]\label{iq:dl:numpy-for-deep-learning:2}
+Your linear model's training loss flattens at exactly the variance of the targets, and its weight is near zero, on data with an obvious trend. Where do you look first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, inference, applied}]\label{iq:dl:numpy-for-deep-learning:3}
+Compute all pairwise Euclidean distances between $N$ vectors in $d$ dimensions without Python loops. Compare two ways, in time and memory. What is the numerical trap in the faster one?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:dl:numpy-for-deep-learning:4}
+A colleague says that for a C-order array \texttt{a.sum(axis=0)} is slow because it goes against the memory order. Do you agree? When does the order you walk in matter?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:dl:numpy-for-deep-learning:5}
+You are writing an image loader. What type should pixels have on disk, in the loader and in the model, and what can go wrong at each change of type?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, inference, research}]\label{iq:dl:numpy-for-deep-learning:6}
+Vectorising a job made it a hundred times faster, and then it was killed for running out of memory on the full dataset. What are your options, and how do you pick the block size?
+\end{interviewq}

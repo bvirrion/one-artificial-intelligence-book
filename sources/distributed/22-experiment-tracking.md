@@ -1,0 +1,35 @@
+# 22. Experiment Tracking --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson, 15 pp
+- **Hook.** Last month's best run is called final_v2. Book 6 gave each run a directory, a manifest and a log. Now there are four hundred of them and six people. Which commit, what data, what seed, and why do these two differ? We build the layer that makes those a lookup, and then break it three ways.
+- **Sections.** What a result needs; From one run directory to many; Capturing the facts automatically; Queries and comparisons; Crashes and half-written lines; Ranks and restarts; Picking the best is an experiment too; Off-the-shelf.
+- **Defines.** experiment tracker; run identifier; lineage.
+- **Uses (defined elsewhere).** run directory, run manifest, rerun test, model card (B6 ch. 17); run log (B6 ch. 14); selection noise of a checkpoint (B6 ch. 16); seeds and variance (B11 ch. 18, forward); multiple comparisons (B11 ch. 2, forward); hyperparameter (B2 ch. 5); atomic replacement (ch. 14); test-set reuse (B2 ch. 5).
+- **Listing arc.** s01_print_only: new file: a run that prints; two reruns and a comparison by eye; s02_directory: recall: a run directory with a run manifest and a run log, by lab.run and lab.runlog if frozen, else a small local form; s03_index: start_run assigns an identifier and writes one index row; lab.tracker over a root holding many directories; s04_capture: what Book 6's manifest may leave out at team scale: code hash (git if there is a commit, hash of files if not), environment list, command line, user-independent machine facts; s05_query: find runs by config field; a table with columns chosen; s06_diff: two runs: what differs in config, code, data, environment; s07_torn: kill during a write: the last line is half a JSON object: the crash below; a reader that tolerates it; s08_ranks: all four ranks log: duplicate rows: rank-0 logging, or a rank column; s09_restart: resume after a kill; steps 200-250 logged twice: the failure below; same run id, and last-write-wins by step; s10_artifacts: a checkpoint recorded by path and hash; lineage from a run to the data and a parent run; s11_best_of: pick best of 20 identical configs with different seeds: the winner's validation number is optimistic: the failure below; a pointer to B11; tests: round trip of a run; query; a torn file parsed; duplicates resolved; capture changes when a file changes; mutant: a hash that omits the data file must fail the data-change test
+- **Staged failures.** crashes: a half-written last line in the metrics file; wrong: after a restart, logged steps repeat, and the chart zigzags or looks better than it was; wrong: choosing the best of many runs by the number used for reporting; wrong: a code hash that ignores uncommitted changes (nothing here is committed; say so)
+- **Figures.** schematic: a run directory, its index row and what points to what; chart: the zigzag of a restarted run and its corrected form; chart: the winner's curse against number of seeds (real, small)
+- **Lab components.** lab/tracker.py: start_run(root, name, config, run_id=None) -> Run, on top of lab.runlog.RunLog and lab.run.manifest (Book 6, proposed); Run.artifact(path); Run.finish(status); find_runs(root, **where); diff_runs(a, b); capture_environment() -> dict
+- **Data.** Sample corpus, TinyGPT d=32 for short real runs. Tier: real.
+- **Weekend problem.** Which run was it: short run identifiers. Named result: the birthday budget for identifiers: bits required for a stated chance of collision across a stated number of runs per day and year, then what a real collision would do to a tracker. Interview angles: what you record for each run, finding why two runs differ, build or buy.
+- **Facts to verify.** MLflow, Weights & Biases, TensorBoard, Aim: what each records and its licence or terms, in a dated box, same standard for each
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | MLflow Tracking is for "logging parameters, code versions, metrics, and output files"; a run records "metrics, parameters, start and end times"; artifacts are "output files from the run such as model weights, images, etc"; without server configuration it logs to a local `mlruns` directory; backend stores may be file-based or database-based | MLflow documentation, "MLflow Tracking" | https://mlflow.org/docs/latest/ml/tracking/ | 2026-11-07 | read | dat:dt:experiment-tracking:tools |
+| F2 | MLflow "automatically sets several system tags": `mlflow.source.name` and `mlflow.source.type` always, `mlflow.source.git.commit` "When run from git repo" | MLflow documentation, "Tracking API", system tags | https://mlflow.org/docs/latest/ml/tracking/tracking-api/ | 2026-11-07 | read | dat:dt:experiment-tracking:tools |
+| F3 | MLflow repository licence: Apache-2.0 | mlflow/mlflow repository | https://github.com/mlflow/mlflow | 2026-11-07 | read | dat:dt:experiment-tracking:tools |
+| F4 | Weights & Biases client repository: MIT License; the quickstart says to "Sign up for a W&B account"; a self-hosted option: "Deploy W&B Server on your AWS, GCP, or Azure cloud account or within your on-premises infrastructure" | wandb/wandb repository README | https://github.com/wandb/wandb | 2026-11-07 | read | dat:dt:experiment-tracking:tools |
+| F5 | Weights & Biases "automatically logs" system metrics ("CPU and GPU utilization, network, etc.") and stdout and stderr; with Code Saving turned on in the account settings, "the latest git commit", "a `diff.patch` file if there are any uncommitted changes", and "The `requirements.txt` file" | Weights & Biases documentation, "Log objects and media" (docs.wandb.ai now redirects to docs.coreweave.com) | https://docs.coreweave.com/models/track/log | 2026-11-07 | read | dat:dt:experiment-tracking:tools |
+| F6 | TensorBoard: "a suite of web applications for inspecting and understanding your TensorFlow runs and graphs"; licence Apache-2.0 | tensorflow/tensorboard repository README | https://github.com/tensorflow/tensorboard | 2026-11-07 | read | dat:dt:experiment-tracking:tools |
+| F7 | Aim: "An easy-to-use & supercharged open-source experiment tracker"; "an open-source, self-hosted ML experiment tracking tool"; licence Apache-2.0 | aimhubio/aim repository README | https://github.com/aimhubio/aim | 2026-11-07 | read | dat:dt:experiment-tracking:tools |
+
+## Notes
+
+- Real throughout: every number is printed by a step of `code/distributed/22-experiment-tracking/` training the series' TinyGPT (d = 32) for 100 to 300 steps on the sample corpus. s04's output depends on the machine (versions, processor count) and is in MEASURED.txt.
+- The quotation of TensorBoard in the dated box is cut at "understanding"; the README continues "your TensorFlow runs and graphs", and the box says "runs".
+- EXCLUDED: any statement of what W&B stores by default beyond F5; prices and plans of any hosted service; Aim's and TensorBoard's feature lists beyond F6-F7; who owns which tool.
+- Book 6 ch. 17 (run directory, run manifest) is not written yet: `lab.run` has no `manifest`, so s02 uses a small local form, as the brief allowed.

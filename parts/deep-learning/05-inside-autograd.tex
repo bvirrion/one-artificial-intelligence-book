@@ -1,0 +1,311 @@
+\chapter{Inside Autograd}\label{ch:dl:inside-autograd}
+
+An evaluation loop adds up its loss, the way you would add anything up. Some thousands of steps later the machine runs out of memory, with no error until then. Every total in that sum kept a whole computation graph alive.
+
+The last chapter wrote an engine of the same shape as PyTorch's. So we know what to look for: a graph, closures that hold values, an order. This chapter opens the real one to see what it stores, when it lets go, and how it guards against the wrong values, because most autograd bugs come from one of those three, and they rarely crash.
+
+\section{The graph PyTorch builds}
+
+Every result of an operation on a tensor that requires a gradient has a \texttt{grad\_fn}, the node that will run in the backward pass. Its \texttt{next\_functions} are the arrows to its parents' nodes.
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s01_graph.py}{1}{18}{Walking the real graph of a small loss. A new file.}\label{lst:dl:inside-autograd:graph}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s01_graph.txt}{The nodes read from the loss back to \texttt{w}: \texttt{\texttt{**2}}, the subtraction, the sum, the product. \texttt{AccumulateGrad} is where a gradient ends up.}
+
+\Cref{fig:dl:inside-autograd:graph} redraws it. Our engine of chapter~4 kept a list of parents on each value. PyTorch keeps the same arrows, between backward nodes, and \texttt{x} has no node at all, since it doesn't require a gradient.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,node distance=0.5cm and 0.7cm,
+  n/.style={draw=omDef,fill=omDef!8,rounded corners=2pt,inner sep=4pt}]
+\node[n] (a) at (0,0) {\texttt{PowBackward0}};
+\node[n] (b) at (2.9,0) {\texttt{SubBackward0}};
+\node[n] (c) at (5.8,0) {\texttt{SumBackward0}};
+\node[n] (d) at (8.7,0) {\texttt{MulBackward0}};
+\node[n,draw=omThm,fill=omThm!10] (e) at (8.7,-1.2) {\texttt{AccumulateGrad}};
+\node[anchor=east] (w) at (6.9,-1.2) {\texttt{w.grad}};
+\node[above=1mm of a,font=\scriptsize] {\texttt{loss.grad\_fn}};
+\draw[->] (a) -- (b);
+\draw[->] (b) -- (c);
+\draw[->] (c) -- (d);
+\draw[->] (d) -- (e);
+\draw[->,omThm] (e) -- (w);
+\end{tikzpicture}
+
+\omcaption{The output of \cref{lst:dl:inside-autograd:graph}, redrawn. Each arrow is one entry of \texttt{next\_functions}. Follow it from the loss to \texttt{w}: the backward pass walks in that direction.}\label{fig:dl:inside-autograd:graph}
+\end{omfigure}
+
+\section{Leaves and \texorpdfstring{\texttt{.grad}}{.grad}}
+
+\begin{definition}[Leaf tensor]\label{def:dl:inside-autograd:leaf}
+A \emph{leaf tensor}\index{leaf tensor} is one that no recorded operation produced: it has no \texttt{grad\_fn}. In the backward pass only leaves that require a gradient accumulate one into \texttt{.grad}.
+\end{definition}
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s02_leaves.py}{1}{11}{Leaves and non-leaves, and asking to keep one's gradient. A new file.}\label{lst:dl:inside-autograd:leaves}
+\omoutput[2-3,6-6]{code/deep-learning/05-inside-autograd/outputs/s02_leaves.txt}{\texttt{g.grad} gives \texttt{None}, along with a warning we left out. An activation's gradient is thrown away unless you ask, to save memory.}
+
+After \texttt{backward}, the graph also lets go of what it saved. We can see that by trying to use it again.
+
+\begin{failure}{crashes}{Backward through the graph a second time}\label{brk:dl:inside-autograd:twice}
+\omcode{code/deep-learning/05-inside-autograd/steps/s03_backward_twice.py}{1}{9}{Three backward calls on one graph, the first asking to keep it. A new file.}\label{lst:dl:inside-autograd:twice}
+\omoutput[2-3,13-13]{code/deep-learning/05-inside-autograd/outputs/s03_backward_twice.txt}{The second call worked because the first kept the graph, and it added on top. The third has nothing to work with.}
+The local derivatives of \texttt{exp} and of the product need values from the forward pass. These saved tensors are freed by a backward call, unless you pass \texttt{retain\_graph=True}, which keeps the whole graph alive until you drop it. Reach for that only when you mean two backward passes through one graph. If the message comes up in an ordinary loop, a tensor from an earlier step is probably feeding into this step: look for that first.
+\end{failure}
+
+The second line of that output doubled, and that is what \texttt{.grad} is for.
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s04_accumulate.py}{1}{13}{Gradients add up, with and without a reset. A new file.}\label{lst:dl:inside-autograd:accumulate}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s04_accumulate.txt}{Summing is on purpose: two halves give the same gradient as one whole. \texttt{zero\_grad} sets \texttt{None}, not zero, by default.}
+
+Chapter~4 showed why an engine cannot reset for you. PyTorch makes a feature of it: Book~6, chapter~12 uses this sum to train on a batch larger than memory holds.
+
+\section{In-place, and the version counter}
+
+Chapter~4 ended with a value changed under a closure's feet, in silence. PyTorch has a guard for it.
+
+\begin{definition}[Version counter]\label{def:dl:inside-autograd:version}
+The \emph{version counter}\index{version counter} of a tensor counts the in-place changes made to its storage, through it or through any view of it. A tensor saved for the backward pass records the version it had then, and the backward pass refuses to use it if the number has moved.
+\end{definition}
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s05_version.py}{1}{13}{The counter, around each kind of write. A new file.}\label{lst:dl:inside-autograd:version}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s05_version.txt}{A view shares its counter with its base, and an operation that makes a new tensor moves nothing.}
+
+\begin{failure}{crashes}{In-place on a value autograd saved}\label{brk:dl:inside-autograd:inplace}
+\omcode{code/deep-learning/05-inside-autograd/steps/s06_inplace_crash.py}{1}{10}{Two in-place writes, one harmless. A new file.}\label{lst:dl:inside-autograd:inplace}
+\omoutput[2-2,12-12]{code/deep-learning/05-inside-autograd/outputs/s06_inplace_crash.txt}{The message names the shape, and the version it found and the version it wanted.}
+The product saved \texttt{x}, since it needs it to compute $\partial b/\partial w$. So \texttt{x.add\_(1)} would make the gradient wrong, and the counter stops it. Nothing saved \texttt{a}, so writing to it is fine. So the rule is finer than ``no in-place operations'': you can't change a value after a recorded operation has saved it.
+\end{failure}
+
+The counter watches the tensor's own in-place methods. \texttt{.data} goes around it.
+
+\begin{failure}{wrong}{\texttt{.data} edits an input of the graph}\label{brk:dl:inside-autograd:data}
+\omcode{code/deep-learning/05-inside-autograd/steps/s07_data_bypass.py}{1}{17}{The same write through \texttt{.data}, on an input and then on an activation. A new file.}\label{lst:dl:inside-autograd:data}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s07_data_bypass.txt}{Version 0, no error, and a gradient of 103 where 3 is right. The second case is 34 times too big.}
+The optimiser's update uses \texttt{no\_grad}, which is honest about what it does. For new code, avoid \texttt{.data}: it is what old tutorials wrote, and it leaves no trace. \Cref{exo:dl:inside-autograd:2} shows that \texttt{.detach()} shares the counter, so its writes are caught.
+\end{failure}
+
+When a \texttt{nan} appears in a gradient, you want to know which operation made it. Anomaly mode keeps each operation's Python stack and checks each backward result.
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s08_anomaly.py}{1}{34}{A \texttt{nan} found, then the price of finding it. A new file.}\label{lst:dl:inside-autograd:anomaly}
+\omoutput[2-2,4-5,8-9]{code/deep-learning/05-inside-autograd/outputs/s08_anomaly.txt}{On this laptop. The loss is 0 and fine. The gradient is \texttt{nan}, and the mode names the line. It costs a factor of about 3 on this small model, so run it to find a bug, and then turn it off.}
+
+\section{\texorpdfstring{\texttt{detach}}{detach} and its bugs}
+
+\begin{definition}[Detach]\label{def:dl:inside-autograd:detach}
+To \emph{detach}\index{detach} a tensor is to make a new tensor that shares its storage and has no \texttt{grad\_fn}, so that gradients stop there and anything computed from it starts a new graph.
+\end{definition}
+
+Three tools stop gradients, and they stop different things (\cref{fig:dl:inside-autograd:stops}). Freezing a part of a model is the usual reason to want one.
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s09_detach_no_grad.py}{1}{27}{A frozen encoder on the digits, then what each tool returns. A new file.}\label{lst:dl:inside-autograd:frozen}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s09_detach_no_grad.txt}{The head trains and the encoder doesn't move. A detached tensor still shares memory, so a write to it writes to the original.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,
+  n/.style={draw=omDef,fill=omDef!8,rounded corners=2pt,inner sep=4pt,minimum width=1.6cm,align=center},
+  o/.style={draw=gray,densely dashed,rounded corners=2pt,inner sep=4pt,minimum width=1.6cm,align=center},
+  stop/.style={draw=omThm,thick,fill=omThm!10,rounded corners=2pt,inner sep=3pt,align=left,font=\scriptsize}]
+\foreach \y/\t in {0/{\texttt{requires\_grad\_(False)}},-1.5/{\texttt{h.detach()}},-3/{\texttt{with no\_grad():}}} {\node[anchor=east] at (-0.2,\y) {\t};}
+\foreach \i/\y in {1/0,2/-1.5,3/-3} {
+  \node[n] (c\i) at (7,\y) {head, loss};
+}
+\node[o] (a1) at (1,0) {encoder};
+\node[o] (b1) at (4,0) {$h$};
+\draw[->,gray,densely dashed] (a1) -- (b1);
+\draw[->] (b1) -- (c1);
+\node[n] (a2) at (1,-1.5) {encoder};
+\node[n] (b2) at (4,-1.5) {$h$};
+\draw[->] (a2) -- (b2);
+\draw[->] (b2) -- (c2);
+\node[omThm,font=\bfseries] at (5.08,-1.5) {$\times$};
+\node[o] (a3) at (1,-3) {encoder};
+\node[o] (b3) at (4,-3) {$h$};
+\draw[->,gray,densely dashed] (a3) -- (b3);
+\draw[->] (b3) -- (c3);
+\node[stop,anchor=north] at (1,-0.33) {nothing recorded here; no \texttt{.grad}};
+\node[stop,anchor=north] at (5.5,-1.83) {the gradient stops at the cross; the encoder's graph is freed};
+\node[stop,anchor=north] at (4,-3.33) {nothing recorded inside the block; no graph, little memory};
+\end{tikzpicture}
+
+\omcaption{Where each tool stops the flow, with the gradient walking from right to left. A dashed node has no graph. The first belongs to a parameter and lasts, the second cuts one edge of one graph, and the third switches recording off for a block of code.}\label{fig:dl:inside-autograd:stops}
+\end{omfigure}
+
+\begin{failure}{wrong}{\texttt{detach} in the wrong line}\label{brk:dl:inside-autograd:detach}
+\omcode{code/deep-learning/05-inside-autograd/steps/s10_detach_wrong.py}{1}{35}{A network that \omterm{def:dl:inside-autograd:detach}{detaches} its hidden layer, and a test. A new file.}\label{lst:dl:inside-autograd:wrongdetach}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s10_detach_wrong.txt}{The loss still falls and the model scores 81\,\% on the training set, on random features. That is why no one notices.}
+The score looks like a working model that is merely worse. Keep the small test at the end of the listing, on one batch, in your repository: every parameter that should train has a gradient that isn't zero. Chapter~14 builds such checks into a tool.
+\end{failure}
+
+\section{Hooks}
+
+\begin{definition}[Gradient hook, forward hook]\label{def:dl:inside-autograd:hooks}
+A \emph{gradient hook}\index{gradient hook} is a function registered on a tensor that runs when that tensor's gradient is computed. It can read the gradient or return a new one. A \emph{forward hook}\index{forward hook} is a function registered on a module that runs after each forward call, and sees its inputs and outputs. Registering one returns a handle, whose \texttt{remove} takes it off.
+\end{definition}
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s11_tensor_hooks.py}{1}{25}{Read a gradient, change it, reverse it. A new file.}\label{lst:dl:inside-autograd:hooks}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s11_tensor_hooks.txt}{An activation's gradient, a clamp, and a sign flip in three lines: the forward pass is untouched, and the gradient arrives negated.}
+
+A hook that clamps each entry changes the direction of a gradient, and a norm clip doesn't (\cref{exo:dl:inside-autograd:4}). \omterm{def:dl:inside-autograd:hooks}{Forward hooks} are the way to look inside a model that you don't want to edit.
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s12_forward_hooks.py}{1}{24}{Capture every layer's output, then remove the hooks. A new file.}\label{lst:dl:inside-autograd:forward}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s12_forward_hooks.txt}{Activations by name. Chapter~14 uses this for its dashboards. Without the \texttt{detach} in the hook it would keep each graph alive, and \cref{pb:dl:inside-autograd:1} measures that.}
+
+\begin{failure}{nolearn}{A hook left registered}\label{brk:dl:inside-autograd:hookleft}
+\omcode{code/deep-learning/05-inside-autograd/steps/s16_hook_left.py}{1}{21}{A hook from an old experiment that zeroes the first layer's gradients. A new file.}\label{lst:dl:inside-autograd:hookleft}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s16_hook_left.txt}{The layer has a \texttt{.grad}, so a check for \texttt{None} passes. It is zero everywhere, and the layer never moves. The handle was thrown away, so nothing can take it off.}
+This is why the test above asks for a gradient that is not zero, and why you keep the handle. The private \texttt{\_backward\_hooks} on the last line is only for debugging. It shows a hook is there, not what it does.
+\end{failure}
+
+Autograd can also be told what the derivative is. A straight-through estimator is the classic use, for an operation like rounding whose true derivative is zero almost everywhere.
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s13_custom_function.py}{1}{40}{A correct custom \texttt{Function} and a deliberately wrong one, then training through a rounding. A new file.}\label{lst:dl:inside-autograd:ste}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s13_custom_function.txt}{\texttt{gradcheck} accepts the square and rejects the straight-through estimator, rightly, for it is not the derivative. Training still works: the true gradient is 0 and could never move \texttt{s}.}
+
+Our plan said that \texttt{gradcheck} would pass here, and it should not. It compares a backward function with a finite difference, and the straight-through backward is a chosen lie: it passes the gradient through as though rounding were the identity. Use \texttt{gradcheck} on every custom derivative meant to be true, and expect it to fail on one that isn't.
+
+\section{Second derivatives}
+
+A gradient is computed by operations too, and they can be recorded. Then the gradient has a graph of its own.
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s14_second_derivative.py}{1}{13}{A Hessian-vector product on a quadratic, where the answer is known. A new file.}\label{lst:dl:inside-autograd:hvp}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s14_second_derivative.txt}{For $\tfrac12 w^\top A w$ the gradient is $Aw$ and the Hessian is $A$, and both agree. Without \texttt{create\_graph}, the gradient has no graph.}
+
+Book~1, chapter~14 taught what such a product measures, and chapter~28 uses it to look at a loss landscape. Each product costs a small multiple of one gradient, and \cref{exo:dl:inside-autograd:8} finds the largest eigenvalue of a Hessian with sixty of them.
+
+\begin{dated}{2026-11}{Per-example gradients in PyTorch}\label{dat:dl:inside-autograd:func}
+Chapter~3 got per-example gradients from JAX in one line. PyTorch 2.14's own route is \texttt{torch.func}: its tutorial wraps the model with \texttt{functional\_call}, takes \texttt{grad} of a one-example loss, and applies \texttt{vmap}. It reads much like the JAX version. We use it for one small Hessian in \cref{exo:dl:inside-autograd:8}.
+\end{dated}
+
+\section{The evaluator that ran out of memory}
+
+Back to the opening. We add up a loss in two ways and count the graph.
+
+\omcode{code/deep-learning/05-inside-autograd/steps/s15_leak.py}{1}{33}{The two loops, 4\,000 steps each, with a count of nodes and resident memory. A new file.}\label{lst:dl:inside-autograd:leak}
+\omoutput{code/deep-learning/05-inside-autograd/outputs/s15_leak.txt}{On this laptop. Eight new nodes per step, each with what it saved, all reachable from \texttt{total}. One \texttt{.item()} makes the difference, and it turns about 500\,MiB into a few.}
+
+\begin{failure}{wrong}{\texttt{total += loss} grows without bound}\label{brk:dl:inside-autograd:leak}
+\Cref{fig:dl:inside-autograd:rss} shows the two loops, capped so that nothing here can hurt the laptop. The loop with the graph grows in a straight line, with no warning, and it would stop only when the machine runs out. Your own evaluation would look fine for an hour. A loss is a tensor with a graph behind it, and adding to it makes a bigger graph, so wrap an evaluation in \texttt{no\_grad}, and take \texttt{.item()} of whatever you keep. Under \texttt{no\_grad} the same loop holds nothing (\cref{pb:dl:inside-autograd:1}).
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.8cm,height=5.2cm,xlabel={step},ylabel={growth of resident memory (MiB)},tick label style={font=\small},
+  label style={font=\small},xmin=0,xmax=6000,ymin=0,grid=major,grid style={gray!25},table/col sep=comma,scaled x ticks=false,
+  legend cell align=left,legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white}]
+\addplot[omThm,very thick] table[x=step,y=leak]{figdata/deep-learning/05-inside-autograd/measured_rss.csv};
+\addplot[omDef,very thick] table[x=step,y=item]{figdata/deep-learning/05-inside-autograd/measured_rss.csv};
+\legend{\texttt{total += loss},\texttt{total += loss.item()}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Memory against step for the two loops of \cref{lst:dl:inside-autograd:leak}, on this laptop. Check the slope against the output above: about 130\,KB per step, and straight, so you can compute when a machine of any size runs out. Data: \texttt{bench\_leak.py}.}\label{fig:dl:inside-autograd:rss}
+\end{omfigure}
+
+\begin{method}[What to ask when memory grows]\label{met:dl:inside-autograd:memory}
+Is a tensor with a \texttt{grad\_fn} being kept? Print \texttt{requires\_grad} on what you append or add to, then count the nodes reachable from it. Take \texttt{.item()} of a number. Use \texttt{.detach()}, and keep in mind that it stops the graph but not the memory it shares. For many small arrays kept over a long run, write into one array allocated up front. Wrap evaluation in \texttt{no\_grad}.
+\end{method}
+
+\begin{omsources}
+\item PyTorch documentation, version 2.14: Autograd mechanics; Automatic differentiation package; the tutorial \emph{Per-sample-gradients}.
+\item Y.~Bengio, N.~L\'eonard and A.~Courville, \emph{Estimating or propagating gradients through stochastic neurons for conditional computation}, arXiv:1308.3432, 2013: the name \emph{straight-through estimator}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dl:inside-autograd:1}
+Let \texttt{a = torch.ones(2, requires\_grad=True)}. For each of \texttt{a * 2}, \texttt{a.detach()}, \texttt{torch.ones(2)}, \texttt{a.sum()}, \texttt{a.clone()} and \texttt{nn.Parameter(torch.ones(2))}, predict whether it is a leaf and whether it requires a gradient. Check with \texttt{exercises/leaf\_table.py}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dl:inside-autograd:2}
+Predict the version of \texttt{x} after each line of \texttt{exercises/versions.py}, then run it. Which write is the one that leaves no trace?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dl:inside-autograd:3}
+Write the nodes of the graph of \texttt{y = (a * b + a).sum()}, where \texttt{a} and \texttt{b} are leaves that require gradients. How many \texttt{AccumulateGrad} nodes are there? How many arrows reach the one for \texttt{a}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dl:inside-autograd:4}
+Run \texttt{exercises/clip\_compare.py}, with the gradient $(3, -4, 0.1)$ and a limit of 1. Give the result and its cosine with the gradient for a hook that clamps each entry, and for a clip by the norm. What does the clamp do to a small entry relative to the others?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dl:inside-autograd:5}
+Run \texttt{exercises/trainable\_audit.py}, the test from \cref{brk:dl:inside-autograd:detach} applied to three networks. What does it catch? What does it report for the network whose hidden units are all dead, and how is that different from a \texttt{detach}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dl:inside-autograd:6}
+Run \texttt{exercises/saved\_bytes.py}. Name each saved tensor, and say which operation needs it. Which of them exist anyway, and so are not extra memory? Which entries are the same tensor? Why is the first layer's weight not in the list?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dl:inside-autograd:7}
+Run \texttt{exercises/ste\_quantise.py}: linear regression with weights rounded to integers, trained with the true gradient and with the straight-through one. Give each final loss and its weights. Why does the first not move at all? In the listing, \texttt{s} stops at 1.5 with zero loss. What would happen with a target of 2.4, which rounding can never reach?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dl:inside-autograd:8}
+Read \texttt{exercises/power\_hvp.py}. It finds the largest eigenvalue of a loss's Hessian on a small perceptron, using only products of the Hessian with a vector, and compares with the dense matrix from \texttt{torch.func}. How many products does it take to match to five digits? How much memory would the dense Hessian need for $10^6$ parameters, and what does the product need?
+\end{exercise}
+
+\section{Problem: The evaluator that ate the machine}
+
+\begin{problem}[{Weekend problem --- The evaluator that ate the machine}]\label{pb:dl:inside-autograd:1}
+An evaluation job dies after about a day. The report gives a slope of resident memory per step, and three suspects: a running total of the loss, a list of logits kept for a metric, and a \omterm{def:dl:inside-autograd:hooks}{forward hook} that keeps activations for a dashboard. Run \texttt{exercises/leak\_budget.py} and \texttt{exercises/leak\_candidates.py}, on a perceptron of batch 64 and width 256.
+
+\medskip\noindent\textbf{Part I --- What is kept.}
+\begin{enumerate}
+\item In \texttt{leak\_budget.py}, read the bytes of kept tensors per step, with the input and the weights left out, for batch 64 and width 256. Account for them by hand from shapes.
+\item Read the measured growth per step, and give its ratio to the count.
+\item Scale the count by hand to a batch of 256, and to width 1\,024. Compare with the table.
+\item With three hidden layers the count is 199\,172. Account for it.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- A budget per what?}
+\begin{enumerate}[resume]
+\item Read the measured bytes per step per parameter in each of the five rows. Is it a constant?
+\item What does change when you double the batch, and what does the count of parameters do?
+\item Write the kept bytes with a single formula in batch $B$, hidden width $W$ and hidden layers $k$, in \texttt{float32}.
+\item Name the one reason why a formula cannot replace the measurement.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The suspects.}
+\begin{enumerate}[resume]
+\item Read the growth per step for each of the three suspects. Which cannot you tell apart by their slope?
+\item How many steps until 16\,GB is gone for a slope of 122\,KB per step?
+\item At 20 steps per second, how long is that?
+\item The fix for the total: give its growth. Then run \texttt{exercises/warmup\_drift.py}: what is the growth after the first thousand steps?
+\item The fix for the logits with \texttt{.detach()}: 2\,560 bytes of numbers per step are kept. What growth do you measure? How many times the 2\,560 is that?
+\item Now the same logits written into an array allocated at the start. What is the growth, and where is the memory?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item Run \texttt{MALLOC\_MMAP\_THRESHOLD\_=4096 python exercises/leak\_candidates.py ``keep logits.detach()''}, which makes the allocator give each block its own mapping. What is the growth now? What does that say about the growth you measured two questions ago?
+\item Why does the hook with \texttt{.detach()} barely help?
+\item With all three suspects fixed by \texttt{.item()}, an array, and removing the hook, what is the growth, and how long does 16\,GB last at 20 steps per second?
+\item Would \texttt{no\_grad} alone have fixed the total? Would it have fixed the hook's list?
+\item Which test, on one step, would have caught the first form of all three before the job ran? What would it miss?
+\item State the \emph{graph budget} for your colleague: what sets the bytes kept per step, what multiplies it in practice, and how to compute when a job dies.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied}]\label{iq:dl:inside-autograd:1}
+Why does PyTorch accumulate gradients instead of overwriting them? Give one use for it, and one bug it causes.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied, inference}]\label{iq:dl:inside-autograd:2}
+What is the difference between \texttt{detach()}, \texttt{no\_grad()} and \texttt{requires\_grad\_(False)}? When would you use each?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:dl:inside-autograd:3}
+You get ``one of the variables needed for gradient computation has been modified by an inplace operation''. What happened, and how do you find which one?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:dl:inside-autograd:4}
+An evaluation job's memory grows linearly until it dies. Walk through how you find the cause.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:dl:inside-autograd:5}
+Half of a model seems not to be training, though the loss falls. How do you find out which half, and what test would you keep?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:dl:inside-autograd:6}
+How would you compute a Hessian-vector product in PyTorch, and what does it cost? How would you find the largest eigenvalue of a Hessian with $10^7$ parameters?
+\end{interviewq}

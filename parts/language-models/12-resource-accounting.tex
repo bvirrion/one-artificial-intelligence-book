@@ -1,0 +1,297 @@
+\chapter{Resource Accounting}\label{ch:lm:resource-accounting}
+
+Chapter~13 trains the lab's base model for about twenty minutes on one thread. Before anything runs, that number can be predicted: count the model's parameters, the floating-point operations of one step and the bytes it holds, measure how fast this machine does the operations on a small model, and divide. This chapter makes the prediction and then scores it. It is right about the parameters to the last one, about the operations to the last one for the matrix products, about the optimiser's memory to the byte, and wrong about the time by a quarter, in a direction that has a reason.
+
+\section{Counting parameters}
+
+\begin{definition}[Parameter count]\label{def:lm:acct:params}
+The \emph{parameter count}\index{parameter count} of a model is the number of values that training changes: the entries of every tensor the optimiser updates. Buffers, such as a \omterm{def:lm:causal-self-attention:mask}{causal mask}, are not parameters, even when they are stored in the module.
+\end{definition}
+
+The lab's \omterm{def:lm:block:gpt}{GPT} of chapter~8 has a \omterm{def:lm:tokenisers:token}{token} table of $n_v \times d$, a position table of $T_{\max} \times d$, and in each of its $N$ blocks four attention matrices of $d \times d$ without biases, a feed-forward network of $d \times 4d$ and $4d \times d$ with biases, and two norms of $2d$ each; then a final norm and a head of $d \times n_v$ without bias.
+
+\omcode{code/language-models/12-resource-accounting/steps/s01_hand.py}{1}{22}{A new file: count the parameters by component from the shapes, and compare with \texttt{numel} and with \texttt{lab.accounting}.}\label{lst:lm:acct:hand}
+\omoutput{code/language-models/12-resource-accounting/outputs/s01_hand.txt}{The count from the shapes equals \texttt{numel} for both models: 942\,848 for the base model. The masks add 65\,536 values that are not parameters.}
+
+\begin{failure}{wrong}{Counting a buffer as a parameter}\label{brk:lm:acct:buffer}
+Summing every tensor a module holds, buffers included, counts the four \omterm{def:lm:causal-self-attention:mask}{causal masks} of $128 \times 128$: 65\,536 more, 7\,\% here, and the share grows with $T^2$. The same slip in the other direction counts a matrix shared by two layers twice, as \cref{lst:lm:acct:gpt2} shows for GPT-2. The check is the one above: the formula against \texttt{sum(p.numel() for p in model.parameters())}, which counts each parameter once and no buffer.
+\end{failure}
+
+At this size the two ends of the model weigh as much as its middle. The \omterm{def:lm:tokenisers:token}{token} table and the head have $n_v d$ parameters each, the blocks about $12 N d^2$; as $d$ grows, the blocks win.
+
+\omcodes{code/language-models/12-resource-accounting/steps/s02_components.py}{1-1,11-18}{From \cref{lst:lm:acct:hand}: import \texttt{GPTConfig} in place of the other imports, and replace the end: the share of each component for six widths, $N = 4$, $T = 128$.}\label{lst:lm:acct:components}
+\omoutput{code/language-models/12-resource-accounting/outputs/s02_components.txt}{At $d = 32$, the \omterm{def:lm:tokenisers:token}{token} table and head hold 38\,\% of the parameters; at $d = 1\,024$, 2\,\%. The feed-forward networks hold two thirds of a wide model.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12.5cm,height=5.8cm,xmode=log,log basis x=2,xmin=28,xmax=1150,ymin=0,ymax=70,xlabel={width $d$ ($N = 4$, $T = 128$, $n_v = 528$)},ylabel={share of the parameters, \%},
+  xtick={32,64,128,256,512,1024},xticklabels={32,64,128,256,512,1024},
+  grid=major,grid style={gray!25},tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,draw=none,fill=none,at={(0.5,1.03)},anchor=south},legend columns=4,legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.5pt] table[x=d,y=ff]{figdata/language-models/12-resource-accounting/shares.csv};\addlegendentry{feed-forward}
+\addplot[omThm,thick,mark=square*,mark size=1.3pt] table[x=d,y=attention]{figdata/language-models/12-resource-accounting/shares.csv};\addlegendentry{attention}
+\addplot[black,thick,dashed,mark=triangle*,mark size=2pt] table[x=d,y=ends]{figdata/language-models/12-resource-accounting/shares.csv};\addlegendentry{token table and head}
+\addplot[gray,thick,mark=o,mark size=1.5pt] table[x=d,y=other]{figdata/language-models/12-resource-accounting/shares.csv};\addlegendentry{positions and norms}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Where the parameters are, against the width. The feed-forward networks and attention grow as $d^2$, the \omterm{def:lm:tokenisers:token}{token} table and head as $d$, so the ends of the model matter only while it is small; the base model, at $d = 128$, still has 14\,\% there. Data: \texttt{fig\_accounting.py}, from \cref{lst:lm:acct:components}.}\label{fig:lm:acct:shares}
+\end{omfigure}
+
+\section{Counting operations}
+
+\begin{definition}[FLOP, MAC]\label{def:lm:acct:flop}
+A \emph{FLOP}\index{FLOP} is one floating-point operation, an addition or a multiplication. A \emph{MAC}\index{MAC}, a multiply-accumulate, is one multiplication and one addition: $a \gets a + x y$. A product of an $m \times k$ by a $k \times n$ matrix takes $m n k$ MACs, counted as $2 m n k$ FLOPs.
+\end{definition}
+
+\texttt{lab/accounting.py} fixes the other rules once: a bias costs 1 per element, a softmax 3, a LayerNorm 7 per feature, GELU 1, an embedding lookup nothing. They are our rules, an estimate of what a kernel does, stated in the module's docstring.
+
+\omcode{code/lab/accounting.py}{1}{8}{\texttt{lab/accounting.py}: the \omterm{def:lm:acct:flop}{FLOP} rules.}\label{lst:lm:acct:rules}
+
+We write the forward count by component for one sequence of $T$ \omterm{def:lm:tokenisers:token}{tokens}, and compare it with Kaplan and colleagues' rule, $C_{\mathrm{forward}} \approx 2N + 2 n_{\mathrm{layer}} n_{\mathrm{ctx}} d$ per \omterm{def:lm:tokenisers:token}{token}, where their $N = 12 n_{\mathrm{layer}} d^2$ leaves out the embeddings, the head and the biases.
+
+\omcodes{code/language-models/12-resource-accounting/steps/s03_flops.py}{1-1,11-31}{Import the base configuration; insert \texttt{forward\_flops}, by component; replace the end: the count at $T = 128$, per \omterm{def:lm:tokenisers:token}{token}, and two rules of thumb.}\label{lst:lm:acct:flops}
+\omoutput{code/language-models/12-resource-accounting/outputs/s03_flops.txt}{255 million \omterm{def:lm:acct:flop}{FLOPs} for one sequence of 128 \omterm{def:lm:tokenisers:token}{tokens}, 1.99 million per \omterm{def:lm:tokenisers:token}{token}. The feed-forward networks take 53\,\%, the projections 26\,\%, the $T^2$ products 13\,\%, the head 7\,\%.}
+
+Two parameters' worth of \omterm{def:lm:acct:flop}{FLOPs} per \omterm{def:lm:tokenisers:token}{token}, $2P = 1.89$ million, is within 6\,\% of the full count; Kaplan's rule, 1.70 million, is 14\,\% short, because at $d = 128$ the head and the products over the context, which it treats as sub-leading, are a fifth of the work. Their table also counts the attention over the context once, as $2 n_{\mathrm{layer}} n_{\mathrm{ctx}} d$; ours counts it twice, the scores $Q K^{\top}$ and the mixing $W V$, each $2 T d$ per \omterm{def:lm:tokenisers:token}{token}.
+
+A count by formula can be checked by a count made somewhere else. PyTorch's \texttt{FlopCounterMode} intercepts every operator that runs and applies a shape formula to it; a matrix product of $m \times k$ by $k \times n$ counts as $2mnk$.
+
+\omcodes{code/language-models/12-resource-accounting/steps/s04_counter.py}{1-4,28-39}{Add the imports of \texttt{torch}, \texttt{GPT} and \texttt{FlopCounterMode}; replace the end: run one forward pass under the counter, and compare with our matrix products.}\label{lst:lm:acct:counter}
+\omoutput{code/language-models/12-resource-accounting/outputs/s04_counter.txt}{252\,182\,528 \omterm{def:lm:acct:flop}{FLOPs} by both counts, exactly. The counter sees three kinds of matrix product, and nothing else: our elementwise operations, 1.1\,\% of the total, are invisible to it.}
+
+The matrix products agree to the last \omterm{def:lm:acct:flop}{FLOP}. The counter skips softmax, norms, GELU and residual sums, which by our rules are 1.1\,\% of the work at this size; in time they cost more than that, as we will see. Now the backward pass. Each product $Y = XW$ needs two more of the same size, $\partial L/\partial X = (\partial L/\partial Y) W^{\top}$ and $\partial L/\partial W = X^{\top} (\partial L/\partial Y)$, so backward should cost twice the forward.
+
+\omcodes{code/language-models/12-resource-accounting/steps/s05_backward.py}{1-2,28-65}{Add the import of \texttt{time}; insert \texttt{median\_ms}; replace the end: count forward and backward, then time forward, backward and the optimiser on this laptop.}\label{lst:lm:acct:backward}
+\omoutput{code/language-models/12-resource-accounting/outputs/s05_backward.txt}{By count, forward and backward are exactly three forwards. In time on the laptop, forward and backward take about three times the forward without gradients, and the AdamW step a few milliseconds.}
+
+By count the ratio is 3.000: every product of the forward pass has two in the backward, the first product included, because the \omterm{def:lm:tokenisers:token}{token} embedding's output needs a gradient. By the clock it is close to 3 too, but not by the same argument: the timed forward runs without building a graph, and the elementwise operations and memory traffic, which the count leaves out, take their share. The optimiser's step reads and writes four copies of the 942\,848 parameters and costs a few per cent of the step.
+
+\section{Counting memory}
+
+\begin{definition}[Memory footprint]\label{def:lm:acct:footprint}
+The \emph{memory footprint}\index{memory footprint} of a training step is the bytes it holds at its peak: the parameters, their gradients, the optimiser's state (two copies of the parameters for AdamW, its two moving averages), and the activations that autograd keeps from the forward pass for the backward.
+\end{definition}
+
+The first three are fixed by the \omterm{def:lm:acct:params}{parameter count}. The activations grow with $B$ and $T$, and with $T^2$ through the attention weights. \texttt{lab.accounting.memory\_bytes} estimates them by a list of what each block produces. We check the estimate against what autograd keeps: \texttt{saved\_tensors\_hooks} calls a function on every tensor saved for the backward pass, and we add up the distinct storages that are not parameters.
+
+\omcode{code/language-models/12-resource-accounting/steps/s08_memory.py}{1}{40}{A new file: count the bytes of the parameters, gradients and AdamW state after one step, and of every tensor autograd saves, against \texttt{memory\_bytes}.}\label{lst:lm:acct:memory}
+\omoutput{code/language-models/12-resource-accounting/outputs/s08_memory.txt}{Parameters, gradients and optimiser state as predicted, to the byte. Activations: 57.7 MB predicted, 45.3 MB kept.}
+
+The fixed part is exact: 3.77 MB of parameters, as many of gradients, twice as many of AdamW state. The lab's estimate of the activations is 27\,\% above what autograd keeps, 12.4 MB too many. Two terms explain nearly all of it. The attention weights, one $(B h, T, T)$ tensor per block among the largest kept, are kept once, after the softmax, while the estimate counts the scores before it as well: 8.4 MB. The residual sums, 4.2 MB in the estimate, are not kept, since the backward of an addition needs nothing. Together 12.6 MB. \texttt{memory\_bytes} stays as it is, an upper estimate whose list of tensors is readable, and the hook is the measurement.
+
+What happens when the estimate says a batch won't fit? We give the process an address-space limit of 2~GiB above what it already maps, and train the base model with growing batches.
+
+\omcode{code/language-models/12-resource-accounting/steps/s09_oom.py}{1}{36}{A new file: limit the address space with \texttt{resource.setrlimit}, then train one step at $B = 8$, 64 and 512.}\label{lst:lm:acct:oom}
+\omoutput{code/language-models/12-resource-accounting/outputs/s09_oom.txt}{On the laptop: 0.07 and 0.44 GiB predicted, and both steps run; 3.46 GiB predicted at $B = 512$, and the allocator fails inside the forward pass.}
+
+\begin{failure}{crashes}{Out of memory}\label{brk:lm:acct:oom}
+At $B = 512$ the estimate is 3.46 GiB against a headroom of 2, and the step fails in the forward pass, at one allocation of tens of megabytes, whose size changes from run to run: \texttt{RuntimeError: DefaultCPUAllocator: can't allocate memory}. The message names the small allocation that failed, not the 3.46 GiB that didn't fit, so the planner's number is what tells you why. Without a limit the same step would push the laptop into swap, or have the process killed by the system, with no Python error at all. The step bounds itself: the limit it prints is its own, set before it allocates, which is the only safe way to stage this. The fix is a smaller batch, or the same batch in pieces with the gradients summed, which Book~6 takes up.
+\end{failure}
+
+\section{From operations to seconds}
+
+\begin{definition}[Training throughput]\label{def:lm:acct:throughput}
+The \emph{training throughput}\index{training throughput} of a machine on a model is the work it completes per second. We measure it as forward \omterm{def:lm:acct:flop}{FLOPs} per second of whole training steps, so that one number, multiplied by a forward count, predicts the time of a step with its backward and optimiser included; \texttt{lab.accounting.step\_time} divides by it.
+\end{definition}
+
+We measure it on the small model, five times.
+
+\omcode{code/language-models/12-resource-accounting/steps/s06_rate.py}{1}{34}{A new file: \texttt{step\_ms}, the median time of ten whole steps after two warm-up steps, and five trials on the small model.}\label{lst:lm:acct:rate}
+\omoutput{code/language-models/12-resource-accounting/outputs/s06_rate.txt}{On the laptop, five trials of the same measurement, about 21 to 25 ms per step, 12 to 15 GFLOP/s of forward work.}
+
+\begin{failure}{wrong}{A timing on a busy machine trusted to two digits}\label{brk:lm:acct:noise}
+The five trials measure the same thing and differ by about 15\,\%. The laptop was running other jobs, as most machines are, and a median of ten steps after a warm-up doesn't remove that. A single trial printed as 14.37 GFLOP/s claims four digits; the measurement supports one and a half. \Cref{exo:lm:acct:5} repeats it on the base model. Report timings as ranges, from several trials, with the machine and its load named, and compare two settings only within one run, interleaved.
+\end{failure}
+
+Now the prediction. With the small model's rate, we predict the step time of five larger configurations, the base model among them, and then time them.
+
+\omcodes{code/language-models/12-resource-accounting/steps/s07_predict.py}{5-7,28-39}{Import \texttt{step\_time}, the base configuration and \texttt{GPTConfig}; replace the end: one rate from the small model, then prediction and measurement for five configurations.}\label{lst:lm:acct:predict}
+\omoutput{code/language-models/12-resource-accounting/outputs/s07_predict.txt}{On the laptop, every configuration runs faster than predicted, the base model at about four fifths of the prediction, the largest at under two thirds.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=7cm,xmode=log,ymode=log,xmin=80,xmax=5000,ymin=80,ymax=5000,xlabel={predicted ms per step},ylabel={measured ms per step},
+  grid=major,grid style={gray!25},tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,draw=none,fill=white,at={(0.03,0.97)},anchor=north west},legend cell align=left]
+\addplot[gray,dashed,domain=80:5000] {x};\addlegendentry{measured = predicted}
+\addplot[omDef,only marks,mark=*,mark size=2pt] table[x=predicted,y=measured]{figdata/language-models/12-resource-accounting/predicted.csv};\addlegendentry{five configurations}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Step times predicted from the small model's rate against measured, on the laptop, log-log. Every point is below the diagonal, and further below as the model grows: larger matrix products run faster per \omterm{def:lm:acct:flop}{FLOP}. The second point is the base model. One run; the timings move by about 15\,\% between runs. Data: \texttt{fig\_accounting.py}, from \cref{lst:lm:acct:predict}.}\label{fig:lm:acct:predicted}
+\end{omfigure}
+
+The prediction is pessimistic, and more so the larger the model. The rate is not a constant of the machine: small matrix products leave the processor idle between operations, waiting for memory or for Python, and larger ones keep it busy. The small model's elementwise operations, which the count barely sees, are also a larger share of its time. So a rate is a property of a machine \emph{and} a shape, and the honest prediction measures the rate on a configuration close to the one it predicts, as \cref{lst:lm:acct:budget} does.
+
+\section{Arithmetic intensity}
+
+Why do larger products run faster per \omterm{def:lm:acct:flop}{FLOP}? A processor can do some number of \omterm{def:lm:acct:flop}{FLOPs} per second, and its memory can deliver some number of bytes per second; a computation that does few operations per byte it moves waits for memory, however fast the arithmetic.
+
+\begin{definition}[Arithmetic intensity]\label{def:lm:acct:intensity}
+The \emph{arithmetic intensity}\index{arithmetic intensity} of a computation is the number of \omterm{def:lm:acct:flop}{FLOPs} it performs per byte of memory it moves. In the roofline model of Williams, Waterman and Patterson, the attainable rate is $\min(\text{peak FLOP/s}, \text{bandwidth} \times \text{intensity})$, with the bytes counted between the caches and main memory. \texttt{lab.accounting.arithmetic\_intensity} uses a simpler proxy: forward \omterm{def:lm:acct:flop}{FLOPs} per byte of parameters read and activations written.
+\end{definition}
+
+\omcode{code/language-models/12-resource-accounting/steps/s10_intensity.py}{1}{15}{A new file: the intensity for three widths and eight lengths, one sequence, and the share of the attention weights in the activations.}\label{lst:lm:acct:intensity}
+\omoutput{code/language-models/12-resource-accounting/outputs/s10_intensity.txt}{At $T = 1$, about 0.5 \omterm{def:lm:acct:flop}{FLOP} per byte for every width. It rises with $T$ and with $d$, then falls once the $T^2$ attention weights dominate the activations.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12.5cm,height=5.8cm,xmode=log,log basis x=2,xmin=0.8,xmax=2600,ymin=0,ymax=140,xlabel={tokens in the sequence $T$},ylabel={FLOPs per byte},
+  xtick={1,16,64,128,256,512,1024,2048},xticklabels={1,16,64,128,256,512,1024,2048},
+  grid=major,grid style={gray!25},tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,draw=none,fill=white,at={(0.03,0.97)},anchor=north west},legend cell align=left]
+\addplot[omThm,thick,mark=square*,mark size=1.3pt] table[x=T,y=d2048]{figdata/language-models/12-resource-accounting/intensity.csv};\addlegendentry{$d = 2\,048$}
+\addplot[omDef,thick,mark=*,mark size=1.5pt] table[x=T,y=d512]{figdata/language-models/12-resource-accounting/intensity.csv};\addlegendentry{$d = 512$}
+\addplot[gray,thick,mark=o,mark size=1.5pt] table[x=T,y=d128]{figdata/language-models/12-resource-accounting/intensity.csv};\addlegendentry{$d = 128$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Forward \omterm{def:lm:acct:flop}{FLOPs} per byte of parameters and activations, for one sequence, $N = 4$, $h = d/32$. One \omterm{def:lm:tokenisers:token}{token} at a time, as in generation, does about half a \omterm{def:lm:acct:flop}{FLOP} per byte at any width. Longer sequences reuse each weight $T$ times, until the attention weights, $T^2$ per head, outgrow everything else. Data: \texttt{fig\_accounting.py}, from \cref{lst:lm:acct:intensity}.}\label{fig:lm:acct:intensity}
+\end{omfigure}
+
+With $T$ \omterm{def:lm:tokenisers:token}{tokens}, each weight read from memory is used $T$ times, so the intensity grows with $T$, and wider models, whose products are larger, reach higher. Two limits shape the curve. At $T = 1$ every weight is used once: two \omterm{def:lm:acct:flop}{FLOPs} per four-byte parameter, close to 0.5 per byte once the activations are counted, whatever the width. That is the situation of generating text one \omterm{def:lm:tokenisers:token}{token} at a time, and it is why generation is limited by memory, not arithmetic; Book~10 builds on it, and Book~7 draws the roofline for a GPU. At long $T$ the attention weights, $T^2$ per head, outgrow the parameters, and the intensity falls again: at $d = 512$ and $T = 2\,048$ they are 87\,\% of the activations. Our proxy counts every activation as written once to memory; a kernel that never writes the attention weights out to memory removes that fall; chapter~21 and Book~7 take it up.
+
+The same counts, made by two honest-looking tools, can disagree by more than a factor of two.
+
+\omcode{code/language-models/12-resource-accounting/steps/s11_flops_vs_macs.py}{1}{29}{A new file: count the multiply-adds of every \texttt{nn.Linear} by forward hooks, and compare with \texttt{FlopCounterMode}.}\label{lst:lm:acct:macs}
+\omoutput{code/language-models/12-resource-accounting/outputs/s11_flops_vs_macs.txt}{The hooks count 109 million, the counter 252 million: a ratio of 2.307. A factor of 2 is \omterm{def:lm:acct:flop}{MACs} against \omterm{def:lm:acct:flop}{FLOPs}, and the rest is the attention products, which no module computes.}
+
+\begin{failure}{wrong}{MACs reported as FLOPs}\label{brk:lm:acct:macs}
+A count of multiply-adds and a count of \omterm{def:lm:acct:flop}{FLOPs} of the same model differ by a factor of two, and both are called ``operations'' in tables and in tools. Divide a \omterm{def:lm:acct:flop}{FLOP} count by a rate measured in \omterm{def:lm:acct:flop}{MACs}, or the reverse, and every downstream estimate, time, cost, the size of a model a budget allows, is off by two. Here a second error hides inside the first: module hooks see only \texttt{nn.Linear}, and the $Q K^{\top}$ and $W V$ products, written with \texttt{@} in the forward method, are 13\,\% of the \omterm{def:lm:acct:flop}{FLOPs} and invisible to them. State the unit with every count, and check a count against an independent one.
+\end{failure}
+
+\section{Budgeting a run}
+
+Now the planner: measure the rate on the base configuration itself, and ask what eleven thousand steps of eight windows of 128 \omterm{def:lm:tokenisers:token}{tokens} cost for nearby models.
+
+\omcodes{code/language-models/12-resource-accounting/steps/s12_budget.py}{5-6,28-38}{From \cref{lst:lm:acct:predict}: import \texttt{memory\_bytes} and \texttt{parameters}, and replace the end: the rate on the base configuration, then minutes and memory for six candidates.}\label{lst:lm:acct:budget}
+\omoutput{code/language-models/12-resource-accounting/outputs/s12_budget.txt}{On the laptop, the base configuration needs about twenty minutes for 11\,000 steps; a model one size up needs half an hour or more. Memory is under 200 MiB for all of them.}
+
+The budget equation is the planner in one line. A run of $S$ steps of $B$ windows of $T$ \omterm{def:lm:tokenisers:token}{tokens}, at a measured rate $R$ in forward \omterm{def:lm:acct:flop}{FLOPs} per second of whole steps, takes
+\[
+t = \frac{S \, F(\mathrm{cfg}, T, B)}{R}, \qquad\text{so}\qquad S = \frac{t R}{F(\mathrm{cfg}, T, B)},
+\]
+where $F$ is the forward count of \texttt{lab.accounting.flops}. With $R$ measured on the base configuration, the base recipe's 11\,000 steps come out at about twenty minutes, which is what the base run of chapter~13 took. One width up, $d = 160$, costs half as much again; two more blocks, the same. Memory never binds on this laptop: the base model's step holds less than 100~MiB. Time does, which is why the base model is as small as it is.
+
+A last use of the counts: the published sizes of a real model. GPT-2's paper lists four sizes with their layers and widths. Our formula, with GPT-2's biases, its \omterm{def:lm:tokenisers:token}{vocabulary} of 50\,257, its context of 1\,024, and its head tied to the \omterm{def:lm:tokenisers:token}{token} table, gives the counts below.
+
+\omcode{code/language-models/12-resource-accounting/steps/s13_scale_up.py}{1}{13}{A new file: GPT-2's parameters from its shapes, with the head tied and untied, against the paper and the repository.}\label{lst:lm:acct:gpt2}
+\omoutput{code/language-models/12-resource-accounting/outputs/s13_scale_up.txt}{Tied, the counts round to the repository's names, 124M to 1558M, not to the paper's. Untied, the smallest model would have 163 million.}
+
+\begin{dated}{2026-11}{GPT-2's parameter counts}\label{dat:lm:acct:gpt2}
+The GPT-2 paper of 2019 gives its four models as 117M, 345M, 762M and 1542M parameters. The repository that distributes the weights says that ``our original \omterm{def:lm:acct:params}{parameter counts} were wrong due to an error'', and names the models 124M, 355M, 774M and 1558M. Counted from the shapes, with the output layer tied to the \omterm{def:lm:tokenisers:token}{token} table, the models have 124\,439\,808, 354\,823\,168, 774\,030\,080 and 1\,557\,611\,200 parameters: the repository's names. Counting the tied matrix twice gives 163 million for the smallest, a third too many. As of November 2026 the repository's note is unchanged.
+\end{dated}
+
+\begin{omsources}
+\item A.~Radford and colleagues, ``Language models are unsupervised multitask learners'', OpenAI, 2019; and the repository openai/gpt-2, github.com.
+\item J.~Kaplan and colleagues, ``Scaling laws for neural language models'', arXiv:2001.08361, 2020.
+\item S.~Williams, A.~Waterman and D.~Patterson, ``Roofline: an insightful visual performance model for floating-point programs and multicore architectures'', UC Berkeley technical report EECS-2008-134, 2008.
+\item PyTorch 2.14, \texttt{torch.utils.flop\_counter.FlopCounterMode} and \texttt{torch.autograd.graph.saved\_tensors\_hooks}; Python 3.10, \texttt{resource}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:lm:acct:1}
+Count the parameters of $d = 256$, $N = 6$, $T = 256$, $n_v = 528$ by component, by hand, and check with \texttt{lab.accounting.parameters}. Script: \texttt{exercises/count\_config.py}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:acct:2}
+For the base model at $T = 128$, compare the forward \omterm{def:lm:acct:flop}{FLOPs} per \omterm{def:lm:tokenisers:token}{token} with twice the \omterm{def:lm:acct:params}{parameter count}. Which components make the difference?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:acct:3}
+How much memory would one step of the base model at $B = 8$ need with plain SGD instead of AdamW? Which parts of the footprint change?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:acct:4}
+Freeze every parameter of the base model except the head, and count the backward pass's \omterm{def:lm:acct:flop}{FLOPs} with \texttt{FlopCounterMode}. Explain the result from the products that still need a gradient. Script: \texttt{exercises/frozen\_backward.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:acct:5}
+Time a step of the base model in five trials of ten steps. How far apart are the medians, and how many digits of one trial would you print? Script: \texttt{exercises/timing\_noise.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:acct:6}
+\texttt{lab.sampling.generate} reruns the whole context for each new \omterm{def:lm:tokenisers:token}{token}. Count the forward \omterm{def:lm:acct:flop}{FLOPs} of generating 100 \omterm{def:lm:tokenisers:token}{tokens} from a prompt of 28 that way, estimate the count if keys and values were kept, and time the generation. What rate does generation reach, and how does it compare with the training rate of \cref{lst:lm:acct:budget}, given what that rate counts? Script: \texttt{exercises/generation\_cost.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:acct:7}
+Kaplan and colleagues estimate training compute as $6N$ \omterm{def:lm:acct:flop}{FLOPs} per \omterm{def:lm:tokenisers:token}{token}. Derive it from the forward count and the backward ratio of \cref{lst:lm:acct:backward}. Using the rate of \cref{lst:lm:acct:budget}, what rate in \omterm{def:lm:acct:flop}{FLOPs} of all kinds does the laptop reach, and how many \omterm{def:lm:tokenisers:token}{tokens} does twenty minutes buy for the base model by the $6N$ rule and by our count?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:acct:8}
+Compute GPT-2 small's forward \omterm{def:lm:acct:flop}{FLOPs} per \omterm{def:lm:tokenisers:token}{token} at a context of 1\,024 by Kaplan's rule and by our count with its head. Which terms explain the difference? Script: \texttt{exercises/gpt2\_flops.py}.
+\end{exercise}
+
+\section{Problem: Budgeting the Running Project}
+
+\begin{problem}[{Weekend problem --- Budgeting the Running Project}]\label{pb:lm:acct:1}
+From formulas to a named result: the budget equation that gives the number of steps a run can afford from minutes, $d$, $N$, $T$ and $B$. Use the base configuration, $n_v = 528$, $d = 128$, $h = 4$, $N = 4$, $T = 128$, $B = 8$, unless a question says otherwise.
+
+\medskip\noindent\textbf{Part I --- Parameters}
+\begin{enumerate}[resume]
+\item Write the \omterm{def:lm:acct:params}{parameter count} as a polynomial in $d$ for fixed $N$, $n_v$ and $T_{\max}$, and evaluate it for the base model.
+\item At which width do the blocks hold more parameters than the \omterm{def:lm:tokenisers:token}{token} table and head together, with $N = 4$?
+\item How many parameters does a model with $d$ ten times larger have, roughly, and why is the answer not ten times as many?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Operations}
+\begin{enumerate}[resume]
+\item Write the forward \omterm{def:lm:acct:flop}{FLOPs} per \omterm{def:lm:tokenisers:token}{token} as a sum of a term in $d^2$, a term in $T d$ and a term in $d n_v$, leaving out the elementwise operations. Evaluate each for the base model.
+\item At which length $T$ does the $T d$ term equal the $d^2$ term, for $d = 128$? For $d = 2\,048$?
+\item Show that a training step costs three forward passes of matrix products, and say where the elementwise operations and the optimiser fit in.
+\item By how much does the forward count change if $d$ grows tenfold? If $T$ does?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Memory}
+\begin{enumerate}[resume]
+\item Write the fixed part of the footprint with AdamW in bytes, as a multiple of the \omterm{def:lm:acct:params}{parameter count}, at 4 bytes per value.
+\item The attention weights take $4 B h T^2$ bytes per block. At which $T$ do they, summed over the blocks, equal the fixed part of the base model's footprint, at $B = 8$?
+\item With 2~GiB of headroom, what is the largest batch of the base model the estimate allows? Compare with \cref{lst:lm:acct:oom}.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Time}
+\begin{enumerate}[resume]
+\item Define the rate $R$ of \cref{def:lm:acct:throughput}, and say why it is measured in forward \omterm{def:lm:acct:flop}{FLOPs} per second of whole steps.
+\item From \cref{lst:lm:acct:predict}, why does a rate measured on the small model overestimate the step time of larger ones?
+\item Given the trial-to-trial spread of \cref{lst:lm:acct:rate}, what spread should a prediction of a twenty-minute run carry?
+\item Write the budget equation for the number of steps $S$ in $t$ seconds.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part V --- The named result}
+\begin{enumerate}[resume]
+\item With the rate of \cref{lst:lm:acct:budget}, how many steps of the base configuration fit in twenty minutes? How many \omterm{def:lm:tokenisers:token}{tokens} is that, and how many epochs of the base corpus's 3\,710\,719 training \omterm{def:lm:tokenisers:token}{tokens}?
+\item At a fixed number of \omterm{def:lm:tokenisers:token}{tokens}, how does the time of a run scale with $d$, once $d$ is large next to $T/6$ and to $n_v / 12N$?
+\item For a budget of twenty minutes and 11\,000 steps, which of the candidates of \cref{lst:lm:acct:budget} fit?
+\item What would make memory, rather than time, the binding limit on this laptop?
+\item \omterm{def:lm:acct:intensity}{Arithmetic intensity} says how a computation will behave on a different machine. On a machine whose arithmetic is much faster next to its memory than this laptop's, which would a \omterm{def:lm:acct:flop}{FLOP} count predict better, $d = 128$ or $d = 2\,048$ at $T = 128$, and why?
+\item State the budget equation as the planner's rule, with its inputs, its units and the measurement it depends on.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, infra}]\label{iq:lm:acct:1}
+How many \omterm{def:lm:acct:flop}{FLOPs} does training a transformer of $N$ parameters on $D$ \omterm{def:lm:tokenisers:token}{tokens} take, roughly, and where does the rule come from?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, infra}]\label{iq:lm:acct:2}
+Where does the memory of a training step go?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, research}]\label{iq:lm:acct:3}
+You make the model ten times wider. What happens to the parameters, the \omterm{def:lm:acct:flop}{FLOPs} per \omterm{def:lm:tokenisers:token}{token} and the activations?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:lm:acct:4}
+What is \omterm{def:lm:acct:intensity}{arithmetic intensity}, and what does it say about generating text one \omterm{def:lm:tokenisers:token}{token} at a time?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:lm:acct:5}
+A colleague's estimate of a run's cost is half of yours, from the same model and the same machine. What would you check first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{pretraining, infra}]\label{iq:lm:acct:6}
+How would you predict the wall-clock time of a training run before starting it, and how far would you trust the prediction?
+\end{interviewq}

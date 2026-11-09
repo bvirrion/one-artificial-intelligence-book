@@ -1,0 +1,363 @@
+\chapter{Conversations and Mid-Training}\label{ch:pst:conversations-and-mid-training}
+
+We give the model a \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, ``Reply in capitals.'' It obeys on the first turn, nearly always. By the third turn it obeys one time in five or fewer. Nobody trained it to forget: it simply never saw a third turn that kept the rule. Then a truncation helper, doing exactly its job, cuts the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} off a long conversation, and the model never sees the rule at all. No error is raised and no number in a training log moves. This chapter builds conversations as data, measures the fade turn by turn, fixes it the way Llama~2 did, and measures four ways to cut a conversation that does not fit. Its last part is about a stage that sits before all of this, \omterm{def:pst:conversations-and-mid-training:mid}{mid-training}, and asks honestly whether our toy version of it buys anything.
+
+\section{Roles and turns as data}\label{sec:pst:conversations-and-mid-training:turns}
+
+Chapter~2 trained on one prompt and one reply. A conversation is a list of messages, each with a role, rendered one after another in the chat template of Book~5, chapter~24. The module \texttt{lab.conversations} holds a conversation as a \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, which may be absent, and a list of turns, and renders it with a mask, as \texttt{lab.sft} did for one reply.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s01_render.py}{1}{21}{A new file: a conversation of three turns under a \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, rendered, one line per message, with a caret under every token the loss counts.}\label{lst:pst:conversations-and-mid-training:render}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s01_render.txt}{Sixty-one tokens, fifteen of them trained: the three replies and their end tokens. The \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, the user's turns and the role tokens are context.}
+
+\begin{definition}[Conversation turn, multi-turn dataset]\label{def:pst:conversations-and-mid-training:turn}
+A \emph{conversation turn}\index{conversation turn} is one user message together with the assistant's reply to it; turn~$k$ is the $k$-th such pair, and a \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, when there is one, comes before turn~1. A \emph{multi-turn dataset}\index{multi-turn dataset} is a set of conversations of one or more turns, each rendered in a chat template, with a \omterm{def:pst:supervised-fine-tuning:mask}{loss mask} on every assistant reply.
+\end{definition}
+
+Some write-ups count every message as a turn; here a turn is always the pair. The mask is the one of chapter~2, applied to every reply: the reply's tokens and its end token are targets, and nothing else is. \Cref{fig:pst:conversations-and-mid-training:ids} draws the first two turns.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize,tok/.style={draw,minimum width=6.6mm,minimum height=5mm,inner sep=0pt},
+  sp/.style={tok,fill=gray!18},tr/.style={tok,fill=omThm!25,draw=omThm,thick}]
+\newcommand{\omrow}[3]{%
+  \node[anchor=east,font=\small] at (-0.2,#1) {#2};
+  \foreach \t/\s [count=\i] in {#3} {\node[\s] at ({0.33+0.7*(\i-1)},#1) {\strut\t};}}
+\node[sp] at (0.33,0.7) {\textsf{beg}};
+\omrow{0}{system}{\textsf{sys}/sp,R/tok,ep/tok,ly/tok,\textvisiblespace in/tok,\textvisiblespace c/tok,ap/tok,it/tok,als/tok,./tok,\textsf{end}/sp}
+\omrow{-0.7}{user}{\textsf{usr}/sp,R/tok,e/tok,pe/tok,at/tok,:/tok,\textvisiblespace r/tok,iv/tok,er/tok,\textsf{end}/sp}
+\omrow{-1.4}{assistant}{\textsf{ast}/sp,R/tr,I/tr,V/tr,E/tr,R/tr,\textsf{end}/tr}
+\omrow{-2.1}{user}{\textsf{usr}/sp,F/tok,ir/tok,st/tok,\textvisiblespace le/tok,t/tok,ter/tok,\textvisiblespace of/tok,\textvisiblespace h/tok,ou/tok,se/tok,\textsf{end}/sp}
+\omrow{-2.8}{assistant}{\textsf{ast}/sp,H/tr,\textsf{end}/tr}
+\node[anchor=north west,font=\scriptsize] at (-1.6,-3.3) {\tikz\node[sp,minimum width=4mm]{}; special tokens: begin, system, user,
+  assistant, end \quad \tikz\node[tr,minimum width=4mm]{}; trained (in the loss) \quad \tikz\node[tok,minimum width=4mm]{}; context only};
+\end{tikzpicture}
+
+\omcaption{The first two turns of the conversation of \cref{lst:pst:conversations-and-mid-training:render}, one row per message, one box per token. Only the assistant's tokens, each reply's end token included, are targets; the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, the user's turns and every role token are context.}\label{fig:pst:conversations-and-mid-training:ids}
+\end{omfigure}
+
+The tasks are those of \texttt{lab.tasks}, five short families of them, so that a \omterm{def:pst:conversations-and-mid-training:system}{system prompt} and several turns fit a window. Besides plain conversations and conversations under a rule, a fifth kind tests whether the model can use an earlier turn: the first turn gives a word to remember, the last asks for it back.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s02_dataset.py}{1}{19}{A new file: a \omterm{def:pst:conversations-and-mid-training:turn}{multi-turn dataset} of 3\,000 conversations of one to three turns, its kinds and lengths, and one recall conversation.}\label{lst:pst:conversations-and-mid-training:dataset}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s02_dataset.txt}{Five kinds, 600 of each. A fifth of the tokens are trained. The longest conversation is 78 tokens.}
+
+A recall conversation needs two turns at least, which is why there are fewer one-turn conversations than three-turn ones. The longest conversation, 78 tokens, would not fit the small model's window of 64 positions, and one of three turns under a long \omterm{def:pst:conversations-and-mid-training:system}{system prompt} often would not. So every run of the first half of this chapter fine-tunes the base model of Book~5, whose window is 128, at a rate of $3 \times 10^{-4}$, for 1\,500 steps of 16 conversations. A run takes five to seven minutes on the laptop, and the steps read cached runs.
+
+The mask matters more here than it did for one reply, because most of a conversation is not the assistant's.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s03_user_mask.py}{1}{18}{A new file: the share of tokens each mask trains, and two runs on the same conversations, one trained on the replies only and one on every token.}\label{lst:pst:conversations-and-mid-training:usermask}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s03_user_mask.txt}{Trained on every token, the model answers worse, 0.26 against 0.41, and past its stop token it always goes on with a user's turn.}
+
+The mask of replies trains a fifth of the tokens, the other one nearly all of them. Both models follow the rule on turn~1, but the one trained on every token spent most of its 1\,500 steps learning to predict the user's random words, and it answers 26 tasks in 100 instead of 41. The last column is the strange one. We let each model run sixteen tokens past its reply, ignoring the stop token: the model trained on every token writes \texttt{<|user|>} after its reply every time, as if the user's turn came next and it meant to write it. The other never does, because it never had to predict what follows an end token.
+
+\begin{failure}{wrong}{The mask trains the user's turns too}\label{brk:pst:conversations-and-mid-training:usermask}
+\textbf{Symptom.} Training runs, the model stops and follows the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, and its answers are worse. The training loss is higher than usual, which looks like a harder dataset, not a bug. A server that misses one stop token shows the model writing the user's next message. \textbf{Cause.} The mask counts every token, so the user's turns, which are most of a conversation, are targets: the model learns to be both sides of it. \textbf{Fix.} Mask everything but the assistant's replies and their end tokens, as \texttt{render} does by default.
+\end{failure}
+
+The training loss, 0.542 against 0.386, says nothing useful either way: it is an average over different tokens, and here most of them are the user's random words.
+
+\section{System prompts}\label{sec:pst:conversations-and-mid-training:system}
+
+A \omterm{def:pst:conversations-and-mid-training:system}{system prompt} states what should hold for the whole conversation. Ours state one of three rules, each about the form of the reply, so that a program can check it without judging the content.
+
+\begin{definition}[System prompt]\label{def:pst:conversations-and-mid-training:system}
+A \emph{system prompt}\index{system prompt} is a message in the system role at the start of a conversation, before turn~1, that gives instructions meant to hold for every turn that follows.
+\end{definition}
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s04_rules.py}{1}{10}{A new file: the three rules, their \omterm{def:pst:conversations-and-mid-training:system}{system prompts}, and the checks of \texttt{lab.conversations} on a few replies.}\label{lst:pst:conversations-and-mid-training:rules}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s04_rules.txt}{A check looks at the form only. Stripping the form gives the answer to compare with the task's.}
+
+Two numbers come out of every reply: whether it follows the rule, which the check decides, and whether the answer is right once the form is stripped. A rater here is always a program like this one, never a person. The checks are strict on purpose. \texttt{Stones} is not in capitals, and a lone period is not an answer that ends with one. The last line shows a reply in two forms at once: it ends with a period, so it passes that check, and its stripped answer is right.
+
+\section{The rule that fades}\label{sec:pst:conversations-and-mid-training:fade}
+
+The first training set is the natural one to write. Plain conversations have one to three turns, and so do recall conversations. A rule is stated only in conversations of one turn, which is where most single-reply data puts its \omterm{def:pst:conversations-and-mid-training:system}{system prompts}. After training, the model plays 300 new conversations of five turns under a rule, turn by turn, with its own replies as the history, as a deployed model would.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s05_fade.py}{1}{18}{A new file: the rule-in-one-turn runs, three seeds, read from the cache of \texttt{lab.conversations.conversation\_trial}; for each turn, the rule followed and the answer right, with the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} and without it.}\label{lst:pst:conversations-and-mid-training:fade}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s05_fade.txt}{The rule holds on the first turn, 0.99, then fades: 0.59, 0.14, 0.04, 0.00. Without a \omterm{def:pst:conversations-and-mid-training:system}{system prompt} the model never follows a rule.}
+
+On turn~1 the model follows the rule 99 times in 100. On turn~2 it follows it 59 times, on turn~3 fourteen, and by turn~5 never. The \omterm{def:pst:conversations-and-mid-training:system}{system prompt} is still there, at the start of the context, at every turn; the model has simply never been trained to look back at it past the first reply. The bottom rows are the control: with no \omterm{def:pst:conversations-and-mid-training:system}{system prompt} the replies have no rule's form, so the 0.99 of turn~1 is the prompt's doing.
+
+The answers fall too, from 0.41 to 0.01, and they fall without a \omterm{def:pst:conversations-and-mid-training:system}{system prompt} as well, from 0.43 to 0.06. That is a different effect, and an honest weakness of our runs. Part of it is length: turns~4 and~5 sit at positions longer than any training conversation reached. Part may be the history itself, the model's own earlier replies, more often wrong than right. We keep it in view and do not blame it on the rule.
+
+\section{Ghost attention}\label{sec:pst:conversations-and-mid-training:ghost}
+
+The repair, in the Llama~2 paper, is a way of building data. Write conversations in which the rule holds at every turn, by having the model write the replies with the rule repeated next to every user message, then delete the repetitions and keep the rule at the start only. The replies of the earlier turns were written with the rule beside them, so the paper does not train on them: only the last reply counts.
+
+\begin{definition}[Ghost attention]\label{def:pst:conversations-and-mid-training:ghost}
+\emph{Ghost attention}\index{ghost attention} (GAtt) builds multi-turn training data in which an instruction given once, at the start, holds at every turn: the replies are produced with the instruction attached to every user message, the instruction is then removed from all but the first, and the loss is set to zero on every turn but the last.
+\end{definition}
+
+Our program writes replies that follow the rule without being told, so we need no sampling. What remains is the data, rules held over one to three turns, and the mask.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s06_ghost_data.py}{10}{10}{The conversation of \cref{lst:pst:conversations-and-mid-training:render}, changed in one line: render it with \texttt{train} set to \texttt{last}.}\label{lst:pst:conversations-and-mid-training:ghostdata}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s06_ghost_data.txt}{Seven trained tokens instead of fifteen: only the last reply and its end token. The earlier compliant replies are context.}
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s07_ghost.py}{1}{14}{A new file: the two training sets side by side, rule followed and answer right by turn, with the lowest of the three seeds.}\label{lst:pst:conversations-and-mid-training:ghost}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s07_ghost.txt}{With \omterm{def:pst:conversations-and-mid-training:ghost}{ghost attention} the rule holds: 0.98 on turns~1 to~2, 0.97 on turn~3, then 0.93 and 0.78 on turns no training conversation had.}
+
+The rule now holds at 0.97 or better for the three turns the data had, and mostly holds for two more, 0.93 and 0.78, although no training conversation was that long. \Cref{fig:pst:conversations-and-mid-training:turns} draws both runs. The answers are a little worse on the first turn, 0.35 against 0.41, because each ghost conversation trains one reply, where the plain one trains every reply: the same 1\,500 steps see fewer answers.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.8cm,xlabel={turn},ylabel={rule followed, median of 3 seeds},xmin=0.7,xmax=5.3,
+  ymin=0,ymax=1.05,xtick={1,2,3,4,5},axis on top,tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,-0.3)},anchor=north,draw=none,legend columns=3,
+  /tikz/every even column/.append style={column sep=4mm}},legend cell align=left,
+  table/col sep=comma,grid=major,grid style={gray!20}]
+\fill[gray!10] (axis cs:3.5,0) rectangle (axis cs:5.3,1.05);
+\node[font=\scriptsize,text=gray,align=center] at (axis cs:4.4,0.5) {longer than any\\training conversation};
+\addplot[omThm,very thick,mark=*,error bars/.cd,y dir=both,y explicit] table[x=turn,y=ghost,
+  y error plus expr=\thisrow{ghost_hi}-\thisrow{ghost},y error minus expr=\thisrow{ghost}-\thisrow{ghost_lo}]
+  {figdata/post-training/04-conversations-and-mid-training/turns.csv};
+\addplot[omDef,very thick,mark=square*,dashed,error bars/.cd,y dir=both,y explicit] table[x=turn,y=single,
+  y error plus expr=\thisrow{single_hi}-\thisrow{single},y error minus expr=\thisrow{single}-\thisrow{single_lo}]
+  {figdata/post-training/04-conversations-and-mid-training/turns.csv};
+\addplot[gray,thick,dotted,mark=none] table[x=turn,y=unstated]{figdata/post-training/04-conversations-and-mid-training/turns.csv};
+\legend{ghost attention,rule in one-turn data only,rule not stated}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{How often the base model follows the rule of the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, turn by turn, playing five-turn conversations with its own replies as history; bars span the three seeds. Trained on rules seen in one-turn conversations only, it forgets; trained on ghost-attention data, it keeps the rule, even past the three turns the data had. Data: \texttt{fig\_conv.py}.}\label{fig:pst:conversations-and-mid-training:turns}
+\end{omfigure}
+
+The rules do not fade alike. In the runs with rules in one-turn data, capitals hold best on turn~2 and brackets worst; in the ghost runs the period is the first to slip on turn~5. \Cref{exo:pst:conversations-and-mid-training:2} tabulates it.
+
+A conversation can also go against its \omterm{def:pst:conversations-and-mid-training:system}{system prompt}. On turn~2 the user adds the opposite request: ``Use lower case.'', ``No period.'' or ``No brackets.'' A model trained with no such example has no policy for it, and whatever it does is an accident of its data. We train one more model, on ghost data where one user turn in five, in conversations of two turns or more, asks against the rule while the reply keeps it: the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} wins. Whether that is the right policy is a choice of whoever writes the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, and chapter~23 returns to it.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s08_against.py}{1}{11}{A new file: the rule followed by turn, when the user asks against it at turn~2, for three models, one seed each.}\label{lst:pst:conversations-and-mid-training:against}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s08_against.txt}{Untaught, the ghost model keeps the rule against the user's request about half the time, 0.54. With one conversation in five showing it how, 0.99.}
+
+The ghost model, never shown such a request, keeps the rule 54 times in 100 at turn~2, against 98 when nobody asks. That is not a policy, it is a coin. Then it returns to the rule at turn~3 as if nothing had happened, 0.95. The model trained with a fifth of its ghost conversations holding against the user keeps the rule 99 times in 100 at turn~2, and otherwise behaves as the plain ghost model. The model with rules in one-turn data was losing the rule anyway, and the request takes it lower, 0.37 against 0.63.
+
+The request also costs answers: right at turn~2 falls from 0.36 to 0.04 for the ghost model, and to 0.22 for the one that saw such requests. Our tasks never had extra words after them, so ``What is 4+3? No period.'' is a new prompt to this model, and it reads it badly. One seed each, so these are the size of the effects, not their decimals.
+
+\section{Truncating a conversation}\label{sec:pst:conversations-and-mid-training:truncate}
+
+A conversation grows by a turn each time the user writes, and the window does not. Something must cut it, and whatever cuts it decides what the model sees. The base model's window is 128 positions, but our runs trained on conversations of 78 tokens at most, and a model asked to read far beyond the lengths it trained on fails for that reason alone, which would hide the effect we want. So we give every conversation a budget of 64 tokens, the small model's window: 56 for the prompt and 8 for the reply. Five-turn conversations are 73 to 113 tokens long, so all of them must be cut.
+
+The simplest cut keeps the newest tokens. It is what \texttt{lab.sampling.generate} does, without a word, when it is handed a prompt longer than the window.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s09_cut_left.py}{1}{21}{A new file: a long conversation under a rule, cut from the left to the budget, as a sliding window cuts it.}\label{lst:pst:conversations-and-mid-training:cutleft}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s09_cut_left.txt}{The model's view now starts in the middle of a user message, and the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} is gone.}
+
+\begin{failure}{wrong}{A sliding window cuts the system prompt}\label{brk:pst:conversations-and-mid-training:cutleft}
+\textbf{Symptom.} No error, no warning. The replies are well formed and the task answers are as good as before; the rule is simply followed far less often, for one of our models at the rate of a conversation that never stated it. \textbf{Cause.} A cut from the left removes the oldest tokens first, and in a conversation the oldest tokens are \texttt{<|begin|>} and the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, the one message meant for every turn. \textbf{Fix.} Cut whole turns, and never the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}.
+\end{failure}
+
+\begin{definition}[Conversation truncation]\label{def:pst:conversations-and-mid-training:truncation}
+\emph{Conversation truncation}\index{conversation truncation} cuts a conversation that is longer than a window, or a budget of tokens, down to fit, by a rule that says which messages to keep. A rule that drops whole turns, oldest first, and keeps the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} is the usual default.
+\end{definition}
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s10_keep_system.py}{2}{2}{Change the import: \texttt{truncate} from \texttt{lab.conversations}.}\label{lst:pst:conversations-and-mid-training:keepimport}
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s10_keep_system.py}{10}{11}{Replace the cut: delete \texttt{cut}, and call \texttt{truncate} with the policy that keeps the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}.}\label{lst:pst:conversations-and-mid-training:keepsystem}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s10_keep_system.txt}{The same three turns fit, and the view starts with the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}.}
+
+\texttt{truncate} has four policies. \texttt{left} is the sliding window. \texttt{recent} drops whole turns, oldest first, and the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} with them. \texttt{system} drops whole turns and keeps the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}. \texttt{first} keeps the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} and the first turn, and drops the oldest of the turns in between. For each, we score the last turn of 150 five-turn conversations of three kinds, with the written history as context: under a rule, scored on the rule; recall, scored on the word given in turn~1; plain tasks, scored on the answer. The column \texttt{short} is a conversation of the first and the last turn alone, a reference that needs no cut.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s11_policies.py}{1}{14}{A new file: the last turn's score under each policy, for the three kinds of conversation, ghost-attention model, three seeds.}\label{lst:pst:conversations-and-mid-training:policies}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s11_policies.txt}{Cut by whole turns with the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} kept, the rule holds as if nothing had been cut. Cut from the left, it holds 0.44 of the time. The recalled word survives one policy only, and barely.}
+
+Read the table by rows. For the rule, the two policies that keep the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} score 0.98 and 0.97, as high as the short conversation: once the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} is in view, the cut costs nothing. The two that drop it score 0.44 and 0.33, and over the three seeds and both policies the scores range from 0.09 to 0.57: the ghost model has learnt to copy the form of the replies it can still see, sometimes. The model with rules in one-turn data, cut from the left, follows the rule once in a hundred times, the rate of a conversation that never stated it. So the failure above is real for one model and half real for the other, and in neither case does any log say so.
+
+The recall row is the honest limit of our model: even uncut, it returns the word 17 times in 100. Every policy that drops the first turn scores zero, as it must, since the word is no longer in the context; \texttt{first} keeps it and scores 0.11. Plain tasks need only their own turn, and every policy gives them 0.32 to 0.35. So \texttt{first} is the only policy that does not lose a kind of conversation, and it pays for that with the recent turns it has to drop; the weekend problem measures the trade.
+
+\section{Mid-training: between base and assistant}\label{sec:pst:conversations-and-mid-training:mid}
+
+Everything so far started from the base model and went straight to masked fine-tuning. Some labs now describe a stage in between. Next-token training goes on, every token a target as in pretraining, but on a mix shifted towards what the finished model will need, and with the learning rate falling to zero.
+
+\begin{definition}[Mid-training]\label{def:pst:conversations-and-mid-training:mid}
+\emph{Mid-training}\index{mid-training} is a stage of training between pretraining and \omterm{def:pst:what-a-base-model-does:post}{post-training}: next-token training continues on every token, on a data mix shifted towards the abilities the finished model needs (curated text, mathematics, code, instruction-shaped data), usually with a learning rate that decays to zero, and usually with some of the pretraining data replayed.
+\end{definition}
+
+\Cref{fig:pst:conversations-and-mid-training:stages} shows the stage as one public report describes it, and the dated box below gives the sources. Our version is a toy, and we say plainly what it is. The small model of Book~5 goes through 1\,500 more steps of next-token training at a rate that warms up and then falls linearly from $2 \times 10^{-4}$ to zero. Its data is task-shaped text: tasks of three of the six families of \texttt{lab.tasks} (echo, last word and sum), rendered in the chat template with their answers and end tokens, and joined into one stream with no mask. The other three families (first letter, plural and comparison) appear nowhere in it, so they can tell us whether anything carries over beyond the families themselves. Back on the small model, a run takes two minutes.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,stage/.style={draw,thick,rounded corners=2pt,minimum width=36mm,minimum height=8mm,
+  align=center},note/.style={font=\scriptsize,align=left,text width=36mm,anchor=north},arr/.style={->,thick}]
+\node[stage,fill=gray!12] (pre) at (0,0) {pretraining};
+\node[stage,fill=omDef!15] (mid) at (4.4,0) {mid-training};
+\node[stage,fill=omThm!15] (post) at (8.8,0) {post-training};
+\draw[arr] (pre) -- (mid);
+\draw[arr] (mid) -- (post);
+\node[note] at (0,-0.6) {\textbf{data:} web-scale text\\[2pt]\textbf{rate:} warm-up, then decay\\[2pt]
+  \textbf{share:} the rest of the base model's training compute};
+\node[note] at (4.4,-0.6) {\textbf{data:} up-sampled best web text, plus curated sources: encyclopedias, Q\&A, math,
+  instruction data, a little code\\[2pt]\textbf{rate:} decays linearly to zero\\[2pt]
+  \textbf{share:} 5--10\,\% of the base model's training compute; at 7B, three runs of 50B tokens, averaged};
+\node[note] at (8.8,-0.6) {\textbf{data:} demonstrations with a loss mask (chapter~2), then preferences and
+  rewards (Parts II and III of this book)};
+\end{tikzpicture}
+
+\omcaption{Where \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} sits. The first two stages are as one public report describes them: OLMo~2, a family of open models of 7 to 32 billion parameters, whose report gives the data, the schedule and the share of compute of each. The third is this book's plan. Other labs draw the boundaries differently. Not reproduced here; sources in the ledger of this chapter.}\label{fig:pst:conversations-and-mid-training:stages}
+\end{omfigure}
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s12_mid.py}{1}{18}{A new file: the task text, a window of it, and the model before any fine-tuning, with and without \omterm{def:pst:conversations-and-mid-training:mid}{mid-training}, read from the cache of \texttt{lab.conversations.mid\_trial}.}\label{lst:pst:conversations-and-mid-training:mid}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s12_mid.txt}{After \omterm{def:pst:conversations-and-mid-training:mid}{mid-training}, and before any fine-tuning, the model stops after every reply, and the held-out text loss has risen from 2.872 to 4.592.}
+
+\omterm{def:pst:conversations-and-mid-training:mid}{Mid-training} changed one thing that fine-tuning had to teach in chapter~2: the model now ends every reply with the end token, 1.00 against 0.00, because the task text closes every reply with one. It answers almost nothing yet. Its score is 0.03, made of sums (0.14) and comparisons (0.04), and even echo, which the task text contained about 13\,000 times, scores 0.00. And it has paid for the change: the loss on chapter~2's held-out text rose from 2.872 to 4.592, because for 1\,500 steps the model saw no ordinary text at all.
+
+\section{Measuring mid-training honestly}\label{sec:pst:conversations-and-mid-training:honest}
+
+The question that matters is whether a mid-trained model needs less fine-tuning. We fine-tune both starts exactly as in chapter~2, on 30, 300 and 3\,000 examples of all six families, three seeds each.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s13_mid_sft.py}{1}{16}{A new file: the task score after fine-tuning on each number of examples, from the base model and from the mid-trained one.}\label{lst:pst:conversations-and-mid-training:midsft}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s13_mid_sft.txt}{\omterm{def:pst:conversations-and-mid-training:mid}{Mid-training} adds a few hundredths at every size: 0.13 against 0.08 on 30 examples, 0.36 against 0.31 on 300, 0.57 against 0.55 on 3\,000.}
+
+The mid-trained start is ahead at every size, and on 30 and 300 examples even its lowest seed is above the base model's median. But the lead is small: five hundredths on 30 and 300 examples, two on 3\,000. Read by family, most of it is first letter, a family the task text never contained: 0.22 against 0.04 on 30 examples, 0.70 against 0.48 on 300. So what carried over is not a task. A guess, which these runs do not test, is the habit of one-token replies that the sums gave it. \Cref{fig:pst:conversations-and-mid-training:budget} draws the curves.
+
+Then the cost. \omterm{def:pst:conversations-and-mid-training:mid}{Mid-training} trained on 1\,536\,000 token positions, all of them targets; one fine-tuning run trains on about 410\,000, so \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} cost 3.7 fine-tuning runs (\cref{exo:pst:conversations-and-mid-training:8}). Our demonstrations are generated, so more of them cost nothing, and going from 300 to 3\,000 examples at the same 1\,500 steps, the same compute, gives 0.24 more. Where demonstrations are this cheap, more of them beat \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} by a wide margin. So, on this stand-in, \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} is a mechanism that works and a benefit that is nearly null. The reason a large lab does it is not ours to reproduce. Its fine-tuning sets are small next to what it wants the model to learn: mathematics, code, long documents, knowledge. \omterm{def:pst:conversations-and-mid-training:mid}{Mid-training} puts many billions of tokens of such data into the model at a low rate (three runs of 50 billion for OLMo~2's smallest model), before a far smaller set of fine-tuning examples shapes the format. Our tasks need no knowledge, and fine-tuning learns them in 1\,500 steps either way.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.8cm,xmode=log,xlabel={fine-tuning examples},ylabel={task score, median of 3 seeds},
+  xmin=20,xmax=4500,ymin=0,ymax=0.65,xtick={30,300,3000},xticklabels={30,300,3\,000},tick label style={font=\small},
+  label style={font=\small},legend style={font=\footnotesize,at={(0.5,-0.3)},anchor=north,draw=none,legend columns=1},
+  legend cell align=left,table/col sep=comma,grid=major,grid style={gray!20}]
+\addplot[gray,very thick,mark=square*,error bars/.cd,y dir=both,y explicit] table[x=examples,y=base,
+  y error plus expr=\thisrow{base_hi}-\thisrow{base},y error minus expr=\thisrow{base}-\thisrow{base_lo}]
+  {figdata/post-training/04-conversations-and-mid-training/budget.csv};
+\addplot[omThm,very thick,mark=*,error bars/.cd,y dir=both,y explicit] table[x=examples,y=mid,
+  y error plus expr=\thisrow{mid_hi}-\thisrow{mid},y error minus expr=\thisrow{mid}-\thisrow{mid_lo}]
+  {figdata/post-training/04-conversations-and-mid-training/budget.csv};
+\addplot[omDef,thick,dashed,mark=triangle*,error bars/.cd,y dir=both,y explicit] table[x=examples,y=half,
+  y error plus expr=\thisrow{half_hi}-\thisrow{half},y error minus expr=\thisrow{half}-\thisrow{half_lo}]
+  {figdata/post-training/04-conversations-and-mid-training/budget.csv};
+\legend{from the base model,after mid-training,after mid-training with half corpus text}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Task score after fine-tuning on 30, 300 and 3\,000 examples, from the base model and from two mid-trained ones; bars span three seeds. \omterm{def:pst:conversations-and-mid-training:mid}{Mid-training} costs 1.5 million trained token positions, 3.7 times one fine-tuning run. Data: \texttt{fig\_conv.py}.}\label{fig:pst:conversations-and-mid-training:budget}
+\end{omfigure}
+
+Two mistakes are easy to make in a \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} stage. The first is a template that differs from the fine-tuning template in one character, a space before every message.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s14_space.py}{1}{9}{A new file: \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} on task text with one space more in front of each message, then fine-tuning in the real template.}\label{lst:pst:conversations-and-mid-training:space}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s14_space.txt}{With one space more in front of each message, the mid-trained model stops on 0.88 of the replies instead of 1.00, and after fine-tuning it scores 0.09 and 0.49 instead of 0.13 and 0.57 on 30 and 3\,000 examples.}
+
+\begin{failure}{wrong}{A one-space template mismatch}\label{brk:pst:conversations-and-mid-training:space}
+\textbf{Symptom.} \omterm{def:pst:conversations-and-mid-training:mid}{Mid-training} looks fine and its loss falls as before. Fine-tuned afterwards, the model loses most of what \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} gave: on one seed, 0.09, 0.34 and 0.49 on 30, 300 and 3\,000 examples, against 0.13, 0.34 and 0.57 with the right template, and at 3\,000 examples it ends below the base model's 0.53. \textbf{Cause.} The space joins the first word of each message into a different first token (\cref{exo:pst:conversations-and-mid-training:7}). So the replies the model learned to write after \texttt{<|assistant|>} begin with pieces the real template never uses, and Book~5, chapter~24, showed what a template mismatch costs a model at inference. \textbf{Fix.} Render \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} text with the very function that renders fine-tuning data, and test that the two give the same ids for the same messages.
+\end{failure}
+
+The second would be the learning rate. \omterm{def:pst:conversations-and-mid-training:mid}{Mid-training} continues a run whose rate had decayed to zero, and starting it again at the pretraining peak should throw away what the decay gave.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s15_restart.py}{1}{11}{A new file: \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} on half task text and half corpus text, annealed from $2 \times 10^{-4}$, and restarted on the pretraining schedule at $2 \times 10^{-3}$.}\label{lst:pst:conversations-and-mid-training:restart}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s15_restart.txt}{Restarted at the pretraining peak, the held-out text loss ends at 3.044 instead of 2.939, and the score after 300 examples is 0.38 instead of 0.35. The failure we planned did not happen.}
+
+We had planned this as a failure: the base model's loss jumping when the rate returns to $2 \times 10^{-3}$, and never coming back within the budget. On our model it does not happen. The training loss is lower at every point than with the anneal, and the held-out text loss ends 0.105 higher, 3.044 against 2.939, which is a cost but not a collapse. On this one seed the model even fine-tunes slightly better. A model of 171\,264 parameters, pretrained for 5\,000 steps, has little that a high rate can destroy and much that it can still learn quickly. The published recipes anneal because, at their scale, the decay is where the loss drops (Book~6, chapter~11), and they want the curated data to be what the model sees then. We report the run as it came out. The restart's 0.38 after 300 examples is one seed, and the three seeds of the anneal on the same mix scored 0.34 to 0.35, so the gain may be real; one seed cannot say. We keep the anneal in the rest of the chapter because it is what the published recipes do.
+
+Last, the whole table: the base model, the two mid-trained models, and each fine-tuned on 300 examples, with the text loss of chapter~2 beside the score.
+
+\omcode{code/post-training/04-conversations-and-mid-training/steps/s16_table.py}{1}{15}{A new file: base, mid-trained with and without replayed corpus text, and each after fine-tuning; score, stop rate and text loss, three seeds.}\label{lst:pst:conversations-and-mid-training:table}
+\omoutput{code/post-training/04-conversations-and-mid-training/outputs/s16_table.txt}{Replayed corpus text keeps the text loss at 2.940, and gives up most of the gain. After fine-tuning the text is lost in every row.}
+
+Replaying corpus text works as intended for the text: with half of every batch from the corpus, the text loss after \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} is 2.940, against 4.592 without. It works against the task, though. The mid-trained model with half corpus text stops only 0.86 of the time, and after 300 examples it scores 0.34, between the base model's 0.31 and the other mid-trained model's 0.36. \Cref{exo:pst:conversations-and-mid-training:6} sweeps the share. The last column shows a fact chapter~2 found. Fine-tuning on 300 examples raises the text loss to 6.476, 8.282 and 6.161 in the three rows, so none of the text \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} kept survives the next stage. What the replay protects, it protects only until fine-tuning, unless fine-tuning replays too.
+
+\section{Ghost attention: what the paper did}\label{sec:pst:conversations-and-mid-training:paper}
+
+\begin{paperfile}{Touvron et al., 2023, Llama 2: Open Foundation and Fine-Tuned Chat Models}\label{pap:pst:conversations-and-mid-training:gatt}
+\sfield{The problem} A chat model given an instruction at the start of a dialogue, to answer briefly or to act as some public figure, forgets it after a few turns. Its training data had no reason to teach it otherwise.
+\sfield{The key idea} Build dialogues in which the instruction does hold, then hide it. Take a multi-turn dialogue set, append the instruction to every user message, and let the current chat model write the replies, so that each reply follows the instruction. Then remove the instruction from every user message but the first.
+\sfield{The derivation} There is no new loss. The replies of the earlier turns were written with the instruction in view, and in the edited dialogue they no longer have it, so they would teach the wrong thing; the paper sets the loss of every token of the previous turns to zero, the assistant's included, and trains on the last reply only. The instructions came from three families, hobbies, a language to answer in, and a public figure to act as, combined at random and shortened half of the time.
+\sfield{What actually mattered} The data, not the model. Llama~2 released chat models of 7, 13 and 70 billion parameters; the method was applied after the third round of their RLHF, and the paper reports the instruction held for twenty turns and more, until the context ran out. Its authors call this implementation vanilla.
+\sfield{What superseded it} The paper does not compare it with the plain alternative, dialogues that keep the instruction and train every reply, and we know of no public measurement that does at this scale. \Cref{exo:pst:conversations-and-mid-training:5} makes that comparison on ours.
+\sfield{A small reproduction} Our version needs no sampling, since a program writes every reply that follows a rule. The fade is there on our base model, and the fix works on it: kept in the first turn only, with the last reply trained, the rule holds over five turns although the data had three at most. Nothing of the paper's at 70 billion parameters is reproduced.
+\end{paperfile}
+
+\begin{dated}{2026-11}{Mid-training in public reports (not reproduced)}\label{dat:pst:conversations-and-mid-training:mid}
+The word is young. The report of OLMo~2, a family of fully open models of 7, 13 and 32 billion parameters, published at the end of 2024, calls its second stage \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} in the body of the paper, and ``late-stage curriculum training'' in its abstract. That stage takes 5 to 10\,\% of the training compute, up-samples the best web text, adds curated sources (encyclopedias, question-and-answer sites, mathematics, instruction data and a little code), and lets the learning rate fall linearly to zero; the 7B model was trained this way three times, on 50 billion tokens each, and the three results were averaged. A survey of October 2025 describes \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} as a stage between pretraining and \omterm{def:pst:what-a-base-model-does:post}{post-training}, and organises the literature by data, training strategy and architecture. Other labs use the word for other things, or not at all, and this book does not try to settle it.
+\end{dated}
+This chapter's results are of three tiers. The fade, \omterm{def:pst:conversations-and-mid-training:ghost}{ghost attention}, a user asking against the rule, the mask and the truncation policies are \textbf{measured here}, on the base model of Book~5 and generated conversations, three seeds where a comparison rests on them and one for the single-seed rows marked as such. \omterm{def:pst:conversations-and-mid-training:mid}{Mid-training} is \textbf{a mechanism on a stand-in}: a toy mix on the small model, three seeds, with a gain that is real and nearly null. The public accounts, in the dated box, are \textbf{not reproduced}.
+
+\begin{omsources}
+\item H.~Touvron et al., ``Llama 2: open foundation and fine-tuned chat models'', arXiv:2307.09288, 2023.
+\item Team OLMo, P.~Walsh et al., ``2 OLMo 2 Furious'', arXiv:2501.00656, 2024.
+\item C.~Tu et al., ``A survey on LLM mid-training'', arXiv:2510.23081, 2025.
+\end{omsources}
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pst:conversations-and-mid-training:1}
+In the \omterm{def:pst:conversations-and-mid-training:turn}{multi-turn dataset} of \cref{lst:pst:conversations-and-mid-training:dataset}, what share of all tokens belong to system messages, and what share of the trained tokens are end tokens? Why does the second number matter more for a model that has never written an end token? (\texttt{exercises/shares.py} counts both.)
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:conversations-and-mid-training:2}
+Using the per-rule compliance that \texttt{conversation\_trial} records, tabulate by rule and by turn how often each rule is followed, for both training sets. Which rule fades fastest without \omterm{def:pst:conversations-and-mid-training:ghost}{ghost attention}, and which slips first with it? Suggest a reason from the tokens each rule's form needs. (\texttt{exercises/by\_rule.py}.)
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:conversations-and-mid-training:3}
+Even uncut, a recall conversation returns its word only 17 times in 100. From the output of \cref{lst:pst:conversations-and-mid-training:dataset} and the echo family of chapter~2, explain why, and say which data would raise it.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:conversations-and-mid-training:4}
+In \cref{lst:pst:conversations-and-mid-training:against} the \omterm{def:pst:conversations-and-mid-training:system}{system prompt} wins once the data shows it winning. Write the training mix that would teach the opposite policy, the user's latest request wins, using \texttt{with\_against}, and say what you would measure to check it, turn by turn. Which of the two policies would you ship for a rule about the form of a reply, and which for a rule about safety?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:conversations-and-mid-training:5}
+\omterm{def:pst:conversations-and-mid-training:ghost}{Ghost attention} trains only the last reply. Compare it, on seed~1, with the same conversations trained on every reply (\texttt{data} set to \texttt{held}): rule followed, answer right, and training loss. Does the last-reply mask help here? Why did the paper need it, and why do we not? (\texttt{exercises/ghost\_vs\_held.py}.)
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:conversations-and-mid-training:6}
+Mid-train with a replay share of 0, 0.25, 0.5 and 0.75 of corpus text, one seed each, and tabulate the text loss after \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} and the task score after fine-tuning on 30 and on 300 examples. Which share would you choose, and what would you need to know about the finished model to choose it properly? (\texttt{exercises/replay.py}.)
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:conversations-and-mid-training:7}
+The failure of \cref{brk:pst:conversations-and-mid-training:space} comes from one space. Count, over 1\,000 tasks, how often a leading space changes the first token of the prompt and of the answer, how often the rest of the answer is unchanged, and how many tokens it adds. Explain from these counts why the mid-trained model's format did not carry over to the real template. (\texttt{exercises/spaces.py}.)
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:conversations-and-mid-training:8}
+Count the tokens each stage of \cref{lst:pst:conversations-and-mid-training:midsft} trains on: \omterm{def:pst:conversations-and-mid-training:mid}{mid-training}, and fine-tuning at each size. \omterm{def:pst:conversations-and-mid-training:mid}{Mid-training} is paid once, fine-tuning once per model. For how many fine-tuned models would \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} have to be shared before its cost per model fell below a tenth of one fine-tuning run? Is that the right question for our numbers? (\texttt{exercises/compute.py}.)
+\end{exercise}
+
+\section{Problem: The truncation policy table}
+
+\begin{problem}[{Weekend problem --- The truncation policy table}]\label{pb:pst:conversations-and-mid-training:1}
+A conversation that does not fit must be cut, and the cut decides what the model sees. This problem builds the truncation policy table: the score of each of four cut rules on three kinds of conversation, for two models, and the turns each rule keeps.
+
+\medskip\noindent\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Before running anything, fill in a table of \texttt{left}, \texttt{recent}, \texttt{system} and \texttt{first} against three kinds of conversation: a rule in the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, a word given in turn~1 and asked for in turn~5, a plain task in turn~5. Mark each cell ``keeps what is needed'', ``loses it'' or ``depends on the model'', and say why.
+\item Which cell do you expect to depend on how the model was trained, and in which direction?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Measure.}
+\begin{enumerate}[resume]
+\item Run \texttt{exercises/policy\_table.py}. It prints the table for the model with rules in one-turn data and for the ghost-attention model, median of three seeds, and a reference column \texttt{short}, the first and last turns alone.
+\item Compare with your predictions. Which cell surprised you, and what in the training data explains it?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- What each policy keeps.}
+\begin{enumerate}[resume]
+\item The same script prints, for each policy, how often each of turns~1 to~4 survives the cut. Which policy most often keeps the turn just before the last, and which never does?
+\item A user asks in turn~5 about turn~4 (``and the plural of it?''). Which policy serves that conversation, and which serves the recall conversation? Can one policy of the four serve both within 56 tokens?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Design.}
+\begin{enumerate}[resume]
+\item Write a fifth policy that keeps the \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, the first turn and the turn before the last, and drops the rest. Measure which turns it keeps, and how often it cannot fit them at all.
+\item Write down the policy you would ship for a product whose \omterm{def:pst:conversations-and-mid-training:system}{system prompt} holds its rules and whose first message often holds a document, and say which measurement you would run before shipping it.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{post-training}]\label{iq:pst:conversations-and-mid-training:1}
+What should the \omterm{def:pst:supervised-fine-tuning:mask}{loss mask} be for a multi-turn conversation, and what goes wrong if you train on every token?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, applied}]\label{iq:pst:conversations-and-mid-training:2}
+A chat model stops following its \omterm{def:pst:conversations-and-mid-training:system}{system prompt} after a few turns of a long conversation. Give two different causes and say how you would tell them apart.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, research}]\label{iq:pst:conversations-and-mid-training:3}
+Explain \omterm{def:pst:conversations-and-mid-training:ghost}{ghost attention}. Why does it set the loss of the earlier turns to zero?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, applied}]\label{iq:pst:conversations-and-mid-training:4}
+Design the truncation for a chat product with a \omterm{def:pst:conversations-and-mid-training:system}{system prompt}, a first user message that often holds a long document, and a growing history. What would you keep, what would you drop, and what would you measure?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, post-training}]\label{iq:pst:conversations-and-mid-training:5}
+What is \omterm{def:pst:conversations-and-mid-training:mid}{mid-training}, and how would you decide whether a \omterm{def:pst:conversations-and-mid-training:mid}{mid-training} stage is worth its compute?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{evals}]\label{iq:pst:conversations-and-mid-training:6}
+How would you measure multi-turn instruction following without human raters, and which controls does the measurement need?
+\end{interviewq}

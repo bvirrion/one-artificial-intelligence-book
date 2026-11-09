@@ -1,0 +1,319 @@
+\chapter{Scaling RL Infrastructure}\label{ch:pst:scaling-rl-infrastructure}
+
+We split the RL loop of \cref{ch:pst:building-rl-environments} into three processes on one laptop: one writes replies, one grades them, one learns. On sums the three take turns and the run is the old one, number for number. Then we give the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} programs to test on 3\,000 inputs each, and the learner is idle 94 percent of the time. We let the writer run ahead with the weights it has, and in under five seconds 88 batches wait in front of the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}, the learner trains on replies written thirteen updates ago, and the score after 30 updates falls from 0.96 to 0.74. We stop the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} dead on one program that never ends: the three processes stay alive, the logs go quiet, and twenty seconds later the run is still at update 5 of 30. And we let the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} return its grades shortest reply first, as a \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} that runs replies in parallel would: the learner attaches each reward to the wrong sample, no error is raised, and a run that should reach 0.55 ends at 0.14.
+
+This chapter builds that system, \texttt{lab.rl\_infra}, measures where its time goes, and stages its failures one at a time. On one core per process it is a lesson in structure, not in speed: the sampler here is a pocket model, the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} a small interpreter, and no GPU is involved; where a large run's sampler is the slow part, the laptop can only show the shape. The structure is \textbf{measured here}; the picture of a thousand workers comes from a simulator and is labelled \textbf{simulated}; what large systems have published is in \cref{dat:pst:scaling-rl-infrastructure:record}, \textbf{not reproduced}.
+
+\section{Three jobs with three shapes}\label{sec:pst:scaling-rl-infrastructure:jobs}
+
+Every update of \cref{ch:pst:rl-with-verifiable-rewards,ch:pst:building-rl-environments} did three things in a row: write $k$ replies to each of 16 prompts with the current policy, grade each reply in a fresh reset of its environment, and take a policy-gradient step. \texttt{time\_phases} runs that loop and times each phase.
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s01_phases.py}{1}{16}{A new file: twenty updates of the one-process loop on three tasks, each phase timed.}\label{lst:pst:scaling-rl-infrastructure:s01}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s01_phases.txt}{Timings on this laptop. On sums, writing the replies takes half of an update and grading almost nothing; on programs with 3\,000 tests, grading takes 60 percent.}
+
+The three phases have different shapes. Sampling needs the policy's weights and runs the model forward, token by token; at scale it is the work of many accelerators. Grading needs no weights at all, only the environment: an interpreter, a test runner, a sandbox, a judge; it runs on ordinary processors and can be killed and restarted without losing anything but the work in hand. Learning needs the weights, their gradients and the optimiser state, and there is one copy of those. Each shape is a different kind of process.
+
+\begin{definition}[Sampling worker]\label{def:pst:scaling-rl-infrastructure:sampler}
+A \emph{sampling worker}\index{sampling worker} is a process that holds a copy of the policy's weights, writes replies with it, and sends them on to be graded and learned from; it never changes the weights itself, it only replaces them with the ones the learner sends.
+\end{definition}
+
+\begin{definition}[Grading worker]\label{def:pst:scaling-rl-infrastructure:grader}
+A \emph{grading worker}\index{grading worker} is a process that turns replies into rewards by running the environment's \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} on each; it holds no policy, and its cost depends on the replies it is given.
+\end{definition}
+
+\begin{definition}[Learner process]\label{def:pst:scaling-rl-infrastructure:learner}
+The \emph{learner process}\index{learner process} owns the trainable weights and the optimiser; it takes graded batches, turns each into an update, and sends the new weights to the \omterm{def:pst:scaling-rl-infrastructure:sampler}{sampling workers}.
+\end{definition}
+
+The three talk through inboxes. Each process listens on a socket of Book~9's port range, a thread per connection reads messages framed with \texttt{lab.ddp}'s length prefix (Book~8, chapter~7, imported and not changed) and puts them in one queue, and the sender's \texttt{put} returns only when the reader says the message is in the queue.
+
+\omcode{code/lab/rl_infra.py}{57}{92}{An inbox's reader and a channel's \texttt{put}. The acknowledgement \texttt{k} is sent only after \texttt{q.put}, which waits while the queue is full; a channel with a timeout gives up with \texttt{PeerLost}.}\label{lst:pst:scaling-rl-infrastructure:inbox}
+
+The sampler is a loop around the sampling of \cref{ch:pst:building-rl-environments}. Before each batch it takes every message waiting for it, and waits for one when the rules say so; then it writes the batch, gives every reply an identifier, and sends the texts to the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} and the tokens, with the version of the weights that wrote them, to the learner.
+
+\omcode{code/lab/rl_infra.py}{152}{187}{The body of \texttt{sampler\_main}. \texttt{settled} counts the batches the learner has trained on or dropped; in sync mode the sampler waits until all it has sent are settled, in async mode until no more than \texttt{max\_stale} are not.}\label{lst:pst:scaling-rl-infrastructure:sampler}
+
+The \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} is shorter: take a batch, reset the environment to each reply's seed, grade, send the pairs of identifier and reward to the learner, with the depth of its own queue.
+
+\omcode{code/lab/rl_infra.py}{205}{221}{The loop of \texttt{grader\_main}. The two \texttt{fail} lines are the chapter's staged failures; \texttt{reorder} returns the grades of short replies first.}\label{lst:pst:scaling-rl-infrastructure:grader}
+
+\texttt{run\_system} is the learner. It starts the two workers, waits until both have loaded their model and opened their inbox, and only then starts the clock, sends the first weights, and loops: take a message, file a rollout or a set of rewards under its batch number, and when a batch has both, match them, take the policy-gradient step of \cref{ch:pst:building-rl-environments} and send the new weights.
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s02_three.py}{1}{13}{A new file: the three processes on sums, 60 updates, and the share of the run each process spent working.}\label{lst:pst:scaling-rl-infrastructure:s02}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s02_three.txt}{Timings on this laptop. In sync mode the processes take turns: sampler and learner work 45 and 41 percent of the time, the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} 5.}
+
+The three shares add up to about 90 percent: in sync mode one process works while the other two wait, and the rest is the time messages and weights spend in flight. The scores are those of the one-process loop to the last digit, which \cref{lst:pst:scaling-rl-infrastructure:s10} shows at 200 updates: the same prompts, the same draws and the same steps, only in three address spaces. That is the first thing to check after splitting a loop, and the cheapest.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,box/.style={draw,rounded corners=2pt,align=center,minimum height=1.0cm,inner sep=4pt,text width=3.0cm},q/.style={draw,minimum width=0.28cm,minimum height=0.5cm,inner sep=0pt},>=stealth]
+\node[box,fill=omDef!12] (s) at (0,0) {sampling worker\\\scriptsize policy copy, writes replies};
+\node[box,fill=omThm!10] (g) at (7.4,0) {grading worker\\\scriptsize environment, no weights};
+\node[box,fill=omDef!25] (l) at (3.7,-3.0) {learner process\\\scriptsize weights, optimiser};
+\foreach \i in {0,1,2} {\node[q] at (4.6+0.28*\i,0) {};}
+\node[font=\scriptsize,above] at (4.88,0.3) {grader inbox};
+\draw[->,thick] (s) -- node[below,font=\scriptsize]{texts, ids} (4.46,0);
+\draw[->,thick] (5.3,0) -- (g);
+\draw[->,thick] (s.south) to[bend right=20] node[pos=0.45,left=3pt,font=\scriptsize,align=right]{tokens, ids,\\version} (l.west);
+\draw[->,thick] (g.south) to[bend left=20] node[pos=0.45,right=3pt,font=\scriptsize,align=left]{(id, reward),\\queue depth} (l.east);
+\draw[->,thick,omThm] (l.north) -- node[right,font=\scriptsize]{new weights} (s.south east);
+\end{tikzpicture}
+\par\smallskip
+\omcaption{The three processes of \texttt{lab.rl\_infra} and what they send. Each has an inbox, a socket and a bounded queue; only the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s is drawn. The learner matches a batch's tokens and its rewards by identifier.}\label{fig:pst:scaling-rl-infrastructure:processes}
+\end{omfigure}
+
+\section{Where the time goes}\label{sec:pst:scaling-rl-infrastructure:time}
+
+Programs with 3\,000 tests made grading the slowest phase in \cref{lst:pst:scaling-rl-infrastructure:s01}. In three processes that becomes visible as idle time everywhere else.
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s03_slow.py}{3}{16}{Change these lines of the previous file: the program task of \cref{ch:pst:rewards-for-code-and-proofs}, graded on the inputs $-1\,500$ to $1\,499$, and 30 updates.}\label{lst:pst:scaling-rl-infrastructure:s03}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s03_slow.txt}{Timings on this laptop. The \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} works 81 percent of the run; the learner 6.}
+
+The learner is idle 94 percent of the time, and the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s share is larger than the 60 percent of \cref{lst:pst:scaling-rl-infrastructure:s01}. The difference is the policy. Twenty updates from the start, nearly every program was wrong, and a wrong program fails at the first test; after 30 updates nearly every program is right and runs all 3\,000. \Cref{exo:pst:scaling-rl-infrastructure:3} measures it: about 15 times more grading time for a right program than for a wrong one. A \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s cost is a property of the policy as much as of the environment, and it grows as the policy learns. A system sized from the costs of the first hour of a run is undersized by its last.
+
+Waiting for the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} is a choice the sampler makes. It could go on writing with the weights it has.
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s04_async.py}{12}{21}{Change these lines of the previous file: the sampler writes ahead with the weights it has, with no bound, and the report adds the staleness and, at six even times, the batches waiting for the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}.}\label{lst:pst:scaling-rl-infrastructure:s04}
+\begin{failure}{wrong}{Faster, busier and worse}\label{brk:pst:scaling-rl-infrastructure:ahead}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s04_async.txt}{Timings on this laptop. The \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} is busy 95 percent of the time and the sampler 73; the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s queue grows by about 20 batches a second while about 7 leave it.}
+Everything got busier and the run got worse. The sampler writes a batch in a few hundredths of a second and the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} needs a few tenths, so the queue in front of the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} grows by about twenty batches a second; by the end 88 are waiting, all of them written by weights the learner has already left behind, and most will never be graded before the run stops. The learner trained on batches 4.5 updates old on average and 13 at worst, and its score after 30 updates is 0.74 against 0.96 in sync. The run was faster, 4.5 seconds against 8.0, partly for a bad reason: a stale policy writes more wrong programs, and wrong programs are cheap to grade.
+\end{failure}
+
+\section{Queues and backpressure}\label{sec:pst:scaling-rl-infrastructure:queues}
+
+The queue grew because nothing stopped the sampler. Two things can: a limit on the queue, so that a put waits for room, and a limit on how far the sampler may run ahead of the learner.
+
+\begin{definition}[Backpressure]\label{def:pst:scaling-rl-infrastructure:backpressure}
+\emph{Backpressure}\index{backpressure} is a queue's limit acting on its senders: when the queue is full a sender waits until the reader makes room, so that a slow stage slows the stages that feed it instead of letting their work pile up.
+\end{definition}
+
+In \texttt{lab.rl\_infra} it is the acknowledgement of \cref{lst:pst:scaling-rl-infrastructure:inbox}: the reader thread sends it only after its \texttt{q.put} returns, and \texttt{q.put} waits while the queue holds \texttt{cap} messages, so the sampler's \texttt{put} to a full \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} waits too.
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s05_caps.py}{1}{14}{The file of \cref{lst:pst:scaling-rl-infrastructure:s04} with its report replaced by a table: no cap, caps of 8, 2 and 1 batches, no cap but a bound of 2 batches ahead, and sync.}\label{lst:pst:scaling-rl-infrastructure:s05}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s05_caps.txt}{Timings on this laptop. The cap bounds the queue exactly, and with it the staleness; the score after 30 updates rises from 0.66 with no cap to 0.95 with a cap of 1, against 0.96 in sync.}
+
+With a cap of 2 the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s queue never holds more than 2 batches, the worst staleness falls from 13 to 4, and the score is back to 0.94; the run takes 5.9 seconds instead of 7.9 in sync. A bound on the sampler's lead does the same from the other end and bounds the staleness directly, 2 at worst. The two are not the same limit: a cap on one queue says nothing about batches already past it, in the learner's inbox or in a second \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s, while a bound on the lead counts every batch the learner has not yet settled, wherever it is. A real system needs the second for the policy's sake and the first for each process's memory. Each row is one run of one seed; \cref{sec:pst:scaling-rl-infrastructure:staleness} measures what staleness costs with three.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.2cm,xmin=0,ymin=-5,xlabel={seconds since the first weights},ylabel={batches waiting},legend style={at={(0.03,0.97)},anchor=north west,font=\scriptsize,fill=white,draw=none},legend cell align=left,tick label style={font=\scriptsize},label style={font=\small}]
+\addplot[omThm,thick] table[x=t,y=depth,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/measured_depth_nocap.csv};
+\addplot[omDef,thick,densely dashed] table[x=t,y=depth,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/measured_depth_cap2.csv};
+\addplot[black,thick,dotted] table[x=t,y=depth,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/measured_depth_sync.csv};
+\legend{async\, no cap,async\, cap 2,sync}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip
+\omcaption{The batches waiting in the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s inbox each time it finished one, for the slow \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} of \cref{lst:pst:scaling-rl-infrastructure:s03}, on this laptop. With no cap the queue grows for the whole run; with a cap of 2 it stays at 2, and the sampler waits instead; in sync it is always empty, and everyone waits. One run each. Data: \texttt{bench\_infra.py}.}\label{fig:pst:scaling-rl-infrastructure:depth}
+\end{omfigure}
+
+\section{Staleness: how old a policy may be}\label{sec:pst:scaling-rl-infrastructure:staleness}
+
+A batch written by old weights and used to update new ones is off-policy, by a measurable amount.
+
+\begin{definition}[Policy staleness]\label{def:pst:scaling-rl-infrastructure:staleness}
+The \emph{policy staleness}\index{policy staleness} of a batch is the number of updates the learner has made between the weights that wrote the batch and the weights the batch updates; a fresh batch has staleness 0.
+\end{definition}
+
+It is counted in updates, not in seconds: the policy changes once per update, however long an update takes, and a lag of two seconds is no lag in a run that updates once a minute and forty updates in one that updates twenty times a second (\cref{exo:pst:scaling-rl-infrastructure:1}). Book~8 (chapter~9) met the same idea for gradients computed on old weights; here it is the data, not the gradient, that is old.
+
+To measure what staleness costs, apart from everything else that three processes change, \texttt{stale\_trial} does it in one process: it keeps the last few versions of the weights, writes each batch with the one $s$ updates old, and updates the current weights with plain REINFORCE, as if the batch were fresh. It also logs, per token, how far apart the two policies are: the mean absolute log-ratio between the current policy's probability of each sampled token and the sampling policy's, the logarithm of Book~4's importance ratio (chapter~11).
+
+\omcode{code/lab/rl_infra.py}{416}{437}{The loop of \texttt{stale\_trial}. \texttt{behind} holds the last $s + 1$ versions of the weights, and the sampler is loaded with the oldest.}\label{lst:pst:scaling-rl-infrastructure:stale}
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s06_stale.py}{1}{16}{A new file: 200 updates on sums at staleness 0, 2, 8 and 32, three seeds each.}\label{lst:pst:scaling-rl-infrastructure:s06}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s06_stale.txt}{The median score after 200 updates falls from 0.48 fresh to 0.35 at staleness 2, 0.13 at 8 and 0.02 at 32; the log-ratio is 0 for fresh batches and grows with staleness.}
+
+Staleness costs more than it seems it should. At staleness 2, two updates of a few hundredths of a nat each, the median score after 200 updates is 0.35 against 0.48, and at 8 every seed ends below where it started: an update computed as if the batch were fresh pushes up the probability of replies the current policy no longer writes in the same proportions, and with no correction the push is in the wrong direction often enough to undo the learning. Seed~2, whose policy starts at 0.06 and does not learn even fresh, is the lowest of every row and says nothing about staleness. The log-ratio column is the check a running system can afford: it needs only the log-probabilities the sampler already computed and the learner's own, and it is exactly 0 when the batch is fresh. At staleness 2 it is about 0.1 nat per token, at 8 about 0.4, and at 32 it reaches 2.4 by the end of the run.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.8cm,xmin=0,xmax=200,ymin=0,ymax=0.72,xlabel={RL updates},ylabel={score, median of 3 seeds},legend style={at={(0.97,0.97)},anchor=north east,font=\scriptsize,fill=white,draw=none},legend cell align=left,legend columns=2,tick label style={font=\scriptsize},label style={font=\small}]
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=update,y=m0,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/stale.csv};
+\addplot[omDef,thick,densely dashed,mark=o,mark size=1.2pt] table[x=update,y=m2,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/stale.csv};
+\addplot[omThm,thick,mark=square*,mark size=1.2pt] table[x=update,y=m8,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/stale.csv};
+\addplot[omThm,thick,dotted,mark=triangle*,mark size=1.4pt] table[x=update,y=m32,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/stale.csv};
+\legend{staleness 0,staleness 2,staleness 8,staleness 32}
+\end{axis}
+\end{tikzpicture}
+\par\smallskip
+\omcaption{The score on sums during 200 updates, with batches written by the weights of 0, 2, 8 and 32 updates earlier and no correction, median of three seeds; the lowest and highest seeds at update 200 are in \cref{lst:pst:scaling-rl-infrastructure:s06}. Data: \texttt{fig\_infra.py}.}\label{fig:pst:scaling-rl-infrastructure:stale}
+\end{omfigure}
+
+Two remedies exist and both appear in published systems. The first bounds the staleness, as the cap and the bound of \cref{lst:pst:scaling-rl-infrastructure:s05} did. The second corrects for it: weight each token's term by the importance ratio, clipped as PPO clips it (\cref{ch:pst:ppo-for-language-models}), so that a token the current policy would write less often counts for less; IMPALA's V-trace and the decoupled objective of AReaL are of this kind (\cref{dat:pst:scaling-rl-infrastructure:record}). The chapter's steps measure only the first; \cref{exo:pst:scaling-rl-infrastructure:7} measures the second.
+
+\section{Graders fail}\label{sec:pst:scaling-rl-infrastructure:fail}
+
+A \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} runs code a policy wrote. In \cref{ch:pst:rewards-for-code-and-proofs} the interpreter had a step limit; the staged \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} of this section, at batch 5, runs one program without it, a program that jumps to itself.
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s07_hang.py}{1}{26}{A new file: run the system in a thread and report how it ended or, after 20 seconds, what it is doing. The \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} hangs at batch 5; no timeout anywhere.}\label{lst:pst:scaling-rl-infrastructure:s07}
+
+\begin{failure}{hangs}{Three processes alive, and no update}\label{brk:pst:scaling-rl-infrastructure:hang}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s07_hang.txt}{After 20 seconds the run is at update 5 of 30, and all three processes are alive.}
+The \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} is inside the program, the sampler waits for weights in sync mode, and the learner waits for a reward in \texttt{inbox.get()} with no timeout. Nothing has crashed, so nothing reports anything: no exception, no exit code, no line in any log. A watcher that checks whether the processes are running sees three healthy processes. Only the update counter, read from outside, says the run has stopped.
+\end{failure}
+
+A timeout turns the silence into an error. A supervisor turns the error into a restart: the learner notices that the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} has graded nothing new for \texttt{timeout} seconds while work is waiting, kills it, starts a fresh one, drops the batches it held and counts them, and tells the sampler that those batches are settled so that it does not wait for them for ever.
+
+\omcode{code/lab/rl_infra.py}{308}{334}{The learner's supervision. A heartbeat counts as progress only if the number of batches graded has grown, unless \texttt{liveness} is \texttt{beat}; a \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} that has exited is restarted at once.}\label{lst:pst:scaling-rl-infrastructure:supervise}
+
+The obvious liveness signal is a heartbeat, a message the worker sends every half second to say it is alive. \texttt{lab.rl\_infra} sends it from a thread of its own, as most systems do, so that a long grading job does not stop it.
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s08_supervise.py}{23}{36}{Change these lines of the previous file: a timeout of 2 seconds; then a supervisor that treats any heartbeat as alive; then one that asks for progress; and a \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} that dies at batch 5.}\label{lst:pst:scaling-rl-infrastructure:s08}
+\begin{failure}{hangs}{A heartbeat from a stuck process}\label{brk:pst:scaling-rl-infrastructure:beat}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s08_supervise.txt}{The timeout ends the run with an error at update 5. The supervisor that trusts heartbeats never acts; the one that asks for progress restarts the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} once, loses one batch and finishes. A \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} that dies is restarted the same way.}
+The heartbeat thread beats while the main loop is stuck. That is what it was designed to do, and it is why it proves nothing: the thread is alive, so the process is alive, and the work is not being done. A heartbeat must carry a measure of progress, here the number of batches graded, and the supervisor must ask whether it has grown. Book~8 (chapter~14) reached the same rule for a trainer's ranks, with a step counter. The cost is visible in the counters: one batch of 64 replies lost per restart, which is cheap; a restarted \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} keeps nothing, which is why grading is the job to make stateless.
+\end{failure}
+
+A crash is easier than a hang because the process ends. The staged one exits with code 1 at batch 5, a stand-in for a \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} killed by its memory limit on a program that allocates without end, which this interpreter cannot do. The supervisor sees the exit and restarts at once. Without it, the learner would wait for the dead \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s rewards exactly as it waited for the hung one's; an exit is a signal only to whoever is watching for it.
+
+A timeout has a trap of its own. A put that gives up has not necessarily failed: \cref{exo:pst:scaling-rl-infrastructure:4} shows a timed-out message arriving after all, and its retry arriving a second time. Anything that may be sent twice must be safe to receive twice, which the learner's filing of rewards under their batch number is, and a learner that counted arrivals would not be.
+
+\section{Attaching rewards to samples}\label{sec:pst:scaling-rl-infrastructure:match}
+
+A \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} that runs replies in parallel, or in a pool of sandboxes, returns them as they finish, not in the order it received them. \texttt{grader\_main} with \texttt{reorder} does the simplest version of that, shortest reply first. The learner must then find each reward's sample.
+
+\omcode{code/lab/rl_infra.py}{250}{255}{\texttt{match}: by identifier, or, the staged bug, by position.}\label{lst:pst:scaling-rl-infrastructure:match}
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s09_match.py}{1}{16}{A new file: three samples graded out of order, and 100 updates on sums with rewards matched by identifier and by position, three seeds.}\label{lst:pst:scaling-rl-infrastructure:s09}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s09_match.txt}{Matched by position, the reward of the third sample goes to the first. Seeds 1 and 3 reach 0.55 and 0.43 by identifier and end at 0.14 and 0.04 by position; seed~2 learns almost nothing either way.}
+
+\begin{failure}{wrong}{Every reward on the wrong sample}\label{brk:pst:scaling-rl-infrastructure:position}
+Nothing in the run is wrong except the numbers. Every batch has 64 rewards for 64 samples, every step is taken, the training reward looks like a training reward, and the score falls slowly, which is what a run with a learning rate a little too high looks like. Seed~1 goes from 0.45 to 0.14 in 100 updates; with the identifiers it goes to 0.55. The bug needs two things at once, a matching by position and a \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} that reorders, and each alone is harmless: \cref{exo:pst:scaling-rl-infrastructure:5} turns the reordering off and the position matching learns exactly as the identifiers do, which is how such a bug survives until someone makes the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} faster.
+\end{failure}
+
+The test that catches it does not train anything: give the matcher three identifiers and grades in another order, and check that each reward lands on its own sample. It is the first test of \texttt{test\_behaviour.py}, and it fails on the position version. The general rule is the one of every distributed system: anything that crosses a process boundary carries its identity with it, and nothing is matched by arrival order.
+
+\section{Three processes against one}\label{sec:pst:scaling-rl-infrastructure:full}
+
+The full RL run of sums, 200 updates, as one process, as three in sync and as three with the sampler allowed two batches ahead:
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s10_full.py}{1}{31}{A new file: the loop of \texttt{env\_kit.env\_rl} timed in one process, and the same run as three processes in sync and in async mode, each scored every 50 updates with the scoring time left out.}\label{lst:pst:scaling-rl-infrastructure:s10}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s10_full.txt}{Timings on this laptop. Sync gives the one-process scores exactly, 0.54 to 0.59, in about the same time; async reaches update 200 in 4.5 seconds against 7.3, with a score of 0.55 against 0.59.}
+
+On this laptop three processes in sync are no faster than one: they take turns, and the turns are what the one process did. Async overlaps sampling with learning and finishes in 60 percent of the time, at a lower score; one seed, so the size of the loss is a measurement of this run, and \cref{lst:pst:scaling-rl-infrastructure:s06} is the evidence that the direction is general. The gain the structure buys comes from what one process cannot do: put the sampler on hardware made for generation, the learner on hardware made for training, the \omterm{def:pst:rl-with-verifiable-rewards:grader}{graders} on as many processors as the environments need, and grow each on its own. That needs more machines than this one, and the next section models them.
+
+\section{A simulator for the big picture}\label{sec:pst:scaling-rl-infrastructure:sim}
+
+\texttt{simulate} is a discrete-event model in the manner of Book~8's cluster simulator (chapter~21): $n$ samplers each write one batch at a time, $n$ \omterm{def:pst:rl-with-verifiable-rewards:grader}{graders} each grade one, the learner takes a fixed number of graded batches per update, and a sampler waits while more than a bound's worth of batches are written and not yet learned from. Its times are drawn from ones measured on this laptop.
+
+\omcode{code/lab/rl_infra.py}{492}{515}{The event loop of \texttt{simulate}: a batch written goes to the \omterm{def:pst:rl-with-verifiable-rewards:grader}{graders}, a batch graded to the learner, an update finished releases the samplers that were waiting.}\label{lst:pst:scaling-rl-infrastructure:simulate}
+
+\omcode{code/post-training/20-scaling-rl-infrastructure/steps/s11_simulate.py}{1}{24}{A new file: the times of 40 updates of programs with 3\,000 tests, measured, then the simulator at 10, 100 and 1\,000 samplers with bounds of 1, 2 and 8 updates ahead.}\label{lst:pst:scaling-rl-infrastructure:s11}
+\omoutput{code/post-training/20-scaling-rl-infrastructure/outputs/s11_simulate.txt}{A simulator fed with times measured on this laptop. With a bound of 1, which is sync, the learner is busy 24 percent of the time whatever the number of samplers; with a bound of 8 and 100 samplers it is busy all the time.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=11cm,height=5.4cm,xmin=1,xmax=1000,ymin=0,ymax=1.05,xlabel={samplers (and as many graders)},ylabel={learner busy share},legend style={at={(0.03,0.97)},anchor=north west,font=\scriptsize,fill=white,draw=none},legend cell align=left,tick label style={font=\scriptsize},label style={font=\small},title={SIMULATOR},title style={font=\small}]
+\addplot[omThm,thick,mark=*,mark size=1.2pt] table[x=n,y=b8,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/measured_sim.csv};
+\addplot[omDef,thick,densely dashed,mark=o,mark size=1.2pt] table[x=n,y=b2,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/measured_sim.csv};
+\addplot[black,thick,dotted,mark=square*,mark size=1.2pt] table[x=n,y=b1,col sep=comma]{figdata/post-training/20-scaling-rl-infrastructure/measured_sim.csv};
+\legend{8 updates ahead,2 updates ahead,1 (sync)}
+\end{semilogxaxis}
+\end{tikzpicture}
+\par\smallskip
+\omcaption{Simulated, not measured: the learner's busy share against the number of samplers, with 10 batches per update and sampling, grading and learning times drawn from ones measured on this laptop. Each curve flattens where the bound, not the number of samplers, limits the batches in flight. The times come from another measurement than those of \cref{lst:pst:scaling-rl-infrastructure:s11}, so the shares differ from its table by a few points. Data: \texttt{bench\_infra.py}.}\label{fig:pst:scaling-rl-infrastructure:sim}
+\end{omfigure}
+
+Two numbers decide the curve, and neither is the number of samplers. The learner needs 10 batches per update; with a bound of $b$ updates, at most $10b$ batches are in flight. With a bound of 1 the learner waits for the slowest of each round of ten, and adding samplers past ten adds nothing; with 8, eighty batches can be in flight, enough to hide the grading time, and the learner is fed from about twenty samplers on. Past the bound, extra samplers sit idle: the samplers' busy share in \cref{lst:pst:scaling-rl-infrastructure:s11} falls to 0 percent at 1\,000. The bound that keeps staleness low is the same number that caps the useful fleet, and the price of a busier learner is the staleness of the last column, 6.9 updates, whose cost \cref{lst:pst:scaling-rl-infrastructure:s06} measured. The balance equation of the weekend problem says the same thing on paper: a fleet is sized by the rate each job can sustain and the latency the bound allows, not by its count.
+
+A fault-tolerant version of the three-job system saves less than a trainer does. The learner's weights, optimiser state and update counter must be saved, as in Book~8 (chapter~14); so must the samplers' random state if the run is to be reproduced, and the identifiers of the batches in flight, so that a resumed learner does not wait for rewards of batches nobody will send again. The \omterm{def:pst:rl-with-verifiable-rewards:grader}{graders} and the queues need nothing: they are dropped, and their batches counted as lost.
+
+\section{Systems at scale}\label{sec:pst:scaling-rl-infrastructure:record}
+
+The shape of \texttt{lab.rl\_infra}, actors that write and a learner that updates, with a queue between and a correction for the lag, was published for game-playing agents before it was used for language models.
+
+\begin{dated}{2026-11}{Two published systems (not reproduced)}\label{dat:pst:scaling-rl-infrastructure:record}
+IMPALA (Espeholt et al., 2018) has actors that each run a copy of the policy, send whole trajectories with the probabilities of their actions to a learner through a queue, and fetch the latest weights at the start of each trajectory; the paper names the gap \emph{policy-lag}, counts it in learner updates, and corrects for it with an importance-weighted target, V-trace. Its fastest configuration reports 250\,000 frames per second with 500 processors and one GPU, and its appendix shows learning with V-trace degrading less than with no correction as the lag grows. AReaL (Fu et al., 2025) applies the same split to the RL of reasoning models: generation never waits for training, a hyperparameter bounds the staleness and requests that would exceed it are refused, and a staleness-aware variant of PPO corrects the rest. Its version~1 reports up to 2.57 times the training speed of synchronous systems on the same number of GPUs, on a cluster of 64 nodes of 8 H800 GPUs; in its ablation on a 1.5B model, with a maximum staleness of 4 and no correction, the score on AIME24 is 23.3 against 42.0 in sync, and 42.2 with the correction. All are reported results; none is reproduced here.
+\end{dated}
+
+\section{What this result does not prove}\label{sec:pst:scaling-rl-infrastructure:notprove}
+
+The runs prove, for three processes on one laptop, pocket policies and two environments, that splitting the loop in sync mode changes no number; that a slow \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} leaves the learner idle 94 percent of the time, and that letting the sampler run ahead without a limit fills the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s queue at the rate of the speed difference while the policy trains on stale batches and ends worse (0.74 against 0.96 after 30 updates, one seed); that a cap or a bound limits both; that uncorrected staleness of 2, 8 and 32 updates lowers the median score after 200 updates from 0.48 to 0.35, 0.13 and 0.02 (three seeds); that a \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} stuck in a program leaves three live processes and no progress, that a heartbeat from a thread does not detect it and a progress counter does; and that rewards matched by position after a reordering lower seed~1's score to 0.14 against 0.55, with no error. They do not prove how these numbers scale: the simulator is a model with this laptop's times, the samplers here are not GPUs, and the published systems of \cref{dat:pst:scaling-rl-infrastructure:record} differ in every component. Published fleet sizes of commercial runs have no primary source and are not given.
+
+The system's structure and failures are \textbf{measured here}; the fleet curves are \textbf{simulated}; the systems of \cref{dat:pst:scaling-rl-infrastructure:record} are \textbf{not reproduced}.
+
+\begin{omsources}
+\item L.~Espeholt et al., ``IMPALA: scalable distributed deep-RL with importance weighted actor-learner architectures'', ICML 2018; arXiv:\allowbreak 1802.01561.
+\item W.~Fu et al., ``AReaL: a large-scale asynchronous reinforcement learning system for language reasoning'', 2025, arXiv:\allowbreak 2505.24298 (version~1).
+\end{omsources}
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pst:scaling-rl-infrastructure:1}
+A supervisor drops any batch written more than two seconds before the learner uses it. On this laptop's async run of \cref{lst:pst:scaling-rl-infrastructure:s10}, which made 200 updates in 4.5 seconds, how many updates is two seconds? On a large run that makes one update a minute? Using \cref{lst:pst:scaling-rl-infrastructure:s06}, say for which of the two the rule is too loose and for which too strict, and give the rule that means the same thing on both.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:scaling-rl-infrastructure:2}
+In \cref{lst:pst:scaling-rl-infrastructure:s04} the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s queue grows by about 20 batches a second while about 7 leave it. Estimate from the queue depths printed how many batches the sampler wrote that were never graded, and what share of the sampler's 73 percent was wasted. What does a cap of 2 do with that work instead?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:scaling-rl-infrastructure:3}
+\texttt{exercises/grade\_cost.py} times one reply to the program task of \cref{lst:pst:scaling-rl-infrastructure:s03} for a right program and two wrong ones. Run it. Why does a wrong program cost almost nothing, even one right on half the inputs? Use the result to explain why the \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s share grew from \cref{lst:pst:scaling-rl-infrastructure:s01} to \cref{lst:pst:scaling-rl-infrastructure:s03}, and why the async run of \cref{lst:pst:scaling-rl-infrastructure:s04} was faster than it deserved.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:scaling-rl-infrastructure:4}
+\texttt{exercises/retry.py} sends a reward to a full inbox with a timeout of half a second, then retries on a new connection once the learner has made room. Run it. How many copies arrive, and why? Which parts of \texttt{run\_system} are safe against a duplicate rollout or reward, and which would not be if the learner counted messages instead?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:scaling-rl-infrastructure:5}
+\texttt{exercises/no\_reorder.py} runs seed~1 three ways: by identifier, by position with a \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} that keeps the sampler's order, and by position with one that reorders. Run it and compare the three scores. Then write the test that would have caught the bug before any \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} reordered, and say why a test of the whole system on the healthy \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} would not.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:scaling-rl-infrastructure:6}
+In sync mode one process works at a time. From the medians of \cref{lst:pst:scaling-rl-infrastructure:s01}, predict each process's busy share on sums, and compare with \cref{lst:pst:scaling-rl-infrastructure:s02}. Where does the rest of the time go? Then predict the learner's share for the programs with 3\,000 tests and say why \cref{lst:pst:scaling-rl-infrastructure:s03} measured less.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:scaling-rl-infrastructure:7}
+\texttt{exercises/corrected.py} is a copy of \texttt{stale\_trial} in which each token's term in the update is multiplied by the ratio of the current policy's probability to the sampling policy's, clipped to at most 1.2 and with no gradient through it. Run it: staleness 8, three seeds. Compare with \cref{lst:pst:scaling-rl-infrastructure:s06}. What does the clip protect against, and why does the correction leave out the probability of the prompt?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:scaling-rl-infrastructure:8}
+A \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader}'s main loop is stuck and its heartbeat thread still beats. List three things a heartbeat could carry, say for each which failure of this chapter it detects and which it misses, and design the heartbeat of a \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} that grades one long batch in many seconds, so that a slow but healthy \omterm{def:pst:rl-with-verifiable-rewards:grader}{grader} is never killed and a stuck one always is.
+\end{exercise}
+
+\begin{problem}[{Weekend problem --- Sizing a fleet on paper}]\label{pb:pst:scaling-rl-infrastructure:1}
+A run's \omterm{def:pst:scaling-rl-infrastructure:sampler}{sampling worker} writes a batch in a time with median 1.0 second, its \omterm{def:pst:scaling-rl-infrastructure:grader}{grading worker} grades it in a time with median 0.3 second, both lognormal with $\sigma = 0.5$, and the learner takes 16 batches per update in 0.5 seconds. \texttt{exercises/fleet.py} checks answers with the simulator.
+
+\emph{The balance equation.}
+\begin{enumerate}
+\item The learner is busy a share $u$ of the time when batches arrive at $16u/0.5$ per second. Write the rate that $n_s$ samplers and $n_g$ \omterm{def:pst:rl-with-verifiable-rewards:grader}{graders} can sustain, and solve for the smallest $n_s$ and $n_g$ that give $u = 0.9$. Use means, not medians: what is the mean of a lognormal of median 1 and $\sigma = 0.5$?
+\item The bound of the sampler's lead must let enough batches be in flight to cover the time each spends being written, waiting and graded. Estimate the smallest bound, in updates, for $u = 0.9$.
+\end{enumerate}
+
+\emph{The simulator.}
+\begin{enumerate}[resume]
+\item Run the script. Its first two rows size the fleet with medians and with means; compare them with your answers. Why is the measured share below 0.9 even with means, and what does a bound of 8 change, at what cost in staleness?
+\item The grading time keeps its median but its $\sigma$ grows to 1.5: a few programs take much longer. Which job becomes the bottleneck? Redo the balance equation and compare with the rows that add \omterm{def:pst:rl-with-verifiable-rewards:grader}{graders}.
+\end{enumerate}
+
+\emph{Going further.}
+\begin{enumerate}[resume]
+\item The balance equation ignores the bound and the variance. Name the two effects that make the simulator's share lower than the equation's, and say which one more \omterm{def:pst:rl-with-verifiable-rewards:grader}{graders} fix and which they do not.
+\item A colleague proposes dropping every batch whose grading takes more than three times the median. Say what that does to the fleet, and what it does to the policy, given \cref{exo:pst:scaling-rl-infrastructure:3}.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:pst:scaling-rl-infrastructure:1}
+Why would you split an RL loop for language models into separate sampling, grading and learning processes, and what does the split cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, post-training}]\label{iq:pst:scaling-rl-infrastructure:2}
+Your learner's utilisation is 6 percent. Where do you look first, and what do you measure?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, research}]\label{iq:pst:scaling-rl-infrastructure:3}
+What is \omterm{def:pst:scaling-rl-infrastructure:staleness}{policy staleness}, how do you measure it in a running system, and what are the two ways to limit the harm it does?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:pst:scaling-rl-infrastructure:4}
+Every process of your RL job is alive and the step counter has not moved for an hour. Walk through the diagnosis and the change that would have recovered on its own.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, post-training}]\label{iq:pst:scaling-rl-infrastructure:5}
+After a change that made grading parallel, an RL run learns more slowly, with no error. What do you suspect, and what test would have caught it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:pst:scaling-rl-infrastructure:6}
+You are given a budget for 1\,000 \omterm{def:pst:scaling-rl-infrastructure:sampler}{sampling workers}. How do you decide whether they will help, and what limits the useful number?
+\end{interviewq}

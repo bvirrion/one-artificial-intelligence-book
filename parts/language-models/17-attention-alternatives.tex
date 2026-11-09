@@ -1,0 +1,329 @@
+\chapter{Attention Alternatives}\label{ch:lm:attention-alternatives}
+
+Attention compares every \omterm{def:lm:tokenisers:token}{token} with every earlier one: its work grows with the square of the length, and at generation it keeps every earlier key and value. A recurrent network keeps a state of fixed size instead and updates it once per \omterm{def:lm:tokenisers:token}{token}, which is linear in the length and constant in memory; Book~3 built such networks and showed why they lost to attention. This chapter builds three newer ones that keep the recurrent shape and change what the state is: a linear state space, a selective one in the spirit of Mamba, and a block in the style of RWKV. Each is a small reimplementation written here, not the papers' code, and each replaces the attention of our model at about the same number of parameters and steps. We print what they give.
+
+\section{What attention costs}
+
+\omcode{code/language-models/17-attention-alternatives/steps/s01_cost.py}{1}{31}{A new file: one attention layer, one linear state space and one \omterm{def:lm:alt:selective}{selective state space} at $d = 64$, timed on one sequence of each length.}\label{lst:lm:alt:cost}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s01_cost.txt}{On the laptop: attention's time per \omterm{def:lm:tokenisers:token}{token} grows with the length, from 2.3 microseconds at 64 \omterm{def:lm:tokenisers:token}{tokens} to 127 at 4\,096, where its scores take 256~MiB. The state spaces stay between 6 and 17 microseconds per \omterm{def:lm:tokenisers:token}{token}; at 64 \omterm{def:lm:tokenisers:token}{tokens} both are slower than attention.}
+
+Attention's time per \omterm{def:lm:tokenisers:token}{token} grows about in proportion to the length, so its total time grows with the square; its scores, four heads of $T \times T$ numbers for one sequence and one layer, take 256~MiB at 4\,096 \omterm{def:lm:tokenisers:token}{tokens} and would take 64~GiB at 65\,536, which is why long-context implementations never hold them whole (Book~10). The state spaces' time per \omterm{def:lm:tokenisers:token}{token} barely moves. The selective layer's loop costs 15 to 17 microseconds per \omterm{def:lm:tokenisers:token}{token} at every length, almost all of it the fixed overhead of a Python step. The linear one pays a fixed cost per call, high at 64 \omterm{def:lm:tokenisers:token}{tokens}, and its direct convolution grows as $T^2$ too, slowly, which shows at 4\,096; an FFT would compute it in $T \log T$.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=6cm,xmode=log,ymode=log,log basis x=2,xmin=48,xmax=5400,
+  xtick={64,256,1024,4096},xticklabels={64,256,1\,024,4\,096},
+  xlabel={tokens in the sequence, $T$},ylabel={microseconds per token},
+  grid=major,grid style={gray!25},tick label style={font=\footnotesize},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,1.03)},anchor=south},legend columns=2,legend cell align=left,table/col sep=comma]
+\addplot[black,thick,dashed,mark=triangle*,mark size=1.8pt] table[x=T,y=attention]{figdata/language-models/17-attention-alternatives/time.csv};
+\addplot[omDef!55,thick,mark=square*,mark size=1.6pt] table[x=T,y=ssm]{figdata/language-models/17-attention-alternatives/time.csv};
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=T,y=selective]{figdata/language-models/17-attention-alternatives/time.csv};
+\addplot[gray,thick,mark=diamond*,mark size=1.8pt] table[x=T,y=rwkv]{figdata/language-models/17-attention-alternatives/time.csv};
+\legend{attention, linear state space, selective, RWKV-style}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Time per \omterm{def:lm:tokenisers:token}{token} of one layer's forward pass on one sequence, against its length, log axes, measured on the laptop, best of three. Attention's time per \omterm{def:lm:tokenisers:token}{token} grows with $T$; the recurrent layers' stays nearly flat. Data: \texttt{fig\_alternatives.py}.}\label{fig:lm:alt:time}
+\end{omfigure}
+
+\begin{failure}{wrong}{Linear time, measured at 64 tokens}\label{brk:lm:alt:crossover}
+``Linear time'' reads as ``faster''. At 64 \omterm{def:lm:tokenisers:token}{tokens}, the length we train at, both state spaces are slower than attention, the linear one 5 times and the selective one 7; a training step of the selective model took 131~ms against attention's 26. Linear time is a statement about growth: their cost per \omterm{def:lm:tokenisers:token}{token} is flat while attention's climbs, and the lines cross. On this laptop the linear state space overtakes attention between 128 and 256 \omterm{def:lm:tokenisers:token}{tokens}, the selective layer between 512 and 1\,024, and the \omterm{def:lm:alt:rwkv}{RWKV-style block} between 1\,024 and 2\,048 (\cref{fig:lm:alt:time}). Below the crossover, the quadratic layer is the fast one. The crossover belongs to the implementations, not the algorithms: Mamba's paper, with a fused scan on a GPU, measured its scan passing FlashAttention-2 at about 2\,000 \omterm{def:lm:tokenisers:token}{tokens}. Measure at the lengths the model will meet, with the implementation it will run.
+\end{failure}
+
+\section{State spaces}
+
+\begin{definition}[State-space model]\label{def:lm:alt:ssm}
+A \emph{state-space model}\index{state-space model} layer keeps, for each channel, a state $h_t$ of $n$ numbers and updates it with every input: $h_t = A h_{t-1} + B u_t$, and reads it out as $y_t = C h_t + D u_t$. With $A$, $B$, $C$ and $D$ the same at every step, the output is a convolution of the input with the kernel $K_j = C A^j B$.
+\end{definition}
+
+The simplest case has one channel and one state, $h_t = a h_{t-1} + b u_t$. An input at one step echoes through every later step, multiplied by $a$ each time.
+
+\omcode{code/language-models/17-attention-alternatives/steps/s02_ssm_scan.py}{1}{15}{A new file: one channel, one state, a loop over 64 steps; first one input at $t = 0$, then the same input at every step.}\label{lst:lm:alt:scan}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s02_ssm_scan.txt}{An input fades as $a^t$: after 63 steps of $a = 0.9$, one part in 760 is left. A constant input settles at $bc/(1 - a)$.}
+
+The decay $a$ is the layer's memory: the state after $t$ steps holds the input of $t$ steps ago with the weight $a^t$, so a decay near 1 remembers long and one near 0 only the last \omterm{def:lm:tokenisers:token}{token}. A layer with $n$ states per channel has $n$ decays and mixes $n$ such echoes, and the outputs over a whole sequence can be computed in two ways: by the loop, one step at a time, or all at once as a convolution with the kernel $C a^j B$, which is the same sum written differently. Attention weighs each earlier \omterm{def:lm:tokenisers:token}{token} by a score that depends on both \omterm{def:lm:tokenisers:token}{tokens}; this layer weighs it by a number that depends only on how far back it is. \Cref{fig:lm:alt:state} draws the two.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,x=0.95cm,y=1cm,
+  tok/.style={draw,circle,inner sep=2.2pt,fill=white},
+  st/.style={draw=omDef,thick,fill=omDef!15,minimum width=0.62cm,minimum height=0.5cm}]
+\node[font=\small\bfseries] at (2.5,2.6) {attention};
+\foreach \i in {0,...,5} \node[tok] (a\i) at (\i,0) {};
+\node[tok,fill=omDef!35] (aq) at (5,1.8) {};
+\foreach \i/\w in {0/0.4,1/1.6,2/0.5,3/1.2,4/0.4,5/2.0} \draw[omDef,line width=\w pt] (a\i) -- (aq);
+\node[anchor=north,font=\footnotesize,align=center] at (2.5,-0.35) {every earlier token kept;\\weights from both tokens};
+\node[font=\small\bfseries] at (10.5,2.6) {state space};
+\foreach \i in {0,...,5} {\node[tok] (s\i) at (8+\i,0) {}; \node[st] (h\i) at (8+\i,1.2) {};}
+\foreach \i in {0,...,5} \draw[->] (s\i) -- (h\i);
+\foreach \i [count=\j] in {0,...,4} \draw[->,thick,omDef] (h\i) -- node[above,font=\scriptsize] {$a$} (h\j);
+\node[tok,fill=omDef!35] (sq) at (13,2.2) {};
+\draw[->] (h5) -- (sq);
+\node[anchor=north,font=\footnotesize,align=center] at (10.5,-0.35) {one state of fixed size;\\an input $j$ steps back weighs $a^j$};
+\end{tikzpicture}
+
+\omcaption{Left: attention reads every earlier \omterm{def:lm:tokenisers:token}{token} with a weight computed from the pair, here drawn as line width. Right: a state space carries a state forward, multiplied by $a$ at each step, and reads only the state. A schematic of \cref{lst:lm:alt:scan}.}\label{fig:lm:alt:state}
+\end{omfigure}
+
+\omcode{code/language-models/17-attention-alternatives/steps/s03_stability.py}{1}{31}{A new file: powers of $a$ below, at and above 1; then the chapter's state-space layer with every decay forced to 1.1, on 1\,024 \omterm{def:lm:tokenisers:token}{tokens}.}\label{lst:lm:alt:stability}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s03_stability.txt}{With $a = 1.1$ the echo of one input is 446 times larger after 64 steps and infinite in 32-bit floats after 1\,024. Every output of the unstable layer is infinite or not a number, and so is the loss. The layer's own parametrisation keeps every decay strictly between 0 and 1.}
+
+\begin{failure}{nolearn}{A state that grows}\label{brk:lm:alt:unstable}
+A decay above 1 makes an input grow instead of fade: $1.1^{64}$ is 446, and $1.1^{1024}$ is beyond the largest 32-bit float. In the convolution form the overflow does not wait for a long sequence to arrive at it: the kernel holds every power up to the length, and an infinite kernel entry times a zero of the padding is not a number, so all 65\,536 outputs of the layer are poisoned, the first \omterm{def:lm:tokenisers:token}{token}'s included, and the loss with them; gradients are then not numbers either, and the model cannot learn. With $a$ exactly 1 nothing fades and a constant input grows without bound. These are the eigenvalues of $A$, the decays of a diagonal one: for a stable layer they must stay inside the unit circle. S4's authors noted the same instability in a parametrisation that let eigenvalues stray. The fix is to make the bad values unreachable: \texttt{SSM} stores $\theta$ and uses $a = \exp(-e^{\theta})$, which lies strictly between 0 and 1 for every real $\theta$, so no gradient step can push a decay past 1.
+\end{failure}
+
+\omcode{code/language-models/17-attention-alternatives/exercises/mixers.py}{13}{45}{\texttt{exercises/mixers.py}: the linear state space. Each of the $d$ channels has $n = 8$ states with their own decays; the layer computes its kernel and convolves.}\label{lst:lm:alt:ssm}
+
+The decays start spread from 0.99 to 0.37 per step, so that some channels remember for about a hundred \omterm{def:lm:tokenisers:token}{tokens} and some for one; training moves them. The kernel is computed afresh at every call from the decays, which costs $d\, n\, T$ numbers, and the convolution with left padding alone is causal: output $t$ sums inputs $t, t - 1, \dots, 0$. A gate, \texttt{silu} of another map of the input, multiplies the output, as in Mamba's block and in the gated feed-forward network of chapter~14. With $n = 8$ the layer has 13\,888 parameters against attention's 16\,384.
+
+\omcode{code/language-models/17-attention-alternatives/exercises/alt.py}{27}{46}{\texttt{exercises/alt.py}: the lab's \omterm{def:lm:block:gpt}{GPT} with another mixer in place of attention. A model with no attention left has no position table.}\label{lst:lm:alt:altgpt}
+\omcode{code/language-models/17-attention-alternatives/steps/s04_ssm_block.py}{1}{21}{A new file: the state space in both blocks of the chapter's model, against attention; the causality check; three seeds of the grid recipe.}\label{lst:lm:alt:block}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s04_ssm_block.txt}{On the laptop's cached runs: the state space, with 2\,496 fewer parameters per mixer, beats attention by 0.23, every seed of it below every seed of attention. Both models are causal.}
+
+A linear recurrence with eight states per channel, no position table and fewer parameters beats attention by 0.23 at our length and our number of steps, more than ten times the seeds' ranges. Chapter~16 met the same thing from the other side: a window of 4 beat full attention by 0.13, and rotary positions closed half of that gap. Our attention model must learn from a table which \omterm{def:lm:tokenisers:token}{tokens} are near; a state space knows it by construction, since its decays weigh the last \omterm{def:lm:tokenisers:token}{tokens} most. With rotary positions, at the same shape and recipe, chapter~16's full attention reached 3.172 (\cref{exo:lm:cheap:6}), which is still 0.06 behind the state space. At 64 \omterm{def:lm:tokenisers:token}{tokens} and 1\,500 steps, a built-in bias toward recent \omterm{def:lm:tokenisers:token}{tokens} is worth a lot; whether it is worth anything at a thousand times the text and length is what our runs cannot say.
+
+\omcode{code/language-models/17-attention-alternatives/steps/s05_conv_form.py}{1}{39}{A new file: the convolution with zeros on both sides instead of on the left, then 300 steps of training for each.}\label{lst:lm:alt:conv}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s05_conv_form.txt}{With zeros on both sides the layer fails the causality check: its output at position 0 depends on later \omterm{def:lm:tokenisers:token}{tokens}. After 300 steps it is worse, not better: 3.867 against 3.808.}
+
+\begin{failure}{wrong}{Padding on both sides}\label{brk:lm:alt:padding}
+Zeros on both sides is the usual padding of a convolution over an image, where the centre of the kernel should sit on the pixel. Here it centres the kernel in time: output $t$ reads inputs from 31 before to 32 after, and the weight meant for the current \omterm{def:lm:tokenisers:token}{token} lands on the \omterm{def:lm:tokenisers:token}{token} 32 places ahead. The layer sees the future, and a model that sees the future can predict it; chapter~8's \omterm{def:lm:causal-self-attention:leak}{leaks} showed as a loss too good to be true. This one did not: after 300 steps the leaky model is worse than the honest one, 3.867 against 3.808, because the same shift that let the future in moved the large, recent weights off the recent past, and the one future \omterm{def:lm:tokenisers:token}{token} worth having, the next, sits 31 places down the kernel where the weight is small. A \omterm{def:lm:causal-self-attention:leak}{leak} can make the loss better, worse or neither, so the loss is not the test. The causality check of chapter~10 caught it at once, by changing later \omterm{def:lm:tokenisers:token}{tokens} and asking whether an earlier output moved. Run it on every new mixer, before training.
+\end{failure}
+
+\section{Selectivity}
+
+\begin{definition}[Selective state space]\label{def:lm:alt:selective}
+A \emph{selective state space}\index{selective state space} computes its step size, its input map $B$ and its read-out $C$ from each \omterm{def:lm:tokenisers:token}{token}, so that the decay $a_t = \exp(-\Delta_t A)$ and what is written change from \omterm{def:lm:tokenisers:token}{token} to \omterm{def:lm:tokenisers:token}{token}. It can keep a state through some \omterm{def:lm:tokenisers:token}{tokens} and overwrite it at others; it is no longer a convolution.
+\end{definition}
+
+\omcode{code/language-models/17-attention-alternatives/exercises/mixers.py}{57}{94}{\texttt{exercises/mixers.py}: the \omterm{def:lm:alt:selective}{selective state space}. Each \omterm{def:lm:tokenisers:token}{token} sets its own step size: a large step forgets the state and writes the \omterm{def:lm:tokenisers:token}{token}, a small one keeps the state.}\label{lst:lm:alt:selective}
+
+Three things now depend on the \omterm{def:lm:tokenisers:token}{token}. The step size $\Delta_t$, positive through a softplus, sets how far the state moves: with $a_t = e^{-\Delta_t A}$, a large step makes $a_t$ small, so the state forgets what it held, and multiplies what is written by $\Delta_t$, so the \omterm{def:lm:tokenisers:token}{token} is written strongly; a step near 0 leaves the state alone and writes almost nothing. $B_t$ and $C_t$ choose which of the $n$ states the \omterm{def:lm:tokenisers:token}{token} writes and which are read. Mamba's paper shows that with one state, $A = -1$ and $B = 1$ this is the gate of a gated recurrent network: $a_t = 1 - g_t$ with $g_t$ a sigmoid of the input. The price is the convolution: the kernel now differs at every step, and the loop is the plain way to compute it. Ours is a Python loop over the 64 positions; Mamba's is a fused scan in GPU memory, and its paper's model also has a short convolution before the state space, which ours leaves out.
+
+\omcode{code/language-models/17-attention-alternatives/steps/s06_selective.py}{1}{31}{A new file: the selective model's loss over three seeds, then the first block's step size for every \omterm{def:lm:tokenisers:token}{token} of the \omterm{def:lm:tokenisers:token}{vocabulary} in the trained model.}\label{lst:lm:alt:select}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s06_selective.txt}{On the laptop's cached runs the selective model ties the linear state space, 3.114 against 3.110. In the trained first block the step size ranges from 0.59 to 1.19 over the \omterm{def:lm:tokenisers:token}{vocabulary}: largest for pieces that start a word, smallest for pieces that end one.}
+
+Selection buys nothing on this loss: the selective model is 0.004 behind the linear one, inside the seeds' ranges, and each of its steps took four times longer, 131~ms against attention's 26 in \cref{lst:lm:alt:hybrid}, all of it the Python loop. What it learned is visible, though. In the first block, which sees each \omterm{def:lm:tokenisers:token}{token} alone, the largest steps go to pieces that begin a word, a space and a consonant pair, and the smallest to endings: the layer flushes its state where a new word starts and keeps it through the pieces of one word. That is selection doing what it was designed for, on one seed and one block; whether it pays shows on a task that needs a \omterm{def:lm:tokenisers:token}{token} kept past others, the copy task below.
+
+\section{Recurrence, redesigned}
+
+\begin{definition}[RWKV-style block]\label{def:lm:alt:rwkv}
+An \emph{RWKV-style block}\index{RWKV-style block} replaces attention by a running average of values $v_i$ weighted by $e^{k_i}$, in which each weight decays by $e^{-w}$ per step, channel by channel, and the current \omterm{def:lm:tokenisers:token}{token} gets a separate bonus $u$; a sigmoid of a receptance $r_t$ gates what is read. The average is kept as a numerator and a denominator, a state of fixed size.
+\end{definition}
+
+\omcode{code/language-models/17-attention-alternatives/exercises/mixers.py}{97}{135}{\texttt{exercises/mixers.py}: the RWKV-style time mixing. The numerator, the denominator and the largest exponent seen are the state; dividing by the exponent keeps the sums finite.}\label{lst:lm:alt:rwkvcode}
+
+\omcode{code/language-models/17-attention-alternatives/steps/s07_rwkv.py}{1}{26}{A new file: the RWKV-style model's loss over three seeds, and the half-lives of its decays before and after training.}\label{lst:lm:alt:rwkv}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s07_rwkv.txt}{On the laptop's cached runs the RWKV-style model is the best of the chapter, 3.068. Training barely moved its decays: the median half-life fell from 1.9 \omterm{def:lm:tokenisers:token}{tokens} to 1.4 and 1.5, the longest rose from 13.9 to 14.6 and 17.0.}
+
+The best loss belongs to the block with the shortest memories: half of its channels forget half of a \omterm{def:lm:tokenisers:token}{token}'s weight within one and a half \omterm{def:lm:tokenisers:token}{tokens}, and none keeps it for more than 17. Two things help it at 64 \omterm{def:lm:tokenisers:token}{tokens}. \omterm{def:lm:tokenisers:token}{Token} shift hands every position its predecessor directly, a \omterm{def:lm:from-n-grams-to-language-models:model}{bigram} for free; and its average is normalised, so a channel with a long half-life still gives the current \omterm{def:lm:tokenisers:token}{token} a bonus $u$ of weight. It is attention with a fixed, decaying pattern instead of one computed from the pair of \omterm{def:lm:tokenisers:token}{tokens}; at this size and length, a fixed pattern that favours the last few \omterm{def:lm:tokenisers:token}{tokens} is most of what the model needs.
+
+\subsection*{Generating with a state}
+
+\omcode{code/language-models/17-attention-alternatives/exercises/alt.py}{49}{66}{\texttt{exercises/alt.py}: a recurrent model fed one \omterm{def:lm:tokenisers:token}{token} at a time. Each block keeps its state between calls.}\label{lst:lm:alt:streamer}
+\omcode{code/language-models/17-attention-alternatives/steps/s08_streaming.py}{1}{26}{A new file: what each model keeps when generating, then the trained selective model run \omterm{def:lm:tokenisers:token}{token} by \omterm{def:lm:tokenisers:token}{token} over 256 \omterm{def:lm:tokenisers:token}{tokens}, four times its training length.}\label{lst:lm:alt:stream}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s08_streaming.txt}{Attention's cache grows by 1\,024 bytes a \omterm{def:lm:tokenisers:token}{token}; the selective state stays at 4\,096 bytes and the RWKV-style at 2\,048. \omterm{def:lm:tokenisers:token}{Token} by \omterm{def:lm:tokenisers:token}{token} over 256 \omterm{def:lm:tokenisers:token}{tokens}, the selective model matches its parallel form to $6 \times 10^{-6}$, and its loss improves a little past its training length: 3.117 in windows of 64, 3.098 in windows of 1\,024.}
+
+Two things a transformer does not have come with the recurrence, and \cref{fig:lm:alt:memory} draws the first. Memory: at 65\,536 \omterm{def:lm:tokenisers:token}{tokens} attention keeps 64~MiB per sequence even in our tiny model, the selective model 4~KiB, and the ratio grows with every \omterm{def:lm:tokenisers:token}{token}. Length: with no position table nothing limits the selective model to the 64 \omterm{def:lm:tokenisers:token}{tokens} it was trained on, and its loss falls a little with longer windows, since fewer \omterm{def:lm:tokenisers:token}{tokens} sit at the start of a window with an empty state. Our attention model cannot run past 64 at all; its position table ends there (chapter~9). Whether the state uses the extra length, or is merely not hurt by it, the loss cannot say; the copy task below asks.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.6cm,xmode=log,ymode=log,log basis x=2,log basis y=2,xmin=48,xmax=180000,
+  xtick={64,1024,16384,131072},xticklabels={64,1\,024,16\,384,131\,072},
+  ytick={1024,32768,1048576,33554432},yticklabels={1~KiB,32~KiB,1~MiB,32~MiB},
+  xlabel={tokens generated, $T$},ylabel={bytes kept},
+  grid=major,grid style={gray!25},tick label style={font=\footnotesize},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.02,0.98)},anchor=north west},legend cell align=left,table/col sep=comma]
+\addplot[black,thick,dashed] table[x=T,y=attention]{figdata/language-models/17-attention-alternatives/memory.csv};
+\addplot[omDef!55,thick] table[x=T,y=hybrid]{figdata/language-models/17-attention-alternatives/memory.csv};
+\addplot[omDef,thick] table[x=T,y=selective]{figdata/language-models/17-attention-alternatives/memory.csv};
+\addplot[gray,thick] table[x=T,y=rwkv]{figdata/language-models/17-attention-alternatives/memory.csv};
+\legend{attention, hybrid, selective, RWKV-style}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{What our two-block models keep while generating, in 32-bit floats, against the number of \omterm{def:lm:tokenisers:token}{tokens}. Attention's cache grows with every \omterm{def:lm:tokenisers:token}{token}; the hybrid's, with one attention block, is half of it; the recurrent states stay flat. Counted from the shapes, as in \cref{lst:lm:alt:stream}. Data: \texttt{fig\_alternatives.py}.}\label{fig:lm:alt:memory}
+\end{omfigure}
+
+\omcode{code/language-models/17-attention-alternatives/steps/s09_reset.py}{1}{30}{A new file: one prompt after another through the same streamer, without a reset between them.}\label{lst:lm:alt:reset}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s09_reset.txt}{The prompt \texttt{The cat} after another prompt gives a \omterm{def:lm:tokenisers:token}{next-token} distribution 0.06 away in total variation from the same prompt on a fresh state. The ranking of the top four changes.}
+
+\begin{failure}{wrong}{A state not reset between prompts}\label{brk:lm:alt:reset}
+A recurrent model's state is the whole of its context. A server that reuses a streamer for the next user without calling \texttt{reset} starts that user's prompt with the last user's text still in the state: here the second prompt's \omterm{def:lm:tokenisers:token}{next-token} distribution moves by 0.06 in total variation, and the order of its top choices changes. Nothing fails. The first request is right, the later ones are subtly wrong, and the wrongness depends on who came before, which makes it hard to reproduce. With a transformer the same slip, a cache not cleared, would usually show up as a shape error or a position past the table; a state has the same shape whatever it holds. It is a \omterm{def:lm:causal-self-attention:leak}{leak} of one user's text into another's answers, too. \Cref{exo:lm:alt:6} measures how long it lasts. Reset the state at every new sequence, and test it: a fresh streamer and a reset one must give identical outputs.
+\end{failure}
+
+\section{Hybrids}
+
+\omcode{code/language-models/17-attention-alternatives/steps/s11_hybrid.py}{1}{18}{A new file: a selective block followed by an attention block, against two of each.}\label{lst:lm:alt:hybrid}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s11_hybrid.txt}{On the laptop's cached runs the hybrid sits between, 3.165: worse than two selective blocks by 0.05, better than two attention blocks by 0.18. It keeps half of attention's cache.}
+
+At this size the hybrid sits nearer its selective parent: one attention block costs the selective model 0.05, and one selective block gains the attention model 0.18. On our loss, then, mixing buys nothing that the better parent does not have. The case for hybrids is elsewhere: in what pure state spaces cannot do, which the next section measures, and at scale, where Jamba's ablations found the mix better than either parent on its benchmarks and pure Mamba slow to learn in context. Our time per step falls between too, and so does the memory: 526\,336 bytes at 1\,024 \omterm{def:lm:tokenisers:token}{tokens}, half of attention's, since the one attention block still keeps every key and value.
+
+\section{Where each loses}
+
+\omcode{code/language-models/17-attention-alternatives/steps/s10_copy_task.py}{1}{11}{A new file: chapter~16's copy task for every mixer, in tiny models of two blocks trained for 600 steps per distance.}\label{lst:lm:alt:copy}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s10_copy_task.txt}{From the cache: attention copies at every distance. The linear state space and the \omterm{def:lm:alt:rwkv}{RWKV-style block} copy from 2 places back and fade with distance; the selective model is at 0.33 from 2 back and at chance beyond; the hybrid copies to 12 and fails at 16.}
+
+The task needs one \omterm{def:lm:tokenisers:token}{token} kept for $k - 1$ steps, untouched by the \omterm{def:lm:tokenisers:token}{tokens} in between, then read exactly. Attention reads it directly, at any distance. A state space holds an echo that fades as $a^j$ and mixes with every later \omterm{def:lm:tokenisers:token}{token}: the linear model's longest decays copy a third of the \omterm{def:lm:tokenisers:token}{tokens} from 8 back and a fifth from 16, falling as its echoes do. The \omterm{def:lm:alt:rwkv}{RWKV-style block}'s \omterm{def:lm:tokenisers:token}{token} shift and short half-lives give it the copies from 2 and 4 back and half of those from 8. The hybrid's attention, sitting behind a selective block, learned the copies to 12 in 600 steps but not 16. And our selective model did worst of all: in 600 steps it did not learn even the copy from 2 back. Selection was designed for tasks of this kind, and Mamba's paper solves a harder version of it; \cref{exo:lm:alt:8} trains ours four times longer and finds a model that learns slowly near and not at all far, at this size. Whether that is the design or our small version of it, these runs cannot separate. What they do show is the chapter's trade in one chart: on the loss, the recurrent layers won by 0.2; on a task that needs one exact \omterm{def:lm:tokenisers:token}{token} from 16 back, every model without attention in both blocks is near chance.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.6cm,xmin=0,xmax=22,ymin=-0.05,ymax=1.08,xtick={2,4,8,12,16,20},
+  xlabel={places back the token is copied from},ylabel={copy accuracy},
+  grid=major,grid style={gray!25},tick label style={font=\footnotesize},label style={font=\small},
+  legend style={font=\footnotesize,at={(1.02,0.5)},anchor=west},legend cell align=left,table/col sep=comma]
+\addplot[black,thick,dashed,mark=triangle*,mark size=1.8pt] table[x=back,y=attention]{figdata/language-models/17-attention-alternatives/copy.csv};
+\addplot[omDef!55,thick,mark=square*,mark size=1.6pt] table[x=back,y=ssm]{figdata/language-models/17-attention-alternatives/copy.csv};
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=back,y=selective]{figdata/language-models/17-attention-alternatives/copy.csv};
+\addplot[gray,thick,mark=diamond*,mark size=1.8pt] table[x=back,y=rwkv]{figdata/language-models/17-attention-alternatives/copy.csv};
+\addplot[omDef!80!black,thick,dotted,mark=pentagon*,mark size=1.8pt] table[x=back,y=hybrid]{figdata/language-models/17-attention-alternatives/copy.csv};
+\addplot[gray,thin] coordinates {(0,0.0625) (22,0.0625)};
+\legend{attention, linear state space, selective, RWKV-style, hybrid}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Copy accuracy against distance for each mixer, two blocks, one tiny model per point trained for 600 steps. The thin line is chance, 1 in 16. Data: \texttt{fig\_alternatives.py}, from \cref{lst:lm:alt:copy}.}\label{fig:lm:alt:copy}
+\end{omfigure}
+
+\omcode{code/language-models/17-attention-alternatives/steps/s12_table.py}{1}{20}{A new file: every mixer's parameters, loss, time per step, memory kept at 1\,024 \omterm{def:lm:tokenisers:token}{tokens} and copy from 16 places back.}\label{lst:lm:alt:table}
+\omoutput{code/language-models/17-attention-alternatives/outputs/s12_table.txt}{On the laptop's cached runs: the recurrent mixers lead on loss by 0.23 to 0.28 and keep 4~KiB or less at 1\,024 \omterm{def:lm:tokenisers:token}{tokens} against 1~MiB, the hybrid by 0.18 with half the memory; each of their steps takes longer, and none copies from 16 back.}
+
+Read across, the table has no winner. At equal parameters and equal steps the recurrent mixers lead on loss by a fifth of a nat or more. At equal seconds the order flips: given the selective model's 198 seconds, 7\,500 steps, attention reaches 2.831, 0.29 ahead (\cref{exo:lm:alt:5}). In memory at generation the recurrent mixers win by a factor of 256 or more at 1\,024 \omterm{def:lm:tokenisers:token}{tokens}, and the factor grows with the length. On the copy, only attention in both blocks keeps a \omterm{def:lm:tokenisers:token}{token} 16 back. All of it is a tiny model at 64 \omterm{def:lm:tokenisers:token}{tokens} on a laptop. What carries to scale is the shape of the trade, linear time and a constant state against exact recall far back, and that shape is why published models at the time of writing mix the two.
+
+\begin{paperfile}{Gu and Dao, 2023, Mamba: Linear-Time Sequence Modeling with Selective State Spaces}\label{pap:lm:alt:mamba}
+\sfield{The problem} Subquadratic layers, linear attention, gated convolutions, recurrent networks and structured state spaces, had not matched attention on language. The authors locate the weakness in content: a layer whose dynamics are the same at every step cannot decide, from what a \omterm{def:lm:tokenisers:token}{token} is, to keep it or to ignore it.
+\sfield{The key idea} Make the state space's step size $\Delta$, its input map $B$ and its read-out $C$ functions of the input: selection. The convolution form is lost, so compute the recurrence with a scan that keeps the expanded state in fast GPU memory. Stack one block, a projection, a short convolution, the \omterm{def:lm:alt:selective}{selective state space} and a gate, with no attention and no separate feed-forward block.
+\sfield{The derivation} The continuous system is discretised with a zero-order hold, $\bar{A} = \exp(\Delta A)$; with one state, $A = -1$ and $B = 1$, the recurrence becomes the gate of a gated recurrent network, $h_t = (1 - g_t) h_{t-1} + g_t x_t$ (their Theorem~1). On the synthetic Selective Copying and Induction Heads tasks the selective layer succeeds where time-invariant ones fail. Their scan is faster than the best attention implementation they knew beyond sequence length 2\,000, generation throughput is 4 to 5 times a transformer's of similar size, since without a KV cache larger batches fit, and their 3-billion model matches transformers twice its size on their evaluations.
+\sfield{What actually mattered} Selection, which gave a recurrent layer a way to choose what to keep, and a state of fixed size at generation.
+\sfield{What superseded it} For language, hybrids that keep a few attention layers among many state-space ones; Jamba's ablations found the mix better than either alone (below).
+\sfield{A small reproduction} \Cref{lst:lm:alt:selective} is a small \omterm{def:lm:alt:selective}{selective state space} without the hardware-aware scan, the short convolution or the expansion of the width. It ties our linear state space on loss, 3.114 against 3.110, both 0.23 ahead of attention at equal steps and behind it at equal seconds; it copies worse than either in 600 steps (\cref{lst:lm:alt:copy}), and its first block learned to flush its state at the start of words. The paper's results are not reproduced at this size.
+\end{paperfile}
+
+\begin{paperfile}{Peng and colleagues, 2023, RWKV: Reinventing RNNs for the Transformer Era}\label{pap:lm:alt:rwkv}
+\sfield{The problem} Transformers cost time and memory quadratic in the length; recurrent networks are linear, but train one step at a time and had not been scaled to the size of large transformers.
+\sfield{The key idea} A linear attention with a learned per-channel decay: the time-mixing block averages values weighted by $e^{k_i}$, each weight decaying by $e^{-w}$ per step, with a bonus $u$ for the current \omterm{def:lm:tokenisers:token}{token} and a sigmoid receptance on what is read; \omterm{def:lm:tokenisers:token}{token} shift mixes each input with the previous one; a channel-mixing block with squared ReLU replaces the feed-forward network. The same weights run in parallel over a sequence for training or one \omterm{def:lm:tokenisers:token}{token} at a time for generation.
+\sfield{The derivation} The weighted average in closed form, their equation for $\mathrm{wkv}_t$, and its recurrence with a numerator and a denominator; models from 169 million to 14 billion parameters trained on the Pile, which they call the largest dense recurrent network trained, performing on par with transformers of similar size on their benchmarks. Their limitations section names the cost: information is funnelled through one vector over many steps, so recalling small details over long contexts suffers, and the model cannot look back inside an instruction; reordering prompts changed some results markedly.
+\sfield{What actually mattered} That a recurrent network could be trained like a transformer at this scale and served with constant memory per sequence.
+\sfield{What superseded it} Nothing in this chapter; the copy task below measures the limitation its authors state.
+\sfield{A small reproduction} \Cref{lst:lm:alt:rwkvcode} is the time mixing alone, with our lab's feed-forward network in place of channel mixing. It has the chapter's best loss, 3.068, keeps 2~KiB per sequence, and copies perfectly from 4 back but at 0.12 from 16: the limitation its authors describe, in miniature.
+\end{paperfile}
+
+\begin{dated}{2026-11}{Hybrids and their caches}\label{dat:lm:alt:hybrids}
+Jamba's paper of 2024 interleaves transformer and Mamba layers, with mixture-of-experts layers among them: one attention layer in eight, a ratio its ablations found as good as one in four. Its released model has 12 billion active and 52 billion total parameters and a context of 256\,000 \omterm{def:lm:tokenisers:token}{tokens}, and its Table~1 gives the cache at that length in 16 bits as 4~GB, against 32~GB for Mistral's 7-billion model and 128~GB for LLaMA-2's 7-billion model. In its ablations a pure Mamba model struggled to learn in-context, while the hybrid did. Mamba's paper reports its scan faster than its best-known attention implementation beyond 2\,000 \omterm{def:lm:tokenisers:token}{tokens} on its GPU. As of November 2026 these are the papers' own measurements; which released models are hybrids, and at which ratio, changes from release to release.
+\end{dated}
+
+\begin{omsources}
+\item A.~Gu, K.~Goel and C.~Ré, ``Efficiently modeling long sequences with structured state spaces'', arXiv:2111.00396, 2021.
+\item A.~Gu and T.~Dao, ``Mamba: linear-time sequence modeling with selective state spaces'', arXiv:2312.00752, 2023.
+\item B.~Peng and colleagues, ``RWKV: reinventing RNNs for the Transformer era'', arXiv:2305.13048, 2023.
+\item O.~Lieber and colleagues, ``Jamba: a hybrid Transformer-Mamba language model'', arXiv:2403.19887, 2024.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:lm:alt:1}
+A selective model has 64 layers whose mixers have 5\,120 channels of 16 states each. How many bytes of state does it keep per sequence in 16 bits, and how does that compare with the cache of a transformer of 32 layers with 8 key-value heads of 128, at 8\,192 \omterm{def:lm:tokenisers:token}{tokens} and at 131\,072?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:alt:2}
+Give the half-lives, in \omterm{def:lm:tokenisers:token}{tokens}, of the state space's initial decays, from $e^{-0.01}$ to $e^{-1}$, and of the \omterm{def:lm:alt:rwkv}{RWKV-style block}'s initial decays $e^{-w}$, with $\log w$ from $-3$ to 1. Which of them could carry a \omterm{def:lm:tokenisers:token}{token} across a whole block of 64?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:alt:3}
+Why can the linear state space use \texttt{causal\_conv} and the selective one not? Write the selective layer's output at step $t$ as a sum over earlier inputs, and say what plays the part of the kernel.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:alt:4}
+Show that $a = \exp(-e^{\theta})$ lies strictly between 0 and 1 for every real $\theta$, and that $da/d\theta = a \ln a$. What is the derivative at $a = 0.99$, $0.5$ and $0.01$, and what does that mean for a decay that must move close to 1?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:alt:5}
+Our selective model took about five times attention's seconds for its 1\,500 steps. Train attention for 7\,500 steps, about the same seconds, and compare the losses. Which comparison would you report, and why? Script: \texttt{exercises/more\_runs.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:alt:6}
+Feed a second text to a streamer that kept the state of a first one, and to a fresh one. How does the total variation between their \omterm{def:lm:tokenisers:token}{next-token} distributions fall over the first 100 \omterm{def:lm:tokenisers:token}{tokens}, for the selective and the RWKV-style models? Script: \texttt{exercises/contamination.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:alt:7}
+Compute the selective scan without a loop: with $L_t = \sum_{r \le t} \log a_r$, the state is $h_t = \sum_{s \le t} e^{L_t - L_s} \cdot (\text{added})_s$. Check it against the loop and time both at 16, 64 and 256 \omterm{def:lm:tokenisers:token}{tokens}. Script: \texttt{exercises/quadratic\_scan.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:alt:8}
+In \cref{lst:lm:alt:copy} the selective model fails to copy even from 2 places back. Train it for four times the steps, 2\,400, at 2, 4 and 8 places back. Is it a model that cannot copy, or one that learns slowly? Script: \texttt{exercises/slow\_copy.py}.
+\end{exercise}
+
+\section{Problem: Attention against State}
+
+\begin{problem}[{Weekend problem --- Attention against State}]\label{pb:lm:alt:1}
+At what length does a linear-time layer beat attention on this laptop, and what does it cost in loss and in what the model can do? The named result is the crossover length, with the loss gap and the copy accuracy beside it. Use the timings of \cref{lst:lm:alt:cost,fig:lm:alt:time}, the runs of this chapter and its exercises.
+
+\medskip\noindent\textbf{Part I --- The costs}
+\begin{enumerate}[resume]
+\item How does attention's time per \omterm{def:lm:tokenisers:token}{token} grow with $T$ in \cref{fig:lm:alt:time}? Give its ratio from 1\,024 to 4\,096 \omterm{def:lm:tokenisers:token}{tokens}.
+\item How much memory do attention's scores take at 4\,096 \omterm{def:lm:tokenisers:token}{tokens}, and at 65\,536?
+\item How do the state spaces' times per \omterm{def:lm:tokenisers:token}{token} change with $T$, and why is the linear one's higher at 64 \omterm{def:lm:tokenisers:token}{tokens} than at 256?
+\item Read the crossover lengths of the two state spaces against attention from the chart.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The memory}
+\begin{enumerate}[resume]
+\item Write the bytes each mixer keeps when generating, as a function of $T$.
+\item Give them for our model at 1\,024 and 65\,536 \omterm{def:lm:tokenisers:token}{tokens}.
+\item Jamba keeps one attention layer in eight. By what factor does that shrink a cache, and what does its paper report at 256\,000 \omterm{def:lm:tokenisers:token}{tokens}?
+\item Why does a smaller memory raise generation throughput, as Mamba's paper reports?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The loss}
+\begin{enumerate}[resume]
+\item Give the five mixers' mean losses with their seed ranges.
+\item Which differences are larger than the ranges?
+\item Why might a linear state space beat attention on loss at 64 \omterm{def:lm:tokenisers:token}{tokens} and 1\,500 steps? Use chapter~16's window.
+\item What did equal seconds change (\cref{exo:lm:alt:5})?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- What is lost}
+\begin{enumerate}[resume]
+\item Give each mixer's copy accuracy at 2 and 16 places back.
+\item Which mixer copies best without attention, and what in its design allows it?
+\item How long did a carried-over state change the predictions (\cref{exo:lm:alt:6})?
+\item Why must a state of fixed size lose something on a long enough copy? Count bits for a copy of 20 \omterm{def:lm:tokenisers:token}{tokens} of 16 symbols.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part V --- The named result}
+\begin{enumerate}[resume]
+\item State the crossover length on this laptop for the selective layer, with the loss gap at our length and the copy accuracy at 16 back.
+\item Why would the crossover move on a GPU with a fused scan? Use Mamba's reported 2\,000 \omterm{def:lm:tokenisers:token}{tokens}.
+\item Write a rule for choosing between attention, a state space and a hybrid, from the length, the memory and the tasks.
+\item State the result and its checks as a short procedure another reader could repeat on another machine.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:lm:alt:1}
+Why did attention replace recurrent networks in \omterm{def:lm:from-n-grams-to-language-models:model}{language models}, and why are recurrent shapes being tried again?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:lm:alt:2}
+What is a \omterm{def:lm:alt:ssm}{state-space model} layer, and how is it a convolution?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:lm:alt:3}
+What does ``selective'' mean in Mamba, and what does it cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:lm:alt:4}
+A linear-time layer runs slower than attention in your benchmark. How can that be?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:lm:alt:5}
+What does a recurrent \omterm{def:lm:from-n-grams-to-language-models:model}{language model} keep in memory while generating, compared with a transformer, and what bug does that invite?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, applied}]\label{iq:lm:alt:6}
+Would you replace attention with a \omterm{def:lm:alt:ssm}{state-space model} in a product that answers questions about long documents?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, pretraining}]\label{iq:lm:alt:7}
+Why do hybrid models keep a few attention layers among many state-space layers?
+\end{interviewq}

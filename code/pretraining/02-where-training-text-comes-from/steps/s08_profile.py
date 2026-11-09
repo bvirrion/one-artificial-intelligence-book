@@ -1,0 +1,45 @@
+import html
+import re
+import statistics
+
+from lab.chat import load_tokenizer
+from lab.corpus import LANGUAGES, load_documents, load_language, load_text
+from lab.crawl import iter_warc, load_truth, make_mini_crawl
+
+DOMAINS = ("math", "physics", "biology", "chemistry", "earth", "quant")
+
+
+def paragraphs(body):
+    """The text of every <p> element of a page, wherever it sits on the page."""
+    found = re.findall(r"(?s)<p>(.*?)</p>", body.decode("utf8", errors="replace"))
+    return [html.unescape(re.sub(r"<[^>]+>", "", p)) for p in found]
+
+
+def cut(items, every=5):
+    """(train, test): every fifth item is kept apart for scoring, the rest is for counting."""
+    return "\n\n".join(x for i, x in enumerate(items) if i % every), "\n\n".join(items[::every])
+
+
+truth = load_truth(0, 4000)
+web = [r for r in iter_warc(make_mini_crawl()) if truth.get(r.url, {}).get("kind") == "content"]
+web = ["\n".join(paragraphs(r.body)) for r in web if truth[r.url]["lang"] == "en" and truth[r.url]["domain"] != "code"]
+chapters = load_documents("base", "train")
+pieces = {"web": web}
+for domain in DOMAINS:
+    pieces[domain] = [text for d, _, text in chapters if d == domain]
+pieces["code"] = load_text("code").split("\n\n\n")
+pieces["languages"] = [p for lang in LANGUAGES[1:] for p in load_language(lang).split("\n\n")]
+sources = {name: cut(items) for name, items in pieces.items()}
+print(f"{'source':<11}{'pieces':>7}{'train chars':>13}{'test chars':>12}  starts")
+for name, (train, test) in sources.items():
+    print(f"{name:<11}{len(pieces[name]):7d}{len(train):13,d}{len(test):12,d}  {train[:24]!r}")
+tok = load_tokenizer()
+ids = {name: (tok.encode(train), tok.encode(test)) for name, (train, test) in sources.items()}
+print("source      chars/token  distinct  line  digits  symbols")
+for name, (train, _) in sources.items():
+    words = train.split()[:20_000]
+    line = statistics.median(len(x) for x in train.splitlines() if x.strip())
+    digits = sum(c.isdigit() for c in train) / len(train)
+    symbols = sum(not (c.isalnum() or c.isspace()) for c in train) / len(train)
+    print(f"{name:<11}{len(train) / len(ids[name][0]):12.2f}{len(set(words)) / len(words):10.1%}{line:6.0f}"
+          f"{digits:8.1%}{symbols:9.1%}")

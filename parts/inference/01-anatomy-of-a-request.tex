@@ -1,0 +1,328 @@
+\chapter{Anatomy of a Request}\label{ch:inf:anatomy-of-a-request}
+
+Two samplers report the same number of tokens per second. One shows nothing for two seconds and then all of its text at once; the other starts at once and writes at the speed of reading. A user would call the first one broken, and its benchmark would call them equal. This chapter takes one request to our base model apart, with a stopwatch, until we can say what the user waits for and why. On the way, our first measuring script reports the wrong sampler as fast, because Python held its output in a buffer.
+
+Everything in this book runs on one laptop, on one thread of an Intel Core Ultra~7 155H, with other jobs running. That is a constraint we will keep in view: some of what we measure is a property of the method, and some is a property of this machine. The last section says which is which.
+
+\section{One request, timed end to end}
+
+The base model of Book~5, chapter~13, has 942\,848 parameters, a block of 128 tokens and a validation loss of 2.518 nats per token. Its loader reads the cached weights, so nothing trains here. We give it a prompt and ask for 100 tokens, greedy, with a stopwatch around the whole call.
+
+\omcode{code/inference/01-anatomy-of-a-request/steps/s01_one_request.py}{1}{16}{A new file: one request, one stopwatch.}\label{lst:inf:anatomy-of-a-request:one}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s01_one_request.txt}{On the laptop, about 170 tokens per second. The text repeats itself, as greedy decoding of a small model does.}
+
+One number came out, and it is the number that a benchmark table would print. It says nothing about when the first word appeared. To see that, we need a time for each token, so we write the generation loop ourselves. It is the loop of \texttt{lab.sampling.generate} with the options removed, plus one line that matters: the base model's head has 528 outputs, but ids 512 to 527 are the chat tokens of Book~5, chapter~24, which the base model never saw in training. A sampler must not write them, so we set their logits to $-\infty$. Every sampler in this book does the same.
+
+\omcode{code/inference/01-anatomy-of-a-request/steps/s02_stamps.py}{1}{30}{A new file: a generator that yields one token at a time, and a time stamp after each.}\label{lst:inf:anatomy-of-a-request:stamps}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s02_stamps.txt}{On the laptop, a few milliseconds per token, and the gaps grow: the last one is about twice the first.}
+
+The gaps grow because this loop has no memory. To write token $t$ the model reads all $t$ tokens before it again, so each step costs more than the last. Chapter~2 removes that waste. For now it is useful: it lets us see what a step costs as a function of how much text it reads.
+
+Before we trust these stamps, a trap. A server does not hand tokens to a stopwatch in the same process; it writes them to a socket or a pipe, and a client reads them. So let us measure the way a client would: a producer process prints one token id per line, and a reader process stamps each line as it arrives. Both read the same system clock, \texttt{time.monotonic}, so their times can be compared.
+
+\begin{failure}{wrong}{Timing the buffer instead of the model}\label{brk:inf:anatomy-of-a-request:buffer}
+The capture tool of this book sets \texttt{PYTHONUNBUFFERED}, so the reader removes it from the producer's environment, as a default Python would have it.
+\omcodes{code/inference/01-anatomy-of-a-request/steps/s03_buffered.py}{1-10,23-49}{Change the imports, delete the model loading at the top, and replace everything after \texttt{stream} by a producer and a reader.}\label{lst:inf:anatomy-of-a-request:buffered}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s03_buffered.txt}{On the laptop, without a flush the first token arrives after a few hundred milliseconds and every gap is zero; with a flush, after a few milliseconds and gaps of a few milliseconds.}
+Without a flush, every token arrives in the same instant, after the last one was written. When its output is a pipe rather than a terminal, Python keeps it in a buffer of 8\,192 bytes and writes it out only when the buffer is full or the program exits. Sixty lines of a few bytes never fill it, so the reader sees a time to the first token equal to the whole request, and gaps of zero. A client that stamped arrivals this way would report that the model thinks for a third of a second and then writes infinitely fast. The same thing happens, at other sizes, in a web server's response buffer, in a proxy, and in the kernel's socket buffer: chapter~19 meets each of them. The fix is two rules. The producer flushes after each token. And the stamp that measures the model is taken where the token is made, before it is written anywhere; stamps taken at the reader measure the path to the user as well, which is worth knowing, but is a different number.
+\end{failure}
+
+\section{Prefill and decode}
+
+The first gap in \cref{lst:inf:anatomy-of-a-request:stamps} covered more work than the others: it read the whole prompt. In a model with no cache, every step reads the whole context, so let us time one forward pass over contexts of growing length.
+
+\omcode{code/inference/01-anatomy-of-a-request/steps/s05_phases.py}{1}{25}{A new file: the median time of one forward pass over $T$ tokens, after one call that is not timed.}\label{lst:inf:anatomy-of-a-request:phases}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s05_phases.txt}{On the laptop. One call costs about 2 ms at 8 tokens and about 6 ms at 120. Per prompt token, that falls from about 0.2 ms to 0.05 ms.}
+
+Read the table by column. One call over 120 tokens costs about three times one call over 8, although it does fifteen times the work. So a prompt is cheap per token: the model reads all of its tokens in one pass, in parallel, and the fixed cost of a call is shared among them. An output token gets no such discount. Each one needs its own call, since the next token depends on this one, and that call reads the whole context. Those are the two phases of every request.
+
+\begin{definition}[Prefill phase, decode phase]\label{def:inf:anatomy-of-a-request:phases}
+The \emph{prefill phase}\index{prefill phase} of a request is the forward pass over its prompt, all positions at once, which ends with the logits of the first output token. The \emph{decode phase}\index{decode phase} is everything after: one forward step per output token, each of which needs the token before it.
+\end{definition}
+
+The first is limited by how much arithmetic the machine can do at once; the second, on a large model, by how fast it can read the weights and the stored context, once per token. Splitwise, a paper on serving that chapter~13 reads, describes the two phases this way and uses the difference to put them on different machines. Here the distinction already shows in \cref{fig:inf:anatomy-of-a-request:phases}: the cost of a call grows slowly with $T$, and the cost per prompt token falls.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=10.5cm,height=5.4cm,xlabel={context $T$, tokens},ylabel={milliseconds},xmin=0,xmax=130,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.98,0.5)},anchor=east,draw=none,fill=white,fill opacity=0.8},table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1pt] table[x=T,y=call_ms]{figdata/inference/01-anatomy-of-a-request/measured_phases.csv};
+\addplot[ocRed,thick,mark=square*,mark size=1pt] table[x=T,y=per_prompt_token_ms]{figdata/inference/01-anatomy-of-a-request/measured_phases.csv};
+\legend{one forward call: one output token,the same call per prompt token}
+\end{semilogyaxis}
+\end{tikzpicture}
+
+\omcaption{One forward pass of the base model on the laptop, one thread, against the length it reads, with no cache. Without a cache, a decode step costs a whole call (blue); a prompt shares that call among its tokens (red). Data: \texttt{bench\_anatomy.py}, measured.}\label{fig:inf:anatomy-of-a-request:phases}
+\end{omfigure}
+
+There is a fixed cost in that table that has nothing to do with the model's size: over a millisecond even at 8 tokens. We come back to it in the last section, because it is the first thing that makes a laptop's numbers differ from a data centre's. Before that, one more thing that a careless timing gets wrong: the first call.
+
+\omcode{code/inference/01-anatomy-of-a-request/steps/s06_cold.py}{1}{15}{A new file: the cost of starting, and ten calls of the same forward pass.}\label{lst:inf:anatomy-of-a-request:cold}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s06_cold.txt}{On the laptop: about a second to import and load; then the first call is the slowest of ten, about twice the typical one, and the others scatter.}
+
+\begin{failure}{wrong}{Timing the first call, or throwing away every slow one}\label{brk:inf:anatomy-of-a-request:warmup}
+The first call allocates memory that later calls reuse, and fills caches that later calls find warm, so it is slower. A benchmark that times only one call reports that cost as the model's. The usual fix is a warm-up: run once, then measure, as \cref{lst:inf:anatomy-of-a-request:phases} does. But the fix has a failure of its own. In most runs some later calls are slow too, and they are not the first: another job took the core for a moment. If you drop every slow run as ``warm-up'', what remains is the fast half of the distribution, and the 99th percentile you then report excludes exactly the events it exists to count. Drop a fixed number of calls at the start, decided before you look, and say so; keep everything after.
+\end{failure}
+
+A server has its own cold start, larger than this one: importing PyTorch and loading the weights takes about a second here, and minutes for a large model. Chapter~15 measures it again, because it decides how fast a fleet can grow.
+
+\section{Three numbers}
+
+From the stamps of one request we can now name what a user feels. We write the definitions in code first, then check them on two prompts of different length.
+
+\omcode{code/inference/01-anatomy-of-a-request/steps/s04_three_numbers.py}{21}{47}{Starting from \cref{lst:inf:anatomy-of-a-request:stamps}, replace everything after \texttt{stream} by the definitions, and two requests.}\label{lst:inf:anatomy-of-a-request:three}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s04_three_numbers.txt}{On the laptop. The long prompt has a slower decode and a much higher ``throughput'' once its prompt is counted as output.}
+
+\begin{definition}[Time to first token, inter-token latency, end-to-end latency, output throughput]\label{def:inf:anatomy-of-a-request:numbers}
+For one request sent at time $t_0$ whose output tokens are ready at times $t_1 < t_2 < \dots < t_n$:
+the \emph{time to first token}\index{time to first token} (TTFT) is $t_1 - t_0$;
+the \emph{inter-token latencies}\index{inter-token latency} (ITL) are the gaps $t_{i+1} - t_i$;
+the \emph{end-to-end latency}\index{end-to-end latency} is $t_n - t_0$;
+and the \emph{output throughput}\index{output throughput} of the request is $n/(t_n - t_0)$, in output tokens per second.
+\end{definition}
+
+So the \omterm{def:inf:anatomy-of-a-request:numbers}{end-to-end latency} is the \omterm{def:inf:anatomy-of-a-request:numbers}{time to first token} plus the sum of the $n - 1$ gaps, and the first token carries the whole prefill. MLPerf, the industry's shared inference benchmark, writes the mean gap as TPOT, time per output token, and other papers say TBT, time between tokens; they are the same idea under other names (\cref{dat:inf:anatomy-of-a-request:mlperf}). What each product needs from them differs. A chat user waits for the first word and then reads, so TTFT and the gaps both count. A code completion that appears whole cares about the end-to-end time. A batch job that summarises a million documents overnight cares only about the tokens per second of the whole machine, which is a number about many requests, not one.
+
+\begin{failure}{wrong}{Counting the prompt as output}\label{brk:inf:anatomy-of-a-request:prompt}
+The second line of each request in \cref{lst:inf:anatomy-of-a-request:three} divides prompt and output tokens together by the time. With a prompt of 100 tokens, that ``throughput'' is several times the true one, and longer prompts look faster still, although they are slower for the user in every way. The mistake is easy to make with an engine that reports ``tokens processed''. Ask which tokens, and report output tokens per second of output, with the prompt length beside it.
+\end{failure}
+
+\begin{dated}{2026-11}{What a public benchmark asks of a large model (not reproduced)}\label{dat:inf:anatomy-of-a-request:mlperf}
+MLPerf Inference, run by MLCommons, sets limits on both numbers for its language model tests. Its rules define TTFT as ``the latency of the first token'' and TPOT as ``the average interval between all the tokens generated''. For question answering with Llama~2 70B, the limits are 2\,000~ms and 200~ms in the conversational category, and 450~ms and 40~ms in the interactive one; for Llama~3.1 405B, 6\,000~ms and 175~ms, and 4\,500~ms and 80~ms. In its server scenario, queries arrive as a Poisson process, the limits hold at the 99th percentile, and the score is the highest arrival rate that meets them. These numbers are about data-centre accelerators and models tens of thousands of times larger than ours; we have reproduced none of them.
+\end{dated}
+
+\Cref{fig:inf:anatomy-of-a-request:timeline} draws the three numbers on one request. The figure is the picture to keep in mind for the rest of the book: every technique in Part~I shortens one of its pieces.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,x=1cm,y=1cm]
+\draw[->] (0,0) -- (12.4,0) node[right] {time};
+\fill[omDef!25] (0.4,0.15) rectangle (3.95,0.65);
+\node at (2.17,0.4) {prefill};
+\foreach \x in {3.95,4.85,5.75,6.65,7.55,8.45,9.35,10.25,11.15} {\fill[ocRed!45] (\x+0.05,0.15) rectangle ++(0.8,0.5);}
+\node[above] at (8.0,0.7) {decode: one step per token};
+\draw[thick] (0.4,-0.1) -- (0.4,0.8); \node[below] at (0.4,-0.15) {sent};
+\foreach \x in {3.95,4.85,5.75,6.65,7.55,8.45,9.35,10.25,11.15,12.05} {\draw[thick] (\x,-0.12) -- (\x,0.12);}
+\draw[<->] (0.4,-0.65) -- (3.95,-0.65) node[midway,below] {time to first token};
+\draw[<->] (3.95,-0.65) -- (4.85,-0.65); \node[below] at (4.4,-0.7) {one ITL};
+\draw[<->] (0.4,-1.45) -- (12.05,-1.45) node[midway,below] {end-to-end latency};
+\end{tikzpicture}
+
+\omcaption{One request. The prefill reads the prompt and yields the first token; each decode step yields one more. The ten ticks on the axis are the stamps of \cref{lst:inf:anatomy-of-a-request:stamps}.}\label{fig:inf:anatomy-of-a-request:timeline}
+\end{omfigure}
+
+\section{Why the mean lies}
+
+Here are two invented requests with the same number of tokens, the same total time and so the same mean gap. One writes a token every 40~ms. The other writes faster, every 25~ms, but stops for 400~ms after every 24 tokens.
+
+\omcode{code/inference/01-anatomy-of-a-request/steps/s08_mean_lie.py}{1}{9}{A new file: two lists of gaps with one mean.}\label{lst:inf:anatomy-of-a-request:meanlie}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s08_mean_lie.txt}{Same total of 4\,000~ms and same mean of 40~ms. The median is 40 against 25, the 99th percentile 40 against 400.}
+
+The mean cannot tell them apart. A reader can: the second stream stutters four times, and each stall is long enough to notice, while the first never does (\cref{fig:inf:anatomy-of-a-request:meanlie}). What separates them is the shape of the distribution of gaps, and the simplest numbers that describe a shape are its percentiles.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5cm,xlabel={tokens written},ylabel={seconds since the first},xmin=0,xmax=100,ymin=0,ymax=4.2,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white},table/col sep=comma]
+\addplot[omDef,thick] table[x=token,y=steady_clock]{figdata/inference/01-anatomy-of-a-request/mean_lie.csv};
+\addplot[ocRed,thick] table[x=token,y=stalls_clock]{figdata/inference/01-anatomy-of-a-request/mean_lie.csv};
+\legend{steady: every 40 ms,stalls: 25 ms with a 400 ms pause}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The two streams of \cref{lst:inf:anatomy-of-a-request:meanlie}, as the time each token appears. They start and end together, so their means agree; the red one stops four times. Data: \texttt{fig\_mean\_lie.py}.}\label{fig:inf:anatomy-of-a-request:meanlie}
+\end{omfigure}
+
+\begin{definition}[Percentile latency]\label{def:inf:anatomy-of-a-request:percentile}
+The \emph{percentile latency}\index{percentile latency} $p_q$ of a set of latencies is the value below which a fraction $q/100$ of them fall: half of the requests are faster than $p_{50}$, and 99 in 100 are faster than $p_{99}$. It is the empirical quantile of Book~1, chapter~21, applied to times.
+\end{definition}
+
+The upper percentiles are what Book~8, chapter~18, calls tail latency: the slow few that a large system meets often, because it serves so many. We now measure them for real. Two hundred requests with prompts and lengths drawn at random from the validation text, and an interval for each percentile from a bootstrap, which resamples the measured times with replacement and asks how much the percentile moves.
+
+\omcodes{code/inference/01-anatomy-of-a-request/steps/s07_percentiles.py}{3-3,6-6,9-9,24-51}{Starting from \cref{lst:inf:anatomy-of-a-request:stamps}: add two imports and the validation text under the model, then replace everything after \texttt{stream} by this.}\label{lst:inf:anatomy-of-a-request:percentiles}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s07_percentiles.txt}{On the laptop. The 99th percentile of each number is about twice its median; the last block shows the interval of the 99th percentile shrinking as the sample grows, except at $n = 50$.}
+
+\Cref{fig:inf:anatomy-of-a-request:itl} shows the shape behind those percentiles, over a longer run: a hump of ordinary gaps and a long right tail. The tail here has two sources. Gaps grow with the context, since there is no cache, and some steps lose the core to another job. A user cannot tell the two apart; a profiler can, which is a reason to measure on a quiet machine before you explain a tail.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=10.5cm,height=5.2cm,xlabel={gap between tokens, ms},ylabel={count},xmin=0,xmax=20,ymin=0.8,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[ybar interval,fill=omDef!35,draw=omDef] table[x=ms,y=count]{figdata/inference/01-anatomy-of-a-request/measured_itl.csv};
+\end{semilogyaxis}
+\end{tikzpicture}
+
+\omcaption{Four thousand gaps from forty runs of 100 tokens on the laptop, one thread, log scale. Most gaps sit near the median of a few milliseconds; a thin tail reaches several times further. Gaps beyond 20~ms are counted in the last bar. Data: \texttt{bench\_anatomy.py}, measured.}\label{fig:inf:anatomy-of-a-request:itl}
+\end{omfigure}
+
+Look at the last block of the output. With 200 gaps the interval for $p_{99}$ is wide; with 4\,654 it is narrow. With 50 it is narrow again, and that is a lie: its upper end is the largest of the 50 gaps. A bootstrap can only resample what it saw, so it can never propose a value above the sample's maximum, and with 50 samples the 99th percentile \emph{is} nearly the maximum. The true $p_{99}$ is above all 50 samples whenever all 50 fall below it, which happens with probability $0.99^{50} = 0.61$ (\cref{exo:inf:anatomy-of-a-request:6}). An upper percentile needs many more samples than its name suggests: MLPerf's rules suggest 262\,742 queries to pin a 99th percentile within 0.05 percentage points at 99\,\% confidence. Our 200 requests give a rough $p_{99}$ of TTFT, no more.
+
+Percentiles have one more property that trips people up: they do not average. The $p_{99}$ of two servers together is not the mean of their two $p_{99}$s, and a request that waits for twenty others sees the tail of each (\cref{exo:inf:anatomy-of-a-request:4,exo:inf:anatomy-of-a-request:8}). Keep the raw times, or a histogram with fixed bins, and compute percentiles from those.
+
+\section{Where the milliseconds go}
+
+A request passes through more than the model. Before the first forward pass the prompt is encoded into tokens, and each token that comes out is decoded into text. Let us see whether that matters.
+
+\omcode{code/inference/01-anatomy-of-a-request/steps/s09_tokenise_time.py}{1}{27}{A new file: encoding and decoding against one forward pass over the same 101 tokens.}\label{lst:inf:anatomy-of-a-request:tokenise}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s09_tokenise_time.txt}{On the laptop: encoding takes a small fraction of a percent of one forward pass, and decoding one token under a microsecond.}
+
+Here the tokeniser costs nothing worth counting. That is a fact about this small vocabulary and short text; a large vocabulary, a prompt of a hundred thousand tokens and a tokeniser written in pure Python can change it, so it is worth this one measurement on any new system. Inside the model, we time each part with hooks that run before and after a module.
+
+\omcode{code/inference/01-anatomy-of-a-request/steps/s10_breakdown.py}{1}{22}{A new file: hooks that add each module's own time to a total.}\label{lst:inf:anatomy-of-a-request:hooks}
+\omcode{code/inference/01-anatomy-of-a-request/steps/s10_breakdown.py}{24}{47}{Add this at the end: put the hooks on every part, run fifty forward passes, and share out the time.}\label{lst:inf:anatomy-of-a-request:breakdown}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s10_breakdown.txt}{On the laptop, at $T = 64$: attention and feed-forward take about 40\,\% each, the rest is small.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[xbar,width=9.5cm,height=5cm,xlabel={milliseconds per forward pass},xmin=0,bar width=7pt,
+  symbolic y coords={other,embeddings,head,norms,feed-forward,attention},ytick=data,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[fill=omDef!40,draw=omDef] table[x=ms,y=part]{figdata/inference/01-anatomy-of-a-request/measured_layers.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Time by part of one forward pass at $T = 64$, on the laptop, one thread. ``Other'' is the time outside every hook: the Python between modules, and the hooks themselves. Data: \texttt{bench\_anatomy.py}, measured.}\label{fig:inf:anatomy-of-a-request:layers}
+\end{omfigure}
+
+Hooks cost time themselves, a few microseconds each, and there are 20 pairs of them, so the parts add up to a little less than the whole. For a finer picture, down to individual operations, a sampling profiler interrupts the program at random moments and counts where it was; Book~7, chapter~8, builds one. The split we have is enough to say that at this size attention and the feed-forward network share the time about equally.
+
+Book~5, chapter~12, gave us a second way to predict time: count the FLOPs, divide by the rate the machine achieves. Let us see how well that works across lengths.
+
+\omcodes{code/inference/01-anatomy-of-a-request/steps/s11_predict.py}{4-4,23-30}{Starting from \cref{lst:inf:anatomy-of-a-request:phases}: add the import of \texttt{flops}, and replace the end by a prediction from FLOPs at the rate measured at $T = 120$.}\label{lst:inf:anatomy-of-a-request:predict}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s11_predict.txt}{On the laptop. The prediction is exact at $T = 120$ by construction, close at 32 and 64, and about twenty times too low at $T = 1$.}
+
+At $T = 1$, one decode step of a cached model, the forward pass does 1\,723\,968 FLOPs, which this core would finish in well under a tenth of a millisecond, yet the call takes over a millisecond. The difference is overhead: Python, PyTorch's dispatch of each of the few dozen small operations, and the allocation of their outputs. It barely depends on the model's size, so it is a large share of a small model's step and a negligible share of a large one's. Keep this fixed cost in mind for chapter~2, which makes every decode step a step at $T = 1$, and for chapter~9, where it turns out to be most of what batching saves on this laptop.
+
+\section{What this laptop can and cannot tell you}
+
+A request has one more limit, and it is a hard one. The base model learned one position vector for each of 128 places. A longer input has nowhere to go.
+
+\begin{failure}{crashes}{A prompt longer than the block}\label{brk:inf:anatomy-of-a-request:toolong}
+\omcode{code/inference/01-anatomy-of-a-request/steps/s12_prompt_too_long.py}{1}{15}{A new file: 129 tokens into a model with a block of 128, called directly and through \texttt{generate}.}\label{lst:inf:anatomy-of-a-request:toolong}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s12_prompt_too_long.txt}{The model raises an \texttt{IndexError}; \texttt{generate} does not, because it keeps only the last 128 tokens.}
+The message names neither the prompt nor the block size: \texttt{index out of range in self} comes from the position table, asked for row 128. And the sampler of Book~5 avoids it by cropping each step's input to the last 128 tokens, which is a silent choice: the model forgets the start of a long prompt. A server must decide before the forward pass, and say so to the client. The usual rule is that prompt and output together may not exceed the block, so a request for $n$ tokens may carry at most $128 - n$ tokens of prompt, and a longer one is refused with a message that gives both numbers.
+\end{failure}
+
+Last, the small function that later chapters use. It takes the start time and the stamps of one request and returns the numbers of this chapter; the serving simulator of chapter~9 carries the same fields.
+
+\omcodes{code/inference/01-anatomy-of-a-request/steps/s13_report.py}{3-3,21-43}{Starting from \cref{lst:inf:anatomy-of-a-request:three}: add the import of \texttt{numpy}, and replace the four definitions and the loop by one report, checked on a list we can do by hand and then on a run.}\label{lst:inf:anatomy-of-a-request:report}
+\omoutput{code/inference/01-anatomy-of-a-request/outputs/s13_report.txt}{The first line is exact: 500~ms to the first token, gaps of 100~ms, 800~ms in all, 5 tokens per second. The second is a run on the laptop.}
+
+So what can a laptop tell us about inference? Three kinds of statement will appear in this book, and each chapter says which one it is making.
+
+\begin{itemize}
+\item \textbf{Measured here, and it transfers.} The order of events, the shape of a distribution, parity between two code paths, bytes of memory, cache hit rates, and what a scheduler does to the latencies of a stream of requests. These do not depend on how fast the arithmetic is.
+\item \textbf{Measured here, and it does not transfer.} Ratios between compute and overhead. One token of our model costs a few milliseconds in PyTorch and a fraction of a millisecond in the C++ of chapter~8, against tens of milliseconds for a large model on an accelerator; so a Python call or a socket, which costs about the same everywhere, is a large share of a token here and a small one there. When a chapter quotes such a ratio, it says which way it would move.
+\item \textbf{Not measured here.} The speed of a GPU or other accelerator (Book~7, chapters 3 and 4), how much it gains from a batch, its memory, the network between machines, a phone, or real demand. These come from a public record in a dated box, marked ``not reproduced'', or from the simulator of chapter~9 with its constants cited and labelled.
+\end{itemize}
+
+The requests in this book's experiments are likewise of two kinds. Some are single prompts like the ones above. The rest come from traces, lists of arrival times and lengths, and every trace in this book is generated by a seeded program in \texttt{lab/trace.py}, written in chapter~9, with its parameters stated; none is a recording of real users. Where a published trace says something about real traffic, a dated box quotes it.
+
+\begin{omsources}
+\item MLCommons, MLPerf Inference rules, \texttt{inference\_rules.adoc}, the scenario table, the language model latency limits and their definitions of TTFT and TPOT, and the table of minimum queries: \url{https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc}, accessed 2026-11-07.
+\item P.~Patel et al., ``Splitwise: Efficient generative LLM inference using phase splitting'', 2024, arXiv 2311.18677, section II, for the two phases and the names TTFT and TBT.
+\item One Artificial Intelligence Book 5, chapters 11--13, for the sampler, the accounting and the base model; Book~1, chapter~21, for quantiles and the bootstrap.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:anatomy-of-a-request:1}
+A request is sent at $t_0 = 0$ and its five output tokens are ready at 0.30, 0.34, 0.39, 0.43 and 0.60 seconds. Give its TTFT, its four \omterm{def:inf:anatomy-of-a-request:numbers}{inter-token latencies}, their mean, its \omterm{def:inf:anatomy-of-a-request:numbers}{end-to-end latency} and its \omterm{def:inf:anatomy-of-a-request:numbers}{output throughput}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:anatomy-of-a-request:2}
+A request has a prompt of 1\,000 tokens and 200 output tokens. Its TTFT is 0.8~s and every gap is 40~ms. What is its \omterm{def:inf:anatomy-of-a-request:numbers}{end-to-end latency}, and its \omterm{def:inf:anatomy-of-a-request:numbers}{output throughput}? What would a tool that counts prompt and output tokens together report?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:anatomy-of-a-request:3}
+In \cref{lst:inf:anatomy-of-a-request:buffered}, each line the producer prints is a token id of at most three digits and a newline. With a buffer of 8\,192 bytes, at least how many lines does Python hold before it writes them out? If the model wrote 5\,000 tokens at 5~ms each, what would the reader see?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:anatomy-of-a-request:4}
+Server A has gaps of 10~ms with probability 0.996 and 100~ms otherwise; server B has gaps of 20~ms with probability 0.985 and 1\,000~ms otherwise. Each produces half of all the gaps. Take $p_q$ to be the smallest value $v$ with at least a fraction $q/100$ of the gaps at or below $v$. Give each server's $p_{99}$, the mean of the two, and the $p_{99}$ of all the gaps together. Then do the same for $p_{99.5}$. Which of these would you put on a dashboard?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:anatomy-of-a-request:5}
+Suppose one forward pass over $T$ tokens takes $a + bT$ milliseconds, with $a = 1.5$ and $b = 0.035$. With no cache, how long does it take to write 100 tokens after a prompt of 16, as \cref{lst:inf:anatomy-of-a-request:stamps} does? What share of it is the fixed cost $a$? Fit $a$ and $b$ to your own output of \cref{lst:inf:anatomy-of-a-request:phases} and compare the prediction with your run of \cref{lst:inf:anatomy-of-a-request:stamps}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:anatomy-of-a-request:6}
+Take $n$ independent latencies from a distribution whose 99th percentile is $p$. What is the probability that all $n$ lie below $p$? Evaluate it at $n = 50$, $200$ and $1\,000$. What does this say about the interval at $n = 50$ in \cref{lst:inf:anatomy-of-a-request:percentiles}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:anatomy-of-a-request:7}
+A test passes if at least a fraction $p$ of its queries meet a latency limit. Using a normal approximation to the binomial, how many queries are needed so that the measured fraction lies within $\pm m$ of the true one with confidence $c$? Evaluate for $p = 0.99$, $m = 0.0005$ and $c = 0.99$, and compare with MLPerf's 262\,742. How many for $p = 0.9$ and $m = 0.005$?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:anatomy-of-a-request:8}
+A page shows the answers of $k = 20$ model calls made in parallel, and is ready when the slowest returns. Each call independently exceeds 200~ms with probability 1\,\%. What fraction of pages wait more than 200~ms? Which percentile of a single call must stay under 200~ms for the page's own 99th percentile to stay under it? Repeat for $k = 100$.
+\end{exercise}
+
+\section{Problem: A latency budget}
+
+\begin{problem}[{Weekend problem --- A latency budget}]\label{pb:inf:anatomy-of-a-request:1}
+A product team asks for two promises: the first token within 500~ms, and text that keeps up with a fast reader, which they put at 6 words per second, at the 99th percentile in both cases. That reading speed is their assumption, not a measurement. We turn the promises into limits on the prompt and the model, on this laptop and then on a larger machine. Take the cost of one forward pass over $T$ tokens to be $a + bT$ milliseconds with $a = 1.5$ and $b = 0.035$, rounded from \cref{lst:inf:anatomy-of-a-request:phases}.
+
+\medskip\noindent\textbf{Part I --- From words to tokens.}
+\begin{enumerate}
+\item \Cref{lst:inf:anatomy-of-a-request:tokenise} encodes five copies of a ten-word sentence into 101 tokens. How many tokens per word is that?
+\item At 6 words per second, what is the longest gap between tokens that keeps up with the reader?
+\item Book~5's tokeniser has 512 ordinary tokens. Would a tokeniser with 50\,000 tokens, which averages about 1.3 tokens per English word, make this limit easier or harder to meet, for the same time per token?
+\item The team's limit is on the 99th percentile. Explain why a limit on the mean gap would allow stalls like those of \cref{lst:inf:anatomy-of-a-request:meanlie}.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The first token.}
+\begin{enumerate}[resume]
+\item Without a cache, what is the TTFT of a prompt of $P$ tokens, in this model of cost?
+\item What is the longest prompt that meets 500~ms? Compare it with the block size. Which limit binds?
+\item The 99th percentile of TTFT in \cref{lst:inf:anatomy-of-a-request:percentiles} is about twice its median. If that ratio held, what median TTFT must the laptop reach for the promise to hold?
+\item Suppose a model a thousand times larger had $a = 1.5$ and $b = 35$, on the same machine. What is the longest prompt that meets 500~ms?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The stream.}
+\begin{enumerate}[resume]
+\item Without a cache, the gap before the token at context $c$ is $a + bc$. Up to which context does a gap meet the limit of question~2, for the base model's costs?
+\item For the larger model of question~8, up to which context?
+\item With a cache, chapter~2 will show that a decode step costs about the same at any context on this model. Which of the two limits, first token or stream, does a cache relax?
+\item For the larger model without a cache, a request with a 100-token prompt asks for 50 tokens. Which output token is the first to break the stream limit?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Can we promise it?}
+\begin{enumerate}[resume]
+\item The team wants to check the promise from a test of $n$ requests. If every request's TTFT is independent, and the true probability of exceeding 500~ms is exactly 1\,\%, what is the probability that a test of 100 requests sees no request over 500~ms?
+\item How many requests must a test contain for the probability of seeing at least one over the limit to be 95\,\%?
+\item The test gives 3 requests over 500~ms out of 1\,000. Give the observed fraction and, by a normal approximation, a 95\,\% interval for the true fraction. Can the team say the promise holds?
+\item A dashboard shows the mean of the hourly $p_{99}$s of TTFT over a day. Explain why this is not the $p_{99}$ of the day.
+\item Each gap counts separately in the stream promise. A request of 200 tokens has 199 gaps. If each gap independently breaks the limit with probability 0.1\,\%, what fraction of requests have at least one broken gap?
+\item What does question~17 say about the difference between a promise on gaps and a promise on requests?
+\item The laptop's measurements had other jobs running. Name two things that change in the answers above if the same test is run on a quiet machine, and one that does not.
+\item Write the two promises as the team should state them, with the percentile, the unit and the population each applies to.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, applied}]\label{iq:inf:anatomy-of-a-request:1}
+For a chat assistant, a code completion in an editor, and an overnight batch of summaries, which latency number would you put first, and why?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:anatomy-of-a-request:2}
+Why does a prompt cost less per token than the output, on the same model and machine?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:anatomy-of-a-request:3}
+Your streaming client reports a \omterm{def:inf:anatomy-of-a-request:numbers}{time to first token} equal to the whole request, and gaps of zero. What is the first thing you suspect?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, inference}]\label{iq:inf:anatomy-of-a-request:4}
+Ten servers each report their $p_{99}$ latency every minute. How do you compute the fleet's $p_{99}$ for the day?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{evals, inference}]\label{iq:inf:anatomy-of-a-request:5}
+A vendor's benchmark says its endpoint does 5\,000 tokens per second. What do you ask before you believe it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:anatomy-of-a-request:6}
+An endpoint got slow last week. You have a shell on one of its machines. What do you measure first, and in what order?
+\end{interviewq}

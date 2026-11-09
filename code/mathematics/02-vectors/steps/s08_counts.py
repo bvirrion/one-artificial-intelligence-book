@@ -1,0 +1,29 @@
+import re
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[4]
+text = (ROOT / "data/language-models/one_course_sample.txt").read_text(encoding="utf8")
+words = re.findall(r"[a-z]+", text.lower())
+print(len(words), "words,", len(set(words)), "different")
+
+counts = Counter(words)
+vocab = [w for w, _ in counts.most_common(2000)]
+index = {w: i for i, w in enumerate(vocab)}
+contexts = vocab[50:550]
+column = {w: i for i, w in enumerate(contexts)}
+print("commonest:", vocab[:6], "first contexts:", contexts[:4])
+
+table = np.zeros((2000, 500))
+for t, w in enumerate(words):
+    if w in index:
+        for c in words[max(0, t - 2) : t] + words[t + 1 : t + 3]:
+            if c in column:
+                table[index[w], column[c]] += 1
+print("table:", table.shape, "total count", int(table.sum()))
+for w in ("acid", "the"):
+    row = table[index[w]]
+    top = np.argsort(-row)[:5]
+    print(w, [(contexts[i], int(row[i])) for i in top])

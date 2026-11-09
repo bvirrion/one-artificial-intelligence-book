@@ -1,0 +1,45 @@
+# 15. Choosing Hyperparameters --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson, 15 pp
+- **Hook.** About thirty published models, four numbers each, and a few regularities that hold over four orders of magnitude. Then our own small grid: which of them does a laptop reproduce, and which can only large runs show?
+- **Sections.** The table; Depth against width; Heads; The feed-forward ratio; Vocabulary; What small runs can tell you.
+- **Defines.** head width; feed-forward ratio.
+- **Uses (defined elsewhere).** parameter count (ch. 12); attention head, d, h, N (ch. 8); random search (B11 ch. 19, forward); tokens per character (ch. 3).
+- **Listing arc.** s01_table: published_configs.csv: load, print; s02_ratios: d_h, d_ff/d, parameters over d^2 N; ranges per era; the charts; s03_fit: log d against log N across models: the fit and what it omits; s04_depth_width: fixed parameters and time, (d, N) grid on the base corpus, 30 s each; s05_heads: h = 1, 2, 4, 8 at fixed d; loss and time; d_h small; s06_ff_ratio: 2, 4, 8 at fixed parameters; s07_vocab: vocabulary 512 against 1024 and 2048: frozen train; time; loss per token and per character; s08_per_token_trap: the wrong comparison, then the right one; s09_seed_trap: best of a grid against rerun with fresh seeds: the winner's advantage shrinks; s10_recipe: a rule of thumb you can defend, with its range: the book's own config justified
+- **Staged failures.** wrong: per-token loss across vocabularies: larger vocabulary looks bad, then good per character; wrong: choosing the best of a grid on one seed and quoting its score: regression to the mean, measured; crashes: h not dividing d, and the patch that hides it
+- **Figures.** chart: d against N, log axes, every model a point, labelled sparingly; chart: d_ff/d and head width across models; chart: depth-width grid heatmap with seed range
+- **Data.** NEW data/language-models/published_configs.csv (our own derived table: facts, with ledger rows); base corpus
+- **Weekend problem.** Designing from a budget: named result, a hyperparameter recipe for a target parameter count, checked against five published models. Interview angles: how you would size a model, head width, vocabulary vs depth.
+- **Facts to verify.** Every row of published_configs.csv: d, h, N, d_ff, n_v, T, parameters, primary source (paper or official config); about 30-40 rows; models from labs with public reports only; all dated; Rows that require an account or an e-mail to read are dropped and logged in EXCLUDED
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | GPT-2 four sizes: 117M/345M/762M/1542M parameters, 12/24/36/48 layers, d_model 768/1024/1280/1600; vocabulary 50,257; context 1024 | Radford et al. 2019, "Language Models are Unsupervised Multitask Learners", OpenAI (PDF on the OpenAI CDN) | https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf | 2026-11-06 | Table 2; section 2.3 | published_configs.csv rows GPT-2, dat:lm:hyp:table |
+| F2 | GPT-3 eight sizes: n_params, n_layers, d_model, n_heads, d_head as in Table 2.1 (13B printed with d_model 5140; XL 24 heads x 128 = 3072 against d_model 2048); context 2048; d_ff = 4 d_model | Brown et al. 2020, "Language Models are Few-Shot Learners", arXiv 2005.14165 | https://arxiv.org/pdf/2005.14165v4 | 2026-11-06 | Table 2.1; section 2.1 | published_configs.csv rows GPT-3 |
+| F3 | OPT nine sizes: layers, heads, d_model from Table 1; ReLU; context 2048 | Zhang et al. 2022, "OPT: Open Pre-trained Transformer Language Models", arXiv 2205.01068 | https://arxiv.org/pdf/2205.01068v4 | 2026-11-06 | Table 1; section 2.1 | published_configs.csv rows OPT |
+| F4 | Gopher family six sizes: layers, heads, key/value size, d_model from Table 1; "The feed-forward size is always 4 x d_model"; RMSNorm; relative positional encoding; SentencePiece vocabulary of 32,000 | Rae et al. 2021, "Scaling Language Models: Methods, Analysis and Insights from Training Gopher", arXiv 2112.11446 | https://arxiv.org/pdf/2112.11446v2 | 2026-11-06 | Table 1 and caption; section 3 | published_configs.csv rows Gopher |
+| F5 | Chinchilla 70B: 80 layers, 64 heads, key/value 128, d_model 8,192 | Hoffmann et al. 2022, "Training Compute-Optimal Large Language Models", arXiv 2203.15556 | https://arxiv.org/pdf/2203.15556v1 | 2026-11-06 | Table 4 | published_configs.csv row Chinchilla |
+| F6 | PaLM 8B/62B/540B: layers 32/64/118, d_model 4096/8192/18432, heads 16/32/48, head size 256, d_ff 4 d_model, SwiGLU, shared input-output embeddings, multi-query attention, 256k SentencePiece vocabulary; parameters 8.63B/62.50B/540.35B | Chowdhery et al. 2022, "PaLM: Scaling Language Modeling with Pathways", arXiv 2204.02311 | https://arxiv.org/pdf/2204.02311v5 | 2026-11-06 | Table 1; section 2 | published_configs.csv rows PaLM |
+| F7 | LLaMA 6.7B/13.0B/32.5B/65.2B: d 4096/5120/6656/8192, heads 32/40/52/64, layers 32/40/60/80 | Touvron et al. 2023, arXiv 2302.13971 | https://arxiv.org/pdf/2302.13971v1 | 2026-11-06 | Table 2 | published_configs.csv rows LLaMA |
+| F8 | Pythia 70M to 12B: layers, d_model, heads, non-embedding parameters from Table 1 | Biderman et al. 2023, "Pythia: A Suite for Analyzing Large Language Models Across Training and Scaling", arXiv 2304.01373 | https://arxiv.org/pdf/2304.01373v2 | 2026-11-06 | Table 1 | published_configs.csv rows Pythia |
+| F9 | Mistral 7B: dim 4096, n_layers 32, head_dim 128, hidden_dim 14336, n_heads 32, n_kv_heads 8, window 4096, context 8192, vocab 32000 | Jiang et al. 2023, "Mistral 7B", arXiv 2310.06825 | https://arxiv.org/pdf/2310.06825v1 | 2026-11-06 | Table 1 | published_configs.csv row Mistral |
+| F10 | Gemma 2B/7B: d_model 2048/3072, layers 18/28, feedforward hidden dims 32768/49152, heads 8/16, kv heads 1/16, head size 256, vocab 256128, context 8192; GeGLU; multi-query attention for 2B | Gemma Team 2024, "Gemma: Open Models Based on Gemini Research and Technology", arXiv 2403.08295 | https://arxiv.org/pdf/2403.08295v4 | 2026-11-06 | Table 1; section 2 | published_configs.csv rows Gemma |
+| F11 | Kaplan et al. 2020: "Performance depends very mildly on model shape when the total number of non-embedding parameters N is held fixed. The loss varies only a few percent over a wide range of shapes"; "Aspect ratio in particular can vary by a factor of 40 while only slightly impacting performance"; when embeddings are excluded, "Only models with fewer than 2 layers or with extreme depth-to-width ratios deviate significantly from the trend"; model sizes 768 to 1.5 billion non-embedding parameters; trained "to near convergence"; N = number of parameters excluding vocabulary and positional embeddings | Kaplan et al. 2020, "Scaling Laws for Neural Language Models", arXiv 2001.08361 | https://arxiv.org/pdf/2001.08361v1 | 2026-11-06 | Figure 5 and 6 captions; sections 2, 3.1, 3.2 | section 1 (fit prose), section 2 |
+| F12 | Pythia: "for most analyses we recommend people use the number of non-embedding parameters as the measure of size" | Biderman et al. 2023, arXiv 2304.01373 | https://arxiv.org/pdf/2304.01373v2 | 2026-11-06 | Table 1 caption | section 1 |
+
+## Not from a source
+
+`data/language-models/published_configs.csv` is ours: 46 rows copied by hand from the tables of F1-F10, with the source key in each row; fields a paper does not print are empty. The fit, ratios and recipe are computed by s02, s03 and s11. Every loss is from the chapter's cached runs (`lm15-*`, grid recipe: 1,500 steps of 16 x 64 tokens, lr 2e-3 unless swept, warm-up 100; long runs 6,000 steps, warm-up 400). The merges to 2,048 are trained by `exercises/merges_run.py` on the sample, and their first 256 equal `merges_512.json` (reference test).
+
+## What the runs changed from the brief
+
+- Shape matters a lot at this size: at about 100,000 block parameters, (96, 1) beats (64, 2) by 0.17 and (32, 8) by 0.53, ten times the seed range. Not the embeddings: at equal total parameters (80, 1) still wins by 0.11 and 0.26. Not only short training: at 6,000 steps the order holds and the gaps halve (one seed). Printed as a statement about this size and length, against Kaplan's weak dependence at fixed non-embedding count.
+- Heads: one head of 64 best, eight of 8 worst (0.029); the published choice is many heads of 64-128 at large d.
+- Feed-forward ratio at fixed block parameters is confounded with d (wider wins again).
+- Vocabulary: per token 512 best, per character 2,048 best by 0.29 bits; confounded with text seen (41 % more characters) and parameters.
+- Seed trap: over eight rates the winner (8e-3) is real and keeps its lead on fresh seeds; among three nearly equal rates the selection lead (0.004-0.011) vanishes on fresh seeds (mean -0.0006). The best rate is at the grid's edge, and the lab's 2e-3 is 0.09 worse at 1,500 steps; not measured at the small or base length (Book 6 owns rates).
+- The recipe (fit + budget + whole heads) lands within a third of the published depths of five models and suggests (3, 160, 5) for our base budget.

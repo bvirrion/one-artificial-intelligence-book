@@ -1,0 +1,139 @@
+\section*{Chapter \ref{ch:dt:sharding-in-jax} --- Sharding in JAX}
+
+\begin{solution}{exo:dt:sharding-in-jax:1}
+The mesh puts device $2i + j$ at row $i$ of \texttt{data} and column $j$ of \texttt{model}. Under \texttt{P(\textquotedbl{}model\textquotedbl{}, \textquotedbl{}data\textquotedbl{})} the rows are cut by the
+\texttt{model} coordinate and the columns by the \texttt{data} coordinate: every device holds a $4 \times 6$ block, device 1 rows 4 to 8 and columns 0
+to 6, device 2 rows 0 to 4 and columns 6 to 12, and no two hold the same block. Under \texttt{P(None, \textquotedbl{}model\textquotedbl{})} every device holds $8 \times 6$:
+devices 0 and 2 the first six columns, 1 and 3 the last six, replicated along \texttt{data}. Under \texttt{P((\textquotedbl{}data\textquotedbl{}, \textquotedbl{}model\textquotedbl{}), None)} the rows are cut
+along both axes at once, \texttt{data} first, into four: $2 \times 12$ each, device $d$ holding rows $2d$ to $2d+2$, as on the one-axis mesh. The three
+calls print exactly that.
+\end{solution}
+
+\begin{solution}{exo:dt:sharding-in-jax:2}
+The model map adds the partial outputs, $256 \times 1$ floats: $1\,024$ bytes. The two-axis map adds partial outputs of the 128 examples of a
+\texttt{data} pair, 512 bytes, and averages gradients of half the weights, $16 \times 32 + 32 + 32$ floats, plus the loss: $577 \times 4 = 2\,308$ bytes;
+$2\,820$ in all. A \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} over $g$ devices sends $2(g-1)/g$ times its result per device. The data map sends
+$2 \cdot \frac{3}{4} \cdot 4\,612 = 6\,918$ bytes per device and step, the model map $2 \cdot \frac{3}{4} \cdot 1\,024 = 1\,536$, and the two-axis map,
+every group of two, $2 \cdot \frac{1}{2} \cdot 2\,820 = 2\,820$.
+\end{solution}
+
+\begin{solution}{exo:dt:sharding-in-jax:3}
+The loss is a mean over the batch, and the batch is cut along \texttt{data} only. The two devices of a \texttt{model} pair hold the same 128
+examples and, after the output's \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, the same outputs, so their partial losses are equal; the program adds the two halves of the batch, over the
+\texttt{data} pairs, and nothing over \texttt{model}. A group \texttt{[1,4]<=[4]} would have added all four partial losses, each half of the batch
+counted twice: the loss would double unless halved afterwards, and the bytes would cross larger groups for nothing.
+\end{solution}
+
+\begin{solution}{exo:dt:sharding-in-jax:4}
+\texttt{device\_put} refuses at once: 6 rows do not divide by 4. Inside the jitted function the constraint is accepted: the compiled program pads the
+6 rows to 8 with zeros, device $r$ takes rows $2r$ and $2r+1$ of the padded array, and a comparison with 6 masks the rows beyond the end before the sum,
+so the padding adds nothing. Device 3 holds rows 6 and 7, both padding: it multiplies and masks two rows of zeros and contributes nothing, a quarter
+of the work wasted. This is the uneven partitioning of the GSPMD paper. Asked as the output of a jitted function through the constraint, the cut is
+dropped: the result comes back replicated, $6 \times 4$ on every device, with the right values. Asked through \texttt{out\_shardings}, it raises like
+\texttt{device\_put}. So: a crash at the edges of a program, and inside it neither a crash nor a wrong value, but a placement other than the one asked for,
+which costs memory or work and is visible only to whoever checks the sharding.
+\end{solution}
+
+\begin{solution}{exo:dt:sharding-in-jax:5}
+With $B$ placed whole, the compiler gathers $A$ for widths 64, 16 and 12, and \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} the product for 8, 6, 4 and 1. Gathering $A$ produces
+$8 \times 12 \times 4 = 384$ bytes; the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} produces $8w \times 4 = 32w$, so the results are equal at $w = 12$, where it still gathers, and the
+switch falls between 8 and 12: it follows the size of the results. It does not follow what a ring sends: an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} sends twice its result, an
+\omterm{def:dt:collectives-from-scratch:allgather}{all-gather} once, so on those terms the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of $w = 8$, $2 \times 256 = 512$ against $384$, should have lost. Propagation is a heuristic, as its
+authors say. With $B$ not placed, $B$ sits on device 0 and is not committed, so the compiled program may ask for it in any sharding; it asks for it split
+by rows, which makes each device's slice of $A$ meet the matching rows of $B$ with no gather, and leaves the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of the product. The cost not in
+the text: at every call, the rows of $B$ go from device 0 to the three others before the program starts.
+\end{solution}
+
+\begin{solution}{exo:dt:sharding-in-jax:6}
+Left free, the first step moves $70\,148$ bytes and returns $W_1$ split by rows, and every later step moves $131\,588$: the second program \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces}
+a $256 \times 64$ value, $65\,536$ bytes, besides the gather. With the outputs fixed whole, every step runs the same program, $74\,244$ bytes: the first
+program's \omterm{def:dt:collectives-from-scratch:collective}{collectives} and one \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of a $16 \times 64$ value, the size of $W_1$, $4\,096$ bytes, that makes the updated $W_1$ whole again;
+$70\,148 + 4\,096 = 74\,244$. Fixing the outputs stops the drift, which is worth doing in any training step, but the step still moves 16 times the
+data map's $4\,612$ bytes. The fix of the hidden move is upstream: a loader that splits the batch by rows, or \texttt{in\_shardings} that refuse the
+other split.
+\end{solution}
+
+\begin{solution}{exo:dt:sharding-in-jax:7}
+On a $d \times m$ mesh at batch $n$, the partial outputs, $n/d$ floats, are all-reduced over $m$ devices, and the gradients of the $1\,152/m$ weights a
+device holds, with the loss, over $d$. A device receives
+$2\frac{m-1}{m} \cdot \frac{4n}{d} + 2\frac{d-1}{d}\big(\frac{4\,608}{m} + 4\big)$ bytes, where a term vanishes when its group has one device. At
+$n = 256$: $8\,071$, $3\,718$, $1\,924$ and $1\,792$ for $8 \times 1$, $4 \times 2$, $2 \times 4$ and $1 \times 8$; the model map is best. At
+$n = 4\,096$: $8\,071$, $7\,558$, $13\,444$ and $28\,672$; the $4 \times 2$ mesh is best. The data map's bytes do not grow, but they are large: every
+device averages the whole gradient over eight. Splitting the weights in two halves the gradient each device averages, a saving of $4\,609$ bytes, and
+costs an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of 1\,024 outputs over pairs, $4\,096$ bytes; the saving is larger. From $n = 4\,609$ on, the data map wins.
+\end{solution}
+
+\begin{solution}{exo:dt:sharding-in-jax:8}
+A step's program depends on the shardings of its arguments, and the weights it returns are its next arguments. If they come back under another
+sharding, the second call compiles another program, and that one runs for every later step. With a budget of $80\,000$ bytes the batch split by features
+passes its first program, $70\,148$ bytes, and fails on the second, $131\,588$: a test that compiled once would have passed. The batch split by rows
+moves $4\,612$ bytes twice and passes at either budget. For the model map the \omterm{def:dt:collectives-from-scratch:collective}{collectives} are one \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of the $n \times 1$ output, so the budget
+is $4n$ bytes at batch $n$, 1\,024 at 256; a budget written as a function of the batch fails as soon as a change adds a per-example \omterm{def:dt:collectives-from-scratch:collective}{collective}, and a
+fixed one would hide it at small batches.
+\end{solution}
+
+\begin{solution}{pb:dt:sharding-in-jax:1}
+All counts below are printed by \texttt{exercises/square\_root.py}.
+
+\textbf{Part I.} (1) Row $k$ of $C$ is row $k$ of $A$ times all of $B$, so a device needs the whole of $B$ and holds $1/P$ of it: it receives $P-1$
+blocks of $n^2/P$ floats, $4n^2(P-1)/P$ bytes. (2) Its blocks of $A$ and $C$ and the whole of $B$: $4n^2(1 + 2/P)$ bytes, which never falls below
+$4n^2$; the 1-D product does not divide the memory. (3) Columns for all three need all of $A$, the same bytes. $A$ by columns and $B$ by rows give
+$n \times n$ partial products to \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} into rows of $C$, $4n^2(P-1)/P$ bytes again in a ring. Every 1-D plan moves nearly a whole matrix to
+every device.
+
+\textbf{Part II.} (4) $C_{ij} = \sum_k A_{ik}B_{kj}$: the row strip $i$ of $A$ and the column strip $j$ of $B$, each made of $\sqrt{P}$ blocks of
+$n^2/P$ floats. (5) The device holds one block of each strip and receives $\sqrt{P}-1$ blocks of each: $2(\sqrt{P}-1) \cdot 4n^2/P = 8n^2(\sqrt{P}-1)/P$
+bytes. The ratio is $\frac{P-1}{2(\sqrt{P}-1)} = \frac{\sqrt{P}+1}{2}$, since $P - 1 = (\sqrt{P}-1)(\sqrt{P}+1)$. (6) An \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of $A$ along \texttt{b},
+among the devices of the same row $i$, with a result of $n/\sqrt{P} \times n$; an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of $B$ along \texttt{a}, result $n \times n/\sqrt{P}$.
+At $P = 4$: $128 \times 256$ and $256 \times 128$, in groups of two.
+
+\textbf{Part III.} (7) At $P = 4$ the script reads exactly those two \omterm{def:dt:collectives-from-scratch:allgather}{all-gathers}, and $196\,608$ against $131\,072$ bytes, a ratio of 1.50. (8) At 16,
+$245\,760$ and $98\,304$, ratio 2.50; at 64, $258\,048$ and $57\,344$, 4.50; at 256, $261\,120$ and $30\,720$, 8.50: both formulas to the byte,
+and $(\sqrt{P}+1)/2$ on every line. (9) It proves which \omterm{def:dt:collectives-from-scratch:collective}{collectives} the compiler plans, with which shapes and groups, for 256 devices. It does not show
+that the program runs, how long it takes, how much memory it needs at its peak, or what a real interconnect would deliver.
+
+\textbf{Part IV.} (10) The 1-D \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} costs $(P-1)\big(\alpha + \beta \cdot 4n^2/P\big)$; the two 2-D \omterm{def:dt:collectives-from-scratch:allgather}{all-gathers} cost
+$2(\sqrt{P}-1)\big(\alpha + \beta \cdot 4n^2/P\big)$, since each gathers $4n^2/\sqrt{P}$ bytes in groups of $\sqrt{P}$. As
+$P - 1 - 2(\sqrt{P}-1) = (\sqrt{P}-1)^2 \ge 0$, the 2-D product is never slower in this model, in latency or in bandwidth. It can be slower only where the
+model fails: if one axis's groups cross slower links than the 1-D ring would use, if the two \omterm{def:dt:collectives-from-scratch:collective}{collectives} cannot overlap with anything while the one could,
+or if the strips' copies and transposes cost more than the bytes saved. (11) On $a \times b$, the row strip of $A$ is $b$ blocks and the column strip
+of $B$ is $a$ blocks, so a device receives $4n^2(a + b - 2)/P$ bytes, and the ratio is $(P-1)/(a+b-2)$. At $P = 8$, $2 \times 4$: $131\,072$ bytes against
+$229\,376$, 1.75, as printed: \omterm{def:dt:collectives-from-scratch:allgather}{all-gathers} of $256 \times 64$ in pairs and $128 \times 256$ in fours. (12) Here the two strips have the same size, so the
+choice is free; in general put the axis whose \omterm{def:dt:collectives-from-scratch:collective}{collective} moves the most bytes, or runs most often, on the fast links. In training, that is the
+tensor-parallel axis, whose \omterm{def:dt:collectives-from-scratch:collective}{collectives} sit inside every layer, while the data axis, one \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} per step that can overlap the backward pass, goes
+across servers, as Megatron-LM kept its \omterm{def:dt:sharding-the-model:tp}{tensor parallelism} inside one server.
+\end{solution}
+
+\begin{solution}{iq:dt:sharding-in-jax:1}
+The first dimension of the array is cut along the \texttt{data} axis and the second is not cut; the array is replicated along \texttt{model}, the axis
+it does not name. On a $2 \times 2$ mesh, devices 0 and 1, which differ only in their \texttt{model} coordinate, hold the same half of the rows, as do 2
+and 3.
+\end{solution}
+
+\begin{solution}{iq:dt:sharding-in-jax:2}
+In PyTorch the program says which \omterm{def:dt:collectives-from-scratch:collective}{collective} runs where: DDP's hooks, FSDP's gathers, an explicit \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, each in the code of a module or a wrapper,
+written by hand or by a library. In JAX the program is written for one device, the shardings are attached to arrays and a few annotations, and the
+compiler derives the \omterm{def:dt:collectives-from-scratch:collective}{collectives} when it compiles the whole step. The PyTorch program shows its communication in its source; the JAX program shows it only
+in its compiled text, which is where one reads it.
+\end{solution}
+
+\begin{solution}{iq:dt:sharding-in-jax:3}
+Read the compiled program of the step for the arguments it really receives: lower and compile it on those arrays and list the \omterm{def:dt:collectives-from-scratch:collective}{collectives} in its text,
+with their shapes and groups, then compare their bytes with what the intended map needs, as in \cref{brk:dt:sharding-in-jax:hidden}. Check that the
+weights come out of the step with the sharding they went in with, or the second step runs another program. Then fix the input and output shardings of the
+jitted step, so that a mismatch raises instead of compiling a new program; and on real devices, confirm with a profile.
+\end{solution}
+
+\begin{solution}{iq:dt:sharding-in-jax:4}
+Nothing about the model's speed on real devices. Simulated CPU devices run on the cores of one machine, often one, and take turns; their \omterm{def:dt:collectives-from-scratch:collective}{collectives} are
+copies in memory and waits. Measure what does not depend on the hardware: the \omterm{def:dt:collectives-from-scratch:collective}{collectives}, their bytes, and the memory each device holds. Time only on the
+real devices, against a stated baseline.
+\end{solution}
+
+\begin{solution}{iq:dt:sharding-in-jax:5}
+When the inputs are not placed where the program expects, as in \cref{brk:dt:sharding-in-jax:hidden}; when an operation has several plans of similar
+cost, as in \cref{exo:dt:sharding-in-jax:5}, where the choice follows the compiler's heuristic and not the bytes a ring sends; when an argument is not
+committed and the compiler places it; when a dimension does not divide and the requested output sharding is dropped; and when the outputs of a step,
+fed back into it, come out under another sharding. The remedies: fix \texttt{in\_shardings} and \texttt{out\_shardings}, add sharding constraints on the
+intermediate values that matter, and count the compiled \omterm{def:dt:collectives-from-scratch:collective}{collectives} in a test.
+\end{solution}

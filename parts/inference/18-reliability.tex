@@ -1,0 +1,346 @@
+\chapter{Reliability}\label{ch:inf:reliability}
+
+The engine stops for three seconds. Nothing is wrong with it: a pause of the machine, a garbage collector, a disk. Its clients wait one second each, give up, and send the same request again. When the engine comes back, it holds the requests of the pause, their copies, and the copies' copies; each one it finishes is an answer that nobody is waiting for any more, and each one it has not started yet will be abandoned and sent again before it is done. Thirty seconds later the cause is long gone and the engine answers nothing in time. This chapter stages that failure on the laptop with chapter~16's engine, then builds what keeps a service out of it: a number to promise, a limit on what it accepts, clients that retry with restraint, work that is dropped once nobody wants it, a way to find the one bad machine, and an alarm that rings when the promise is in danger and not before.
+
+\section{Promises in numbers}
+
+A service that serves people makes a promise, whether it says so or not, and the promise has to be a number before anyone can keep it. For a language model the user feels two things: whether an answer comes, and how long the first token takes. Both are measured on every request.
+
+\begin{definition}[Service level indicator]\label{def:inf:reliability:sli}
+A \emph{service level indicator}\index{service level indicator} (SLI) is a measured quantity of the service as its users get it, usually written as the share of requests that were good over a window: here, the share whose first token came within 0.5\,s.
+\end{definition}
+
+\begin{definition}[Service level objective]\label{def:inf:reliability:slo}
+A \emph{service level objective}\index{service level objective} (SLO) is a target for an indicator over a stated period: 99.9\,\% of requests good over 30 days. It is what the service is run to meet; a contract that pays when it is missed is a service level agreement, and is set looser.
+\end{definition}
+
+The objective is not 100\,\%. A service that promises every request spends without limit for the last one, and cannot change anything, since every change carries some risk. The gap between the objective and perfection is room to spend.
+
+\begin{definition}[Error budget]\label{def:inf:reliability:budget}
+The \emph{error budget}\index{error budget} of an objective is the number of bad requests it allows in its period: $(1 - \text{objective})$ times the requests served. While budget remains, the service may take risks, such as releases; once it is spent, it is the reason to stop them.
+\end{definition}
+
+\begin{definition}[Burn rate]\label{def:inf:reliability:burn}
+The \emph{burn rate}\index{burn rate} of a window is how fast it spends the \omterm{def:inf:reliability:budget}{error budget} compared with the rate that would spend it exactly over the period: the window's share of bad requests divided by $1 - \text{objective}$. A burn rate of 1 empties the budget on the period's last day; one of 30 empties a 30-day budget in one day.
+\end{definition}
+
+Our first measurement is in the simulator of chapter~9, with an invented engine of eight slots and the chat trace of that chapter at four requests a second for ten minutes:
+
+\omcode{code/inference/18-reliability/steps/s01_slo.py}{1}{21}{A new file: ten minutes of chat traffic through a simulated engine; the share of first tokens within 0.5\,s, the \omterm{def:inf:reliability:budget}{error budget} of a month at 99.9\,\%, and the run's \omterm{def:inf:reliability:burn}{burn rate}.}\label{lst:inf:reliability:slo}
+\omoutput{code/inference/18-reliability/outputs/s01_slo.txt}{Exact: a p99 of 248\,ms, two requests over 0.5\,s in 1\,669, and a \omterm{def:inf:reliability:burn}{burn rate} of 1.20.}
+
+The run looks healthy by any latency chart: a median of 19\,ms and a p99 of 248\,ms, half the target. And it spends the budget 1.20 times as fast as allowed: two requests in 1\,669 had their first token after 0.5\,s, and the objective allows one in a thousand. At this rate the month's 10\,368 allowed misses are gone in 25 days. Two things follow. The p99 is not the indicator: a percentile says nothing about the request in a thousand that the objective counts, so the indicator must count requests, not summarise a distribution. And two misses are too few to judge anything by. The same engine under the same traffic with nine other seeds misses 3 to 33 times in ten minutes, \omterm{def:inf:reliability:burn}{burn rates} from 1.7 to 19 (\cref{exo:inf:reliability:2}): this seed was a lucky ten minutes, and a \omterm{def:inf:reliability:burn}{burn rate} is worth reading only over a window long enough to hold many misses.
+
+\section{Overload}
+
+Chapter~9 measured \omterm{def:inf:continuous-batching:goodput}{goodput}, the requests a second that meet their target. A load test drives it past the engine's capacity. \Cref{lst:inf:reliability:overload} sends requests of 64 prompt tokens and 200 output tokens at rising rates, ten seconds each, to chapter~16's engine on a fresh start, with the router's admission limit set so high that it never refuses:
+
+\omcode{code/inference/18-reliability/steps/s02_overload.py}{1}{30}{A new file: a stream of identical requests at a given rate; for five rates, an engine with no admission limit, the requests refused, those whose first token came within 0.5\,s, and the served requests' first-token percentiles.}\label{lst:inf:reliability:overload}
+\omoutput{code/inference/18-reliability/outputs/s02_overload.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: up to 20 requests a second every one is good; past it, \omterm{def:inf:continuous-batching:goodput}{goodput} falls to 3.3 a second.}
+
+Up to about 20 a second, every request is good. At 30 the engine is at its edge, and runs differ: in this one requests waited, the queue grew for the whole ten seconds, and only 16.7 a second were good, while in the run of \cref{fig:inf:reliability:goodput} it kept up. Past the edge there is no doubt: at 45 a second 4.8 are good, at 58 a second 3.3. Nothing was refused, and that is the problem: an engine that accepts everything gives every request the same growing wait, so once the wait passes the target it passes it for almost all of them. The work is still done, at full speed; it is done for requests that are already late.
+
+\begin{definition}[Load shedding]\label{def:inf:reliability:shed}
+\emph{Load shedding}\index{load shedding} refuses some requests at once, cheaply, when a service holds more than it can finish in time, so that those it accepts are served within their target. A refusal costs the client a retry or an error; a request accepted and served late costs the server its work and the client its wait.
+\end{definition}
+
+Chapter~16's router sheds with its admission limit: when every slot is taken and the limit's extra requests wait, it refuses the next. With the limit at zero, the router holds no queue at all:
+
+\omcode{code/inference/18-reliability/steps/s03_admit.py}{30}{30}{In the file of \cref{lst:inf:reliability:overload}, replace the main line: the same test with chapter~16's router, which refuses a request at once when its 8 slots are taken.}\label{lst:inf:reliability:admit}
+\omoutput{code/inference/18-reliability/outputs/s03_admit.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: \omterm{def:inf:continuous-batching:goodput}{goodput} rises to 33 a second and stays near 30; the refused requests are the excess.}
+
+With \omterm{def:inf:project-a-small-serving-engine:admission}{admission control} \omterm{def:inf:continuous-batching:goodput}{goodput} does not fall. It climbs to 33 a second at 45 offered and stays at 29.8 at 58; the first token of every served request comes in about 12\,ms at the p99, as at low load; what the engine cannot take, 286 requests at the top rate, is refused at once. The engine's capacity is about 30 a second either way; what the limit changes is what happens past it, where without a limit the queue spends that capacity on requests that are already late. \Cref{fig:inf:reliability:goodput} draws the two curves.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xlabel={offered (requests a second)},ylabel={good requests a second},xmin=0,
+  xmax=62,ymin=0,ymax=40,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.02,0.98)},anchor=north west},legend cell align=left]
+\addplot[omDef,thick,mark=square*,mark size=1.3pt] table[x=offered,y=good_limit]{figdata/inference/18-reliability/measured_goodput.csv};
+\addlegendentry{admission limit}
+\addplot[ocRed,thick,mark=*,mark size=1.3pt] table[x=offered,y=good_nolimit]{figdata/inference/18-reliability/measured_goodput.csv};
+\addlegendentry{no limit}
+\addplot[black!40,dashed] coordinates {(0,0) (40,40)};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the requests a second whose first token came within 0.5\,s against the rate offered, for chapter~16's engine with and without its admission limit, ten seconds a rate on a fresh engine; the dashed line is every request good. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_reliability.py}).}\label{fig:inf:reliability:goodput}
+\end{omfigure}
+
+\section{Retry storms}
+
+The load tests above send each request once. Real clients do not: a client whose answer is late gives up and tries again, which is a sensible thing for one client to do. \Cref{lst:inf:reliability:retries} keeps the engine at 24 requests a second, 80\,\% of its capacity, gives every client one second for its whole answer, and stops the worker process for three seconds at the tenth second with a signal, then lets it go. It runs twice: clients that never retry, and clients that retry three times at once.
+
+\omcode{code/inference/18-reliability/steps/s04_retries.py}{1}{40}{A new file: 40 seconds at 24 requests a second, clients that give up after 1\,s, and the worker stopped from 10 to 13\,s; with no retries and with three, the attempts a second and the answers within 2\,s a second, in windows of 8\,s.}\label{lst:inf:reliability:retries}
+
+\begin{failure}{wrong}{A load test without retries}\label{brk:inf:reliability:noretry}
+\omoutput{code/inference/18-reliability/outputs/s04_retries.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: without retries the engine is back within seconds of the stall; with three, the attempts a second grow to four times the rate and nothing is answered in time to the end.}
+Without retries the stall costs what it should: the requests of those three seconds are late or lost, and from the 16th second the engine answers in time again. With three retries, the same three seconds put the engine out for the rest of the run. Attempts climb from 24 a second to about 100, all of them identical requests sent again, and from the 16th second to the 40th no request is answered within 2\,s. The load test of \cref{lst:inf:reliability:admit} said this engine takes 30 a second; it takes 30 from clients who send once. A load test must send what the real clients send, retries included, or the capacity it reports is for another service.
+\end{failure}
+
+\begin{definition}[Retry storm]\label{def:inf:reliability:storm}
+A \emph{retry storm}\index{retry storm} is load made of retries: clients that time out send again, the extra attempts slow the service further, more clients time out, and the attempts multiply, until the service spends its capacity on attempts whose clients have already given up.
+\end{definition}
+
+What keeps the engine down is not the stall, which lasted three seconds. It is the state the stall left behind: a queue of attempts each of which will be abandoned before it is answered, and each of whose abandonments sends a new one. The engine does full work all along; the work is useless. To watch this for longer than a run of the engine allows, we move it into a simulator of the same shape: eight slots that serve a request in 0.3 to 0.5\,s, 20 a second in all, a queue of at most 100, clients at 16 a second who wait one second and retry up to three times, and a stall of one second at the 60th second, for ten minutes:
+
+\omcode{code/inference/18-reliability/steps/s05_metastable.py}{1}{30}{A new file: the simulator's constants; events in time order; the clients' first attempts, with an optional span of no new requests; a retry for an attempt that failed.}\label{lst:inf:reliability:simstart}
+\omcode{code/inference/18-reliability/steps/s05_metastable.py}{32}{61}{The rest of the simulation: free slots take the oldest attempts, delayed by the stall; an attempt is refused when the queue is full, abandoned when its client gives up, and counted good or wasted when it finishes.}\label{lst:inf:reliability:simloop}
+\omcode{code/inference/18-reliability/steps/s05_metastable.py}{64}{76}{The end of the file: when the answers in time come back to nine tenths of the rate, minute by minute; three runs.}\label{lst:inf:reliability:simmain}
+
+\begin{failure}{hangs}{A system that stays down after its cause has gone}\label{brk:inf:reliability:metastable}
+\omoutput{code/inference/18-reliability/outputs/s05_metastable.txt}{Exact: with no retries the stall costs nothing that lasts; with three, nothing is answered in time for nine minutes; a 20-s cut of all new load at 300\,s lets it recover.}
+One second of stall at 60\,s; then, with retries, no request answered in time for the rest of the ten minutes, at four times the clients' rate in attempts, 64.2 a second. The simulated engine would stay so for as long as we ran it: this run hangs in the sense that matters, and only the run's fixed length ends it. The third line shows what does end it. With every new request stopped for 20 seconds at 300\,s, the queue drains, the abandoned attempts are dropped, and the system comes back a second after the cut ends, 260 seconds after the stall. Removing the cause did nothing; removing the load did.
+\end{failure}
+
+\begin{definition}[Metastable failure]\label{def:inf:reliability:metastable}
+A \emph{metastable failure}\index{metastable failure} is a state of bad service that sustains itself after the trigger that caused it has gone: a feedback in the system, here retries of abandoned work, keeps the load above capacity. It ends only when the load is cut far enough or the feedback is broken, not when the trigger is fixed.
+\end{definition}
+
+Bronson and his co-authors described this class of failure under that name in 2021 (source ledger). The trigger is ordinary; the feedback, not the trigger, is the defect. For a serving fleet the feedback is almost always the clients' retries, so the fixes are at the clients and at the router.
+
+\section{Shedding load}
+
+The first fix most clients already have is to wait before retrying. Book~8 used exponential backoff for a worker that rejoins a training job: wait 1, then 2, then 4 seconds. For a thousand clients that failed at the same moment, the same waits send a thousand retries at the same moments:
+
+\omcode{code/inference/18-reliability/steps/s06_backoff.py}{1}{20}{A new file: 1\,000 clients fail at the same moment and retry after 1, 2 and 4\,s, or after a random part of each wait; half of each retry fails again; the retries in each half second.}\label{lst:inf:reliability:backoff}
+
+\begin{failure}{wrong}{Every client backing off in step}\label{brk:inf:reliability:waves}
+\omoutput{code/inference/18-reliability/outputs/s06_backoff.txt}{Exact: without jitter the retries arrive in three waves of 1\,000, 493 and 237; with full jitter none of the sixteen half seconds holds more than 598.}
+Backoff without randomness moves the storm without breaking it up. Every one of the thousand clients retries in the same half second at 1\,s, then the half that failed again in one half second at 3\,s, then their half at 7\,s: three waves, each one as sharp as the failure that started them, and each a new cause of failure for a service that fell over once at that load. Drawn from a uniform wait between zero and the backoff, the same retries spread over every half second, and the busiest has 598. This is no cure for overload: the number of retries is the same, only their timing has changed.
+\end{failure}
+
+\begin{definition}[Retry jitter]\label{def:inf:reliability:jitter}
+\emph{Retry jitter}\index{retry jitter} draws each client's wait before a retry at random, for example uniformly between zero and the exponential backoff (full jitter), so that clients that failed together do not retry together.
+\end{definition}
+
+Jitter fixes the waves and not the total, and the storm of \cref{brk:inf:reliability:metastable} is a total: four attempts for each request, spread or not. Two mechanisms limit the total. The client can count its own retries and stop when they become a large share of what it sends; the router can stop accepting work for a moment when most of it is failing.
+
+\begin{definition}[Retry budget]\label{def:inf:reliability:retrybudget}
+A \emph{retry budget}\index{retry budget} limits a client's retries to a share of its first attempts over a recent window, such as 10\,\% over 10\,s. Under normal failure the budget is rarely reached and every retry is sent; under overload it caps the load that retries add at that share.
+\end{definition}
+
+\begin{definition}[Circuit breaker]\label{def:inf:reliability:breaker}
+A \emph{circuit breaker}\index{circuit breaker} watches the outcomes of calls to a service and, when too many of them fail, opens: for a while every new call is refused at once without being sent, then a few calls are let through to test whether the service is back. Its aim is to give a failing service time without load.
+\end{definition}
+
+\omcodes{code/inference/18-reliability/steps/s07_budget.py}{12-12,27-27,29-44}{In the file of \cref{lst:inf:reliability:simstart}, add a budget and a breaker to the simulation, the recent first attempts and retries they count, a retry after a jittered backoff when the budget lets it, and a breaker that opens for 2\,s when over half of the last second's outcomes failed.}\label{lst:inf:reliability:budget}
+\omcodes{code/inference/18-reliability/steps/s07_budget.py}{59-61,70-70,75-76,93-96}{In the file of \cref{lst:inf:reliability:simloop}, count each first attempt, refuse every attempt while the breaker is open, report each failure and each answer in time to it, and replace the main with four runs.}\label{lst:inf:reliability:budgetmain}
+\omoutput{code/inference/18-reliability/outputs/s07_budget.txt}{Exact: jitter alone never recovers; a 10\,\% \omterm{def:inf:reliability:retrybudget}{retry budget} recovers in a second; a breaker alone holds a third of the \omterm{def:inf:continuous-batching:goodput}{goodput}; a budget and a breaker recover.}
+
+Jittered backoff alone changes nothing that lasts: 64 attempts a second and nothing answered in time, as before. A \omterm{def:inf:reliability:retrybudget}{retry budget} of 10\,\% breaks the loop at once: retries can add at most a tenth to the load, the queue drains, and the service is back one second after the stall. A breaker alone does not: it opens, refuses everything for 2\,s, lets the backlog of retries in, sees them fail, and opens again, and the service limps at about 5 answers a second; its refusals are failures to the client, which retries them. Together they recover as the budget alone does. The breaker earns its place elsewhere: a client facing a service that is really down stops sending at all. AWS reports adding a \omterm{def:inf:scheduling:bucket}{token bucket} that limits retries to its SDKs in 2016, and its guidance is to retry at one layer of a stack only (source ledger): three layers that each try three times send 27 attempts to the bottom one for each request (\cref{exo:inf:reliability:3}).
+
+\Cref{fig:inf:reliability:stall} draws the minutes around the stall for the storm and for the budget.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.4cm,xlabel={seconds},ylabel={a second},xmin=40,xmax=180,ymin=0,ymax=110,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=2,
+  /tikz/every even column/.append style={column sep=6pt}},legend cell align=left]
+\addplot[ocRed,thick] table[x=t,y=retry_sent]{figdata/inference/18-reliability/stall.csv};
+\addlegendentry{retries: attempts sent}
+\addplot[ocRed,thick,dashed] table[x=t,y=retry_good]{figdata/inference/18-reliability/stall.csv};
+\addlegendentry{retries: answered in time}
+\addplot[omDef,thick] table[x=t,y=budget_sent]{figdata/inference/18-reliability/stall.csv};
+\addlegendentry{budget: attempts sent}
+\addplot[ocBlue,thick,dashed] table[x=t,y=budget_good]{figdata/inference/18-reliability/stall.csv};
+\addlegendentry{budget: answered in time}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the attempts sent and the answers in time, second by second, from 40 to 180\,s of the simulation, with clients that retry three times after a jittered backoff and with a 10\,\% \omterm{def:inf:reliability:retrybudget}{retry budget}; the engine stalls from 60 to 61\,s. Under the budget, attempts and answers nearly coincide. Exact, by seeded simulation (\texttt{fig\_reliability.py}).}\label{fig:inf:reliability:stall}
+\end{omfigure}
+
+\section{Deadlines}
+
+Look again at what the storm's engine computes. Each attempt it takes from the queue has waited there; by the time a slot takes it, its client may have given up. The engine does not know: chapter~16's router does not tell the worker that a client closed its connection, and a request in the queue carries no time. A request should carry its deadline, and every stage it passes should drop it once the deadline cannot be met.
+
+\begin{definition}[Deadline propagation]\label{def:inf:reliability:deadline}
+\emph{Deadline propagation}\index{deadline propagation} sends with each request the time by which its answer is useless, and passes it, less the time already spent, to every service the request calls. Each stage refuses or drops work whose remaining time is too short to finish it, instead of computing an answer that will be thrown away.
+\end{definition}
+
+\omcodes{code/inference/18-reliability/steps/s08_deadline.py}{12-12,25-25,49-52,67-67,96-99}{In the file of \cref{lst:inf:reliability:budgetmain}, add deadlines: record when each attempt was sent, and before a slot starts one, drop it if its client has gone or has less than 0.5\,s left; replace the main with a run without deadlines and one with them, and count the work done for clients who had gone.}\label{lst:inf:reliability:deadlinecode}
+\omoutput{code/inference/18-reliability/outputs/s08_deadline.txt}{Exact: without deadlines the engine computes 10\,767 answers for clients who had gone and never recovers; with them, it recovers at once and wastes 8.}
+
+Without deadlines, the engine computed 10\,767 answers that nobody was waiting for, about a third of all it did in the nine minutes after the stall. With deadlines, it recovers the moment the stall ends and wastes 8: the abandoned attempts are dropped when a slot reaches them, at no cost, and the slots go to attempts that can still be answered. Deadlines alone, without any limit on retries, are enough here because the dropped work was the whole of the feedback. For a language model the cost of not dropping is larger than in this simulator: a prefill of a long prompt, and every token after it, computed for a closed connection. Chapter~16's engine should drop a request whose client has gone; \cref{exo:inf:reliability:4} measures what the queue's length does to the same story.
+
+\section{Bad machines}
+
+So far the whole engine has slowed. More often one machine of a fleet does: a failing fan that throttles its clock, a neighbour on the same host, a disk that retries. Book~8 found such stragglers in a training job, where every step waits for the slowest worker. A serving fleet does not wait for its slowest worker; it sends a share of its requests to it, and those requests are slow. \Cref{lst:inf:reliability:fleet} simulates four workers of four slots behind a router that sends each request to the worker holding the fewest, as in chapter~14; worker 3 takes twice as long as the others for everything:
+
+\omcode{code/inference/18-reliability/steps/s09_bad_machine.py}{1}{33}{A new file: four workers of four slots at half their capacity, one of them twice as slow; requests to the least loaded healthy worker, service times drawn around 0.2\,s.}\label{lst:inf:reliability:fleet}
+\omcode{code/inference/18-reliability/steps/s09_bad_machine.py}{34}{69}{The rest of the file: the event loop, with a check every 10\,s that ejects a worker whose p99 is more than 1.5 times the median of the workers' p99s; the fleet's mean and percentiles and each worker's, without ejection and with it.}\label{lst:inf:reliability:eject}
+
+\begin{failure}{wrong}{A mean latency alarm with one bad worker in four}\label{brk:inf:reliability:mean}
+\omoutput{code/inference/18-reliability/outputs/s09_bad_machine.txt}{Exact: the fleet's mean is 235\,ms, its p99 575\,ms; worker 3's p99 is 683\,ms against about 360\,ms for the others; ejecting it at 10\,s brings the fleet's p99 to 396\,ms.}
+An alarm on the fleet's mean latency set at, say, 300\,ms would never fire: the mean is 235\,ms, against about 207 for each good worker, because the router already sends the slow worker fewer requests, 1\,667 against about 3\,500. The bad machine is in the tail: the fleet's p99 is 575\,ms, and most of the requests past 400\,ms came from worker 3. Only a breakdown by worker shows it. Worker 3's p99 is 683\,ms and the others' 358 to 363.
+\end{failure}
+
+\begin{definition}[Outlier ejection]\label{def:inf:reliability:eject}
+\emph{Outlier ejection}\index{outlier ejection} removes from a load balancer's rotation a backend whose recent errors or latency are far from its peers', compared with the others rather than with a fixed threshold, and puts it back after a while to test whether it has recovered.
+\end{definition}
+
+The check of \cref{lst:inf:reliability:eject} compares each worker's p99 over the last 10\,s with the median of the four. At the first check, worker 3 is out; the fleet's p99 falls from 575 to 396\,ms, and its capacity falls by a quarter, which this fleet at half load can afford. The threshold of 1.5 is a choice with a cost on both sides: \cref{exo:inf:reliability:7} tightens it until a healthy worker is ejected for its bad luck, and a fleet near its capacity cannot afford to lose a worker at all. \Cref{fig:inf:reliability:workers} shows the p99s.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[ybar,bar width=10pt,width=9cm,height=5cm,xlabel={worker},ylabel={p99 (ms)},ymin=0,ymax=800,xtick=data,
+  enlarge x limits=0.2,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.02,0.98)},anchor=north west},legend cell align=left]
+\addplot[fill=ocRed!60,draw=ocRed] table[x=worker,y=plain_p99]{figdata/inference/18-reliability/workers.csv};
+\addlegendentry{no ejection}
+\addplot[fill=ocBlue!50,draw=ocBlue] table[x=worker,y=ejected_p99]{figdata/inference/18-reliability/workers.csv};
+\addlegendentry{worker 3 ejected at 10\,s}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot each worker's p99 latency over five minutes, with worker 3 twice as slow, without ejection and with the check of \cref{lst:inf:reliability:eject}; after ejection worker 3 serves only the requests of its first 10\,s. Exact, by seeded simulation (\texttt{fig\_reliability.py}).}\label{fig:inf:reliability:workers}
+\end{omfigure}
+
+A machine can also be bad without being slow. Book~8 met silent data corruption: a core that computes a wrong result now and then, with no error. For a serving fleet the result is a worker whose latency is perfect and whose answers are wrong. The simplest case to stage is one flipped bit in the weights the worker loaded:
+
+\omcode{code/inference/18-reliability/steps/s10_silent.py}{1}{34}{A new file: chapter~17's eight probe prompts, a digest of a model's weights, a copy of BASE with one bit of one weight flipped, and the greedy answers of a model to the prompts.}\label{lst:inf:reliability:silent}
+\omcode{code/inference/18-reliability/steps/s10_silent.py}{37}{46}{The rest of the file: for three bits of one weight, the digest, the weight's value, and how many of the eight answers change.}\label{lst:inf:reliability:silentmain}
+\omoutput{code/inference/18-reliability/outputs/s10_silent.txt}{Exact: every flip changes the digest; bits 3 and 20 change no answer; bit 30, the exponent's top bit, turns the weight into $-3.2\times10^{37}$ and changes all eight.}
+
+The digest sees every flip, as chapter~17's manifest check would at load. The probe sees only the flip that matters to the answers: a low bit of the fraction moves the weight in its seventh digit, a high one by 8\,\%, and neither changes a greedy token of the eight prompts; the top bit of the exponent makes it $-3.2\times10^{37}$ and every answer changes. That is both the probe's weakness and its point: it tests what users get. A worker that passes the digest at load and is corrupted later, by a memory fault, is caught only by a probe run again while it serves, or by comparing its answers with another worker's, which is what Book~8's redundant execution does for training.
+
+\section{Tail tricks}
+
+Some slowness has no bad machine behind it: a request that meets a pause of its worker, a garbage collection or a page fault, takes one second more, and it could have met it anywhere. \Cref{lst:inf:reliability:hedge} gives one request in fifty such a hiccup, then sends a copy of every request that has had no answer after a while to another worker, and keeps the first answer:
+
+\begin{definition}[Hedged request]\label{def:inf:reliability:hedge}
+A \emph{hedged request}\index{hedged request} is a second copy of a request sent to another replica when the first has not answered within a delay, often the latency's 95th percentile; the client keeps whichever answer comes first and the other is wasted. It cuts the tail caused by rare delays at the cost of the copies' work.
+\end{definition}
+
+\omcode{code/inference/18-reliability/steps/s11_hedge.py}{1}{39}{A new file: four workers at half load; one request in 50 takes 1\,s more; a copy sent after a delay to the least loaded other worker; the work of all attempts and of the copies.}\label{lst:inf:reliability:hedge}
+\omcode{code/inference/18-reliability/steps/s11_hedge.py}{40}{66}{The rest of the file: the first answer counts; percentiles without hedging, and with a copy after the p95 and after the median.}\label{lst:inf:reliability:hedgemain}
+\omoutput{code/inference/18-reliability/outputs/s11_hedge.txt}{Exact: a copy after the p95 brings the p99 from 1\,202 to 545\,ms for 5.7\,\% more work; a copy after the median doubles the load and the fleet collapses.}
+
+Without hedging, the 2\,\% of requests that meet a hiccup set the p99 at 1\,202\,ms, though the median is 202. A copy after the p95, 324\,ms, is sent for about one request in twenty; the copy, on another worker, rarely meets a hiccup too, and the p99 falls to 545\,ms for 5.7\,\% more work. Hedging at the median instead sends a copy of half the requests: the work doubles, the fleet at half its capacity is now at all of it, and the median is 20\,s. A hedge is a retry before the failure, and too eager a hedge is a \omterm{def:inf:reliability:storm}{retry storm} the service has started itself. The technique is described by Dean and Barroso in \emph{The Tail at Scale} (2013). For a language model a copy is expensive: it repeats the prefill, which for a long prompt is most of the work before the first token, and once a copy has started streaming tokens the other cannot be merged into it. Hedge the first token, cancel the loser when the winner's first token arrives, and keep the delay high (\cref{exo:inf:reliability:6}).
+
+The last piece is the alarm. An objective is useful only if someone hears when it is in danger, and an alarm on the indicator itself, \emph{the last five minutes are below 99.9\,\%}, fires constantly: at 600 requests a minute, one bad minute of a few failures is enough. Google's SRE workbook pages on the \omterm{def:inf:reliability:burn}{burn rate} instead, and asks two windows to agree: a long one, which proves the burn is real, and a short one, a twelfth of it, which proves it is still going on (\cref{dat:inf:reliability:alerts}). \Cref{lst:inf:reliability:alert} replays a month of 600 requests a minute with two injected faults, one hour at 2\,\% of failures on day 10 and two days at 0.3\,\% from day 20, and tests four rules:
+
+\omcode{code/inference/18-reliability/steps/s12_burn_alert.py}{1}{33}{A new file: a month of failures a minute with a fast and a slow fault; the \omterm{def:inf:reliability:burn}{burn rate} over a window at every minute; four alert rules; when each fires for each fault, and how often it fires with no fault.}\label{lst:inf:reliability:alert}
+\omoutput{code/inference/18-reliability/outputs/s12_burn_alert.txt}{Exact: the fast page sees the fast fault after 40 minutes, the ticket sees the slow one after about 20 hours, and the naive rule fires 71 times with no fault.}
+
+Each rule does one job. The page on 1~hour and 5~minutes at 14.4 fires 40 minutes into the fast fault, which burns at 20: by then the last hour has spent 2\,\% of the month's budget, the share the threshold of 14.4 stands for. It never fires on the slow fault, which burns at 3. The ticket on 3~days and 6~hours sees the slow fault after 1\,203 minutes, about 20 hours, a problem for working hours and not for the night. The page on 6~hours at 6 fires for neither fault here: it is for faults between the two. The naive rule fires on both faults at once, and 71 more times in a month with no fault, because a five-minute window of 3\,000 requests at a normal 0.02\,\% has a miss count that wanders past 3 by chance. The month as a whole spent 41\,\% of its budget. \Cref{fig:inf:reliability:burn} draws the hourly \omterm{def:inf:reliability:burn}{burn rate}.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5cm,xlabel={day},ylabel={burn rate, last hour},xmin=0,xmax=30,ymin=0.01,ymax=40,
+  ymode=log,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,unbounded coords=discard,legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=3,
+  /tikz/every even column/.append style={column sep=6pt}},legend cell align=left]
+\addplot[ocBlue,thin] table[x=day,y=burn1h]{figdata/inference/18-reliability/burn.csv};
+\addlegendentry{the hour's burn rate}
+\addplot[ocRed,thick,dashed] coordinates {(0,14.4) (30,14.4)};
+\addlegendentry{page: 14.4}
+\addplot[omDef,thick,dotted] coordinates {(0,1) (30,1)};
+\addlegendentry{ticket: 1}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the \omterm{def:inf:reliability:burn}{burn rate} of the last hour, hour by hour, over the month of \cref{lst:inf:reliability:alert}, with the fast fault on day 10 and the slow one from day 20, and the thresholds of the fast page and of the ticket. Exact, by seeded simulation (\texttt{fig\_reliability.py}).}\label{fig:inf:reliability:burn}
+\end{omfigure}
+
+\begin{dated}{2026-11}{Burn-rate alerts in the SRE workbook}\label{dat:inf:reliability:alerts}
+Accessed 2026-11-07. The chapter \emph{Alerting on SLOs} of Google's \emph{Site Reliability Workbook} recommends, for a 99.9\,\% objective over 30 days, a page when 2\,\% of the budget is spent in 1~hour (a \omterm{def:inf:reliability:burn}{burn rate} of 14.4), a page when 5\,\% is spent in 6~hours (a \omterm{def:inf:reliability:burn}{burn rate} of 6), and a ticket when 10\,\% is spent in 3~days (a \omterm{def:inf:reliability:burn}{burn rate} of 1), each with a short window of one twelfth of the long one, 5~minutes, 30~minutes and 6~hours, that must also be over the threshold. The book calls the \omterm{def:inf:reliability:burn}{burn rate} how fast, relative to the SLO, the service consumes the \omterm{def:inf:reliability:budget}{error budget}.
+\end{dated}
+
+Objectives become money where a provider writes them into a contract. The terms are dated and differ between providers, and a contract's percentage is rarely the objective the provider runs to, which is set tighter so that the contract is safe.
+
+\begin{dated}{2026-11}{A service level agreement for a model API}\label{dat:inf:reliability:sla}
+Accessed 2026-11-07. The Amazon Bedrock Service Level Agreement, last updated October 4, 2023, gives a service credit of 10\,\% of the charges when the monthly uptime percentage is below 99.9\,\% and at least 99.0\,\%, of 25\,\% when it is below 99.0\,\% and at least 95.0\,\%, and of 100\,\% when it is below 95.0\,\%. It counts availability, not latency: a slow answer is not downtime under it.
+\end{dated}
+
+\section{What the chapter measured}
+
+\textbf{Exact.} An SLI, an \omterm{def:inf:reliability:budget}{error budget} and a \omterm{def:inf:reliability:burn}{burn rate} of 1.20 for a simulated engine whose p99 looks fine; a \omterm{def:inf:reliability:storm}{retry storm} in the simulator that never recovers from a one-second stall, and recovers only when load is cut; synchronised waves of backoff without jitter; recovery with a 10\,\% \omterm{def:inf:reliability:retrybudget}{retry budget} or with deadlines, and no recovery with a breaker alone; a slow worker hidden in the fleet's mean and found by per-worker percentiles; a flipped bit that the digest always sees and the probe sees only when the answers change; \omterm{def:inf:reliability:hedge}{hedged requests} at the p95 and at the median; four alert rules on a month with two faults.
+
+\textbf{Measured on the laptop.} Chapter~16's engine past its capacity, without \omterm{def:inf:project-a-small-serving-engine:admission}{admission control} (\omterm{def:inf:continuous-batching:goodput}{goodput} down to 3.3 a second) and with it (about 30); the same engine with clients that retry three times, out for the rest of the run after a three-second stall, and back within seconds without retries.
+
+\textbf{Not measured here.} Any real fleet, real clients' retry policies, or a real hardware fault. The simulators' service times and the engine's stall are stand-ins, said in the code.
+
+\begin{omsources}
+\item Google, \emph{Site Reliability Engineering}, chapter 4, ``Service Level Objectives''; Google, \emph{The Site Reliability Workbook}, chapter 5, ``Alerting on SLOs''; both read, accessed 2026-11-07.
+\item M. Brooker, ``Timeouts, retries, and backoff with jitter'', Amazon Builders' Library, read, accessed 2026-11-07.
+\item N. Bronson, A. Aghayev, A. Charapko and T. Zhu, ``\omterm{def:inf:reliability:metastable}{Metastable failures} in distributed systems'', HotOS 2021, abstract read, accessed 2026-11-07.
+\item J. Dean and L. A. Barroso, ``The Tail at Scale'', \emph{Communications of the ACM}, 2013, cited by title, not read for this chapter.
+\item Amazon Bedrock Service Level Agreement, read, accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:reliability:1}
+A service takes 10 requests a second. For objectives of 99\,\%, 99.9\,\% and 99.99\,\% over 30 days, how many requests may fail, and how many minutes of complete outage does each allow? Work it by hand, then run \texttt{exercises/ex1\_budget.py}. What does the last line say about a release process that takes the service down for a minute?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:reliability:2}
+\texttt{exercises/ex2\_short\_run.py} runs \cref{lst:inf:reliability:slo} under ten seeds. Run it. How far apart are the \omterm{def:inf:reliability:burn}{burn rates} of ten-minute runs of the same engine and the same traffic, and how many requests would a run need before a \omterm{def:inf:reliability:burn}{burn rate} of 1.2 could be told from one of 1?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:reliability:3}
+A user's request crosses a gateway, an application service, a model router and an engine, and each of the first three tries the one below it three times. When the engine is down, how many attempts reach it for one request? \texttt{exercises/ex3\_layers.py} prints the table for 1 to 5 layers and 2 to 4 tries. Where in such a stack should the retries be?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:reliability:4}
+\texttt{exercises/ex4\_queue.py} reruns the storm of \cref{brk:inf:reliability:metastable} with its 20-second cut of load, for queues of at most 20, 100 and 1\,000 attempts. Run it and explain each result. Why does a longer queue make the storm harder to end, and what is the right length of a queue for a service whose clients wait one second?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:reliability:5}
+\texttt{exercises/ex5\_budget\_size.py} runs \cref{lst:inf:reliability:budgetmain} with \omterm{def:inf:reliability:retrybudget}{retry budgets} of 1, 10, 30, 50 and 100\,\%, no breaker. Run it. Which budgets let the service recover, and why does the answer depend on the gap between the load and the capacity? What does a budget cost a client when nothing is wrong?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:reliability:6}
+\texttt{exercises/ex6\_hedge\_after.py} hedges the fleet of \cref{lst:inf:reliability:hedge} after its p50, p75, p90, p95, p98 and p99. Run it and pick a delay. Then say how the choice changes for a language model whose copy repeats a prefill of 2\,000 tokens.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:reliability:7}
+\texttt{exercises/ex7\_eject\_threshold.py} runs the ejection of \cref{lst:inf:reliability:eject} with thresholds of 1.1, 1.5 and 2.0, on the fleet with a slow worker and on a fleet of four equal workers. Run it. What does each threshold do on each fleet, and why can a healthy worker look like an outlier? How would you design a check that ejects worker 3 and never a healthy one, and what must happen to an ejected worker after that?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:reliability:8}
+The page on 6~hours and 30~minutes did not see \cref{lst:inf:reliability:alert}'s slow fault. \texttt{exercises/ex8\_alert\_windows.py} tries it at thresholds of 1, 2, 3 and 6, on the month as it is and on a month whose normal failures are four times as common. Run it. Which threshold would you choose for each month, and why does the answer change with the normal rate, though the objective does not?
+\end{exercise}
+
+\section{Problem: An error budget for a fleet}
+
+\begin{problem}[{Weekend problem --- An error budget for a fleet}]\label{pb:inf:reliability:1}
+The fleet of \cref{lst:inf:reliability:hedge} serves 40 requests a second. A request is good when its whole answer comes within 800\,ms, and the objective is 99.9\,\% over 30 days. \texttt{exercises/pb\_fleet.py} computes what follows; reason through each part before running it.
+
+\textbf{Part I --- The budget.} How many requests may miss in a month? Without hedging, what share misses, what is the \omterm{def:inf:reliability:burn}{burn rate}, and how many days does the budget last?
+
+\textbf{Part II --- Buy it back.} Hedge after the unhedged p90, p95, p97 and p98. Which delays meet the objective, and what does each cost in work? Choose one and say why.
+
+\textbf{Part III --- When hiccups double.} The hiccups become twice and four times as common. With a hedge after the p95 of the new unhedged run, does the fleet still meet the objective? What would you change first?
+
+\textbf{Part IV --- When the load rises.} The traffic grows to 60 requests a second on the same four workers. What happens to the misses without hedging and with the p95 hedge, and why? Write the rule that turns hedging off, and say which alert of \cref{dat:inf:reliability:alerts} would see each of the four situations first.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:reliability:1}
+How would you define an SLO for a chat model's API, and why on the time to the first token rather than on mean latency?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:inf:reliability:2}
+A service fell over for a minute and has been down for an hour though the original fault is fixed. What do you suspect, and what do you do now?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:reliability:3}
+What does a client's retry policy need besides exponential backoff, and why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:reliability:4}
+A user closes the browser tab while a long prompt is still in prefill. What should happen in the serving stack, and what happens if nothing does?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:inf:reliability:5}
+The fleet's p99 has doubled and nothing else on the dashboard moved. How would you find out whether one machine is to blame?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:reliability:6}
+Would you hedge requests to a language model? When, with what delay, and what would you cancel?
+\end{interviewq}

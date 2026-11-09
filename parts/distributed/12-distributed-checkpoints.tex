@@ -1,0 +1,425 @@
+\chapter{Distributed Checkpoints}\label{ch:dt:distributed-checkpoints}
+
+Four ranks train a sharded model and save it every 100 steps, each rank its own file. Rank 2 dies while it saves step 300. The restart finds four
+shard files, loads them without a word, and trains on: three files hold step 300 and one holds step 200. The loss at step 400 is 4.694 where the
+unbroken run had 4.647, close enough to pass unnoticed. A checkpoint made of many files can be wrong in a way that a checkpoint made of one file
+cannot. This chapter builds the protocol that prevents it, from a directory per step to a marker written last, checks every byte it reads,
+restarts on a different number of ranks, saves without stopping training, and runs the same protocol on an \omterm{def:dt:storage:objectstore}{object store}, where nothing can be
+renamed.
+
+\section{From one file to many}\label{sec:dt:distributed-checkpoints:many}
+
+Book~6, chapter~13 saved the complete training state of one process in one file, and chapter~14 of this book makes that save survive a kill with
+a temporary file and a rename. With sharded weights, no rank holds the whole state, and gathering it onto one rank to write one file costs that
+rank the memory sharding was meant to save. Each rank writes what it owns.
+
+\begin{definition}[Sharded checkpoint]\label{def:dt:distributed-checkpoints:sharded}
+A \emph{sharded checkpoint}\index{sharded checkpoint} is a checkpoint stored as several pieces, each written by the rank that holds that part of
+the training state, so that no rank ever holds the whole state; it is complete only if every piece belongs to the same step.
+\end{definition}
+
+The model is chapter~4's \omterm{def:dt:sharding-the-model:fsdp}{fully sharded data parallelism} reduced to its core. The 37\,376 weights of a small model form one flat vector; rank $r$
+owns slice $r$ of it, with the Adam state of that slice. Before each step every rank gathers the slices to compute with; after the backward pass a
+\omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} gives each rank the mean gradient of its own slice, and its optimiser updates only that slice.
+
+\omcode{code/distributed/12-distributed-checkpoints/steps/s01_sharded.py}{1}{39}{A new file: a model whose weights live in slices, one per rank, rebuilt with an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather}.}\label{lst:dt:distributed-checkpoints:sharded}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s01_sharded.py}{41}{65}{Add to \cref{lst:dt:distributed-checkpoints:sharded}: one training step, and what a rank must save and restore.}\label{lst:dt:distributed-checkpoints:state}
+
+What a rank saves is its slice, the two Adam moments of that slice and Adam's step count, plus the step and the state of the data generator, which
+every rank holds identically. Each rank writes \texttt{shard-$r$.pt} through a temporary file and a rename, so that each file is either old or
+new, never torn.
+
+\omcode{code/distributed/12-distributed-checkpoints/steps/s01_sharded.py}{68}{106}{Add: the save, the read, and a worker that resumes from the shards it finds.}\label{lst:dt:distributed-checkpoints:save}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s01_sharded.py}{109}{131}{Add: run four ranks, once without a stop and once stopped at step 300 and resumed.}\label{lst:dt:distributed-checkpoints:run}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s01_sharded.txt}{A clean stop and a resume give the unbroken run's weights to the bit.}
+
+The fingerprint of the weights after 400 steps is the target every later step aims at. Stopped after the save of step 300 and resumed, the run
+reaches it exactly: the shards hold everything the next step reads.
+
+\section{A checkpoint from two different steps}\label{sec:dt:distributed-checkpoints:mixed}
+
+\begin{failure}{wrong}{Shards from two steps load silently}\label{brk:dt:distributed-checkpoints:mixed}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s02_mixed.py}{123}{129}{Replace the last lines of \cref{lst:dt:distributed-checkpoints:run}: rank 2 dies half-way through writing its shard of step 300, and the job restarts.}\label{lst:dt:distributed-checkpoints:mixed}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s02_mixed.txt}{Three shards of step 300 and one of step 200 load as one checkpoint. Exit code 9 is the killed rank, 3 the ranks that lost it.}
+
+Every file is whole: rank 2's rename never happened, so its \texttt{shard-2.pt} is the one of step 200. The loader reads the step from shard 0,
+restores step 300's generator, and sets three quarters of the weights to step 300 and one quarter to step 200, a state that no run ever had. The
+loss is plausible, and only the fingerprint shows that this is not the run. Each file was atomic; the checkpoint was not.
+\end{failure}
+
+\section{A manifest and a marker written last}\label{sec:dt:distributed-checkpoints:marker}
+
+The cure is to say, in one place and after the fact, which files make up a checkpoint and that all of them are written. Each step gets its own
+directory, so that a save never overwrites the files of the checkpoint a restart may need. When every rank has written and flushed its shard,
+rank 0 writes a description of the checkpoint, then an empty file whose existence declares it complete.
+
+\begin{definition}[Checkpoint manifest]\label{def:dt:distributed-checkpoints:manifest}
+A \emph{checkpoint manifest}\index{checkpoint manifest} is a small file, written with a \omterm{def:dt:distributed-checkpoints:sharded}{sharded checkpoint}, that lists its pieces and what is
+needed to use and check them: the step, the number of ranks, the global shape of each sharded tensor, and for each piece its offset, length, size
+and checksum.
+\end{definition}
+
+\begin{definition}[Commit marker]\label{def:dt:distributed-checkpoints:marker}
+A \emph{commit marker}\index{commit marker} is a small object written last, after every piece of a checkpoint is durable and after its manifest,
+whose existence alone declares the checkpoint complete; a reader ignores any checkpoint without one.
+\end{definition}
+
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s03_marker.py}{2-2,10-10,69-81}{Change \cref{lst:dt:distributed-checkpoints:save}: a write that flushes the file and then its directory, and a directory per step.}\label{lst:dt:distributed-checkpoints:durable}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s03_marker.py}{84}{112}{Change: each rank writes its shard in the step's directory; after a barrier, rank 0 writes the manifest and the marker. A checkpoint is complete if its directory holds the marker.}\label{lst:dt:distributed-checkpoints:marker}
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s03_marker.py}{120-125,131-131,155-157}{Change the worker and the driver: resume from the newest complete step, and look at the directory of step 300.}\label{lst:dt:distributed-checkpoints:markerrun}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s03_marker.txt}{The same kill. Step 300 has half of shard 2 and no marker, so the restart takes step 200 and reaches the target.}
+
+Step 300's directory holds three whole shards and half of the fourth: 59\,820 bytes of 119\,641. It has no marker, because rank 0 never passed the
+barrier: the barrier waits for rank 2, which died. The newest complete step is 200, and the run resumed from it reaches the unbroken run's weights
+exactly; it repeats 100 steps, and that is all the failure costs. The flush of the directory matters too: an \texttt{fsync} on a file does not
+make its entry in the directory durable, so the marker could otherwise be on the disk under no name after a power loss.
+
+\Cref{fig:dt:distributed-checkpoints:dirs} shows the directory after the kill in the three protocols of this chapter.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=1cm,y=0.55cm,
+  good/.style={draw=omDef,fill=omDef!12,minimum width=19mm,minimum height=4.6mm},
+  bad/.style={draw=omThm,fill=omThm!14,minimum width=19mm,minimum height=4.6mm},
+  done/.style={draw=black,fill=black!8,minimum width=19mm,minimum height=4.6mm}]
+\node[font=\footnotesize\bfseries,align=center] at (1.0,1.6) {one file per rank,\\ overwritten};
+\node[font=\footnotesize\bfseries,align=center] at (5.3,1.6) {a directory per step,\\ marker after a barrier};
+\node[font=\footnotesize\bfseries,align=center] at (9.6,1.6) {marker written\\ without the barrier};
+\foreach \r/\y in {0/0,1/-1,3/-3} {\node[good] at (1.0,\y) {shard \r: 300};}
+\node[good] at (1.0,-2) {shard 2: 200};
+\node[text=omThm,align=center] at (1.0,-5.0) {loads 200 and 300\\ together, silently};
+\node[anchor=west] at (3.85,0) {\texttt{step-200/}}; \node[done] at (5.3,-1) {shards, marker};
+\node[anchor=west] at (3.85,-2.2) {\texttt{step-300/}};
+\node[good,minimum width=9mm] at (4.75,-3.2) {0}; \node[good,minimum width=9mm] at (5.85,-3.2) {1};
+\node[bad,minimum width=9mm] at (4.75,-4.2) {half 2}; \node[good,minimum width=9mm] at (5.85,-4.2) {3};
+\node[text=omDef,align=center] at (5.3,-6.5) {no marker:\\ resumes from 200};
+\node[anchor=west] at (8.15,-2.2) {\texttt{step-300/}};
+\node[good,minimum width=9mm] at (9.05,-3.2) {0}; \node[good,minimum width=9mm] at (10.15,-3.2) {1};
+\node[bad,minimum width=9mm] at (9.05,-4.2) {half 2}; \node[good,minimum width=9mm] at (10.15,-4.2) {3};
+\node[done] at (9.6,-5.2) {marker};
+\node[text=omThm,align=center] at (9.6,-6.5) {marked complete:\\ cannot be read};
+\end{tikzpicture}
+
+\omcaption{The checkpoint directory after rank 2 dies while saving step 300, in the three protocols of \cref{lst:dt:distributed-checkpoints:mixed,lst:dt:distributed-checkpoints:markerrun,lst:dt:distributed-checkpoints:early}. Blue: a whole shard; red: half of one; grey: a marker. Only the middle protocol always leaves a complete checkpoint that the restart can find.}\label{fig:dt:distributed-checkpoints:dirs}
+\end{omfigure}
+
+\begin{failure}{crashes}{A marker before the shards}\label{brk:dt:distributed-checkpoints:early}
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s04_marker_early.py}{10-10,95-96,133-136,161-161}{Change \cref{lst:dt:distributed-checkpoints:marker,lst:dt:distributed-checkpoints:markerrun}: no barrier, so rank 0 writes the marker as soon as its own shard is written.}\label{lst:dt:distributed-checkpoints:early}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s04_marker_early.txt}{The marker says step 300 is complete. It is not, and the restart fails on rank 2's half shard.}
+
+Without the barrier, the marker certifies what rank 0 knows, which is its own shard. Here the result is a crash, and an unhelpful one:
+\texttt{Invalid argument} from the library that reads the file. Had rank 2 died before creating its file, the restart would have failed on a
+missing file; had the damage been inside the tensors rather than at the end of the file, nothing would have failed at all. The marker is worth
+exactly what precedes it: a barrier, or anything that, like one, cannot return before every rank has written.
+\end{failure}
+
+\section{Bad bytes}\label{sec:dt:distributed-checkpoints:bytes}
+
+A marker proves that the writers finished; it does not prove that the bytes read back are those written. Disks, copies between storage tiers and
+transfers between regions do flip bits, rarely, and a checkpoint is read long after it is written. The manifest can carry a checksum of each shard.
+The ranks gather their checksums and sizes, which also serves as the barrier, and the reader recomputes the checksum before it believes a byte.
+
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s05_checksum.py}{1-1,11-11,96-103,114-122,145-147}{Change \cref{lst:dt:distributed-checkpoints:marker}: the ranks \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} the SHA-256 and size of their shards into the manifest, and a read refuses bytes that do not match.}\label{lst:dt:distributed-checkpoints:checksum}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s05_checksum.py}{165}{174}{Replace the driver: save step 300, flip one bit in the middle of shard 2, and restart.}\label{lst:dt:distributed-checkpoints:flip}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s05_checksum.txt}{One flipped bit, and a refusal that names the file.}
+
+Without the check, the flipped bit loads: the serialisation library reads tensor bytes as they are, and a bit in a weight or an Adam moment
+becomes a slightly different number, or a huge one. With it, the restart stops with the name of the file and the reason, and the operator can fall
+back to the previous checkpoint. A cryptographic hash is more than this needs: a 32-bit checksum catches random damage, and is cheaper; SHA-256
+also catches a file replaced by another one.
+
+\section{Resharding on restart}\label{sec:dt:distributed-checkpoints:reshard}
+
+A job saved on four ranks often resumes on another number: a machine is gone, or more have become free. Each rank's slice then has another length
+and another place in the flat vector.
+
+\begin{failure}{crashes}{Loaded on another number of ranks}\label{brk:dt:distributed-checkpoints:shape}
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s06_reshard_naive.py}{148-151,169-171}{Change \cref{lst:dt:distributed-checkpoints:flip}: save on four ranks, resume on two.}\label{lst:dt:distributed-checkpoints:naive}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s06_reshard_naive.txt}{Rank 0 of two expects 18\,688 values, the first quarter's shard holds 9\,344.}
+
+This is the good kind of failure: immediate, and the message names both sizes. The shards are fine; the question asked of them is wrong.
+\end{failure}
+
+\begin{definition}[Resharding]\label{def:dt:distributed-checkpoints:resharding}
+\emph{Resharding}\index{resharding} is loading a \omterm{def:dt:distributed-checkpoints:sharded}{sharded checkpoint} into a different division of the state among ranks: each new rank computes
+which part of each global tensor it now owns, and reads that part from whichever saved pieces overlap it.
+\end{definition}
+
+The manifest already holds what \omterm{def:dt:distributed-checkpoints:resharding}{resharding} needs: the global length and each shard's offset. New rank $r$ of $W$ owns elements
+$[rn, (r+1)n)$ with $n = \lceil 37\,376 / W \rceil$; it reads every old shard that overlaps that range and cuts the overlap out
+(\cref{fig:dt:distributed-checkpoints:reshard}). The Adam moments are resharded the same way, element for element, because Adam's update treats
+every element separately.
+
+\omcode{code/distributed/12-distributed-checkpoints/steps/s07_reshard.py}{125}{140}{Add to \cref{lst:dt:distributed-checkpoints:checksum}: a rank's new slice, cut from the old shards that overlap it.}\label{lst:dt:distributed-checkpoints:resharded}
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s07_reshard.py}{149-153,156-156,159-159,172-172,183-183,186-190}{Change the worker and the driver: load resharded, report the weights after loading and the next loss, for five pairs of worlds.}\label{lst:dt:distributed-checkpoints:reshardrun}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s07_reshard.txt}{The same weights after loading whatever the number of ranks, and the same next loss to six decimals.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=0.3cm,y=1cm]
+\foreach \r in {0,1,2,3} {
+  \draw[draw=omDef,fill=omDef!12] ({\r*9.344},1) rectangle ({(\r+1)*9.344},1.6);
+  \node at ({(\r+0.5)*9.344},1.3) {old shard \r};}
+\foreach \r/\a/\b in {0/0/12.459,1/12.459/24.918,2/24.918/37.376} {
+  \draw[draw=omThm,fill=omThm!10] (\a,0) rectangle (\b,0.6);
+  \node at ({(\a+\b)/2},0.3) {new rank \r};}
+\foreach \x in {9.344,18.688,28.032} {\draw[densely dashed,gray] (\x,0.6) -- (\x,1);}
+\foreach \x in {12.459,24.918} {\draw[densely dashed,gray] (\x,0.6) -- (\x,1);}
+\node[anchor=north] at (0,-0.05) {0}; \node[anchor=north] at (12.459,-0.05) {12\,459};
+\node[anchor=north] at (24.918,-0.05) {24\,918}; \node[anchor=north] at (37.376,-0.05) {37\,376};
+\node[anchor=south] at (9.344,1.6) {9\,344}; \node[anchor=south] at (18.688,1.6) {18\,688}; \node[anchor=south] at (28.032,1.6) {28\,032};
+\end{tikzpicture}
+
+\omcaption{Four slices resharded to three. New rank 1 owns elements 12\,459 to 24\,918: it reads old shards 1 and 2 and keeps the end of one and
+the start of the other. The last new slice is padded by one element, since 37\,376 is not a multiple of 3.}\label{fig:dt:distributed-checkpoints:reshard}
+\end{omfigure}
+
+From four ranks to two, three or one, and from two to four, the weights rebuilt after loading have the fingerprint they had when saved, and the
+next step's loss is 4.788748 every time. The two-rank run has other weights at step 300 than the four-rank one, because its \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} adds
+the gradients in another order; the next loss agrees to six decimals all the same. An optimiser whose update is not elementwise, one that divides
+each tensor by its norm, for example, cannot be resharded by cutting alone (\cref{exo:dt:distributed-checkpoints:8}).
+
+\section{The library}\label{sec:dt:distributed-checkpoints:library}
+
+PyTorch's \texttt{torch.distributed.checkpoint} does all of this for the sharded tensors of \texttt{fully\_shard}. Each rank saves its pieces,
+the coordinator writes a global \texttt{.metadata} file, and a load into another number of ranks reads whatever pieces it needs: the
+documentation calls it load-time \omterm{def:dt:distributed-checkpoints:resharding}{resharding}.
+
+\omcode{code/distributed/12-distributed-checkpoints/steps/s08_library.py}{1}{23}{A new file: the library's imports, and the same model and data.}\label{lst:dt:distributed-checkpoints:libimports}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s08_library.py}{26}{55}{Add to \cref{lst:dt:distributed-checkpoints:libimports}: a worker that shards the model with \texttt{fully\_shard}, loads and saves model, optimiser, step and generator with \texttt{torch.distributed.checkpoint}, and trains.}\label{lst:dt:distributed-checkpoints:library}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s08_library.py}{58}{75}{Add: save on four ranks, then load on four, two and one.}\label{lst:dt:distributed-checkpoints:librun}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s08_library.txt}{One data file per rank and a metadata file; the same next loss on four, two and one ranks, and the same as \cref{lst:dt:distributed-checkpoints:reshardrun}.}
+
+The files are the same idea under other names: \texttt{\_\_$r$\_0.distcp} for rank $r$'s data, and \texttt{.metadata} for the manifest. The
+metadata is also the marker: the file system writer writes it last, in its \texttt{finish} step, to a temporary file that it flushes and then
+renames, and a load starts by reading it. The next loss is 4.788748 again, the same as our own sharding's: the two implementations train the same
+model on the same batches, and differ only in how they slice it.
+
+\begin{dated}{2026-11}{Two libraries, two markers}\label{dat:dt:distributed-checkpoints:libraries}
+In PyTorch 2.14, \texttt{torch.distributed.checkpoint} writes at least one file per rank and a global \texttt{.metadata} file, written last by
+the coordinator through a temporary name and a rename; it reshards at load time. Its \texttt{async\_save} first copies the state to staging
+memory, the CPU by default, then writes in a separate thread. The PyTorch team, with IBM Research, reported in November 2024 that this cut the
+time training stops for a checkpoint of a 7-billion-parameter model from 148.8\,s to 6.3\,s on average, and that the checkpoint's \omterm{def:dt:collectives-from-scratch:collective}{collectives} run
+in a separate process group, to avoid a hang with the training's. JAX's Orbax marks a complete checkpoint by an atomic rename of a temporary
+directory by default, and offers a \texttt{commit\_success} file instead for file systems that cannot rename atomically. Both are marker
+protocols; they differ in what the marker is.
+\end{dated}
+
+\section{Saving without stopping}\label{sec:dt:distributed-checkpoints:async}
+
+A synchronous save stops training for as long as the slowest rank takes to write. The obvious remedy is to write in a background thread while
+training goes on.
+
+\begin{definition}[Asynchronous checkpointing]\label{def:dt:distributed-checkpoints:async}
+\emph{Asynchronous checkpointing}\index{asynchronous checkpointing} is saving a checkpoint while training continues: the training state of one
+step is first copied to memory that training does not modify, then written to storage in the background, and the checkpoint is committed once
+every rank's write has finished.
+\end{definition}
+
+\begin{failure}{wrong}{A background save without a copy}\label{brk:dt:distributed-checkpoints:async}
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s09_async.py}{8-9,20-20,99-114}{Change \cref{lst:dt:distributed-checkpoints:checksum}: the commit becomes a function of its own; a disk of 2\,MB/s per rank is injected.}\label{lst:dt:distributed-checkpoints:commit}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s09_async.py}{117}{154}{Add: the slow file, a writer for a thread, a copy, and a test of which step each saved tensor comes from.}\label{lst:dt:distributed-checkpoints:writer}
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s09_async.py}{198-198,206-218,246-250}{Change the worker: start the writer on the live tensors, keep a copy of every step for comparison, and commit 20 steps later.}\label{lst:dt:distributed-checkpoints:asyncrun}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s09_async.txt}{Timed on the laptop, with an injected disk. The checkpoint labelled step 300 holds weights, moments and step count from four different steps.}
+
+The writer reads the tensors while the optimiser updates them in place. Each tensor is copied when the serialiser reaches it, and the slow disk
+puts a step or two between one tensor and the next: in this run, weights from step 300, first moments from 303, second moments from 305, Adam's
+count from 308, all under the label 300. Every checksum matches, because the bytes written are the bytes hashed, and the marker is honest, because every rank finished.
+The checkpoint is complete, consistent with its manifest, and a state that no step ever had. The run resumed from it ends with weights that the
+unbroken run never had.
+\end{failure}
+
+The fix is the copy that the definition requires: take a snapshot of the state, which costs a memory copy, and let the thread write the snapshot.
+
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s10_snapshot.py}{209-212,252-266}{Change \cref{lst:dt:distributed-checkpoints:asyncrun}: copy first, then write; and time what each kind of save costs the training thread, by number of ranks.}\label{lst:dt:distributed-checkpoints:snapshot}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s10_snapshot.txt}{Timed on the laptop, with the injected 2\,MB/s disk. Every tensor from its own step, the unbroken run's weights, and a stall reduced to the copy.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5.5cm,xmode=log,log basis x=2,ymode=log,xmin=0.8,xmax=20,ymin=0.05,ymax=600,
+  xlabel={ranks},ylabel={training stops for, ms},xtick={1,2,4,8,16},xticklabels={1,2,4,8,16},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(0.97,0.5)},anchor=east,draw=none,fill=white},legend cell align=left]
+\addplot[omThm,thick,mark=*] table[x=world,y=sync]{figdata/distributed/12-distributed-checkpoints/stall.csv};
+\addplot[omDef,thick,mark=square*] table[x=world,y=snapshot]{figdata/distributed/12-distributed-checkpoints/stall.csv};
+\legend{{synchronous save},{snapshot, then write behind}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{How long one rank's save stops training, against the number of ranks the state is divided among, log scales (\cref{lst:dt:distributed-checkpoints:snapshot}). Timed on the laptop, with an injected disk of 2\,MB/s per rank. The synchronous save falls with the shard; the snapshot is a memory copy. Data: \texttt{fig\_all.py}.}\label{fig:dt:distributed-checkpoints:stall}
+\end{omfigure}
+
+Every tensor now comes from step 300, and the resumed run reaches the unbroken run's weights. The synchronous save stops training for 252\,ms on
+one rank and 71\,ms on four; the snapshot stops it for well under a millisecond (\cref{fig:dt:distributed-checkpoints:stall}). The cost has moved
+to memory: a second copy of the rank's state, held until the write finishes. Two rules come with it. The writer must finish before the next
+snapshot, or snapshots pile up; and the commit's \omterm{def:dt:collectives-from-scratch:collective}{collectives} run in the training thread after the writer is joined, never in the writer itself,
+since two threads sending on the same connections would mix their messages.
+
+\section{On an object store}\label{sec:dt:distributed-checkpoints:store}
+
+The protocol renames nothing: shards are written once under their final names, and the marker is created, not moved. It therefore runs unchanged
+on an \omterm{def:dt:storage:objectstore}{object store}, where a general-purpose bucket has no rename. The marker is created with \texttt{put\_if\_absent}, so that two jobs that both
+believe they own a run cannot both commit one step, and it holds the SHA-256 of the manifest, so that a manifest overwritten afterwards is caught.
+\texttt{lab.distckpt} collects the protocol, on the store stand-in of chapter~11.
+
+\omcode{code/lab/distckpt.py}{42}{55}{\texttt{lab.distckpt.commit}: the barrier is the gather of sizes and checksums; the manifest is an ordinary put, the marker a conditional one.}\label{lst:dt:distributed-checkpoints:labcommit}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s11_store.py}{1}{33}{A new file: four ranks save stand-in states of steps 100 to 300 with \texttt{lab.distckpt} on the store; rank 2 dies before its shard of step 300.}\label{lst:dt:distributed-checkpoints:store}
+\omcode{code/distributed/12-distributed-checkpoints/steps/s11_store.py}{35}{55}{Add: what the store holds afterwards, and the newest complete step loaded on four, three, two and one ranks.}\label{lst:dt:distributed-checkpoints:storerun}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s11_store.txt}{No marker for step 300, so step 200 is the newest; it loads exactly on every number of ranks.}
+
+The keys of step 300 are three shards and nothing else. Reading back step 200 on $W$ ranks costs two gets per rank for the marker and the manifest,
+plus one per old shard each rank overlaps: 12 on four ranks, where each new slice is an old one, 12 on three, 8 on two, 6 on one. On a thousand
+ranks, a restart is a thousand reads of the same two keys at once, which is chapter~11's storm in miniature; a large job has one rank read the
+manifest and \omterm{def:dt:collectives-from-scratch:collective}{broadcast} it.
+
+\section{What to keep}\label{sec:dt:distributed-checkpoints:keep}
+
+Checkpoints accumulate, and storage is billed. Deleting them is part of the protocol.
+
+\begin{definition}[Retention policy]\label{def:dt:distributed-checkpoints:retention}
+A \emph{retention policy}\index{retention policy} is the rule that decides which checkpoints of a run are kept and which are deleted, and in what
+order relative to the commit of a new one.
+\end{definition}
+
+\begin{failure}{wrong}{The old checkpoint deleted first}\label{brk:dt:distributed-checkpoints:room}
+\omcodes{code/distributed/12-distributed-checkpoints/steps/s12_retention.py}{9-9,20-20,27-30,35-36,41-43,50-56}{Change \cref{lst:dt:distributed-checkpoints:store,lst:dt:distributed-checkpoints:storerun}: keep one checkpoint, either by making room before writing or by pruning after the commit.}\label{lst:dt:distributed-checkpoints:retention}
+\omoutput{code/distributed/12-distributed-checkpoints/outputs/s12_retention.txt}{Making room first and dying in the save leaves no complete checkpoint at all.}
+
+Deleting the old checkpoint to make room, then writing the new one, opens a window in which the run has no complete checkpoint. A death in that
+window leaves three shards of step 300, no marker, and nothing else: \texttt{latest\_complete} returns \texttt{None}, and a trainer that reads
+\texttt{None} as ``no checkpoint yet'' starts again from step 0 without a word. Pruning after the commit keeps step 200 until step 300 exists.
+\end{failure}
+
+\omcode{code/lab/distckpt.py}{103}{119}{\texttt{lab.distckpt.prune}: called after a commit; each doomed checkpoint loses its marker before anything else.}\label{lst:dt:distributed-checkpoints:prune}
+
+The order inside the deletion matters as well: \texttt{prune} deletes a checkpoint's marker first, so that a pruning stopped half-way leaves an
+incomplete directory that no reader takes for a checkpoint, never a complete-looking one with missing shards. Keeping one checkpoint is the
+minimum. A shard can be found corrupt long after it was written, by its checksum, so a policy keeps more: the last few, plus older ones at a
+coarser interval to go back to if the run turns out to have gone wrong earlier. Peak usage is one more than the number kept, since the new
+checkpoint is written before the oldest goes.
+
+\Cref{fig:dt:distributed-checkpoints:tear} shows why the protocol is needed at scale. If each machine fails at random, once in five years on
+average, a save of 60\,s on $N$ machines is torn with probability $1 - e^{-Nt/m}$. At 16\,000 machines that is 0.6\,\%, four or five torn saves a
+month of hourly saves; the weekend problem derives it and counts what each costs.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5.5cm,xmode=log,ymode=log,xmin=100,xmax=110000,ymin=2e-5,ymax=0.1,
+  xlabel={machines writing a shard},ylabel={probability the save is torn},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white},legend cell align=left]
+\addplot[omDef,thick] table[x=n,y=formula]{figdata/distributed/12-distributed-checkpoints/tear.csv};
+\addplot[omThm,only marks,mark=*] table[x=n,y=simulated]{figdata/distributed/12-distributed-checkpoints/tear_sim.csv};
+\legend{{$1 - e^{-Nt/m}$},{simulated, 20\,000 saves}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The probability that at least one machine fails during a save of $t = 60$\,s, each machine failing at random with a mean of five years
+between failures, against the number of machines, log scales. Points: counted over 20\,000 simulated saves. The failure rate is an assumption for
+the exercise, not a measurement. Data: \texttt{fig\_all.py}.}\label{fig:dt:distributed-checkpoints:tear}
+\end{omfigure}
+
+\begin{omsources}
+\item PyTorch 2.14 documentation, Distributed Checkpoint, and the PyTorch source code at version 2.14.0, its file system writer.
+\item PyTorch blog, ``Reducing Model Checkpointing Times by Over 10x with PyTorch Distributed Asynchronous Checkpointing'', November 2024.
+\item Orbax documentation, \texttt{checkpoint.path.atomicity}, accessed November 2026.
+\item Amazon Web Services, ``Amazon S3 now supports conditional writes'', 2024; Amazon S3 API reference, \texttt{RenameObject}.
+\item Linux man-pages 6.19, \texttt{fsync(2)}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:distributed-checkpoints:1}
+Run \texttt{exercises/kill\_points.py}, which kills one rank just before or just after each request of a save of step 300 through
+\texttt{lab.distckpt}. Which kill is the first after which step 300 counts as complete, and why does a kill one request earlier, after the
+manifest is written, still leave step 200 as the newest?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:distributed-checkpoints:2}
+Count the requests that one save through \texttt{lab.distckpt} makes on a store with $W$ ranks, by rank, and the gets of a restart on $W'$ ranks.
+Check your count against the gets printed by \cref{lst:dt:distributed-checkpoints:storerun}, and say what happens at the restart of 4\,096 ranks.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:distributed-checkpoints:3}
+A run saves every 1\,000 steps, keeps the newest three checkpoints, and each checkpoint takes 2\,TB. How much storage does the run use at most,
+and when? What does it use if it makes room before writing instead, and what does that saving cost?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:distributed-checkpoints:4}
+Run \texttt{exercises/offbyone.py}: \cref{lst:dt:distributed-checkpoints:resharded} with every cut starting one element late, then a restart of
+a four-rank checkpoint on three ranks. Does anything crash? What shows the mistake, and what test would catch it before a run did?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:distributed-checkpoints:5}
+In \cref{lst:dt:distributed-checkpoints:snapshot}, a save starts every 100 steps and is joined 20 steps later. A step takes $s$ seconds, the
+write $w$ seconds. What goes wrong if $w > 20s$, and if the interval between saves is shorter than $w$? How much memory does the snapshot add per
+rank at 7 billion parameters on 1\,024 ranks, with weights and two Adam moments in 32-bit floats?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:distributed-checkpoints:6}
+Run \texttt{exercises/two\_commits.py}: two one-rank jobs that both write step 300 of \texttt{run-1} and commit it at the same moment, twenty times.
+How many markers are created in each round, and what does the reader do? Which part of the protocol prevents a silent mix, and what would prevent
+the collision itself?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:distributed-checkpoints:7}
+Run \texttt{exercises/dcp\_metadata.py}, which saves \cref{lst:dt:distributed-checkpoints:library} after 10 steps and reads its
+\texttt{.metadata}. What does the metadata record for \texttt{model.head.weight}, and how does it compare with our manifest? Why does it record
+offsets in two dimensions where ours records one?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:distributed-checkpoints:8}
+Run \texttt{exercises/lamb\_slices.py}. LAMB scales each tensor's update by the ratio of the norm of its weights to the norm of the update. What
+goes wrong when each rank computes the ratio on its own slice of the flat vector, and why does it depend on the number of ranks? Show that sums of
+squares per tensor, added across ranks, give the right ratio on any number of ranks, and say what this means for \omterm{def:dt:distributed-checkpoints:resharding}{resharding} such an optimiser.
+\end{exercise}
+
+\section{Problem: The tear probability}
+
+\begin{problem}[{Weekend problem --- The tear probability}]\label{pb:dt:distributed-checkpoints:1}
+A save writes $N$ shards in parallel and takes $t$ seconds. Each machine fails at random, independently, with a mean time between failures $m$.
+Saves start every $E$ seconds. \texttt{exercises/tear.py} has the formulas and checks them by simulation, with $m$ = 5 years, $t$ = 60\,s and
+$E$ = 1 hour, values chosen for the problem.
+
+\medskip\noindent\textbf{Part I --- One save.}
+\begin{enumerate}
+\item Show that the probability that at least one machine fails during a save is $1 - e^{-Nt/m}$, and evaluate it for 1\,000, 4\,000, 16\,000 and
+64\,000 machines. Why does the simulation need draws from the save's start only?
+\item How many failures does a month bring at 16\,000 and at 64\,000 machines, and how many of them land in a save?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- What a failure costs.}
+\begin{enumerate}[resume]
+\item With a \omterm{def:dt:distributed-checkpoints:marker}{commit marker}, show that the expected work lost per failure is $E/2 + t$, and check it against the simulation. What does a torn
+save add?
+\item Without a marker, in the protocol of \cref{lst:dt:distributed-checkpoints:mixed}, what happens instead to each failure that lands in a
+save, and how often in a month at 16\,000 machines?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Keeping enough.}
+\begin{enumerate}[resume]
+\item If each kept checkpoint is found unreadable, independently, with probability $q$, how many must be kept for all of them to be unreadable
+with probability below $10^{-9}$? Evaluate for $q = 10^{-2}$ and $10^{-3}$, and say why independence is the weak assumption.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:dt:distributed-checkpoints:1}
+What makes a \omterm{def:dt:distributed-checkpoints:sharded}{sharded checkpoint} complete, and how does a restart know?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:dt:distributed-checkpoints:2}
+A job saved on 512 GPUs must resume on 384. What has to be in the checkpoint for that to work?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:dt:distributed-checkpoints:3}
+How would you cut the time a large run stops for each checkpoint, and what new failures does your design introduce?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:distributed-checkpoints:4}
+Walk through every moment in a save and a pruning at which a rank can die. Which ones lose work, and which ones lose the run?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, pretraining}]\label{iq:dt:distributed-checkpoints:5}
+A run resumed from its latest checkpoint shows a loss slightly higher than before the failure, and nothing else is wrong. What could the
+checkpoint contain, and how would you find out?
+\end{interviewq}

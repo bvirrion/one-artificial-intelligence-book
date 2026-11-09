@@ -1,0 +1,13 @@
+import jax.numpy as jnp
+
+
+def loss(params, x, y):
+    pred = params["w"] * x + params["b"]
+    return jnp.mean((pred - y) ** 2)
+
+
+x = jnp.array([0.0, 1.0, 2.0, 3.0])
+y = jnp.array([1.0, 3.0, 5.0, 7.0])
+params = {"w": jnp.array(0.0), "b": jnp.array(0.0)}
+print("loss", loss(params, x, y))
+print("type", type(x).__name__, " dtype", x.dtype, " shape", x.shape)

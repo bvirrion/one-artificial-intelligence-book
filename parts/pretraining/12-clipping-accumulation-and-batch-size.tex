@@ -1,0 +1,301 @@
+\chapter{Clipping, Accumulation and Batch Size}\label{ch:pre:clipping-accumulation-and-batch-size}
+
+A run accumulates the gradients of eight \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} before each update, and its loop forgets to divide the loss by eight. With SGD the run blows up within a hundred steps, and someone finds the bug that afternoon. With AdamW and the usual clip at 1.0, three seeds of it cannot be told from three seeds of the correct run, the loss curve is smooth, and the gradient norm on the dashboard sits at exactly 1.0. That number is the clue: it is the norm after the clip, and the clip has fired on every step. Nothing else on the dashboard looks wrong.
+
+This chapter builds the update a large run actually performs: several \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} summed into one gradient, one clip of its global norm, one optimiser step. It measures what each part does on our model, what goes wrong when one line is misplaced, and what the size of the batch buys when the number of tokens is fixed.
+
+\begin{remark}[What these runs are]\label{rem:pre:clipping-accumulation-and-batch-size:scale}
+Every run in this chapter is G2, the lab's GPT with 48 dimensions, 4 heads and 2 blocks, trained for 1\,000 updates of 16 windows of 64 tokens, about a million tokens, at \cref{ch:pre:optimisers-and-schedules-in-practice}'s peak of $8 \times 10^{-3}$, with a warmup of 50 steps and a cosine to zero. A run takes half a minute to a minute on the laptop. The chapter compares ways of computing the same update, so it uses the smaller model and the shorter run, and it does not compare its losses with the previous chapter's.
+\end{remark}
+
+\section{Accumulation is a batch}\label{sec:pre:clipping-accumulation-and-batch-size:batch}
+
+A large run wants a batch of millions of tokens per update, and no accelerator holds the activations of that many at once. The answer is to split the batch. The loss of a batch is the mean of its windows' losses, and the gradient of a mean is the mean of the gradients, so a batch of 32 windows can be processed as eight pieces of 4, each piece's loss divided by eight, with the gradients added up. PyTorch adds them up already: \texttt{backward} adds to each parameter's \texttt{.grad} rather than overwriting it. The first listing checks that the two computations agree.
+
+\omcode{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s01_identity.py}{1}{29}{A new file: the gradient of one batch of 32 windows, and the gradient summed over eight \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} of 4 with each loss divided by eight.}\label{lst:pre:clipping-accumulation-and-batch-size:identity}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s01_identity.txt}{The two gradients differ by at most $1.5 \times 10^{-8}$ in 110\,016 entries, a ten-millionth of the largest entry: rounding, in a different order of additions.}
+
+\begin{definition}[Micro-batch]\label{def:pre:clipping-accumulation-and-batch-size:micro}
+A \emph{micro-batch}\index{micro-batch} is the set of sequences that one forward and backward pass processes at once. Its size is set by memory: the activations of every sequence in it must fit on the device until the backward pass has used them.
+\end{definition}
+
+\begin{definition}[Gradient accumulation]\label{def:pre:clipping-accumulation-and-batch-size:accumulation}
+\emph{Gradient accumulation}\index{gradient accumulation} computes one update's gradient over several \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches}: the gradients are cleared once, each \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch}'s loss is scaled by its share of the update's targets and back-propagated, PyTorch sums the gradients, and the optimiser steps once, after the last. With equal \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} the scale is one over their number.
+\end{definition}
+
+\begin{definition}[Effective batch size]\label{def:pre:clipping-accumulation-and-batch-size:effective}
+The \emph{effective batch size}\index{effective batch size} of a run is the number of sequences, or of tokens, that contribute to one update: the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} size times the number of accumulation steps, times the number of data-parallel replicas when there are several. It is the batch size the optimiser sees, and the one a recipe states.
+\end{definition}
+
+The definition sits between two failures. Divide by too much, or by nothing, and the gradient has the wrong size; clear the gradients at the wrong place, and the update averages fewer sequences than its name says. Both run without an error, and the next sections measure them.
+
+The next listing puts accumulation in a training loop: the function trains G2 with eight \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} of two windows per update, and it records three numbers per update, the training loss and the \omterm{def:pre:clipping-accumulation-and-batch-size:global}{global gradient norm} before and after the clip, the clip of Book~3 at 1.0. Its first run uses one \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} of 16 windows, its second eight of two (\cref{fig:pre:clipping-accumulation-and-batch-size:schematic}). The lab's batch sampler draws its window starts from one generator, and one draw of 16 starts gives the same 16 as eight draws of two, so both runs see the same windows in the same order.
+
+\omcode{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s02_loop.py}{1}{21}{A new file: the base corpus, its held-out tokens, G2, and the recipe of this chapter as a dictionary.}\label{lst:pre:clipping-accumulation-and-batch-size:setup}
+\omcode{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s02_loop.py}{24}{61}{Add the training loop with accumulation and one clip per update, and run it with one \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} of 16 windows and with eight of two.}\label{lst:pre:clipping-accumulation-and-batch-size:loop}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s02_loop.txt}{The same held-out loss within $10^{-4}$, the same mean gradient norm, and half the throughput: eight small passes cost twice one large one on this laptop.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  mb/.style={draw=black!60,rounded corners=2pt,align=center,inner sep=2pt,text width=1.4cm,minimum height=0.7cm},
+  op/.style={draw=omThm,thick,rounded corners=2pt,align=center,inner sep=3pt,fill=omThm!8,text width=2.2cm,minimum height=0.8cm}]
+\node[op] (zero) at (-2.3,0) {\texttt{zero\_grad}\\once};
+\foreach \t [count=\i] in {1,2,3,{\dots},8} {
+  \node[mb] (m\i) at ({1.7*(\i-1)},0.9) {micro-batch \t};
+  \node[mb,draw=omDef] (b\i) at ({1.7*(\i-1)},-0.6) {loss$/8$\\backward};
+  \draw[-{Stealth}] (m\i) -- (b\i);
+}
+\draw[-{Stealth}] (zero) -- (b1);
+\draw[omDef,thick] (b1.south west) ++(0,-0.3) coordinate (s) -- (s -| b5.south east);
+\node[omDef,font=\footnotesize,anchor=north] at ($(s)!0.5!(s -| b5.south east)$) {\texttt{.grad} holds the sum: the mean over $8 \times 2$ windows};
+\node[op] (clip) at (1.2,-2.4) {clip the global norm, once};
+\node[op] (step) at (4.6,-2.4) {\texttt{opt.step()}};
+\draw[-{Stealth}] (clip) -- (step);
+\draw[-{Stealth}] (clip.north |- s) ++(0,-0.4) -- (clip.north);
+\end{tikzpicture}
+
+\omcaption{One update of the chapter's recipe: eight \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} of two windows, each loss divided by eight before its backward pass, so that the gradients PyTorch adds up are the gradient of the mean over all sixteen windows. The norm is clipped once, on the sum, and the optimiser steps once.}\label{fig:pre:clipping-accumulation-and-batch-size:schematic}
+\end{omfigure}
+
+Accumulation changes the cost of an update, not the update. On the laptop's processor the eight small passes run at 15\,928 tokens a second against 31\,427 for one pass over 16 windows, because a small matrix product uses the processor's arithmetic less well than a large one. On an accelerator the same trade appears with other numbers: a \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} too small to fill the device wastes it. A run chooses the largest \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} that fits, then accumulates up to the effective batch it wants.
+
+\section{A forgotten division}\label{sec:pre:clipping-accumulation-and-batch-size:forget}
+
+Leave out the division by eight and each update's gradient is the sum over the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} instead of their mean: eight times too large. What that does depends on the optimiser. We start with SGD with momentum, at its best rate in \cref{ch:pre:optimisers-and-schedules-in-practice}, 0.3, and with the clip removed so that nothing hides the scale. The listing trains 300 updates each way and prints the training loss along the way.
+
+\omcodes{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s03_forget.py}{1-2,52-57}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:loop}, dropping its import of \texttt{time}: SGD with momentum and no clip, 300 updates with the division and without it.}\label{lst:pre:clipping-accumulation-and-batch-size:forget}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s03_forget.txt}{With the division, the loss falls to 3.94. Without it, the loss stalls at 5.49, the norm reaches $9 \times 10^{16}$, and from step 100 every number is \texttt{nan}.}
+
+\begin{failure}{nolearn}{Eight times the gradient under SGD}\label{brk:pre:clipping-accumulation-and-batch-size:sgd}
+Without the division, SGD takes steps eight times as long as the rate it was tuned for, $0.3 \times 8 = 2.4$. The loss drops faster at first, 5.49 at step 10 against 6.06, then stops falling: at step 50 it is still 5.49, while the correct run is at 5.08. Somewhere before step 100 the steps throw the weights far enough that the gradient norm reaches $9.3 \times 10^{16}$, and the next update makes them \texttt{nan}. The run is dead and says so. This is the easy version of the bug.
+\end{failure}
+
+Now the same bug under AdamW, the recipe's optimiser, still without a clip.
+
+\omcode{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s04_adam.py}{52}{57}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:forget}: AdamW at the recipe's rate, no clip, with the division and without it, for the full 1\,000 updates.}\label{lst:pre:clipping-accumulation-and-batch-size:adam}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s04_adam.txt}{The forgotten division moves AdamW's loss by 0.003 nats: the mean norm is about eight times larger, 4.485 against 0.572, and the loss barely notices.}
+
+Adam divides each parameter's step by a running estimate of the gradient's size, and multiplying every gradient by a constant multiplies that estimate by the same constant. With gradients $c\,g_t$, the first moment becomes $c\,m_t$ and the second $c^2 v_t$, the bias corrections are unchanged, and the update is
+\[
+\eta\,\frac{c\,\hat m_t}{\sqrt{c^2 \hat v_t} + \epsilon} = \eta\,\frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon/c}.
+\]
+Scaling the gradients by $c$ is the same as dividing $\epsilon$ by $c$, and nothing else. Under Adam the forgotten division turns $\epsilon = 10^{-8}$ into $1.25 \times 10^{-9}$, which is why it changes the run so little; \cref{sec:pre:clipping-accumulation-and-batch-size:clipping} shows that 0.003 is less than an unclipped run moves when only the order of its additions changes. AdamW's weight decay changes nothing to this, since its decay $\eta\lambda\theta$ does not involve the gradient.
+
+The invariance is exact only where $\epsilon$ is negligible, and the next listing measures where it is not. It takes five updates from the same start on the same batches, once with the gradients as they are and once multiplied by eight, and prints how far apart the two sets of weight changes end, relative to their size. Its arms vary $\epsilon$, swap AdamW for Adam with the same decay coupled to the gradient, and turn the clip on.
+
+\omcode{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s05_eps.py}{1}{38}{A new file: five updates from one start, with every gradient as it is and multiplied by eight, and the relative change of the update for six optimiser settings.}\label{lst:pre:clipping-accumulation-and-batch-size:eps}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s05_eps.txt}{At $\epsilon = 10^{-12}$ AdamW's update moves by a millionth. The default $\epsilon$ moves it by 0.2\,\%, $\epsilon = 10^{-3}$ by 70\,\%, coupled decay by 73\,\%, and a clip at 1.0 by 1.7\,\%; $\epsilon = 0$ is \texttt{nan}.}
+
+Three things break the invariance, at very different sizes. First, $\epsilon$ itself. At the default $10^{-8}$ the update changes by 0.2\,\%: some parameters have gradients near $10^{-8}$, and for them $\epsilon$ is not small. At $10^{-3}$ it is comparable to most gradients, Adam behaves partly like SGD, and the factor of eight moves the update by 70\,\%. Setting $\epsilon$ to zero is not the fix: the rows of the token table for tokens absent from all five batches have a gradient of exactly zero, and their update is $0/0$. Second, decay coupled to the gradient. Adam with \texttt{weight\_decay} adds $\lambda\theta$ to the gradient before the moments, and multiplying only the loss's part of the sum by eight changes the balance between them; the update moves by 73\,\%. AdamW's decoupled decay keeps the invariance. Third, the clip. Clipping multiplies each step's gradient by its own factor, $\min(1, c/\lVert g \rVert)$, which depends on the norm, so a gradient eight times larger is clipped on steps where the smaller one was not. That is no longer one constant over the run, and Adam's moments see it: 1.7\,\% in five updates. \Cref{sec:pre:clipping-accumulation-and-batch-size:together} follows the clip over a whole run.
+
+The second accumulation bug is a misplaced line. \texttt{opt.zero\_grad()} belongs before the first \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} of an update; inside the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} loop it clears what the earlier \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} added, and only the last one's gradient reaches the step.
+
+\omcodes{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s06_zero_inside.py}{1-2,38-44,53-58}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:loop}, dropping its import of \texttt{time}: an arm that clears the gradients inside the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} loop, against the correct loop and one \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} of two windows.}\label{lst:pre:clipping-accumulation-and-batch-size:zero}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s06_zero_inside.txt}{Clearing inside the loop costs 1.06 nats and lands near a run whose batch really is two windows. Its mean norm, 0.085, is about a sixth of the correct loop's.}
+
+\begin{failure}{wrong}{\texttt{zero\_grad} inside the micro-batch loop}\label{brk:pre:clipping-accumulation-and-batch-size:zero}
+The loop reads 16 windows per update and trains on two of them. The run is slower than a batch of two would be and no better: it ends at 4.708 against 3.647 for the correct loop, and close to the 4.584 of a run that uses one \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} of two windows on purpose. The training loss it logs is the mean over all eight \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches}, so the curve looks like a full-batch run's that learns slowly. One number gives it away: the gradient norm. It is the norm of one \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch}'s gradient divided by eight, 0.085 on average, where a gradient over 16 windows has 0.494 and one over two has 0.695. A norm that falls when the effective batch grows is not a smaller gradient; it is a smaller sum.
+\end{failure}
+
+The test that catches both bugs is \cref{lst:pre:clipping-accumulation-and-batch-size:identity}'s identity applied to the training loop itself: one update's gradient with accumulation must equal the same update's gradient as one batch. It costs a forward and backward pass over one update's windows, and it belongs in the run's tests, next to the loss.
+
+\section{Clipping in practice}\label{sec:pre:clipping-accumulation-and-batch-size:clipping}
+
+Book~3 clipped a recurrent network's gradient at a norm of 1, and every published recipe of \cref{ch:pre:optimisers-and-schedules-in-practice} clips at 1.0. The norm in question is taken over every parameter at once.
+
+\begin{definition}[Global gradient norm]\label{def:pre:clipping-accumulation-and-batch-size:global}
+The \emph{global gradient norm}\index{global gradient norm} of an update is the Euclidean norm of all the model's gradients taken together as one vector, $\lVert g \rVert = (\sum_W \lVert \partial L/\partial W \rVert^2)^{1/2}$ over every parameter tensor $W$. Norm clipping compares it with the threshold, and a run logs it once per update.
+\end{definition}
+
+PyTorch's \texttt{clip\_grad\_norm\_} computes this norm and multiplies every gradient in place by the factor $\min(c/(\lVert g \rVert + 10^{-6}), 1)$. It returns the norm it computed, the one before the clip; the version installed here does not raise an error when the norm is infinite or \texttt{nan} unless asked to. The loop of \cref{lst:pre:clipping-accumulation-and-batch-size:loop} logs both the returned norm and the norm after the clip, and the gap between them is the measure of how much the clip does.
+
+\begin{definition}[Clip fraction]\label{def:pre:clipping-accumulation-and-batch-size:fraction}
+The \emph{clip fraction}\index{clip fraction} of a run, or of a window of its updates, is the share of updates whose \omterm{def:pre:clipping-accumulation-and-batch-size:global}{global gradient norm} before the clip was above the threshold, so that the clip changed them.
+\end{definition}
+
+The next listing trains G2 at five thresholds, three seeds each, and prints each run's held-out loss and the \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} in three phases of the run. It also prints the norm of the unclipped run over time, as the median of each 50 updates. These runs use one \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} of 16 windows: \cref{lst:pre:clipping-accumulation-and-batch-size:loop} showed it is the same update, and it takes half the time.
+
+\omcodes{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s07_clip.py}{1-2,52-68}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:loop}, dropping its import of \texttt{time}: the \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} of a window of updates, five thresholds on three seeds, and the trace of the unclipped norm.}\label{lst:pre:clipping-accumulation-and-batch-size:clip}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s07_clip.txt}{Every threshold from 0.25 to 2 ends within the seeds' spread of the others, at 3.613 to 3.636. With no clip the mean is 3.733, and seed~2 ends at 3.948. The norm grows from about 0.44 to 0.66 in the second half of the run.}
+
+The thresholds that clip something are indistinguishable from each other here. One run's standard deviation across the three seeds, pooled over the four clipped thresholds, is 0.043, so two standard errors of a difference between two means of three seeds are 0.071, and the four means span 0.023. No clip at all is a different matter: seed~2 ends 0.27 to 0.36 behind its four clipped runs, and the mean is 0.11 behind the clipped ones. The clip at 1.0 fires on 2\,\% of the first 100 updates and on almost nothing after, so for that threshold these few early updates are the whole difference from no clip: a handful of large steps early, while the second-moment estimates are still young, and a seed that does not recover from them. A threshold that seldom fires is insurance against a few bad updates, and it is cheap. It also makes the run less sensitive to rounding. Without a clip, the same update computed as one \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} of 16 windows and as eight of two ends 0.034 apart, 3.7026 here against 3.6689 in \cref{lst:pre:clipping-accumulation-and-batch-size:adam}; with the clip at 1.0 the two layouts agree within $10^{-4}$, as in \cref{lst:pre:clipping-accumulation-and-batch-size:loop}.
+
+The \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} depends on the phase of the run, because the norm does. In the middle of the run the norm sits near 0.45, and a threshold of 0.5 clips 1\,\% of updates; in the last 500 updates the norm grows, to about 0.66 by the end, while the learning rate decays, and the same threshold clips 58\,\% of them. A threshold chosen by looking at the norm early in a run may be always on by its end. That is why a run logs the \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} over a window, not once.
+
+At 0.25 the clip is always on: every update is clipped, so each one has norm exactly 0.25, whatever the batch gave. What that does depends on the optimiser again. The next listing pushes the threshold to 0.01, fifty times below the typical norm, for AdamW and for SGD with momentum.
+
+\omcodes{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s08_always_on.py}{1-2,52-59}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:loop}, dropping its import of \texttt{time}: AdamW and SGD with the clip off, at 1.0 and at 0.01, and SGD at 0.01 with fifty times its rate.}\label{lst:pre:clipping-accumulation-and-batch-size:always}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s08_always_on.txt}{A clip at 0.01 costs SGD 1.13; it leaves AdamW 0.006 from its unclipped run. SGD at fifty times the rate, clipped at 0.01 on every update, ends within 0.001 of SGD unclipped.}
+
+An always-on clip at threshold $c$ replaces every gradient $g$ by $c\,g/\lVert g \rVert$: a step of fixed length in the gradient's direction. For SGD that is a change of learning rate by $c/\lVert g \rVert$, and with typical norms near 0.5 a clip at 0.01 divides SGD's rate by about fifty; multiply the rate back by fifty, to 15, and the run ends at 3.765 against 3.764 unclipped. The rate is not quite constant, since the norm moves, but at this size the difference is nothing. For AdamW the same clip is far milder. Its update divides by the gradient's running size, so a gradient rescaled to 0.01 on every step looks to Adam much like the original, except that each step's weight in the moments is now one over its own norm. Here it ends 0.006 from AdamW with no clip, and 0.06 behind the clip at 1.0, which is the insurance of the previous listing rather than a cost of the always-on clip. Either way, a clip that is always on is no longer insurance against rare large updates; it is part of the optimiser, and a recipe that clips every update has changed its learning rate or its averaging without saying so.
+
+\section{Clip and accumulate together}\label{sec:pre:clipping-accumulation-and-batch-size:together}
+
+We can now stage the chapter's opening bug in full: eight \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches}, no division, AdamW, a clip at 1.0. The listing runs it against the correct loop on three paired seeds with the lab's \texttt{compare\_runs}, and prints seed~1's \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} and both norms, the one before the clip and the one after, which is what a dashboard plots when the norm is read from the gradients at the time of the step.
+
+\omcodes{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s09_forget_clip.py}{1-2,9-9,52-69}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:loop}, dropping its import of \texttt{time}: the forgotten division with the clip on, paired on three seeds, with seed~1's norms before and after the clip.}\label{lst:pre:clipping-accumulation-and-batch-size:forgetclip}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s09_forget_clip.txt}{The loss cannot tell the two loops apart: the interval runs from $-0.12$ to $+0.07$. The \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} can: 1.00 against 0.00, and a norm after the clip of exactly 1.000.}
+
+\begin{failure}{wrong}{The forgotten division, hidden by the clip}\label{brk:pre:clipping-accumulation-and-batch-size:hidden}
+Without the division, every update's gradient is eight times too large, its norm averages 3.742, and the clip at 1.0 cuts it on every update. The run trains, and its loss is within the seeds' noise of the correct run's: $-0.027$ on average over three seeds, with an interval that holds zero. Under SGD this bug killed the run; under AdamW and an always-on clip it has turned the clip into the normalised step of \cref{lst:pre:clipping-accumulation-and-batch-size:always}, which costs AdamW little. Nothing in the loss reveals it, and a dashboard that plots the norm after the clip shows a flat line at 1.000. The bug matters the day someone changes the accumulation, the threshold or the optimiser, and the run's behaviour changes for reasons nobody can find. The check is the \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction}: a recipe that clips at 1.0 and typically sees norms near 0.5 should clip a few per cent of updates, and 100\,\% is a bug until shown otherwise.
+\end{failure}
+
+The plot to keep is the norm before the clip, with the threshold drawn on it, and the \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} over a window next to it (\cref{fig:pre:clipping-accumulation-and-batch-size:norm}). \texttt{clip\_grad\_norm\_} returns the norm before the clip; reading \texttt{.grad} after the call gives the norm after it, and the two coincide only when the clip did nothing.
+
+\begin{omfigure}\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.2cm,xmin=0,xmax=1000,ymin=0,ymax=1.1,
+  xtick={0,200,400,600,800,1000},ytick={0,0.25,0.5,0.75,1},
+  xlabel={update},ylabel={global norm before the clip},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},
+  legend style={font=\footnotesize,at={(0.5,-0.28)},anchor=north,draw=none},legend cell align=left,
+  ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=update,y=norm]{figdata/pretraining/12-clipping-accumulation-and-batch-size/norm.csv};
+\addplot[omProp,thick,dashed,domain=0:1000] {1.0};
+\addplot[omMeth,thick,dashed,domain=0:1000] {0.5};
+\addplot[gray,thick,dotted,domain=0:1000] {0.25};
+\legend{{median of each 50 updates, no clip},{threshold 1.0: clips 2\,\% of updates 1--100},{threshold 0.5: clips 58\,\% of updates 501--1\,000},{threshold 0.25: clips every update}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The \omterm{def:pre:clipping-accumulation-and-batch-size:global}{global gradient norm} of G2's unclipped run, seed~1, as the median of each 50 updates, with three of \cref{lst:pre:clipping-accumulation-and-batch-size:clip}'s thresholds; the \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fractions} in the legend are those of the clipped runs, averaged over three seeds. The norm grows in the second half while the rate decays, so a threshold just above the early norm ends up clipping most late updates. Data: \texttt{fig\_batch.py}, from the output of \cref{lst:pre:clipping-accumulation-and-batch-size:clip}.}\label{fig:pre:clipping-accumulation-and-batch-size:norm}
+\end{omfigure}
+
+The clip has one right place: once per update, on the sum of every \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch}'s gradient, after the last backward pass. Indent the call one level too far and it runs inside the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} loop, on a partial sum, after every \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch}. At a threshold of 1.0 that changes nothing, since the clip seldom fires; the listing uses 0.25, where it fires on every update, and pairs the two placements on three seeds.
+
+\omcodes{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s10_where.py}{1-2,9-9,40-48,54-70}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:loop}, dropping its import of \texttt{time}: an arm that clips the running sum after every \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch}, paired on three seeds against one clip per update, at a threshold of 0.25.}\label{lst:pre:clipping-accumulation-and-batch-size:where}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s10_where.txt}{Both placements end at the same norm, 0.250, and the paired interval of the held-out loss runs from $-0.089$ to $+0.140$: no difference this run can see.}
+
+The loss cannot tell the placements apart at our size, but the gradients are not the same. Each clip of the running sum shrinks everything added so far, so the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} that came early are shrunk again and again, and the last ones dominate. \Cref{exo:pre:clipping-accumulation-and-batch-size:6} computes the weights: at a threshold of 0.1, on one update from the initial weights, the last \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} keeps half its weight and the first three almost none, and the update averages two or three \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} instead of eight. A bug that shrinks the effective batch is one more reason to put the clip where it belongs and to log both norms, since the loss is the last place it would show.
+
+\section{Equal tokens, different batches}\label{sec:pre:clipping-accumulation-and-batch-size:tokens}
+
+Accumulation lets a run choose its effective batch freely, whatever its memory. Which batch should it choose? At a fixed budget of tokens, a larger batch means fewer updates, each with a cleaner gradient; a smaller one means more updates, each noisier. The next listing gives G2 the recipe's million tokens, 16\,000 windows, in updates of 4 to 64 windows, two seeds each. The number of updates falls from 4\,000 to 250, the warmup stays 5\,\% of them, and the peak stays at $8 \times 10^{-3}$. \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{Micro-batches} hold at most 16 windows, so the two largest batches accumulate 2 and 4 of them. The listing also times each run.
+
+\omcode{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s11_tokens.py}{53}{68}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:loop}: the same 16\,000 windows in updates of 4 to 64, two seeds each, with the time of each run.}\label{lst:pre:clipping-accumulation-and-batch-size:tokens}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s11_tokens.txt}{At equal tokens, 8 windows per update are best, 0.11 ahead of the recipe's 16; 64 are 0.22 behind it. Below 8 windows a pass is slow on this laptop: 4 windows per pass run at little more than half the speed of 8.}
+
+The answer at this size is smaller than the recipe's batch. Halving it from 16 windows to 8 gains 0.11 nats on both seeds, and doubling it to 32 loses 0.15; at 64 windows the run has only 250 updates and ends 0.22 behind. Halving again to 4 windows gives back 0.04 of the gain. A recipe's batch is a choice like its peak, and the 16 windows this chapter's recipe took from the previous chapter's are too many for G2 at a million tokens.
+
+The peak was held fixed, and a larger batch is often said to want a larger rate, since its gradient is less noisy. We check that with two more peaks, half and twice the recipe's, one seed each.
+
+\omcode{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s12_second.py}{65}{68}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:tokens}: the five batches at peaks of $4 \times 10^{-3}$, $8 \times 10^{-3}$ and $1.6 \times 10^{-2}$, seed~1.}\label{lst:pre:clipping-accumulation-and-batch-size:second}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s12_second.txt}{The recipe's peak is the best of the three at every batch; twice the peak hurts the large batches most, 0.67 at 64 windows. At half or twice the peak, the batch of 16 still loses to a smaller one.}
+
+\begin{omfigure}\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xmode=log,log basis x=2,xmin=3.4,xmax=76,ymin=3.5,ymax=4.6,
+  xtick={4,8,16,32,64},xticklabels={4,8,16,32,64},ytick={3.6,3.8,4.0,4.2,4.4},
+  xlabel={windows per update, at 16\,000 windows in all},ylabel={held-out loss},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},
+  legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west,draw=none},legend cell align=left,
+  ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=b,y=two_seeds]{figdata/pretraining/12-clipping-accumulation-and-batch-size/batch.csv};
+\addplot[omMeth,thick,dashed,mark=square*,mark size=1.4pt] table[x=b,y=lr4]{figdata/pretraining/12-clipping-accumulation-and-batch-size/batch.csv};
+\addplot[omProp,thick,dotted,mark=triangle*,mark size=1.8pt] table[x=b,y=lr16]{figdata/pretraining/12-clipping-accumulation-and-batch-size/batch.csv};
+\legend{{peak $8\cdot10^{-3}$, mean of two seeds},{peak $4\cdot10^{-3}$, seed 1},{peak $1.6\cdot10^{-2}$, seed 1}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{G2's held-out loss after the same million tokens, against the number of windows per update, at three peaks. The recipe's 16 windows are never the best: 8 are at the two lower peaks, 4 at the highest, and the largest batches lose most when the peak doubles. Data: \texttt{fig\_batch.py}, from the outputs of \cref{lst:pre:clipping-accumulation-and-batch-size:tokens,lst:pre:clipping-accumulation-and-batch-size:second}.}\label{fig:pre:clipping-accumulation-and-batch-size:batch}
+\end{omfigure}
+
+Two things hold at all three peaks. The best batch is below 16 windows: 8 at the two lower peaks, 4 at the highest. And the large batches do not ask for a larger peak: at 64 windows, twice the recipe's peak costs 0.67 and half of it 0.02. With 250 updates and a warmup of 12, a hot peak has no room to recover from its first steps, a reading consistent with the warmup results of \cref{ch:pre:optimisers-and-schedules-in-practice}; how the rate should scale with the batch, and where the usual rules for it break, is the subject of Book~8's chapter on large batches and learning rates. Our run is short and its batches are small, and every result here is a statement about a million tokens on G2.
+
+\section{What batch size buys}\label{sec:pre:clipping-accumulation-and-batch-size:buys}
+
+If a small batch learns more per token, why do large runs use millions of tokens per update? Because tokens are not what they pay for; time is. The timings of \cref{lst:pre:clipping-accumulation-and-batch-size:tokens} show the first half of the answer on one processor: below 8 windows a pass no longer fills the processor's arithmetic, and the run at 4 windows takes 34 seconds where the run at 8 takes 21. On a cluster the second half dominates. A batch is split across data-parallel replicas, each of which must receive enough of it to fill its devices, so the smallest batch a cluster can run efficiently is the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} that fills one device times the number of devices. Above that, adding devices shortens the run only if the batch grows with them, and the batch can grow at little cost in tokens only up to a point that depends on the model, the data and the loss already reached. Large runs choose the largest batch they can afford in tokens, then accumulate or replicate to reach it. Book~8 measures that point.
+
+\begin{dated}{2026-11}{Micro-batch and global batch in BLOOM's training notes}\label{dat:pre:clipping-accumulation-and-batch-size:bloom}
+The public notes of the 176-billion-parameter BLOOM run state its batch in this chapter's terms. The global batch was 2\,048 sequences of 2\,048 tokens, about 4.2 million tokens an update, reached by a ramp that grew the batch 16 sequences at a time over the first 9\,765\,625 samples, about 20 billion tokens. The run had 8 data-parallel replicas, each spread over 48 accelerators, and the notes give the rule behind the steps of 16: the global batch must be a multiple of the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} size times the number of replicas, here $2 \times 8$. They say the run started with \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} of 1, faster at small global batches, and switched to 2 at a global batch of about 784. An update adds that it began at 192 sequences rather than 16, because 16 with \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} of 2 ran at 8 TFLOPs against 73. We ran none of this; the numbers are the notes', read on the date above.
+\end{dated}
+
+The notes show the same trade as the laptop at another scale: at the start of the ramp, a global batch of 16 spread over 8 replicas left each replica 2 sequences per update, too few to keep its 48 accelerators busy, and the run threw away the small-batch part of the ramp rather than run it at a ninth of the speed.
+
+From now on the lab uses the update of \cref{fig:pre:clipping-accumulation-and-batch-size:schematic} as one function, \texttt{lab.run.step\_accumulate}. It takes the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} of one update, weights each one's loss by its share of the update's targets, so that a short last \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} counts for what it holds, clips once, steps once, and returns the loss and both norms. Weighting by targets rather than dividing by the number of \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} gives the same gradient when the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} are equal and the right one when they are not.
+
+\omcodes{code/pretraining/12-clipping-accumulation-and-batch-size/steps/s13_lab.py}{1-10,20-42}{Change \cref{lst:pre:clipping-accumulation-and-batch-size:loop}, dropping its imports of \texttt{F} and \texttt{nn}: the update is now \texttt{lab.run.step\_accumulate}.}\label{lst:pre:clipping-accumulation-and-batch-size:lab}
+\omoutput{code/pretraining/12-clipping-accumulation-and-batch-size/outputs/s13_lab.txt}{The lab's update gives \cref{lst:pre:clipping-accumulation-and-batch-size:loop}'s held-out losses, 3.6473 and 3.6474, and its mean norm. The speeds are this laptop's, and they move with its load from one run to the next.}
+
+Mixed-precision training adds one more factor to the same loop, a loss scale that keeps small gradients representable, and it must be taken out of the gradients before the clip reads their norm. That factor belongs to Book~7's chapter on mixed precision, and it is a different thing from this chapter's division: the loss scale is removed exactly before the step, the division is part of the gradient.
+
+\begin{method}[Accumulating and clipping an update]\label{met:pre:clipping-accumulation-and-batch-size:update}
+Choose the effective batch first, as a number of tokens, and the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} as the largest that fits; the number of accumulation steps follows. Clear the gradients once per update, weight each \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch}'s loss by its share of the update's targets, back-propagate each, then clip the global norm once and step once. Test the loop with the identity: one update's accumulated gradient must equal the same windows' gradient as one batch. Log the norm before the clip and the \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} over a window, and treat a \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} near 100\,\%, or a norm that jumps when the accumulation changes, as a bug until shown otherwise. Change the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} freely; change the effective batch only as a recipe change, measured at equal tokens.
+\end{method}
+
+\begin{omsources}
+\item PyTorch, \texttt{torch.nn.utils.clip\_grad\_norm\_}, version 2.14.0, source and documentation.
+\item BigScience Workshop, training notes of the tr11-176B-ml run, \texttt{train/tr11-176B-ml/README.md} in the bigscience-workshop/bigscience repository.
+\item R.~Pascanu, T.~Mikolov and Y.~Bengio, ``On the difficulty of training recurrent neural networks'', ICML 2013, as recalled in Book~3.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pre:clipping-accumulation-and-batch-size:1}
+BLOOM's run of \cref{dat:pre:clipping-accumulation-and-batch-size:bloom} had 8 data-parallel replicas. How many \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} did each replica process per update at the full global batch of 2\,048 with \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} of 2, at 16 with \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} of 2, and at 192 with \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} of 1? The ramp spreads 9\,765\,625 samples over 127 increments of 16; how many updates does it spend at a global batch of 16, and at 32?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:clipping-accumulation-and-batch-size:2}
+A loop packs documents into four \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} that hold 3\,000, 1\,000, 2\,500 and 1\,500 target tokens, and each \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch}'s loss is the mean over its own targets. If each loss is divided by 4 before its backward pass, what weight does one token of each \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} get in the update's gradient? What should the weights be, and what does \texttt{lab.run.step\_accumulate} give?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:clipping-accumulation-and-batch-size:3}
+Run \texttt{exercises/equivalence.py}: twenty updates of SGD with momentum on gradients eight times too large against eight times the rate, and of AdamW on the same gradients against $\epsilon/8$. Why are the differences exactly zero, and not merely small? Would a factor of 6 give zero too?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:clipping-accumulation-and-batch-size:4}
+A loader with one stream per domain skips the last cycle of an epoch when it is shorter than a full update. Run \texttt{exercises/partial.py}. Which domain of the base corpus loses the largest share of its windows per epoch? Now take BLOOM's updates of about 4.2 million tokens and a domain of 10 million tokens on its own stream: what share of the domain can a skipped cycle drop per epoch? The script's second part keeps a short cycle of 5 \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} instead and divides each loss by 8; what does that do to the gradient?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:clipping-accumulation-and-batch-size:5}
+From the output of \cref{lst:pre:clipping-accumulation-and-batch-size:clip} and \cref{fig:pre:clipping-accumulation-and-batch-size:norm}, which threshold keeps the \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} under 5\,\% in all three phases of these runs? The threshold of 0.25 clips every update and still trains as well as the others; why? What would you log to see that a run's threshold has become always on?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:clipping-accumulation-and-batch-size:6}
+Run \texttt{exercises/where\_cosine.py}: one update of eight \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches}, clipped once at the end or after every \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch}, at thresholds of 0.25, 0.1 and 0.05. From the weights it prints, compute the effective number of \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches}, $(\sum_i w_i)^2 / \sum_i w_i^2$, at each threshold. How does it compare with the cosine?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:clipping-accumulation-and-batch-size:7}
+Run \texttt{exercises/loop\_check.py}, which turns \cref{lst:pre:clipping-accumulation-and-batch-size:identity}'s identity into a test of three loops. The loop that clears the gradients inside its \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} loop keeps only the last \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch}'s gradient, divided by 8. Why is its norm 0.229 of the correct one, and not $1/8$?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:clipping-accumulation-and-batch-size:8}
+From the outputs of \cref{lst:pre:clipping-accumulation-and-batch-size:tokens,lst:pre:clipping-accumulation-and-batch-size:second}, would a rule that scales the peak with the square root of the batch, from $8 \times 10^{-3}$ at 16 windows, have helped at 4 or at 64 windows? At equal wall-clock time on this laptop rather than equal tokens, which batch wins, using the timings of \cref{lst:pre:clipping-accumulation-and-batch-size:tokens}? Design the run that would tell you whether 8 windows stay best at ten times the tokens.
+\end{exercise}
+
+\section{Problem: The batch sheet}
+
+\begin{problem}[{Weekend problem --- The batch sheet}]\label{pb:pre:clipping-accumulation-and-batch-size:1}
+A run's sheet says: sequences of 2\,048 tokens; 32 devices, all data-parallel; a \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} of 4 sequences fits per device; the effective batch wanted is $2^{20}$ tokens; each device processes 9\,000 tokens a second; the budget is 100 billion tokens. The recipe was tuned at this effective batch, with a peak of $3 \times 10^{-4}$ and a clip at 1.0.
+\begin{enumerate}
+\item Find the number of accumulation steps, the effective batch in sequences and tokens, the time per update, the number of updates and the run's length in days.
+\item A change of the attention code halves the memory headroom, and the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} drops to 2 sequences. What changes in the sheet, and what must not change in the recipe, the peak included?
+\item After the change the dashboard shows a gradient norm of exactly 1.000 on every update and a \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} of 1.00, where before it showed a norm of about 0.62 and a \omterm{def:pre:clipping-accumulation-and-batch-size:fraction}{clip fraction} of 0.03. The loss is a little worse. The engineer who made the change asks you to look at the loop, where the loss is divided by a number. Give the pre-clip norm you would expect if the division were correct, if it still divided by the old 4, and if it were missing. Which log line tells the three apart?
+\item The loss is only a little worse. Explain, from \cref{sec:pre:clipping-accumulation-and-batch-size:forget}, why, and why the bug should be fixed anyway.
+\end{enumerate}
+The named result is \emph{the accumulation budget}: with a \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} of $m$ sequences of $T$ tokens on $R$ replicas and a target of $B$ tokens, the accumulation is $a = \lceil B / (T m R) \rceil$, the effective batch is $a m R$ sequences, and an update takes $a m R T / (R s)$ seconds at $s$ tokens a second per device. \texttt{exercises/batch\_sheet.py} checks your numbers.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, infra}]\label{iq:pre:clipping-accumulation-and-batch-size:1}
+Is \omterm{def:pre:clipping-accumulation-and-batch-size:accumulation}{gradient accumulation} over $k$ \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batches} exactly the same as one batch $k$ times larger? When is it not?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining}]\label{iq:pre:clipping-accumulation-and-batch-size:2}
+Someone forgot to divide the loss by the number of accumulation steps. What happens under SGD, and what under Adam?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:pre:clipping-accumulation-and-batch-size:3}
+The gradient norm on a run's dashboard is flat at exactly 1.0. What do you check first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:pre:clipping-accumulation-and-batch-size:4}
+In a loop with a loss scale for mixed precision, do you clip the gradients before or after unscaling them? Where does the clip go with data parallelism?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:pre:clipping-accumulation-and-batch-size:5}
+You double the \omterm{def:pre:clipping-accumulation-and-batch-size:micro}{micro-batch} and halve the accumulation steps. What should change in the training recipe, and what would you do if the loss changed?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{pretraining, research}]\label{iq:pre:clipping-accumulation-and-batch-size:6}
+At a fixed budget of tokens, what does a larger batch buy and what does it cost? How would you choose it for a new run?
+\end{interviewq}

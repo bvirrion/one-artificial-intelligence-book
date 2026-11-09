@@ -1,0 +1,322 @@
+\chapter{The Transformer Block}\label{ch:lm:the-transformer-block}
+
+Chapter~7's single head scored 3.63 on validation, a little better than the \omterm{def:lm:baseline:bigram}{bigram baseline}'s 3.69. Chapter~6 then measured a counting model that does much better: back-off from six \omterm{def:lm:tokenisers:token}{tokens} scores 3.01. So one head of attention, with 80\,000 parameters and a minute of training, loses to a table of counts. This chapter adds three things to it, one at a time, each run and each scored: a residual path, a feed-forward layer, and several heads. Then it moves the normalisation, stacks blocks, and asks which of the additions earned its cost.
+
+The answer isn't the one we'd guess from a diagram. Each addition is small, but they don't add up evenly: the first two do most of the work, and one of them makes the attention weights look as if attention had stopped mattering. We also build three bugs that the loss alone wouldn't catch.
+
+Every run in this chapter uses chapter~7's settings: $d = 64$, windows of $T = 32$ \omterm{def:lm:tokenisers:token}{tokens}, 3\,000 steps of AdamW at a rate of $3 \times 10^{-3}$, and the loss on the same 256 validation windows. That last number isn't the loss on all of validation, which the counting models used; \cref{lst:lm:block:stack} measures both.
+
+\section{Why one head is stuck}
+
+We start from chapter~7's model, unchanged except for two things: the attention keeps its weights, so that we can look at them, and a small function measures how much weight each position puts on itself.
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s01_start.py}{1-3,21-22,38-51}{Chapter~7's \texttt{TinyGPT}: change the imports, keep the weights in \texttt{self.w}, and add a function that measures them. Lines not shown are as in \cref{lst:lm:causal-self-attention:train}.}\label{lst:lm:block:start}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s01_start.txt}{The same 3.63 as chapter~7, and on average 0.867 of each position's weight is on itself.}
+
+Chapter~7 saw why. The output at a position is a weighted average of value vectors, and nothing else: no copy of the \omterm{def:lm:tokenisers:token}{token} itself reaches the head unless attention puts weight on it. Any weight given to the past is weight taken from the present. A \omterm{def:lm:from-n-grams-to-language-models:model}{bigram} needs only the present, so the model keeps most of its weight there, and it ends up close to a \omterm{def:lm:from-n-grams-to-language-models:model}{bigram}.
+
+\section{A residual path}
+
+The fix for the first problem is to add the input back: the output of attention becomes $x + \mathrm{attention}(x)$. Now the current \omterm{def:lm:tokenisers:token}{token} reaches the head whatever attention does, and attention is free to look elsewhere. Book~3 met this as the residual connection, where He and colleagues showed that an identity path lets signals pass from any block to any other, forwards and backwards.
+
+\omcode{code/language-models/08-the-transformer-block/steps/s02_residual.py}{34}{37}{Change \texttt{forward}: add the input to what attention returns.}\label{lst:lm:block:residual}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s02_residual.txt}{3.40, down from 3.63, for no new parameter. The weight on the current \omterm{def:lm:tokenisers:token}{token} falls from 0.867 to 0.575.}
+
+One line, no parameter, and 0.23 nats. The weight on the current \omterm{def:lm:tokenisers:token}{token} falls, as chapter~7 predicted: the model no longer has to look at the present to see it. Note also the first loss, 6.60, above the uniform 6.24. The embedding now goes straight to the head, and PyTorch's default embedding has entries of size 1, so the untrained logits are larger than they were. The lab's model starts its weights smaller, at a standard deviation of 0.02, partly for this reason.
+
+\section{A feed-forward layer}
+
+Attention mixes positions, with weights that sum to 1, and then applies the linear head. Nothing in the model is non-linear except the softmax that chooses the weights. A \emph{feed-forward layer} adds a non-linear function of each position on its own: a linear map to $4d$, a GELU, and a linear map back to $d$. GELU is $x \Phi(x)$, with $\Phi$ the standard normal distribution function, as Book~3 showed.
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s03_feed_forward.py}{31-31,38-38}{Add the layer in \texttt{\_\_init\_\_}, and apply it after attention, with no residual yet.}\label{lst:lm:block:ff}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s03_feed_forward.txt}{3.17, another 0.23. 33\,088 new parameters. And the weight on the current \omterm{def:lm:tokenisers:token}{token} is now 0.003.}
+
+That last number deserves a second look. The model puts almost no attention on the current \omterm{def:lm:tokenisers:token}{token}, yet it predicts better than ever. The residual path already carries the current \omterm{def:lm:tokenisers:token}{token}, so attention spends all its weight on the past, and the feed-forward layer combines the two. If we read attention maps to understand a model, we must remember the residual: a weight of zero on a \omterm{def:lm:tokenisers:token}{token} doesn't mean the \omterm{def:lm:tokenisers:token}{token} is ignored.
+
+Now the residual around the feed-forward layer.
+
+\omcode{code/language-models/08-the-transformer-block/steps/s04_ff_residual.py}{38}{38}{Change one line: add the input back around the feed-forward layer.}\label{lst:lm:block:ffres}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s04_ff_residual.txt}{3.19, against 3.17 without it. In a model this shallow, the second residual doesn't help.}
+
+A difference of 0.02 is within what a second seed can move; \cref{lst:lm:block:seed2} measures that. The second residual exists for depth, and with one block there is no depth. We keep it, because it costs nothing and the next sections stack blocks.
+
+\section{Several heads}
+
+\begin{definition}[Transformer block]\label{def:lm:block:block}
+A \emph{transformer block}\index{transformer block} maps a sequence of $T$ vectors of size $d$ to another, by multi-head \omterm{def:lm:causal-self-attention:mask}{causal self-attention} and then a position-wise feed-forward layer, each with a residual path and a layer normalisation. Its input and output have the same shape, so blocks stack.
+\end{definition}
+
+One head computes one set of weights per position. Book~3's multi-head attention splits $d$ into $h$ heads of size $d_h = d/h$, each with its own weights, and joins them with an output projection. The query, key and value maps keep their size, so the number of parameters doesn't depend on $h$; the projection adds $d^2$.
+
+\omcode{code/language-models/08-the-transformer-block/steps/s05_heads.py}{7}{29}{Replace the attention: split into heads, attend in each, join with a projection. Pass \texttt{heads} through \texttt{TinyGPT}.}\label{lst:lm:block:heads}
+\omcodes{code/language-models/08-the-transformer-block/steps/s05_heads.py}{33-33,37-37,58-61}{The model passes \texttt{heads} on; the end counts the parameters at three values of $h$, and trains with 2.}\label{lst:lm:block:headsend}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s05_heads.txt}{The count is the same for 1, 2 or 4 heads. Two heads score 3.17.}
+
+Two heads gain 0.02 over one, with 4\,096 more parameters for the projection. Again that is within a seed's reach. Heads are a way to divide $d$, not to add capacity, and at $d = 64$ there isn't much to divide.
+
+The split is where shapes go wrong. Here are two ways, one loud and one silent.
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s06_divide.py}{3-3,57-59}{Change the import, and replace the end: three heads for $d = 64$, on one window.}\label{lst:lm:block:divide}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s06_divide.txt}{\texttt{RuntimeError}: 64 doesn't divide by 3, and \texttt{view} refuses 2\,048 numbers in a shape of 2\,016.}
+
+\begin{failure}{crashes}{$d$ not divisible by $h$}\label{brk:lm:block:divide}
+$d / h$ rounds down to 21, so the view asks for $32 \times 3 \times 21 = 2\,016$ numbers per window from 2\,048. The error names the shape but not the cause, and it appears at the first forward pass, not where the model was built. The lab checks it when the configuration is made: \texttt{GPTConfig} raises \texttt{ValueError} unless $h$ divides $d$.
+\end{failure}
+
+The silent one is to join the heads without the transpose. \texttt{mixed} has shape $(B, h, T, d_h)$, and \texttt{reshape} to $(B, T, d)$ is accepted, because the number of elements is right.
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s07_transpose_bug.py}{2-2,30-30,59-62}{From \cref{lst:lm:block:heads}: delete the transpose, train, then add chapter~7's causality test.}\label{lst:lm:block:transpose}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s07_transpose_bug.txt}{A validation loss of 1.89, far better than any honest model, but 3.82 at the last position. Then the test fails at position 0.}
+
+\begin{failure}{wrong}{Heads joined without the transpose}\label{brk:lm:block:transpose}
+Read in memory order, $(h, T, d_h)$ cut into rows of $d = 2 d_h$ numbers puts positions $2t$ and $2t + 1$ of head 1 in row $t$, for the first 16 rows; the last 16 rows hold head 2, from position 0 again. So output $t < 16$ contains attention results from positions up to $2t + 1$, in its future, and the model learns to copy the next \omterm{def:lm:tokenisers:token}{token} from them. The loss falls to 1.89, a number that would look like a breakthrough. Two signs give it away: the loss at the last position, which has no future to read, is 3.82, worse than the \omterm{def:lm:from-n-grams-to-language-models:model}{bigram}; and \texttt{assert\_causal} fails at once. Run the test on every new model, before training.
+\end{failure}
+
+\section{Normalisation before, not after}
+
+The last ingredient of a block is layer normalisation, from Book~3: each position's vector is shifted to mean 0 and scaled to variance 1 over its $d$ features, then given a learned gain and shift. There are two places to put it.
+
+\begin{definition}[Post-normalisation, pre-normalisation]\label{def:lm:block:norms}
+In \emph{post-normalisation}\index{post-normalisation} each sub-layer $f$ is applied as $x \leftarrow \mathrm{LN}(x + f(x))$, as in the original transformer of 2017. In \emph{pre-normalisation}\index{pre-normalisation} it is $x \leftarrow x + f(\mathrm{LN}(x))$, with one more normalisation before the head. Only pre-normalisation leaves the residual path free of any normalisation.
+\end{definition}
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s08_post_norm.py}{39-39,45-46,57-58}{From \cref{lst:lm:block:heads}: add two norms, normalise each sum, and delete the count of parameters.}\label{lst:lm:block:post}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s08_post_norm.txt}{3.12, against 3.17 without normalisation.}
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s09_pre_norm.py}{39-39,45-47}{Move the norms inside the branches, and add a final norm before the head.}\label{lst:lm:block:pre}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s09_pre_norm.txt}{3.13. With one block, where the norm goes makes no difference.}
+
+With one block, both placements score the same. The case for \omterm{def:lm:block:norms}{pre-normalisation} is about depth, and it's a case about gradients. Xiong and colleagues proved that, at initialisation, the gradient of the last feed-forward layer of a post-normalised transformer has a size that doesn't shrink with the number of blocks, while a pre-normalised one's shrinks like $1/\sqrt{N}$; they argued that the first is why \omterm{def:lm:block:norms}{post-normalisation} needs a warm-up of the learning rate. We can measure it. The lab's \texttt{GPT} is pre-normalised; for the other two cases we replace each block's \texttt{forward}.
+
+\omcode{code/language-models/08-the-transformer-block/steps/s13_grad_norms.py}{1}{38}{A new file: the gradient norm of each block's last feed-forward weight, at initialisation, on one batch, for three kinds of block.}\label{lst:lm:block:grads}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s13_grad_norms.txt}{Pre-norm: larger near the input, and the last block's falls from 0.168 to 0.075 as $N$ goes from 2 to 16. Post-norm: 0.0077 at every block and every depth.}
+
+The shape of the claim holds: post-normalised gradients don't depend on depth, and pre-normalised ones fall with it, by a factor of 2.3 from 2 to 16 blocks, where $1/\sqrt N$ predicts 2.8. The sizes are the reverse of the paper's figure, where \omterm{def:lm:block:norms}{post-normalisation} had the large gradients. We think the difference comes from the starting weights. The lab's are small, with a standard deviation of 0.02, so the residual stream of the pre-normalised model is small, and a layer norm divides the gradient it passes back by the size of its input. So gradient sizes at initialisation are a property of an architecture together with its initialisation, and a proof under one assumption needs checking under the one you use. \Cref{exo:lm:block:8} tests the consequence that matters, the warm-up.
+
+
+\section{Stacking blocks}
+
+With the norms inside the branches, the block of \cref{def:lm:block:block} is complete, and it has the same shape at both ends, so we can stack it. \Cref{fig:lm:block:block} shows one block.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,x=1cm,y=1cm,
+  op/.style={draw=omDef,thick,rounded corners=2pt,minimum width=2.6cm,minimum height=0.6cm,align=center},
+  add/.style={draw,circle,inner sep=0.5pt,font=\footnotesize}]
+\draw[->,thick] (0,0) -- (0,7.4) node[above] {to the next block, or the final norm and head};
+\node[below] at (0,0) {$x$: $T$ vectors of size $d$};
+\node[op,fill=white] (n1) at (2.4,1.1) {layer norm};
+\node[op,fill=white] (at) at (2.4,2.2) {causal attention,\\$h$ heads};
+\node[add,fill=white] (a1) at (0,3.0) {$+$};
+\draw[->] (0,0.5) -| (n1.south);
+\draw[->] (n1) -- (at);
+\draw[->] (at.north) |- (a1.east);
+\node[op,fill=white] (n2) at (2.4,4.4) {layer norm};
+\node[op,fill=white] (ff) at (2.4,5.5) {feed-forward,\\$d \to 4d \to d$};
+\node[add,fill=white] (a2) at (0,6.3) {$+$};
+\draw[->] (0,3.6) -| (n2.south);
+\draw[->] (n2) -- (ff);
+\draw[->] (ff.north) |- (a2.east);
+\node[anchor=west,align=left,font=\footnotesize] at (4.2,2.2) {mixes positions:\\each reads its past};
+\node[anchor=west,align=left,font=\footnotesize] at (4.2,5.5) {each position alone,\\non-linear};
+\node[anchor=east,align=right,font=\footnotesize] at (-0.3,4.7) {residual path:\\no norm on it};
+\end{tikzpicture}
+
+\omcaption{A pre-normalised \omterm{def:lm:block:block}{transformer block}. The vertical line is the residual path; each branch reads a normalised copy of it and adds its result back. Input and output have the same shape, so blocks stack. A schematic of \cref{lst:lm:block:stack}.}\label{fig:lm:block:block}
+\end{omfigure}
+
+We move the block into its own class, and the model becomes an embedding, $N$ blocks, a final norm and a head. We also measure the loss on all of validation, in windows of 33 \omterm{def:lm:tokenisers:token}{tokens}, so that we can set the result against chapter~6's counting models.
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s10_stack.py}{1-7,35-47}{Import \texttt{time} and \texttt{F}; a \texttt{Block} class from the pieces of \cref{lst:lm:block:pre}.}\label{lst:lm:block:blockclass}
+\omcode{code/language-models/08-the-transformer-block/steps/s10_stack.py}{49}{61}{The model: $N$ blocks between the embedding and the final norm.}\label{lst:lm:block:model}
+\omcode{code/language-models/08-the-transformer-block/steps/s10_stack.py}{64}{80}{Replace the end: the loss on all of validation, and $N = 1$, 2 and 4, each timed.}\label{lst:lm:block:stack}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s10_stack.txt}{One run on this laptop, one core. 3.136, 3.070 and 3.035 on all of validation. Each block adds 49\,728 parameters, and time per step grows with $N$.}
+
+Four blocks reach 3.035 on all of validation, with 267\,136 parameters and a minute and a half of training. Chapter~6's back-off scores 3.011 on the same text, from a table of counts built in seconds. So on our sample, after everything this chapter added, the counting model still wins, by 0.024 nats. That isn't a failure of the transformer. With 237\,000 training \omterm{def:lm:tokenisers:token}{tokens} and 3\,000 steps of 32 windows, the model sees each training \omterm{def:lm:tokenisers:token}{token} about 13 times, and four blocks of $d = 64$ are small. Chapter~13 trains a larger model on the base corpus, sixteen times larger, and that is where the comparison means something. The lesson here is to keep the counting model in the table: without it, 3.035 would look like a good number.
+
+Each block adds the same work to every step, so the time per step grows linearly in $N$. Is depth worth it at equal cost? \Cref{exo:lm:block:4} compares $N = 1$, 2 and 4 at the same number of block-steps.
+
+Residual paths were the first addition, and with one block they bought 0.23 nats. In a deep stack they buy more: the possibility of training at all.
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s11_deep_no_res.py}{1-1,42-43,72-75}{Delete the import of \texttt{time} and both residuals, and replace the end: eight blocks for 1\,000 steps.}\label{lst:lm:block:deep}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s11_deep_no_res.txt}{The loss falls to 5.3 by step 250 and stays there: 5.264 on all of validation.}
+
+\begin{failure}{nolearn}{Eight blocks without residuals}\label{brk:lm:block:deep}
+5.264 is the unigram's score, 5.257 in chapter~6: the model has learnt how common each \omterm{def:lm:tokenisers:token}{token} is, and nothing about which \omterm{def:lm:tokenisers:token}{tokens} came before. Without a residual, the input reaches the head only through eight attention layers and eight feed-forward layers in series, at small initial weights, and the gradient that reaches the embedding is a product of sixteen Jacobians. The model takes the one thing it can learn without the input, the frequencies, through the biases. To detect it, compare with the unigram: a loss stuck near it means the input isn't getting through. \Cref{exo:lm:block:6} shows why the residual fixes it.
+\end{failure}
+
+Normalisation has its own silent bug. \texttt{nn.LayerNorm(n)} normalises over the last dimension, of size $n$. If the tensor is transposed, or $n$ is the wrong size, it normalises over something else.
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s12_norm_dim.py}{1-1,3-3,34-44,48-48,50-50,84-88}{From \cref{lst:lm:block:stack}: delete the import of \texttt{time}, add a norm over the positions of the window, use it in both places, and replace the end: train two blocks, then test.}\label{lst:lm:block:normdim}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s12_norm_dim.txt}{A loss of 0.34, and 0.318 on all of validation, but 4.53 at the last position. The causality test fails at position 0.}
+
+\begin{failure}{wrong}{A norm over the wrong dimension}\label{brk:lm:block:normdim}
+Normalising each feature over the 32 positions of a window computes a mean and a variance from all of them, future included, and puts the result into every position. That is a channel from the future to the past, and the model learns to read the next \omterm{def:lm:tokenisers:token}{token} through it: a loss of 0.32 nats, a \omterm{def:lm:from-n-grams-to-language-models:perplexity}{perplexity} of 1.4, on text it has never seen. The code runs, the shapes are right because $T = 32$ happens to be fixed, and only the last position, with no future, shows the truth. \texttt{assert\_causal} catches it at once. A batch norm over positions would \omterm{def:lm:causal-self-attention:leak}{leak} the same way.
+\end{failure}
+
+\section{Which addition paid}
+
+One run per row is one sample. A second seed changes the starting weights and the order of the batches, and tells us how far a row moves on its own. We write one model whose flags reproduce every row, and train each with seed 2.
+
+\omcode{code/language-models/08-the-transformer-block/steps/s14_second_seed.py}{1}{21}{A new file: attention with or without the output projection.}\label{lst:lm:block:seed2att}
+\omcode{code/language-models/08-the-transformer-block/steps/s14_second_seed.py}{22}{48}{The same file: one model whose flags give every row. A part it doesn't use isn't built, so the counts are right.}\label{lst:lm:block:seed2model}
+\omcode{code/language-models/08-the-transformer-block/steps/s14_second_seed.py}{49}{69}{The same file: the nine rows, each trained with seed 2.}\label{lst:lm:block:seed2}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s14_second_seed.txt}{Every row within 0.02 of its first seed. The feed-forward residual is worse than none with both seeds.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12.5cm,height=6cm,ymin=2.95,ymax=3.7,xtick=data,
+  xticklabels from table={figdata/language-models/08-the-transformer-block/ladder.csv}{row},
+  x tick label style={font=\footnotesize,rotate=30,anchor=north east},ylabel={validation loss},grid=major,grid style={gray!25},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,draw=none,fill=white,at={(0.97,0.95)},anchor=north east},legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=x,y=seed1]{figdata/language-models/08-the-transformer-block/ladder.csv};\addlegendentry{seed 1}
+\addplot[omThm,thick,dashed,mark=triangle*,mark size=2pt] table[x=x,y=seed2]{figdata/language-models/08-the-transformer-block/ladder.csv};\addlegendentry{seed 2}
+\addplot[gray,densely dotted,thick,domain=0:8] {3.011};\addlegendentry{back-off, chapter~6}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Each addition, two seeds, on the same 256 validation windows. The dotted line is back-off on all of validation, so it is a guide and not a paired comparison. The two big steps are the residual and the feed-forward layer; after them, normalisation and depth move the loss by more than the seeds do. Data: \texttt{fig\_block.py}, from \cref{lst:lm:block:start,lst:lm:block:seed2}.}\label{fig:lm:block:ladder}
+\end{omfigure}
+
+So the residual path and the feed-forward layer earned their place on this sample: 0.23 nats each, against a seed noise of about 0.02. Normalisation earned 0.05 with both seeds, though where it goes made no difference at one block. The heads moved the loss by about the noise, and the second residual is slightly harmful at one block, with both seeds. Depth pays, by about 0.05 per doubling here. None of this says that heads or the placement of the norms don't matter: they matter at a depth and a width that our laptop doesn't reach, and \cref{lst:lm:block:grads} showed the mechanism that makes them matter. The weekend problem puts prices on all of it.
+
+\section{The block of the lab}
+
+\begin{definition}[GPT]\label{def:lm:block:gpt}
+A \emph{GPT}\index{GPT} is a decoder-only transformer \omterm{def:lm:from-n-grams-to-language-models:model}{language model}: a \omterm{def:lm:tokenisers:token}{token} embedding and a position embedding, a stack of $N$ blocks with \omterm{def:lm:causal-self-attention:mask}{causal self-attention}, a final normalisation, and a linear head that gives the \omterm{def:lm:tokenisers:token}{next-token} logits at every position.
+\end{definition}
+
+The name comes from the generative pre-training of Radford and colleagues' 2018 model, a decoder-only transformer that chapter~7's paper file met. GPT-2, in 2019, moved the normalisation to the input of each sub-block and added the final one, which is our pre-normalised form. The lab's \texttt{lab/gpt.py} holds this chapter's block, written before the chapter as the series' frozen model. Here it is, as it stands.
+
+\omcode{code/lab/gpt.py}{66}{80}{\texttt{lab/gpt.py}: the block. The same four lines of \texttt{forward} as ours.}\label{lst:lm:block:labblockcode}
+\omcode{code/lab/gpt.py}{94}{103}{\texttt{lab/gpt.py}: the model's forward pass.}\label{lst:lm:block:labforward}
+
+We check that it computes what ours does, by loading our block's weights into it.
+
+\omcodes{code/language-models/08-the-transformer-block/steps/s15_block_module.py}{1-3,45-52}{From \cref{lst:lm:block:stack}: replace the imports with the lab's classes, delete our model and the end, and compare.}\label{lst:lm:block:labblock}
+\omoutput{code/language-models/08-the-transformer-block/outputs/s15_block_module.txt}{The same outputs exactly. The one key the lab doesn't take is our mask.}
+
+The lab registers the mask as a buffer that isn't saved, so a checkpoint holds parameters only, and a model can't be loaded with a mask for the wrong length. Its other differences from ours are in \texttt{GPT}: no bias on the head, and all weights drawn with a standard deviation of 0.02. From chapter~9 on, every model is this one.
+
+\begin{paperfile}{Xiong, Yang, He and colleagues, 2020, On Layer Normalization in the Transformer Architecture}\label{pap:lm:block:xiong}
+\sfield{The problem} The original transformer, with layer normalisation between residual blocks, needs a warm-up of the learning rate to train, and the warm-up is slow and sensitive to its settings.
+\sfield{The key idea} Where the normalisation sits decides the size of the gradients at initialisation. Put it inside the residual branches, and the warm-up can go.
+\sfield{The derivation} With mean-field arguments they bound the gradient of the last feed-forward weight: of order $d \sqrt{\ln d}$ for \omterm{def:lm:block:norms}{post-normalisation}, whatever the number of layers $L$, and of order $d \sqrt{\ln d / L}$ for \omterm{def:lm:block:norms}{pre-normalisation}. Large gradients near the output, at a large rate, make training unstable, which a warm-up avoids. They measured the last layer's gradient norm staying near 1.6 for \omterm{def:lm:block:norms}{post-normalisation} as layers grew, and falling for \omterm{def:lm:block:norms}{pre-normalisation}.
+\sfield{What actually mattered} Pre-normalised models trained without warm-up on translation and on BERT pre-training, reached comparable results, and converged faster.
+\sfield{What superseded it} \omterm{def:lm:block:norms}{Pre-normalisation} is the default of decoder models; RMSNorm in place of layer normalisation is chapter~14's.
+\sfield{A small reproduction} \Cref{lst:lm:block:grads} reproduces the dependence on depth: flat for \omterm{def:lm:block:norms}{post-normalisation}, falling for \omterm{def:lm:block:norms}{pre-normalisation}. The sizes are reversed at our initialisation. \Cref{exo:lm:block:8} tests the warm-up.
+\end{paperfile}
+
+\begin{omsources}
+\item A.~Vaswani and colleagues, ``Attention is all you need'', \emph{NeurIPS}, 2017.
+\item K.~He, X.~Zhang, S.~Ren and J.~Sun, ``Identity mappings in deep residual networks'', arXiv:1603.05027.
+\item D.~Hendrycks and K.~Gimpel, ``Gaussian error linear units (GELUs)'', arXiv:1606.08415.
+\item A.~Radford and colleagues, ``Language models are unsupervised multitask learners'', OpenAI, 2019.
+\item R.~Xiong and colleagues, ``On layer normalization in the transformer architecture'', \emph{ICML}, 2020, arXiv:2002.04745.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:lm:block:1}
+Count the parameters of one pre-normalised block with $d$ and $m = 4$, and show that it is $12 d^2 + 9d$. Then count the lab's \texttt{GPT} at $n_v = 512$, $d = 64$, $h = 2$, $N = 2$, $T_{\max} = 32$, and check it against \cref{lst:lm:block:labblock}. Why does \cref{lst:lm:block:stack} print 512 more?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:block:2}
+The attention weights of one block have shape $(B, h, T, T)$. How many bytes do they take in 32-bit floats for our runs, with $B = 32$, $h = 2$ and $T = 32$? And for $B = 32$, $h = 16$, $T = 1\,024$? What does that say about where the cost of a long context goes?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:block:3}
+Redo the analysis of \cref{brk:lm:block:transpose} for $h = 4$, $d = 64$ and $T = 32$. Which positions does row $t$ of the wrongly joined tensor hold, and for which $t$ does it hold a future position? Why is the last position always safe?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:block:4}
+Train $N = 1$, 2 and 4 at the same compute: 3\,000, 1\,500 and 750 steps, so that blocks times steps is the same. Which depth wins now, and what does it say about \cref{lst:lm:block:stack}? Script: \texttt{exercises/equal\_compute.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:block:5}
+Change the width of the feed-forward layer, $m = 1$, 2, 4 and 8, in one block. Plot the loss against the parameter count. Is 4 a good default here? Script: \texttt{exercises/ff\_mult.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:block:6}
+Write a pre-normalised stack as $x_{i+1} = x_i + g_i(x_i)$, and show that $\partial x_N / \partial x_0$ is the identity plus a sum of terms. Write the same derivative for a stack without residuals, and for \omterm{def:lm:block:norms}{post-normalisation}. Use them to explain \cref{brk:lm:block:deep}, and the flat post-norm row of \cref{lst:lm:block:grads}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:block:7}
+At $d = 64$ and one block, train with $h = 1$, 2, 4 and 8 heads. The parameter count doesn't move. What happens to the loss? Under what conditions would heads of size 8 be too small? Script: \texttt{exercises/heads.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:block:8}
+Test the consequence Xiong and colleagues drew: \omterm{def:lm:block:norms}{post-normalisation} needs a warm-up, \omterm{def:lm:block:norms}{pre-normalisation} doesn't. Train four blocks for 1\,000 steps at a peak rate of 0.01 with cosine decay, with and without 200 steps of warm-up, for both placements. Does our small model show it? Script: \texttt{exercises/warmup.py}.
+\end{exercise}
+
+\section{Problem: Which Addition Earned Its Cost?}
+
+\begin{problem}[{Weekend problem --- Which Addition Earned Its Cost?}]\label{pb:lm:block:1}
+From the ablation table and the parameter counts to a named result: the gain in loss of each addition, per parameter and per second, with the seed noise as the floor below which no gain counts. Use the first seed from the chapter's listings, the second from \cref{lst:lm:block:seed2}, and the timings of \cref{lst:lm:block:stack}.
+
+\medskip\noindent\textbf{Part I --- The table}
+\begin{enumerate}[resume]
+\item Make a table of the nine rows: parameters, loss with seed 1, loss with seed 2, and their mean.
+\item For each row after the first, give the change of the mean from the row before.
+\item Give the parameters each addition adds, and check two of them by formula.
+\item Which additions add no parameter at all?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The noise}
+\begin{enumerate}[resume]
+\item For each row, the difference between the two seeds. What is the largest, and the typical size?
+\item Take the noise floor as twice the typical difference. Which changes of Part I are above it?
+\item Two seeds per row is a small sample. What would a third seed cost here, and what would it buy?
+\item The losses are on 256 fixed windows. Why does using the same windows for every row help a comparison?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Gain per unit of cost}
+\begin{enumerate}[resume]
+\item For each addition above the floor, compute the gain per thousand parameters.
+\item Do the same per second of training, using the times of \cref{lst:lm:block:stack} for depth.
+\item Which addition is the best buy per parameter, and which per second?
+\item Why is the gain per parameter of the residual infinite, and is it meaningful?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Against the counts}
+\begin{enumerate}[resume]
+\item Place each row on chapter~6's ladder: where does it fall between the \omterm{def:lm:from-n-grams-to-language-models:model}{bigram}, 3.691, and back-off, 3.011? Remember which validation each number is measured on.
+\item The best row loses to back-off by 0.024 on all of validation. Is that above the noise?
+\item Name two changes that would let the transformer pass back-off on this sample, and one reason to doubt either.
+\item State the result: which additions earned their cost on this sample, and which didn't, with the floor.
+\item Which of your conclusions would you expect to reverse at chapter~13's size, and why?
+\item In one paragraph: why \omterm{def:lm:block:norms}{pre-normalisation}, if it made no difference here?
+\item In one paragraph: what is the feed-forward layer for, given the weights of \cref{lst:lm:block:ff}?
+\item In one paragraph: why divide $d$ among heads, rather than add heads of size $d$?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied}]\label{iq:lm:block:1}
+What does the residual connection do in a \omterm{def:lm:block:block}{transformer block}? What happens to a deep stack without it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied}]\label{iq:lm:block:2}
+What is the feed-forward layer for, if attention already mixes information?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:lm:block:3}
+Pre-norm or post-norm? Explain the difference and why most recent models use one of them.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, inference}]\label{iq:lm:block:4}
+Why split $d$ among $h$ heads instead of giving each head the full width? What does it cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, evals}]\label{iq:lm:block:5}
+Your new model's validation loss is far below anything you've seen. Name two architecture bugs that can cause it, and the test that finds both.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, applied}]\label{iq:lm:block:6}
+An attention map shows a \omterm{def:lm:tokenisers:token}{token} getting almost zero weight from the next position. Does the model ignore that \omterm{def:lm:tokenisers:token}{token}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, pretraining}]\label{iq:lm:block:7}
+How would you decide whether an architecture change is an improvement on a small budget?
+\end{interviewq}

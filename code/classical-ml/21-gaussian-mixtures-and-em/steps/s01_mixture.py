@@ -1,0 +1,27 @@
+import numpy as np
+
+TRUE = {"w": np.array([0.4, 0.6]), "mu": np.array([-1.0, 2.0]), "sd": np.array([1.0, 1.5])}
+
+
+def sample(n=600, seed=0):
+    """Generated: pick a component with probability w, then draw from its Gaussian."""
+    rng = np.random.default_rng(seed)
+    z = rng.choice(2, n, p=TRUE["w"])
+    return TRUE["mu"][z] + TRUE["sd"][z] * rng.normal(size=n), z
+
+
+def densities(x, w, mu, sd):
+    """w_k N(x | mu_k, sd_k^2) for every point and component: shape (n, 2)."""
+    return w * np.exp(-0.5 * ((x[:, None] - mu) / sd) ** 2) / (sd * np.sqrt(2 * np.pi))
+
+
+def loglik(x, w, mu, sd):
+    return float(np.log(densities(x, w, mu, sd).sum(1)).sum())
+
+
+if __name__ == "__main__":
+    x, z = sample()
+    print(f"{len(x)} points, {np.mean(z == 0):.3f} from component 0")
+    print(f"log-likelihood at the true parameters: {loglik(x, **TRUE):.2f}")
+    start = {"w": np.array([0.5, 0.5]), "mu": np.array([0.0, 1.0]), "sd": np.array([1.0, 1.0])}
+    print(f"log-likelihood at a guess:            {loglik(x, **start):.2f}")

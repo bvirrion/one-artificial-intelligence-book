@@ -1,0 +1,415 @@
+\chapter{Storage}\label{ch:dt:storage}
+
+Write 200\,MiB to a file and read it back: the laptop reports several gigabytes per second. Drop the file from memory and read it again: less than
+half. Store the same 80\,MiB as 20\,000 small files instead of one, and writing takes ten times longer. A storage benchmark mostly measures whether
+you noticed which layer answered. This chapter measures the one disk we have, then builds a labelled stand-in for an \omterm{def:dt:storage:objectstore}{object store} and a simulator for
+a \omterm{def:dt:storage:pfs}{parallel file system}, and ends with a bill computed from a dated public price table.
+
+\section{The page cache, and how to get past it}\label{sec:dt:storage:cache}
+
+\begin{definition}[Page cache]\label{def:dt:storage:pagecache}
+The \emph{page cache}\index{page cache} is the memory in which an operating system keeps pages of files recently read or written, so that later
+reads of the same pages are served from memory and writes can return before the data reaches the disk.
+\end{definition}
+
+A benchmark must know whether the \omterm{def:dt:storage:pagecache}{page cache} answered. Linux lets an unprivileged process ask the kernel to drop a file's cached pages with
+\texttt{posix\_fadvise} and \texttt{POSIX\_FADV\_DONTNEED}; pages not yet written to the disk are not freed, so the file is flushed with
+\texttt{fsync} first.
+
+\begin{failure}{wrong}{A disk benchmark that measures memory}\label{brk:dt:storage:bench}
+\omcode{code/distributed/11-storage/steps/s01_cold_warm.py}{1}{32}{A new file: 200\,MiB of random bytes, written and flushed; a way to drop them from the \omterm{def:dt:storage:pagecache}{page cache}; a timed read.}\label{lst:dt:storage:cold}
+\omcode{code/distributed/11-storage/steps/s01_cold_warm.py}{34}{44}{Add to \cref{lst:dt:storage:cold}: read right after writing, after dropping the cache, and again.}\label{lst:dt:storage:coldrun}
+\omoutput{code/distributed/11-storage/outputs/s01_cold_warm.txt}{Timed on the laptop. The read right after writing is as fast as a read from memory, because it is one.}
+
+The read right after writing runs at the speed of the warm read: the file never left memory. Reported as disk speed, it overstates the disk by more
+than a factor of two, and the gap grows with slower storage. Nothing in the number says which layer answered. One caveat about our own ``cold''
+number: under the laptop's virtual machine, the disk is a file on the host, and the host may cache it too, so even this read may not reach the
+physical disk.
+\end{failure}
+
+\section{Sequential, random, small}\label{sec:dt:storage:patterns}
+
+The access pattern matters as much as the layer. Sequential reads of large blocks let the disk and the kernel read ahead; random reads of 4\,KiB pay
+the full cost of each request.
+
+\omcodes{code/distributed/11-storage/steps/s02_patterns.py}{7-7,35-46,50-50,52-57}{Change \cref{lst:dt:storage:cold}: 2\,000 reads of 4\,KiB at random offsets, cold and warm, beside the sequential read.}\label{lst:dt:storage:patterns}
+\omoutput{code/distributed/11-storage/outputs/s02_patterns.txt}{Timed on the laptop. Cold random reads are two orders of magnitude slower per byte than cold sequential ones.}
+
+Cold, the disk delivers 2.3\,GB/s sequentially and a random 4\,KiB read takes 349\,$\mu$s: 0.012\,GB/s, about two hundred times slower per
+byte. Warm, the same random read takes 1.6\,$\mu$s. A data loader that picks windows at random from files larger than memory pays the cold random
+price on every window; that is chapter~10's \omterm{def:dt:data-loading-at-scale:stall}{data stall}, seen from the storage side. The fix is the one the shard format already makes: read large
+contiguous pieces and shuffle in memory.
+
+\begin{definition}[Small-file problem]\label{def:dt:storage:smallfiles}
+The \emph{small-file problem}\index{small-file problem} is the cost of storing a dataset as many small files: every file costs a name in a
+directory, metadata to create and look up, and an open per read, so the time and the load on the file system grow with the number of files rather
+than the number of bytes.
+\end{definition}
+
+\omcode{code/distributed/11-storage/steps/s03_small_files.py}{1}{37}{A new file: the same 80\,MiB as 20\,000 files of 4\,KiB, or as one file and an index of offsets.}\label{lst:dt:storage:small}
+\omcode{code/distributed/11-storage/steps/s03_small_files.py}{38}{65}{Add to \cref{lst:dt:storage:small}: read every sample in a shuffled order, cold and warm, both ways.}\label{lst:dt:storage:smallrun}
+\omoutput{code/distributed/11-storage/outputs/s03_small_files.txt}{Timed on the laptop. Every operation is slower on 20\,000 files, by factors from 3 to several hundred.}
+
+Writing 20\,000 files takes 1.2\,s against 0.11\,s for one file; listing and examining them takes 110\,ms against 0.1. Reading every sample
+cold, in a shuffled order, takes 7.4\,s from small files against 2.3\,s from one file and its index, and warm 217\,ms against 34. The bytes are the
+same; the difference is an open, a lookup and a close per sample. On a shared file system those operations go to a server that the whole cluster
+shares (\cref{sec:dt:storage:pfs}), and the ratio grows.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.6cm,ybar,bar width=12pt,ymode=log,ymin=0.3,ymax=1000,xmin=-0.6,xmax=3.6,
+  xtick={0,1,2,3},xticklabels={{sequential},{random},{20\,000\\files},{one file\\and index}},xticklabel style={align=center},
+  ylabel={$\mu$s per 4\,KiB read},log origin=infty,
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white},legend cell align=left]
+\addplot[fill=omThm!70,draw=omThm] table[x=pos,y=cold]{figdata/distributed/11-storage/patterns.csv};
+\addplot[fill=omDef!40,draw=omDef] table[x=pos,y=warm]{figdata/distributed/11-storage/patterns.csv};
+\legend{cold,warm}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Time per 4\,KiB read by access pattern, cold and warm, log scale: sequential reads in 1\,MiB blocks and random reads of one 200\,MiB file
+(\cref{lst:dt:storage:patterns}), and shuffled reads of 20\,000 small files or of one file through an index (\cref{lst:dt:storage:smallrun}).
+Timed on the laptop, one run each. Data: \texttt{fig\_all.py}.}\label{fig:dt:storage:patterns}
+\end{omfigure}
+
+
+\section{What POSIX promises}\label{sec:dt:storage:posix}
+
+Chapter~14 and Book~6 rely on two promises of a POSIX file system. A rename replaces a name atomically: the standard says that a directory entry
+named \texttt{new} shall remain visible to other threads throughout the renaming operation and refer either to the file referred to by \texttt{new}
+or \texttt{old} before the operation began. And \texttt{fsync} makes a file's data durable, but, as the Linux manual says, it does not necessarily
+ensure that the file's entry in its directory has reached the disk: that needs an \texttt{fsync} of the directory too. Both cost time.
+
+\omcode{code/distributed/11-storage/steps/s04_fsync.py}{1}{19}{A new file: 500 records of 4\,KiB, written plainly, or written and flushed.}\label{lst:dt:storage:durable}
+\omcode{code/distributed/11-storage/steps/s04_fsync.py}{22}{42}{Add to \cref{lst:dt:storage:durable}: written to a temporary name, flushed, renamed, and the directory flushed; each way timed.}\label{lst:dt:storage:fsync}
+\omoutput{code/distributed/11-storage/outputs/s04_fsync.txt}{Timed on the laptop. Durability costs about a hundred times a plain write; the atomic replacement costs more again.}
+
+A plain write takes 0.019\,ms: it only copies into the \omterm{def:dt:storage:pagecache}{page cache}. Waiting for the disk takes 2.3\,ms, about a hundred times more, and the full
+atomic replacement 3.6\,ms. That is why training code does not call \texttt{fsync} per record, and why it must call it at the moments that matter:
+before a checkpoint is declared complete, and on the directory after the rename that publishes it.
+
+\section{Object stores}\label{sec:dt:storage:objects}
+
+\begin{definition}[Object store]\label{def:dt:storage:objectstore}
+An \emph{object store}\index{object store} keeps immutable objects, each a sequence of bytes under a key, in a flat namespace, behind a network
+interface of whole-object requests: put an object, get it or a range of it, list keys by prefix, delete. It has no directories, no rename, no append,
+and no partial write.
+\end{definition}
+
+A training job reads its data and writes its checkpoints through such an interface. We have no remote store, so \texttt{lab.objectstore} provides a
+stand-in over a local directory that keeps exactly the semantics above and injects a latency per request; its outputs say so. A put writes the
+bytes to a temporary file, flushes it, and moves it into place, so a reader sees the old object or the new one, never a mixture.
+
+\omcode{code/lab/objectstore.py}{33}{59}{\texttt{lab.objectstore}: a put stages the bytes, then replaces the key in one step; a conditional put, used below, links them under the key only if no one has.}\label{lst:dt:storage:module}
+\omcode{code/distributed/11-storage/steps/s05_store.py}{1}{16}{A new file: four ranks' parts of a checkpoint, a key that looks like a directory, a replacing put and a ranged get.}\label{lst:dt:storage:store}
+\omoutput{code/distributed/11-storage/outputs/s05_store.txt}{Real, through the stand-in. A prefix is a string, not a directory: \texttt{ckpt/1} also matches \texttt{ckpt/100}.}
+
+The four parts sit under keys that look like a directory, and a key named \texttt{ckpt/100} can sit beside them: nothing stops it. Listing the
+prefix \texttt{ckpt/1} returns \texttt{ckpt/100} and its parts, because a prefix is compared as a string. Code that finds ``the checkpoint of
+step 1'' by prefix finds step 100 too. The replacing put returns the new bytes at once, the ranged get four bytes, and the store counts six puts, two
+gets and two listings.
+
+\begin{definition}[Ranged read]\label{def:dt:storage:ranged}
+A \emph{ranged read}\index{ranged read} is a get that asks an \omterm{def:dt:storage:objectstore}{object store} for the bytes between two offsets of an object, as one request.
+\end{definition}
+
+\omcode{code/distributed/11-storage/steps/s06_ranged.py}{1}{35}{A new file: 64 records out of a 16\,MiB object, as one whole-object get or as 64 ranged gets with 1, 4 or 16 in flight, at 10\,ms per request.}\label{lst:dt:storage:ranged}
+\omoutput{code/distributed/11-storage/outputs/s06_ranged.txt}{Timed on the laptop, with the latency injected. \omterm{def:dt:storage:ranged}{Ranged reads} move 64 times fewer bytes; their time is requests times latency divided by the requests in flight.}
+
+The whole-object get is one request: 13\,ms, moving 16\,MiB. Ranged gets move 64 times fewer bytes but make 64 requests: 669\,ms one at a time,
+168 with 4 in flight and 47 with 16, close to $64 \times 10/k$\,ms. This is chapter~10's \omterm{def:dt:data-loading-at-scale:little}{Little's law} again, for requests: to hide a latency $L$
+at a rate of $\lambda$ requests per second, keep $\lambda L$ of them in flight. Our stand-in has no bandwidth limit, which flatters the whole-object
+get; \cref{exo:dt:storage:7} adds one and finds where each wins.
+
+\begin{failure}{wrong}{A rename that is two operations}\label{brk:dt:storage:rename}
+\omcode{code/distributed/11-storage/steps/s07_no_rename.py}{1}{40}{A new file: move a checkpoint from \texttt{staging/} to \texttt{ckpt/} by copying and deleting each part, and kill the mover after two parts.}\label{lst:dt:storage:norename}
+\omoutput{code/distributed/11-storage/outputs/s07_no_rename.txt}{Real, through the stand-in. A listing shows half a checkpoint where the newest one should be.}
+
+A file system renames a checkpoint's directory in one step. An \omterm{def:dt:storage:objectstore}{object store} has no rename, so ``moving'' a checkpoint is a copy of each part and
+then a delete of each. Killed after two copies, the mover leaves all four parts under \texttt{staging/} and two under \texttt{ckpt/}. A reader that
+loads the newest checkpoint it can list finds step 100 with half its ranks, and either crashes or, worse, loads two ranks' state and initialises
+the others. Ordering the copies differently does not help: any sequence of single-object operations has intermediate states that a listing can show.
+A protocol for an \omterm{def:dt:storage:objectstore}{object store} must make one single-object operation the moment of publication.
+\end{failure}
+
+\section{Conditional writes}\label{sec:dt:storage:conditional}
+
+What an \omterm{def:dt:storage:objectstore}{object store} can do atomically is create a key that does not exist yet.
+
+\begin{definition}[Read-after-write consistency]\label{def:dt:storage:raw}
+A store has \emph{read-after-write consistency}\index{read-after-write consistency} if every read that starts after a write has completed returns
+the written bytes, from any client, and a listing that starts after it includes the key.
+\end{definition}
+
+\begin{definition}[Conditional write]\label{def:dt:storage:conditional}
+A \emph{conditional write}\index{conditional write} is a put that the store performs only if a condition on the key's current state holds, checked
+and applied as one step; the commonest condition is that the key does not exist.
+\end{definition}
+
+\omcode{code/distributed/11-storage/steps/s08_conditional.py}{1}{14}{A new file: a writer that looks before it writes.}\label{lst:dt:storage:look}
+\omcode{code/distributed/11-storage/steps/s08_conditional.py}{17}{41}{Add to \cref{lst:dt:storage:look}: four processes try to create the same key at the same moment, twenty times, by looking first or with a conditional put.}\label{lst:dt:storage:conditional}
+\omoutput{code/distributed/11-storage/outputs/s08_conditional.txt}{Real, through the stand-in. Looking first lets all four writers win; the conditional put lets exactly one.}
+
+Looking first, every one of the four writers sees no key, and all four write it and believe they created it, in every round: the 5\,ms of latency
+between the look and the write is a window for the others. The conditional put has no window: exactly one writer wins in each of the 20 rounds. Our
+stand-in gets this from the file system, where linking a file to a name that exists fails; a real store gets it from the server. Chapter~12 builds
+a checkpoint protocol on it: the parts are written under their final keys, and one conditional put of a marker makes the whole checkpoint visible at
+once.
+
+\begin{dated}{2026-11}{What one object store guarantees}\label{dat:dt:storage:s3}
+Amazon announced on 1 December 2020 that its S3 store delivers strong \omterm{def:dt:storage:raw}{read-after-write consistency} automatically for all applications, and on
+20 August 2024 that S3 supports \omterm{def:dt:storage:conditional}{conditional writes} that check for the existence of an object before creating it, with the HTTP
+\texttt{if-none-match} header. Its documentation describes the data model as flat, with no hierarchy of folders. In November 2026 its
+\texttt{RenameObject} call is only supported for objects in the S3 Express One Zone storage class; in the general-purpose buckets most training data
+sits in, a rename is still a copy and a delete. Other stores make other promises: read the current documentation of yours before relying on any of
+them.
+\end{dated}
+
+\begin{omfigure}
+\small\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}p{3.7cm}>{\raggedright\arraybackslash}p{3.7cm}>{\raggedright\arraybackslash}p{4.2cm}@{}}
+\toprule
+& POSIX file system & \omterm{def:dt:storage:objectstore}{object store} & \omterm{def:dt:storage:pfs}{parallel file system} \\
+\midrule
+namespace & directory tree & flat keys, listed by prefix & directory tree, on \omterm{def:dt:storage:mds}{metadata servers} \\
+a write & bytes at any offset & a whole object & bytes at any offset, striped \\
+atomic & rename & put; create if absent & rename, through the \omterm{def:dt:storage:mds}{metadata server} \\
+durable & after \texttt{fsync}, file and directory & when the put returns & after \texttt{fsync} \\
+costs grow with & bytes and files & requests and bytes & bytes, and opens on one server \\
+\bottomrule
+\end{tabular}
+
+\omcaption{Three kinds of storage a training job meets, by what each holds, what it does atomically and what it charges for. The \omterm{def:dt:storage:objectstore}{object store}'s
+column is what \texttt{lab.objectstore} keeps; a real store's guarantees are its own (\cref{dat:dt:storage:s3}).}\label{fig:dt:storage:kinds}
+\end{omfigure}
+
+\section{Parallel file systems}\label{sec:dt:storage:pfs}
+
+Clusters built for training often mount a \omterm{def:dt:storage:pfs}{parallel file system}: one namespace that every node sees, served by many machines.
+
+\begin{definition}[Parallel file system]\label{def:dt:storage:pfs}
+A \emph{parallel file system}\index{parallel file system} is a file system whose data is spread over many storage servers that clients reach in
+parallel, and whose namespace and file layouts are kept by separate \omterm{def:dt:storage:mds}{metadata servers}.
+\end{definition}
+
+\begin{definition}[Striping]\label{def:dt:storage:striping}
+\emph{Striping}\index{striping} a file splits it into fixed-size pieces placed round robin on several storage servers; the \emph{stripe count} is
+the number of servers one file spans.
+\end{definition}
+
+\begin{definition}[Metadata server]\label{def:dt:storage:mds}
+A \emph{metadata server}\index{metadata server} of a \omterm{def:dt:storage:pfs}{parallel file system} stores the namespace, file names, directories, permissions and each
+file's layout, and answers every create, open and lookup; once a file is open, clients exchange its data with the storage servers directly.
+\end{definition}
+
+Lustre is one: its manual describes \omterm{def:dt:storage:striping}{striping} data across multiple storage targets in a round-robin fashion, to be used when the aggregate bandwidth
+to a single file exceeds the bandwidth of a single target, and its documentation says the \omterm{def:dt:storage:mds}{metadata server} does not participate in file I/O once the
+file is opened. We have no cluster, so the next step is a model: 16 storage servers of 1\,GB/s, clients of 4\,GB/s, and either one client or 32,
+each reading its own 1\,GB file.
+
+\omcode{code/distributed/11-storage/steps/s09_pfs.py}{1}{21}{A new file, simulated: the time to read when each server must send its share of the stripes, and no client can read faster than its link.}\label{lst:dt:storage:pfs}
+\omoutput{code/distributed/11-storage/outputs/s09_pfs.txt}{Simulated. One client gains from \omterm{def:dt:storage:striping}{striping} up to its own link; 32 clients gain from it because it spreads them evenly.}
+
+One client reads at 1\,GB/s from one server and gains from \omterm{def:dt:storage:striping}{striping} until it reaches its own link at 4\,GB/s. Thirty-two clients on 16 servers
+should reach 16\,GB/s in all, but with one stripe per file, files land on servers at random, some servers get four or five and some none, and the
+busiest server sets the time: 6.4\,GB/s. \omterm{def:dt:storage:striping}{Striping} over all 16 servers spreads every file evenly and reaches 16.0. \omterm{def:dt:storage:striping}{Striping} helps a single large file
+through bandwidth and many files through balance (\cref{exo:dt:storage:6}).
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5.5cm,xmode=log,log basis x=2,xmin=0.8,xmax=20,ymin=0,ymax=17,
+  xlabel={stripe count},ylabel={GB/s},xtick={1,2,4,8,16},xticklabels={1,2,4,8,16},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white},legend cell align=left]
+\addplot[omThm,thick,mark=*] table[x=stripes,y=many]{figdata/distributed/11-storage/stripes.csv};
+\addplot[omDef,thick,mark=square*] table[x=stripes,y=one]{figdata/distributed/11-storage/stripes.csv};
+\legend{{32 clients, in all},{one client}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Read bandwidth against stripe count on 16 simulated servers of 1\,GB/s (\cref{lst:dt:storage:pfs}). One client stops at its own
+4\,GB/s link; 32 clients reach the servers' 16\,GB/s only when every file spans every server. Simulated. Data:
+\texttt{fig\_all.py}.}\label{fig:dt:storage:stripes}
+\end{omfigure}
+
+
+\section{A checkpoint storm}\label{sec:dt:storage:storm}
+
+The data servers scale with their number; the \omterm{def:dt:storage:mds}{metadata server} is one machine that every open must visit.
+
+\begin{definition}[Checkpoint storm]\label{def:dt:storage:storm}
+A \emph{checkpoint storm}\index{checkpoint storm} is the overload of shared storage when every rank of a large job reads or writes at the same
+moment, at a checkpoint or a restart, so that requests queue for longer than the job tolerates.
+\end{definition}
+
+\begin{failure}{hangs}{A healthy run that restarts itself}\label{brk:dt:storage:storm}
+\omcode{code/distributed/11-storage/steps/s10_storm.py}{1}{28}{A new file, simulated: ranks that open their files one after the other through one \omterm{def:dt:storage:mds}{metadata server}, and give up and restart after a timeout.}\label{lst:dt:storage:storm}
+\omcode{code/distributed/11-storage/steps/s10_storm.py}{29}{54}{Add to \cref{lst:dt:storage:storm}: what the server does with each open, and three restarts of 1\,000 ranks.}\label{lst:dt:storage:stormrun}
+\omoutput{code/distributed/11-storage/outputs/s10_storm.txt}{Simulated. All at once with an 8\,s timeout, no rank ever finishes; a longer timeout or spread starts, and every rank does.}
+
+A thousand ranks restart, and each opens 50 files: its checkpoint shards, its data shards, its configuration. Each open takes the \omterm{def:dt:storage:mds}{metadata server}
+0.2\,ms, so the 50\,000 opens take 10\,s of server time. The ranks open one file after another, and the server serves them in turn, so every rank
+progresses at the same pace and every rank is still opening files at 8\,s, when its timeout expires. All restart together, one second later, and
+the same thing happens again. In 60 simulated seconds the server answers 275\,999 opens, five and a half times what the job needed, no rank finishes,
+and there are 6\,000 restarts. Every component is healthy; the job is stuck.
+
+A 12\,s timeout, longer than the 10\,s of work, lets all 1\,000 ranks finish with no restart. So does spreading the starts over 20\,s with the 8\,s
+timeout: the server then sees about 2\,500 opens a second, half its capacity, and no queue builds. The threshold is sharp, and
+\cref{exo:dt:storage:8} derives it; random backoff on retry also ends the storm (\cref{exo:dt:storage:4}).
+\end{failure}
+
+\section{The storage bill}\label{sec:dt:storage:bill}
+
+A cloud store charges for three things: bytes stored per month, requests, and bytes sent out of its region. The next step prices a dataset of
+100\,TiB, read ten times a month, in three layouts, from one provider's public price list.
+
+\begin{dated}{2026-11}{A price table}\label{dat:dt:storage:prices}
+On 6 November 2026, Microsoft's public retail price list gives, for Azure Blob Storage in the Hot tier with local redundancy in the East US
+region, in US dollars: 0.0208 per GB-month for the first 50\,TB, 0.019968 from there to 500\,TB and 0.019136 beyond; 0.05 per 10\,000 write
+operations; 0.004 per 10\,000 read operations; and, for data sent to the internet over Microsoft's network, the first 100\,GB free, then 0.087 per
+GB, falling by tiers to 0.05. Prices change; the arithmetic of this section does not.
+\end{dated}
+
+\begin{failure}{wrong}{A bill made of requests}\label{brk:dt:storage:bill}
+\omcode{code/distributed/11-storage/steps/s11_bill.py}{1}{30}{A new file: storage, writes and reads for one month, at the prices of \cref{dat:dt:storage:prices}.}\label{lst:dt:storage:bill}
+\omoutput{code/distributed/11-storage/outputs/s11_bill.txt}{Real arithmetic on a dated price table. One object per sample makes requests cost fifty times the storage.}
+
+Storing 100\,TiB costs \$2\,087 a month whatever the layout. With one object per 4\,KiB sample there are 26.8 billion objects: writing them once
+costs \$134\,218 and reading them ten times a month \$107\,374, fifty times the storage. With 1\,MiB objects the requests cost \$524 once and \$419
+a month; with 256\,MiB shards, about \$2 each. Nothing in a training metric shows this; the bill does, a month later. \Cref{fig:dt:storage:bill}
+shows the whole range, and the weekend problem derives the crossover.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.8cm,xmode=log,ymode=log,log basis x=2,xmin=0.7,xmax=1.5e6,ymin=0.1,ymax=1e6,
+  xlabel={object size},ylabel={dollars},
+  xtick={1,32,1024,32768,1048576},xticklabels={1\,KiB,32\,KiB,1\,MiB,32\,MiB,1\,GiB},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(0.03,0.03)},anchor=south west,draw=none,fill=white},legend cell align=left]
+\addplot[omThm,thick] table[x=kib,y=storage]{figdata/distributed/11-storage/bill.csv};
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=kib,y=reads]{figdata/distributed/11-storage/bill.csv};
+\addplot[omMeth,thick,dashed] table[x=kib,y=writes]{figdata/distributed/11-storage/bill.csv};
+\legend{{storage, a month},{reads, a month at 10 epochs},{writes, once}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The bill for 100\,TiB against the size of its objects, log scales, at the prices of \cref{dat:dt:storage:prices}, recomputed with the
+functions of \cref{lst:dt:storage:bill}. Storage does not depend on the layout; requests fall in proportion to the object size and cross the
+storage line near 200\,KiB for ten reads a month. Data: \texttt{fig\_all.py}.}\label{fig:dt:storage:bill}
+\end{omfigure}
+
+\section{What to keep}\label{sec:dt:storage:keep}
+
+\begin{enumerate}
+\item Know which layer answered. Drop the cache, read more than memory holds, or report the number as a cache's.
+\item Store samples in shards of megabytes or more, with an index; read them sequentially where you can, with many requests in flight where you
+cannot.
+\item On a POSIX file system, an atomic replacement is write, \texttt{fsync}, rename, \texttt{fsync} of the directory. An \omterm{def:dt:storage:objectstore}{object store} has no rename:
+a protocol must not need one. Chapter~12 builds one on the \omterm{def:dt:storage:conditional}{conditional write}.
+\item On a \omterm{def:dt:storage:pfs}{parallel file system}, stripe large shared files and leave the \omterm{def:dt:storage:mds}{metadata server} alone: fewer files, opened once, at staggered times.
+\item Price a layout before writing it: below a crossover size, the requests cost more than the bytes.
+\end{enumerate}
+
+\begin{omsources}
+\item The Open Group Base Specifications Issue 8, \texttt{rename()}.
+\item Linux man-pages 6.19, \texttt{fsync(2)} and \texttt{posix\_fadvise(2)}.
+\item Amazon Web Services, ``Amazon S3 now delivers strong read-after-write consistency automatically for all applications'', 2020; ``Amazon S3 now
+supports conditional writes'', 2024; Amazon S3 user guide and API reference, accessed November 2026.
+\item Lustre Software Release 2.x Operations Manual, ``Lustre File System and Striping''; Lustre wiki, ``Introduction to Lustre''.
+\item Microsoft, Azure retail prices, accessed November 2026.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:storage:1}
+Using \cref{lst:dt:storage:patterns}, how long does it take to read 1\,TB from this disk cold, sequentially in 1\,MiB blocks, and as random 4\,KiB
+reads one at a time? How many random reads would have to be in flight at once to match the sequential rate, if the disk served them in parallel?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:storage:2}
+With the egress prices of \cref{dat:dt:storage:prices}, what does it cost to copy 100\,TiB out of the region once? Compare with a month of storing it,
+and say what this means for training in one cloud on data kept in another.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:storage:3}
+A job writes \texttt{ckpt.tmp}, calls \texttt{fsync} on it, renames it to \texttt{ckpt}, and the machine loses power before the directory is flushed.
+What can a reader find after the reboot? Which of the four steps of \cref{lst:dt:storage:fsync}'s last row protects against what?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:storage:4}
+Run \texttt{exercises/storm\_backoff.py}: the storm of \cref{lst:dt:storage:stormrun} with each failed rank waiting a random time, doubling with
+each failure, before it retries. Which backoff ends the storm soonest, and why does the largest one finish later than a moderate one?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:storage:5}
+Run \texttt{exercises/lease.py}: a lease taken with \texttt{put\_if\_absent}, held by a writer that dies, and a takeover rule. What goes wrong, in
+which order of operations, and what would the store have to offer to make the takeover safe?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:storage:6}
+Run \texttt{exercises/stripe\_balance.py}, which repeats \cref{lst:dt:storage:pfs}'s 32 clients over 10\,000 seeds. Why is the busiest server, with
+one stripe per file, so far above the average of two files, and why does a stripe count of 16 remove the problem entirely?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:storage:7}
+Run \texttt{exercises/range\_vs\_whole.py}: the requests of \cref{lst:dt:storage:ranged} when each connection also has a bandwidth of 100\,MB/s.
+Derive the number of records above which \omterm{def:dt:storage:ranged}{ranged reads} cost more than the whole object, with 1 and with $k$ requests in flight, and say how you would
+read a whole object faster than one get.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:storage:8}
+Run \texttt{exercises/storm\_threshold.py}, which finds the largest number of ranks that restart at once with no rank timing out. Prove that with
+$N$ ranks each opening $M$ files one after the other, through one server of service time $s$, every rank finishes at about $NMs$, and deduce the
+threshold the script prints. Why do all ranks fail together rather than the last ones only?
+\end{exercise}
+
+\section{Problem: The bill for a petabyte}
+
+\begin{problem}[{Weekend problem --- The bill for a petabyte}]\label{pb:dt:storage:1}
+A pretraining dataset of 1\,PiB is read ten times a month from an \omterm{def:dt:storage:objectstore}{object store}, at the prices of \cref{dat:dt:storage:prices}.
+\texttt{exercises/pb\_bill.py} does the arithmetic.
+
+\medskip\noindent\textbf{Part I --- Storage and requests.}
+\begin{enumerate}
+\item Compute a month of storage, tier by tier, and the average price per GB.
+\item An object of $b$ bytes read $r$ times a month costs $r\,p_{\mathrm{read}}$ in requests and $b\,p_{\mathrm{byte}}$ in storage. Derive the
+crossover size below which requests cost more, and evaluate it for $r = 1$, 10 and 100. Check against the script.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Layouts.}
+\begin{enumerate}[resume]
+\item Give the cost of writing the dataset once and of a month of reads for objects of 4\,KiB, 1\,MiB and 256\,MiB. Which layout would you choose,
+and what does the loader of chapter~10 need to read it?
+\item A loader reads windows of 4\,KiB by \omterm{def:dt:storage:ranged}{ranged reads} from 256\,MiB shards, in random order. What does a month cost now, and what does this say
+about shuffling at the level of windows against shuffling shards and a buffer?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Moving it.}
+\begin{enumerate}[resume]
+\item What does it cost to send the petabyte out to the internet once? How many months of storage is that?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:dt:storage:1}
+Why is one file per training sample a bad layout, and what would you use instead?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:dt:storage:2}
+A colleague benchmarks a new disk by writing a 10\,GB file and reading it back at 8\,GB/s. What do you ask?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:storage:3}
+What can you rely on from an \omterm{def:dt:storage:objectstore}{object store} when writing a checkpoint, and what can you not?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:storage:4}
+What is \omterm{def:dt:storage:striping}{striping} in a \omterm{def:dt:storage:pfs}{parallel file system}, and when does it help a training job?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:dt:storage:5}
+A job of 4\,000 ranks restarts, and its restarts keep timing out while the file system looks healthy. What is happening, and what do you change?
+\end{interviewq}

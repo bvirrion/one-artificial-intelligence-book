@@ -1,0 +1,331 @@
+\chapter{XGBoost}\label{ch:cml:xgboost}
+
+We train XGBoost for one round on the breast cancer table, take its first tree, and read one leaf: 0.565217435. Then we compute it by hand. The leaf holds 203 training rows, 199 of them benign; two sums over those rows and one constant give $0.3 \times 97.5 / 51.75 = 0.565217$. The six decimals agree. The rest of the library is engineering around that formula, and this chapter derives it, rebuilds a tree that matches the library's to the last printed digit, and then looks at the knobs and defaults that trip people up.
+
+\section{A second-order objective}
+
+\Cref{ch:cml:adaboost-and-gradient-boosting} fitted each tree to minus the gradient of the loss, and exercise \ref{exo:cml:adaboost-and-gradient-boosting:6} showed that dividing by the curvature in each leaf helps. XGBoost builds that in from the start. For a row with current margin $\hat y_i$ (the log-odds, before the \omterm{def:cml:logistic-regression-and-softmax:logistic}{sigmoid}), write the first and second derivatives of the loss:
+\[
+g_i = \frac{\partial l(y_i, \hat y_i)}{\partial \hat y_i}, \qquad h_i = \frac{\partial^2 l(y_i, \hat y_i)}{\partial \hat y_i^2}.
+\]
+For the log-loss of \cref{ch:cml:logistic-regression-and-softmax}, $g_i = p_i - y_i$ and $h_i = p_i (1 - p_i)$. The second derivative is new to this book, so we check both against finite differences, as Book 1, chapter 15 does for gradients.
+
+\omcode{code/classical-ml/16-xgboost/steps/s01_grad_hess.py}{1}{26}{A new file: the derivatives of the log-loss with respect to the margin, and their check.}\label{lst:cml:xgboost:gradhess}
+\omoutput{code/classical-ml/16-xgboost/outputs/s01_grad_hess.txt}{Both agree to six decimals. $h$ is largest, one quarter, where the model is unsure, and small where it is confident.}
+
+A new tree $f$ adds $f(x_i)$ to each margin. A Taylor expansion to second order, as in Book 1, chapter 14, approximates the loss after the tree as
+\[
+\sum_i \Big[ l(y_i, \hat y_i) + g_i f(x_i) + \tfrac12 h_i f(x_i)^2 \Big] + \Omega(f), \qquad \Omega(f) = \gamma T + \tfrac12 \lambda \sum_{j=1}^{T} w_j^2,
+\]
+where the tree has $T$ leaves with weights $w_j$.
+
+\begin{definition}[Newton boosting, regularised objective]\label{def:cml:xgboost:newton}
+\emph{Newton boosting}\index{Newton boosting} grows each tree to minimise this second-order expansion of the loss, so each leaf takes a Newton step built from the sums of $g$ and $h$ over its rows. The \emph{regularised objective}\index{regularised objective} is the loss plus $\Omega$: a cost $\gamma$ per leaf and an \omterm{def:cml:regularisation-and-bias-variance:penalty}{L2 penalty} $\lambda$ on the leaf weights, as in \cref{ch:cml:regularisation-and-bias-variance}.
+\end{definition}
+
+\section{The leaf weight and the split gain}
+
+A tree sends every row to one leaf, so the objective splits into one sum per leaf. Let $G_j$ and $H_j$ be the sums of $g_i$ and $h_i$ over the rows of leaf $j$. Its part of the objective is $G_j w_j + \frac12 (H_j + \lambda) w_j^2$, a parabola in $w_j$, minimised at
+\begin{equation}\label{eq:cml:xgboost:leaf}
+w_j^\ast = -\frac{G_j}{H_j + \lambda}, \qquad \text{with value } -\frac12 \frac{G_j^2}{H_j + \lambda}.
+\end{equation}
+\Cref{ch:cml:adaboost-and-gradient-boosting} put the mean residual in each leaf; this is the Newton step, shrunk by $\lambda$, which matters most for leaves with few rows or a small $H$. We take eight rows, one column, and a model that so far predicts one half for everyone.
+
+\omcode{code/classical-ml/16-xgboost/steps/s02_leaf_weight.py}{1}{20}{A new file: eight rows and the optimal weight of one leaf holding them all.}\label{lst:cml:xgboost:leaf}
+\omoutput{code/classical-ml/16-xgboost/outputs/s02_leaf_weight.txt}{With $\lambda = 0$ the leaf takes the full Newton step, 0.5; $\lambda = 1$ shrinks it to a third.}
+
+\begin{definition}[Structure score]\label{def:cml:xgboost:structure}
+The \emph{structure score}\index{structure score} of a tree is the value of the \omterm{def:cml:xgboost:newton}{regularised objective} at the optimal leaf weights, $-\frac12 \sum_j G_j^2/(H_j + \lambda) + \gamma T$. Lower is better. It plays the role that impurity played in \cref{ch:cml:decision-trees}, for any loss with two derivatives.
+\end{definition}
+
+Splitting a leaf into a left and a right part changes the \omterm{def:cml:xgboost:structure}{structure score} by
+\begin{equation}\label{eq:cml:xgboost:gain}
+\mathcal{L}_{\text{split}} = \frac12 \left[ \frac{G_L^2}{H_L + \lambda} + \frac{G_R^2}{H_R + \lambda} - \frac{(G_L + G_R)^2}{H_L + H_R + \lambda} \right] - \gamma,
+\end{equation}
+which is the paper's equation (7). The step prints the bracket without the factor one half, for a reason that will appear when we read the library's dump.
+
+\omcode{code/classical-ml/16-xgboost/steps/s03_gain.py}{1}{22}{A new file: the gain of every cut on the eight rows.}\label{lst:cml:xgboost:gain}
+\omoutput{code/classical-ml/16-xgboost/outputs/s03_gain.txt}{The best cut is at 4.5, with 2.1667. The cut at 2.5 isolates the two zeros on the left, but $\lambda$ charges small leaves, and the cut at 4.5 balances the sums.}
+
+Check the winner by hand: $1^2/(1 + 1) + 2^2/(1 + 1) - 1^2/(2 + 1) = 0.5 + 2 - 0.3333 = 2.1667$. And the last cut has a negative gain: splitting off one row lowers the training loss, but the penalty on two weights costs more than it gains.
+
+\section{Reproducing the library}
+
+The exact greedy algorithm, the paper's Algorithm 1, is the sorted sweep of \cref{ch:cml:decision-trees} with $G$ and $H$ summed instead of counts. One more rule: each child must keep $H$ at least \texttt{min\_child\_weight}.
+
+\omcode{code/classical-ml/16-xgboost/steps/s04_one_tree.py}{1}{20}{A new file: the best cut over every column, under the gain and the minimum child weight.}\label{lst:cml:xgboost:best}
+\omcode{code/classical-ml/16-xgboost/steps/s04_one_tree.py}{21}{49}{The new file continues: growing a tree to a depth, predicting, and printing it.}\label{lst:cml:xgboost:grow}
+\omcode{code/classical-ml/16-xgboost/steps/s04_one_tree.py}{50}{68}{The new file continues: our tree and the library's, on the breast cancer table, with the base score set to one half and the exact method.}\label{lst:cml:xgboost:compare}
+\omoutput{code/classical-ml/16-xgboost/outputs/s04_one_tree.txt}{The same cuts, the same gains, the same covers, the same leaves. The library stores numbers in single precision, so 106.1 prints as 106.099998.}
+
+Three things in the dump deserve a name. The \emph{cover} of a node is its $H$: 85.25 is $341 \times \frac14$. The cut is the midpoint between two neighbouring values, 106.0 and 106.2. And the \emph{gain} is the bracket of \cref{eq:cml:xgboost:gain}, twice the paper's $\mathcal{L}_{\text{split}}$ before $\gamma$. That factor of two is not a curiosity: exercise \ref{exo:cml:xgboost:2} shows that \texttt{gamma} is compared with the printed gain, not with the paper's.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}[
+  node distance=1.1cm and 0.4cm,
+  split/.style={draw=ocInk,rounded corners,fill=ocBlue!10,align=center,font=\footnotesize,inner sep=3pt},
+  leaf/.style={draw=ocInk,fill=ocRed!8,align=center,font=\footnotesize,inner sep=3pt}]
+\node[split] (r) {worst perimeter $< 106.1$\\ 341 rows, $G = -43.5$, $H = 85.25$, gain $225.78$};
+\node[split,below left=1.1cm and -0.6cm of r] (a) {worst concave pts $< 0.1584$\\ cover 52, gain 16.19};
+\node[split,below right=1.1cm and -0.6cm of r] (b) {mean concave pts $< 0.04886$\\ cover 33.25, gain 16.96};
+\node[leaf,below left=1.0cm and -1.6cm of a] (l1) {203 rows, 199 benign\\ $0.3 \times \frac{97.5}{51.75} = 0.565217$};
+\node[leaf,below right=1.0cm and -0.9cm of a] (l2) {5 rows\\ $-0.333333$};
+\node[leaf,below left=1.0cm and -0.9cm of b] (l3) {20 rows\\ $0.050000$};
+\node[leaf,below right=1.0cm and -1.6cm of b] (l4) {113 rows\\ $-0.538462$};
+\draw[->] (r) -- node[left,font=\footnotesize]{yes} (a);
+\draw[->] (r) -- node[right,font=\footnotesize]{no} (b);
+\draw[->] (a) -- (l1); \draw[->] (a) -- (l2); \draw[->] (b) -- (l3); \draw[->] (b) -- (l4);
+\end{tikzpicture}
+
+\omcaption{The first tree of \cref{lst:cml:xgboost:compare}, with the sums behind its numbers. Each leaf is $\eta = 0.3$ times $-G/(H + 1)$; each row starts with $g = \pm\frac12$ and $h = \frac14$, so a leaf of $n$ rows has $H = n/4$.}\label{fig:cml:xgboost:tree}
+\end{omfigure}
+
+One tree is one thing; fifty trees, each grown on the derivatives left by the others, is the test that our Newton booster is the library's.
+
+\omcode{code/classical-ml/16-xgboost/steps/s05_rounds.py}{1}{21}{A new file: our Newton booster, fifty rounds.}\label{lst:cml:xgboost:rounds}
+\omcode{code/classical-ml/16-xgboost/steps/s05_rounds.py}{22}{41}{The new file continues: margins compared with the library's after 1, 10 and 50 rounds, on training and test rows.}\label{lst:cml:xgboost:roundsrun}
+\omoutput{code/classical-ml/16-xgboost/outputs/s05_rounds.txt}{On the training rows the margins agree to $2.4 \times 10^{-6}$ after fifty rounds, the drift of single precision. On test rows one row differs by 0.35 from round 7 on.}
+
+At round 7 one node has two candidate cuts with the same gain, 2.8925, on two columns that send exactly the same training rows left: the worst radius and the worst area, which rise together. The library takes the first column; our sum in double precision happens to favour the other by a hair. On the training rows the trees are the same; on one test row, between the two thresholds, they are not. The tie of \cref{ch:cml:decision-trees} again, and the test accuracies agree.
+
+\begin{paperfile}{Chen and Guestrin, 2016, XGBoost: A Scalable Tree Boosting System}\label{pap:cml:xgboost:chen}
+\sfield{The problem} Tree \omterm{def:cml:adaboost-and-gradient-boosting:boosting}{boosting} won competitions but did not scale: exact split finding needs sorted columns in memory, real tables are sparse, and data may not fit on one machine.
+\sfield{The key idea} Two parts. The model: the regularised second-order objective of this chapter, which the authors present as minor improvements on earlier work, credited to Friedman, Hastie and Tibshirani for the second-order step. The system: split finding that only visits present entries, a weighted \omterm{def:cml:xgboost:sketch}{quantile sketch} for approximate splits, columns stored sorted in blocks, cache-aware access and out-of-core blocks on disk.
+\sfield{The derivation} Equations (5) to (7): the optimal leaf weight, the \omterm{def:cml:xgboost:structure}{structure score} and the split gain, all from sums of $g$ and $h$. Algorithm 1 is the exact greedy sweep; Algorithm 3 adds a learned default direction for missing values. Section 3.3 shows why $h$ is a weight: the expansion is a weighted squared loss with targets $-g_i/h_i$ and weights $h_i$.
+\sfield{What actually mattered} In the authors' count, 17 of the 29 winning solutions published on Kaggle's blog in 2015 used XGBoost. In their own comparison on one million rows of a physics table, their exact method takes 0.68 seconds per tree against 28.5 for scikit-learn, with the same test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC}.
+\sfield{What superseded it} For speed, histogram methods that bin each column once, now XGBoost's own default, and the libraries of \cref{ch:cml:lightgbm-and-catboost}.
+\sfield{A small reproduction} \Cref{lst:cml:xgboost:compare,lst:cml:xgboost:rounds}: equations (5) and (7) rebuild the library's first tree digit for digit, and fifty rounds to single precision on the training rows.
+\end{paperfile}
+
+\section{Regularisation knobs and what they mean}
+
+Margins are the first trap. The library predicts probabilities by default, but a flag copied from another script asks for margins, and the numbers still go into a threshold.
+
+\begin{failure}{wrong}{Margins read as probabilities}\label{brk:cml:xgboost:margins}
+\omcode{code/classical-ml/16-xgboost/steps/s06_margins.py}{1}{24}{A new file: a generated noisy table, and the margins thresholded at one half.}\label{lst:cml:xgboost:margins}
+\omoutput{code/classical-ml/16-xgboost/outputs/s06_margins.txt}{An accuracy of 0.821 looks fine, and the \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} is the same as the correct one's. But 177 decisions out of 2\,000 moved, and the right threshold gives 0.840.}
+A margin of 0.5 is a probability of 0.622, so the threshold silently moved. The \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} cannot see it, since the \omterm{def:cml:logistic-regression-and-softmax:logistic}{sigmoid} keeps the order. Any average, calibration or threshold downstream is wrong. The check: predictions meant as probabilities must lie in $[0, 1]$, and here 84 percent do not.
+\end{failure}
+
+Now the knobs. \texttt{eta} is the \omterm{def:cml:adaboost-and-gradient-boosting:shrinkage}{shrinkage} of \cref{ch:cml:adaboost-and-gradient-boosting}. \texttt{lambda} shrinks every leaf weight. \texttt{gamma} prunes splits whose gain does not pay for a leaf. \texttt{min\_child\_weight} forbids children with too small an $H$. We change one at a time, with deep trees and 300 rounds on the noisy table.
+
+\omcode{code/classical-ml/16-xgboost/steps/s07_knobs.py}{1}{24}{A new file: each setting run with validation, counting the leaves of all its trees.}\label{lst:cml:xgboost:knobs}
+\omoutput{code/classical-ml/16-xgboost/outputs/s07_knobs.txt}{All five settings reach a validation log-loss within 0.02 of each other at their best round, between round 18 and 31. They differ after it: \texttt{gamma} 1 stops growing at 817 leaves and never gets worse.}
+
+Two lessons. First, the best rounds are all early, and every setting \omterm{def:cml:what-learning-is:capacity}{overfits} after them except the one that stops growing; \omterm{def:cml:adaboost-and-gradient-boosting:early}{early stopping} matters more than any knob here. Second, \texttt{lambda} 10 grows more leaves, not fewer: each weight is shrunk, so later trees have more left to fit. A penalty on weights is not a penalty on size; \texttt{gamma} is.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.55\linewidth,height=4.8cm,xlabel={round},ylabel={validation log-loss},xmin=1,xmax=300,ymin=0.35,ymax=0.7,legend pos=outer north east,legend cell align=left]
+\addplot[omThm,very thick] table[x=t,y=base,col sep=comma]{figdata/classical-ml/16-xgboost/curves.csv};
+\addplot[omDef,very thick] table[x=t,y=lam10,col sep=comma]{figdata/classical-ml/16-xgboost/curves.csv};
+\addplot[omExo,very thick,dashed] table[x=t,y=eta005,col sep=comma]{figdata/classical-ml/16-xgboost/curves.csv};
+\legend{defaults ($\eta = 0.3$; $\lambda = 1$),$\lambda = 10$,$\eta = 0.05$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Validation log-loss against rounds on the noisy generated table, trees of depth 6. The default \omterm{def:cml:what-learning-is:capacity}{overfits} quickly after its best round; a larger $\lambda$ slows that; a smaller $\eta$ moves everything later.}\label{fig:cml:xgboost:curves}
+\end{omfigure}
+
+The name \texttt{min\_child\_weight} invites a misreading. The documentation says what it is, the minimum sum of instance weight (Hessian) needed in a child, and adds that for \omterm{def:cml:linear-regression:mse}{linear regression} this is a number of rows. For the log-loss it is not.
+
+\begin{failure}{wrong}{A row count that is not one}\label{brk:cml:xgboost:minchild}
+\omcode{code/classical-ml/16-xgboost/steps/s08_min_child.py}{1}{29}{A new file: \texttt{min\_child\_weight} set to 20, meant as twenty rows per leaf.}\label{lst:cml:xgboost:minchild}
+\omoutput{code/classical-ml/16-xgboost/outputs/s08_min_child.txt}{From round 10 on every tree is a single leaf: learning has stopped, at a test accuracy of 0.925 against 0.956. A child of confident rows would need 235 of them.}
+Each row contributes $p(1 - p)$ to the sum, at most a quarter, and less as the model grows sure. Twenty units of Hessian are 80 rows at best and 235 confident ones here, out of 341. Read as a count of rows, the setting looked mild; as a sum of Hessians, it ends training. Exercise \ref{exo:cml:xgboost:8} finds the exact number of rows a node needs to split at a given confidence.
+\end{failure}
+
+\begin{dated}{2026-11}{The defaults of the pinned version}\label{dat:cml:xgboost:defaults}
+This book pins XGBoost 3.2.0. Its parameter page gives \texttt{eta} 0.3, \texttt{lambda} 1, \texttt{gamma} 0, \texttt{min\_child\_weight} 1, \texttt{max\_depth} 6 and \texttt{max\_bin} 256. \texttt{tree\_method} defaults to \texttt{auto}, which it describes as the same as \texttt{hist}. \texttt{base\_score} is estimated automatically for selected objectives unless a number is given, which is why \cref{lst:cml:xgboost:compare} sets it, and why the first cover in \cref{lst:cml:xgboost:minchild} is 79.70 and not 85.25. Defaults change between versions; read them for yours.
+\end{dated}
+
+\section{Missing values and sparse data}
+
+\begin{definition}[Sparsity-aware split finding]\label{def:cml:xgboost:sparsity}
+\emph{Sparsity-aware split finding}\index{sparsity-aware split finding} sorts only the rows where a column is present. At each node it tries every cut twice, once with all missing rows sent left and once sent right, and keeps the better; the winning side becomes the node's \emph{default direction}, used for missing values at prediction time too. Its cost grows with the number of present entries, not of rows.
+\end{definition}
+
+\omcode{code/classical-ml/16-xgboost/steps/s09_missing.py}{1}{21}{A new file: one column with 30 percent of its values erased at random, as planted; the library's stump, and the two gains recomputed.}\label{lst:cml:xgboost:missing}
+\omoutput{code/classical-ml/16-xgboost/outputs/s09_missing.txt}{The dump marks \texttt{missing=1}: missing rows go left, with the small perimeters. Sending them left gains 133.44; right, 99.25. The 88 missing rows are 61 percent benign, closer to the left side.}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}[
+  split/.style={draw=ocInk,rounded corners,fill=ocBlue!10,align=center,font=\small,inner sep=4pt},
+  leaf/.style={draw=ocInk,fill=ocRed!8,align=center,font=\small,inner sep=4pt}]
+\node[split] (r) at (0,0) {worst perimeter $< 114.4$?};
+\node[leaf] (l) at (-3.6,-2.2) {leaf $0.3537$\\ cover 66};
+\node[leaf] (rr) at (3.6,-2.2) {leaf $-0.5259$\\ cover 19.25};
+\draw[->,thick] (r) -- node[pos=0.6,left=14pt,font=\footnotesize,align=right]{yes, and\\ the 88 missing} (l);
+\draw[->] (r) -- node[above right,font=\footnotesize]{no} (rr);
+\end{tikzpicture}
+
+\omcaption{The stump of \cref{lst:cml:xgboost:missing}. A row whose perimeter is missing follows the default direction, learned as the side where the missing rows' $G$ and $H$ raise the gain most.}\label{fig:cml:xgboost:default}
+\end{omfigure}
+
+Here the values went missing at random. Often they do not: a field left empty can itself say something about the label, and then how we fill it decides whether that survives.
+
+\omcode{code/classical-ml/16-xgboost/steps/s10_informative_missing.py}{1}{35}{A new file: a generated table where the first column is missing for half of the label-1 rows and one in twenty of the others, as planted; five ways to treat the holes.}\label{lst:cml:xgboost:informative}
+\omoutput{code/classical-ml/16-xgboost/outputs/s10_informative_missing.txt}{NaN, a sentinel, the mean and the mean with a flag all land within 0.004 of each other. Filling holes with random observed values throws the information away: 0.6611.}
+
+For trees the first four are nearly the same, because every one of them keeps the missing rows recognisable: NaN by the default direction, $-999$ and the mean as a single value that two cuts can isolate. What loses is the filling that makes them look like everyone else. For a linear model the mean is not recognisable, and exercise \ref{exo:cml:xgboost:6} shows the flag then matters a great deal.
+
+\begin{failure}{crashes}{Classes numbered from one}\label{brk:cml:xgboost:labels}
+\omcode{code/classical-ml/16-xgboost/steps/s11_labels.py}{1}{8}{A new file: seven generated classes numbered 1 to 7.}\label{lst:cml:xgboost:labels}
+\omoutput{code/classical-ml/16-xgboost/outputs/s11_labels.txt}{The scikit-learn wrapper refuses the labels and says what it expected.}
+The multiclass objective has one output per class, indexed from 0, so the labels must be $0, \ldots, K - 1$. The fix is to encode them, with \texttt{LabelEncoder} or by subtracting one, and to decode predictions the same way. A good error, at least: the classes named 1 to 7 do not silently become eight classes with an empty one.
+\end{failure}
+
+\section{Finding splits fast}
+
+The exact method sorts every column and visits every distinct value. With many rows, most of those cuts are nearly equivalent. The approximate method proposes a few candidate cuts per column, by quantiles, and sums $g$ and $h$ into the buckets between them.
+
+\begin{definition}[Quantile sketch]\label{def:cml:xgboost:sketch}
+A \emph{quantile sketch}\index{quantile sketch} is a small summary of a column, from which approximate quantiles can be read with a guaranteed error, and which can be merged across parts of the data. XGBoost's \emph{weighted} quantile sketch weights each row by $h_i$, so that candidate cuts are spaced by equal shares of Hessian, not of rows.
+\end{definition}
+
+Why weight by $h$? The expansion is a weighted squared loss with weights $h_i$ (the paper's section 3.3), so rows the model is sure of count little, and cuts are better spent where it is unsure (exercise \ref{exo:cml:xgboost:5}). The \texttt{hist} method goes further: it bins each column once into at most \texttt{max\_bin} buckets, and then every split search is a pass over bins instead of rows.
+
+\omcode{code/classical-ml/16-xgboost/steps/s12_timing.py}{1}{19}{A new file: exact against histogram split finding, fifty trees of depth 6, one thread, on generated tables of growing size.}\label{lst:cml:xgboost:timing}
+\omoutput{code/classical-ml/16-xgboost/outputs/s12_timing.txt}{Measured on the author's laptop, one thread. The exact method grows in step with the rows; the histogram method much more slowly, about ten times faster at 20\,000 rows.}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{loglogaxis}[width=0.6\linewidth,height=4.8cm,xlabel={training rows},ylabel={seconds for 50 trees},legend pos=north west,legend cell align=left,xmin=2000,xmax=50000,xtick={2500,5000,10000,20000,40000},xticklabels={2\,500,5\,000,10\,000,20\,000,40\,000},ytick={0.1,0.3,1,3},yticklabels={0.1,0.3,1,3}]
+\addplot[omThm,very thick,mark=*] table[x=rows,y=exact,col sep=comma]{figdata/classical-ml/16-xgboost/timing.csv};
+\addplot[omDef,very thick,mark=square*] table[x=rows,y=hist,col sep=comma]{figdata/classical-ml/16-xgboost/timing.csv};
+\legend{exact,hist}
+\end{loglogaxis}
+\end{tikzpicture}
+
+\omcaption{Time against rows on log scales, from the measured output of \cref{lst:cml:xgboost:timing}. The exact method's slope is close to one; the histogram method's is smaller, since part of its cost does not grow with the rows.}\label{fig:cml:xgboost:timing}
+\end{omfigure}
+
+Each column of the generated table has as many distinct values as rows, the worst case for the exact method. With fewer distinct values than bins, the two methods find the same partitions (exercise \ref{exo:cml:xgboost:3}). The paper's own speed-ups for the exact method, columns stored sorted once in blocks and fetches arranged around the cache (Book 7, chapter 2 explains cache lines), are what made it fast in 2016; today's default is the histogram.
+
+\section{Stopping, and weights}
+
+The \omterm{def:cml:adaboost-and-gradient-boosting:early}{early stopping} of \cref{ch:cml:adaboost-and-gradient-boosting} is built in: \texttt{early\_stopping\_rounds} stops when the validation metric has not improved for that many rounds. What does the model then predict with?
+
+\omcode{code/classical-ml/16-xgboost/steps/s13_early_stopping.py}{1}{16}{A new file: \omterm{def:cml:adaboost-and-gradient-boosting:early}{early stopping} on validation rows, then three predictions on test rows.}\label{lst:cml:xgboost:early}
+\omoutput{code/classical-ml/16-xgboost/outputs/s13_early_stopping.txt}{Training stopped after 43 trees with the best at iteration 22, counted from 0. The model keeps all 43, but \texttt{predict\_proba} uses only the first 23.}
+
+The docstring of the pinned version says so: after \omterm{def:cml:adaboost-and-gradient-boosting:early}{early stopping}, \texttt{predict} and \texttt{apply} use \texttt{best\_iteration}, and the trees after it stay in the model unless the \texttt{EarlyStopping} callback is used to discard them. Other entry points need \texttt{iteration\_range}, and the step checks the default instead of trusting it.
+
+Last, a knob for imbalanced classes. \texttt{scale\_pos\_weight} multiplies the weight of every positive row; the documentation suggests the ratio of negatives to positives.
+
+\begin{failure}{wrong}{Weights that move the probabilities}\label{brk:cml:xgboost:spw}
+\omcode{code/classical-ml/16-xgboost/steps/s14_scale_pos_weight.py}{1}{16}{A new file: a generated table with one positive in twenty, as planted, without and with the suggested weight.}\label{lst:cml:xgboost:spw}
+\omoutput{code/classical-ml/16-xgboost/outputs/s14_scale_pos_weight.txt}{The \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} hardly moves, 0.887 and 0.885. The mean predicted probability goes from 0.047 to 0.124, for 6 percent of positives, and the log-loss gets worse.}
+Weighting positives 17 times says that the model's world has 17 times more of them, and its probabilities follow. That is the right tool when the decision costs are uneven and the threshold is the only output, as in \cref{ch:cml:project-an-end-to-end-tabular-classifier}. It is the wrong tool when the probabilities themselves are used: then train without it, and choose a threshold. \Cref{ch:cml:calibration-and-uncertainty} measures and repairs probabilities.
+\end{failure}
+
+\begin{omsources}
+\item T.~Chen and C.~Guestrin, ``XGBoost: a scalable tree boosting system'', KDD 2016, arXiv:1603.02754 (read in full, version 3).
+\item XGBoost 3.2.0 documentation, the parameter page, and the docstrings of \texttt{XGBClassifier} in the pinned package.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:cml:xgboost:1}
+For the squared loss $\frac12 (y - \hat y)^2$, give $g$ and $h$, and show that a leaf's weight is a shrunk mean residual. Check it on the diabetes table with one leaf, a base score of 100 and $\lambda = 0$, 1 and 100.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:cml:xgboost:2}
+On the eight rows, grow one stump with $\eta = 1$ and \texttt{gamma} 0, 1, 2.1 and 2.2. Which values prune the split? Compare with \cref{eq:cml:xgboost:gain}: what is the library's $\gamma$ compared with?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:cml:xgboost:3}
+Generate five columns of whole numbers from 0 to 49, and a label. Fit 30 rounds with \texttt{exact} and with \texttt{hist}, and compare the training margins. Repeat with values up to 999. Explain.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:cml:xgboost:4}
+With an \omterm{def:cml:regularisation-and-bias-variance:penalty}{L1 penalty} $\alpha |w|$ added, derive the leaf weight. Check it against the library's stump on the eight rows for $\alpha = 0$, 0.5, 1 and 2. What happens at 2?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:cml:xgboost:5}
+After 20 rounds on the breast cancer table, place four cuts on the worst perimeter by plain quantiles and by quantiles weighted by $h$. Where do the weighted cuts go, and why is that where they are useful?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:cml:xgboost:6}
+Fit a \omterm{def:cml:logistic-regression-and-softmax:logistic}{logistic regression} on the table of \cref{lst:cml:xgboost:informative}, with the mean imputed, then with a missing flag added. Compare the test log-losses with the boosted trees'.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:cml:xgboost:7}
+For the \omterm{def:cml:logistic-regression-and-softmax:softmax}{softmax} loss of \cref{ch:cml:logistic-regression-and-softmax}, give $g$ and the diagonal of the Hessian for class $k$. Run one round of \texttt{multi:softprob} on the iris table with $\lambda = 0$, $\eta = 1$ and equal starting margins, and recompute the first leaf of class 0 with your $h$. What does the library use?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:cml:xgboost:8}
+A node holds $n$ rows, all at probability $p_0$, half with $x = 0$ and label 0, half with $x = 1$ and label 1. Find the smallest $n$ for which the library splits it, with \texttt{min\_child\_weight} 1, for $p_0 = 0.5$, 0.9 and 0.99. Derive the formula.
+\end{exercise}
+
+\section{Problem: A leaf by hand}
+
+\begin{problem}[{Weekend problem --- A leaf by hand}]\label{pb:cml:xgboost:1}
+The eight rows of \cref{lst:cml:xgboost:leaf}, a base score of one half, $\lambda = 1$, $\eta = 0.3$, depth 2, the exact method. The named result is \emph{a leaf by hand}: two rounds worked with pencil and paper to four decimals, then matched against the library's dump, first with \texttt{min\_child\_weight} 0, then with the default 1. Script: \texttt{exercises/leaf\_by\_hand.py}.
+
+\emph{Part I: round one, no minimum.}
+\begin{enumerate}
+\item Write $g$ and $h$ for the eight rows.
+\item Which cut wins at the root, and with what gain? Use the table of \cref{lst:cml:xgboost:gain}.
+\item Grow the left child, rows 1 to 4. Which cut, and what gain?
+\item Why does the right child, rows 5 to 8, not split?
+\item Compute the three leaves to four decimals.
+\end{enumerate}
+
+\emph{Part II: round two.}
+\begin{enumerate}[resume]
+\item Compute the margins after round 1, then $g$ and $h$ for rows 1, 3 and 5.
+\item Does the root cut change? Compute its new gain.
+\item Compute the three leaves of round 2.
+\item Give the final margins and compare with the library's.
+\item Why is the leaf of rows 3 and 4 zero in both rounds?
+\end{enumerate}
+
+\emph{Part III: with the default minimum child weight.}
+\begin{enumerate}[resume]
+\item Why can the left child no longer split in round 1?
+\item Compute the two leaves of round 1.
+\item In round 2 the tree is a single leaf. Why can even the root no longer split?
+\item Compute that leaf.
+\item What does this predict for the eight rows after two rounds, and is that better than Part II?
+\end{enumerate}
+
+\emph{Part IV: what it says.}
+\begin{enumerate}[resume]
+\item Which settings of the library had to be fixed for the match, and why each?
+\item The dump prints a gain of 2.1667 at the root. What is the paper's $\mathcal{L}_{\text{split}}$?
+\item Which cover in the dump would you check first if a leaf disagreed, and why?
+\item On a table of 10\,000 rows, would \texttt{min\_child\_weight} 1 ever block a split in the first round? In the hundredth?
+\item State the named result as a test you would put in a library's test suite.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:cml:xgboost:1}
+What does XGBoost's \texttt{min\_child\_weight} measure, and why can it stop training on a classification problem?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:cml:xgboost:2}
+How does XGBoost handle a missing value at training and at prediction time?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:cml:xgboost:3}
+Derive the optimal leaf weight and the split gain of XGBoost from a second-order expansion.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:cml:xgboost:4}
+Your XGBoost probabilities average 0.12 on data with 5 percent positives, yet the \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} is good. What happened?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:cml:xgboost:5}
+Exact or histogram split finding: what is the trade-off, and when do they agree?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:cml:xgboost:6}
+Why weight the quantiles of the approximate split finder by the Hessian?
+\end{interviewq}

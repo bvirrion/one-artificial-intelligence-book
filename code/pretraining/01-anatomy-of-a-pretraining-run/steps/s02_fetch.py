@@ -1,0 +1,49 @@
+import gzip
+import sys
+import time
+from contextlib import contextmanager
+
+from lab.crawl import make_mini_crawl
+
+sys.stdout.reconfigure(line_buffering=True)
+BUDGET = []
+
+
+@contextmanager
+def stage(name, bytes_in):
+    """Time a block of work, and keep the bytes it took in and gave out."""
+    record = {"stage": name, "in": bytes_in, "out": 0}
+    start = time.perf_counter()
+    yield record
+    record["seconds"] = time.perf_counter() - start
+    BUDGET.append(record)
+
+
+def report():
+    total = sum(r["seconds"] for r in BUDGET) or 1.0
+    print(f"{'stage':<10}{'seconds':>9}{'share':>8}{'MB in':>9}{'MB out':>9}")
+    for r in BUDGET:
+        share = r["seconds"] / total
+        print(f"{r['stage']:<10}{r['seconds']:9.2f}{share:8.1%}{r['in'] / 1e6:9.2f}{r['out'] / 1e6:9.2f}")
+
+
+def read_warc(path):
+    """Each record of a .warc.gz file: its URL, its HTTP status line and headers, and its body."""
+    data, records, at = gzip.decompress(path.read_bytes()), [], 0
+    while at < len(data):
+        end = data.index(b"\r\n\r\n", at)
+        warc = dict(line.split(": ", 1) for line in data[at:end].decode().split("\r\n")[1:])
+        block = data[end + 4 : end + 4 + int(warc["Content-Length"])]
+        http, _, body = block.partition(b"\r\n\r\n")
+        records.append((warc.get("WARC-Target-URI"), http.decode("latin-1"), body))
+        at = end + 4 + len(block) + 4
+    return records
+
+
+path = make_mini_crawl()
+with stage("fetch", path.stat().st_size) as s:
+    records = read_warc(path)
+    s["out"] = sum(len(body) for _, _, body in records)
+pages = [(url, body) for url, http, body in records if http.startswith("HTTP/1.1 200") and "text/html" in http]
+print(f"{len(records)} records, {len(pages)} HTML pages with status 200")
+report()

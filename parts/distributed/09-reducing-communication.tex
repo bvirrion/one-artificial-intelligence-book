@@ -1,0 +1,534 @@
+\chapter{Reducing Communication}\label{ch:dt:reducing-communication}
+
+Send a gradient one step in eight. Send one number in a hundred. Stop waiting for anyone. Each of these still trains, and each costs something else.
+This chapter measures what each one costs, on four ranks of TinyGPT. Then it finds that on our own laptop compression barely pays: loopback is so fast
+that compressing takes nearly as long as sending. So we ask at what link speed it starts to win.
+
+\section{Counting the bytes}\label{sec:dt:reducing-communication:bytes}
+
+Every method in this chapter replaces one function: the one that turns each rank's gradient into the mean gradient. We start from the plain one, a
+\omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} from \texttt{lab.collectives}, which counts the bytes each rank sends. The run is the one of chapter~8 at four ranks of 8 windows: SGD with momentum
+0.9 at rate 1, 300 steps, on TinyGPT of width 32.
+
+\omcode{code/distributed/09-reducing-communication/steps/s01_bytes.py}{1}{32}{A new file: the model, the data, and the function the chapter replaces, method by method.}\label{lst:dt:reducing-communication:reduce}
+\omcode{code/distributed/09-reducing-communication/steps/s01_bytes.py}{34}{69}{Add to \cref{lst:dt:reducing-communication:reduce}: four ranks over sockets, each returning its loss, its bytes sent and its weights.}\label{lst:dt:reducing-communication:bytes}
+\omoutput{code/distributed/09-reducing-communication/outputs/s01_bytes.txt}{Real. Each rank sends one and a half times its gradient per step.}
+
+The gradient has 37\,376 values, 149\,504 bytes in 32-bit floats. A \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} over $P$ ranks sends $2(P-1)/P$ times that from each rank, half in the \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} and half in the \omterm{def:dt:collectives-from-scratch:allgather}{all-gather}: at $P = 4$, 1.5 times, which is the 224\,256 bytes printed. Over the run the four ranks send 269.1\,MB to reach a
+validation loss of 4.319. That number, bytes to a loss, is what every method below tries to lower, and the loss is what each one risks.
+
+There are three ways to send less. Send less often: accumulate, or average weights instead of gradients. Send fewer bytes each time: compress. Stop
+waiting: let workers apply gradients as they arrive. We take them in that order.
+
+\section{Accumulation}\label{sec:dt:reducing-communication:accumulation}
+
+The simplest way to send less often is to add up the gradients of several micro-batches before reducing them once. Book~6 defined this gradient
+accumulation; here we check what it buys in bytes.
+
+\omcodes{code/distributed/09-reducing-communication/steps/s02_accumulate.py}{11-11,34-35,42-50,55-55,59-59,68-74}{Change \cref{lst:dt:reducing-communication:bytes}: four micro-batches per step, reduced once, against one batch four times larger.}\label{lst:dt:reducing-communication:accumulate}
+\omoutput{code/distributed/09-reducing-communication/outputs/s02_accumulate.txt}{Real. Accumulation is a larger batch up to rounding; it sends a quarter of the bytes and ends at a worse loss.}
+
+The accumulated run and the run with one batch of 32 windows per rank differ by $2.7 \times 10^{-7}$: rounding. So accumulation is not a way to
+communicate less for the same training. It is a larger batch, 128 windows per step instead of 32, taken 75 times instead of 300. The bytes drop to a
+quarter and the loss rises from 4.319 to 4.874, which is chapter~8's result at a fixed rate: the same examples in fewer, larger steps travel a shorter
+way. Accumulation is the right tool when the batch you want does not fit in memory, and it saves bytes only if the larger batch was what you wanted
+anyway.
+
+\section{Local SGD}\label{sec:dt:reducing-communication:local}
+
+The second way changes what is sent. Instead of averaging gradients every step, each rank trains alone and the ranks average their weights now and then.
+
+\begin{definition}[Local SGD]\label{def:dt:reducing-communication:local}
+In \emph{local SGD}\index{local SGD}, each of $P$ workers runs SGD on its own data for $H$ steps from a common starting point, and then all workers
+replace their weights by the mean of the $P$ weights; $H$ is the number of local steps.
+\end{definition}
+
+First, the case $H = 1$: average the weights after every step. With SGD the update is linear in the gradient, so the mean of the updated weights should
+be the weights updated with the mean gradient.
+
+\omcodes{code/distributed/09-reducing-communication/steps/s03_local_h1.py}{34-44,51-51,56-60,64-64,68-68,77-81}{Change \cref{lst:dt:reducing-communication:bytes}: average the weights every \texttt{local} steps instead of the gradients every step.}\label{lst:dt:reducing-communication:local}
+\omoutput{code/distributed/09-reducing-communication/outputs/s03_local_h1.txt}{Real. With SGD, averaging weights every step and averaging gradients every step are one run, up to rounding.}
+
+The two runs differ by $6.7 \times 10^{-6}$ after 300 steps and end at the same 4.319. Momentum does not break this: each rank keeps its own velocity,
+but the velocity is linear in the gradients too, so the mean of the velocities follows the velocity of the mean gradient
+(\cref{exo:dt:reducing-communication:3}). The equality depends on that linearity, and an optimiser that is not linear in the gradient loses it.
+
+\begin{failure}{wrong}{Local SGD with Adam}\label{brk:dt:reducing-communication:adam}
+\omcodes{code/distributed/09-reducing-communication/steps/s04_local_adam.py}{11-11,48-48,61-63,79-85}{Change \cref{lst:dt:reducing-communication:local}: AdamW at rate $3 \times 10^{-3}$, and the spread of its first moments across ranks.}\label{lst:dt:reducing-communication:adam}
+\omoutput{code/distributed/09-reducing-communication/outputs/s04_local_adam.txt}{Real. With AdamW, averaging the weights every step is a different run: worse by 0.46, with moments that disagree across ranks.}
+
+Nothing crashes. The ranks hold identical weights after every average, the loss falls, and a check that compares weights across ranks passes. Yet the
+run ends at 4.962 instead of 4.504, and its weights differ from the synchronous run's by 0.59. Adam keeps two moments per weight, and
+\cref{lst:dt:reducing-communication:local} averages only the weights. Each rank's moments follow its own gradients, so they spread: by the end the first
+moments of two ranks differ by 172\,\% of the largest, against 0\,\% when the gradients are averaged. Adam divides by the square root of the second
+moment, so the mean of the ranks' updates is not the update of the mean gradient. The fix is a decision, not a patch: average the optimiser state with
+the weights, which doubles or triples the bytes, or accept that local Adam is a different optimiser and tune it as one.
+\end{failure}
+
+Back to SGD, now with $H$ above 1: the bytes fall by $H$, and the question is what the loss does.
+
+\omcodes{code/distributed/09-reducing-communication/steps/s05_local_sweep.py}{61-62,79-82}{Change \cref{lst:dt:reducing-communication:local}: one final average whatever $H$, and a sweep of $H$ from 1 to 32.}\label{lst:dt:reducing-communication:sweep}
+\omoutput{code/distributed/09-reducing-communication/outputs/s05_local_sweep.txt}{Real, one seed. Up to $H = 4$ the loss does not move; at 32 it is 0.056 worse for a thirtieth of the bytes.}
+
+Up to four local steps the loss stays at 4.314 to 4.319, for a quarter of the bytes. At $H = 32$ it is 4.375 for 2.24\,MB instead of 67.28. These are
+single runs, so the differences of 0.005 at small $H$ are noise; \cref{lst:dt:reducing-communication:ratio} below repeats $H = 8$ over three seeds.
+Stich proved that \omterm{def:dt:reducing-communication:local}{local SGD} on convex problems converges at the rate of mini-batch SGD while communicating up to $\sqrt{T}$ times less often over $T$
+steps. Our model is not convex, but it shows the same shape: the ranks' weights do not drift far apart in a few steps, so averaging them loses little.
+Book~17 meets the same algorithm under the name of federated averaging, where the workers are phones.
+
+\section{Top-k and why it stalls}\label{sec:dt:reducing-communication:topk}
+
+The third way keeps the schedule and shrinks each message.
+
+\begin{definition}[Gradient compression]\label{def:dt:reducing-communication:compression}
+\emph{Gradient compression}\index{gradient compression} replaces the gradient each worker sends by a smaller encoding of it, from which the receivers
+compute an estimate of the mean gradient.
+\end{definition}
+
+\begin{definition}[Gradient sparsification]\label{def:dt:reducing-communication:sparsification}
+\emph{Gradient sparsification}\index{gradient sparsification} is the \omterm{def:dt:reducing-communication:compression}{gradient compression} that sends only some coordinates of the gradient, as (index, value)
+pairs, and counts the others as zero. \emph{Top-$k$} sparsification keeps the $k$ coordinates of largest magnitude.
+\end{definition}
+
+The pairs of different ranks have different indices, so they cannot be summed on the way round a ring. Each rank \omterm{def:dt:collectives-from-scratch:allgather}{all-gathers} everybody's pairs and
+sums them itself.
+
+\begin{failure}{nolearn}{Top-k without memory}\label{brk:dt:reducing-communication:topk}
+\omcodes{code/distributed/09-reducing-communication/steps/s06_topk.py}{5-5,11-11,26-53,56-56,62-62,73-73,77-77,86-89}{Change \cref{lst:dt:reducing-communication:bytes}: a table of methods, the dense one and top 1\,\%, sent as pairs through an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather}.}\label{lst:dt:reducing-communication:topk}
+\omoutput{code/distributed/09-reducing-communication/outputs/s06_topk.txt}{Real. One twenty-fifth of the bytes, and the loss stalls at 5.273.}
+
+Top 1\,\% sends 373 pairs of 8 bytes from each rank, and the \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} forwards three ranks' worth: 8\,952 bytes, 25 times fewer than the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, not
+100, since an index costs as much as a value and an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} sends $P - 1$ copies. The run does not diverge; it learns slowly and stops at 5.273 against
+4.319. The reason is in what is thrown away. A weight whose gradient is always small is never in the top 1\,\% and never moves: \cref{exo:dt:reducing-communication:4}
+counts 74\,\% of the weights that are never updated in 300 steps. Training goes on, on a quarter of the model.
+\end{failure}
+
+\section{Error feedback}\label{sec:dt:reducing-communication:feedback}
+
+\begin{definition}[Error feedback]\label{def:dt:reducing-communication:feedback}
+\emph{Error feedback}\index{error feedback} keeps, on each worker, the part of its gradients that compression did not send, called the residual, and adds it
+to the next gradient before compressing.
+\end{definition}
+
+Nothing is lost then, only delayed: a small coordinate accumulates until it is large enough to be sent.
+
+\omcodes{code/distributed/09-reducing-communication/steps/s07_error_feedback.py}{45-53,94-97}{Change \cref{lst:dt:reducing-communication:topk}: top 1\,\% of the gradient plus the residual; what is not sent becomes the next residual.}\label{lst:dt:reducing-communication:feedback}
+\omoutput{code/distributed/09-reducing-communication/outputs/s07_error_feedback.txt}{Real. The same bytes; the residual takes the loss from 5.273 to 4.673.}
+
+Two lines of state recover most of the loss: 4.673 for the same 8\,952 bytes. The invariant behind it is that, on each rank, everything sent plus the
+residual equals the sum of all its gradients; \texttt{test\_behaviour.py} checks it, and checks that a residual which is never reduced by what is sent
+breaks it. The gap that remains, 4.673 against 4.319, has a cause the next paper file names: momentum is applied after the sparse sum, so a coordinate
+sent once after twenty steps of waiting gets one step of momentum instead of twenty.
+
+\begin{paperfile}{Lin, Han, Mao, Wang and Dally 2017, ``Deep Gradient Compression: Reducing the Communication Bandwidth for Distributed Training''}\label{pap:dt:reducing-communication:dgc}
+\sfield{The problem} Data-parallel training on commodity networks spends its time exchanging gradients, and earlier sparsification methods lost
+accuracy at high compression.
+\sfield{The key idea} Send only the gradient values above a threshold, and accumulate the rest locally until they cross it, which is \omterm{def:dt:reducing-communication:feedback}{error feedback}.
+Four further techniques keep the accuracy: momentum correction, local gradient clipping, momentum factor masking, and a warm-up in which the sparsity
+rises from 75\,\% to 99.9\,\%.
+\sfield{The derivation} With momentum applied after the sparse exchange, a value sent after $T$ steps of accumulation loses the discount factors
+$\sum_{\tau<T} m^\tau$ it would have had. Momentum correction accumulates the velocity locally instead of the gradient, so that the sparse update
+approaches the dense one.
+\sfield{What actually mattered} The authors report that 99.9\,\% of the gradient exchange is redundant, and compression ratios from 270 to 600 times
+without losing accuracy: ResNet-50's gradient from 97\,MB to 0.35\,MB, 277 times, at 76.15\,\% top-1 against a 75.96\,\% baseline, and AlexNet 597
+times. The \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedups} are from a performance model, not measured: at 64 nodes, AlexNet trains about 30 times faster than one node with 10\,Gb/s
+Ethernet without compression, and more than 40 times faster with 1\,Gb/s Ethernet and compression.
+\sfield{What superseded it} Less a method than a condition: the gains assume slow links. On the adapters of the dated box, the break-even arithmetic of the weekend problem leaves no room for it on a model of our size; the paper itself names training on mobile devices, over poor connections, as a target.
+\sfield{A small reproduction} \Cref{lst:dt:reducing-communication:topk,lst:dt:reducing-communication:feedback}: at 1\,\% density, without the
+residual the loss stalls at 5.273, with it 4.673, for a dense 4.319. We did not implement momentum correction, and our ratio is 25, not 100, for the
+reasons of \cref{sec:dt:reducing-communication:topk}.
+\end{paperfile}
+
+\section{Quantising}\label{sec:dt:reducing-communication:quantise}
+
+\begin{definition}[Gradient quantisation]\label{def:dt:reducing-communication:quantisation}
+\emph{Gradient quantisation}\index{gradient quantisation} is the \omterm{def:dt:reducing-communication:compression}{gradient compression} that sends every coordinate with fewer bits, as an integer level and a
+shared scale.
+\end{definition}
+
+Two quantisers: 8 bits, 255 levels between minus and plus the largest value; and the sign alone, one bit, with the mean magnitude as the scale.
+Both are biased, so both get the residual of \cref{lst:dt:reducing-communication:feedback}, and the sign is also tried without it.
+
+\omcodes{code/distributed/09-reducing-communication/steps/s08_quantise.py}{3-3,54-66}{Change \cref{lst:dt:reducing-communication:feedback}: gather every rank's bytes and decode them; 8 bits per value, with \omterm{def:dt:reducing-communication:feedback}{error feedback}.}\label{lst:dt:reducing-communication:int8}
+\omcodes{code/distributed/09-reducing-communication/steps/s08_quantise.py}{69-87,98-98,102-102,128-132}{Add to \cref{lst:dt:reducing-communication:int8}: one bit per value, with and without feedback, and the rate as an argument.}\label{lst:dt:reducing-communication:quantise}
+\omoutput{code/distributed/09-reducing-communication/outputs/s08_quantise.txt}{Real. 8 bits lose nothing; the sign alone trains to 4.850; the sign with feedback diverges at rate 1 and trains at 0.25.}
+
+Eight bits with feedback end at 4.319, the dense number, for half the bytes: a quarter of the bits, but an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of three copies instead of a ring's
+one and a half. The sign alone reaches 4.850 for a sixteenth of the bytes. The surprise is the sign with feedback, which diverges at rate 1. The
+residual of a one-bit quantiser is as large as the gradient itself, and it is sent back steps later: \omterm{def:dt:reducing-communication:feedback}{error feedback} is a delay, and \cref{sec:dt:reducing-communication:staleness}
+shows that a delay lowers the largest stable rate. At rate 0.25 it trains, to 4.898, against 4.744 for the dense run at the same rate.
+\Cref{exo:dt:reducing-communication:5} follows the residual as it grows. Karimireddy and co-authors proved that \omterm{def:dt:reducing-communication:feedback}{error feedback} makes any compressor
+converge at the rate of SGD, with the step sizes of their analysis; our rate 1 was not one of them. QSGD takes the other route to an unbiased quantiser, rounding each value
+up or down at random with the right probabilities, and pays in variance instead.
+
+\section{When compression pays}\label{sec:dt:reducing-communication:pays}
+
+\omcodes{code/distributed/09-reducing-communication/steps/s09_ratio.py}{98-107,114-114,119-123,140-148}{Change \cref{lst:dt:reducing-communication:quantise}: \omterm{def:dt:reducing-communication:local}{local SGD} as one more method, and every method over three seeds.}\label{lst:dt:reducing-communication:ratio}
+\omoutput{code/distributed/09-reducing-communication/outputs/s09_ratio.txt}{Real, over three seeds. Bytes per rank per step and the final loss, with its standard error.}
+
+\Cref{fig:dt:reducing-communication:bytes} puts the table on one chart. \omterm{def:dt:reducing-communication:local}{Local SGD} at $H = 8$ costs 0.010 over three seeds, less than two standard
+errors of the difference, for an eighth of the bytes; 8 bits with feedback cost nothing for half; top 1\,\% with feedback costs 0.38 for a
+twenty-fifth. On bytes alone, \omterm{def:dt:reducing-communication:local}{local SGD} is the best method here.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=6cm,xmode=log,xmin=5000,xmax=400000,ymin=4.1,ymax=5.35,xlabel={bytes sent per rank per step},ylabel={validation loss},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(0.5,-0.3)},anchor=north,draw=none},legend cell align=left]
+\addplot[omMeth,thick,mark=o] table[x=bytes,y=loss]{figdata/distributed/09-reducing-communication/local.csv};
+\addplot[omThm,only marks,mark=*,visualization depends on={value \thisrow{pos}\as\where},
+  nodes near coords,point meta=explicit symbolic,every node near coord/.append style={font=\scriptsize,anchor=\where,inner sep=3pt},
+  error bars/.cd,y dir=both,y explicit]
+  table[x=bytes,y=loss,y error=se,meta=label]{figdata/distributed/09-reducing-communication/methods.csv};
+\legend{{local SGD, $H$ = 1 to 32 (right to left), one seed},{methods of \cref{lst:dt:reducing-communication:ratio}, three seeds}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Validation loss after 300 steps against the bytes each rank sends per step, log scale (\cref{lst:dt:reducing-communication:sweep,lst:dt:reducing-communication:ratio}).
+In the labels, pc is per cent. Every method sends fewer bytes than the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}; only \omterm{def:dt:reducing-communication:local}{local SGD} and 8 bits keep its loss. Data: \texttt{fig\_all.py}.}\label{fig:dt:reducing-communication:bytes}
+\end{omfigure}
+
+Bytes are not seconds. Compressing costs time on each rank, decoding costs more, and an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} is a different \omterm{def:dt:collectives-from-scratch:collective}{collective} from the ring. We time a
+step of each method, on loopback, as it is.
+
+\begin{failure}{wrong}{Compression saves time, from bytes alone}\label{brk:dt:reducing-communication:time}
+\omcodes{code/distributed/09-reducing-communication/steps/s10_cost.py}{2-2,7-7,13-13,108-108,110-110,116-116,118-118,123-123,129-133,149-155}{Change \cref{lst:dt:reducing-communication:ratio}: 25 steps per method, timed, with the time after the backward pass apart.}\label{lst:dt:reducing-communication:cost}
+\omoutput{code/distributed/09-reducing-communication/outputs/s10_cost.txt}{Timed on the laptop over loopback. Twenty-five times fewer bytes buy a few per cent of the step.}
+
+Read \cref{lst:dt:reducing-communication:ratio} alone and top 1\,\% with feedback is 25 times cheaper to communicate, so a report would say the
+communication time falls by 96\,\%. On loopback, the whole step goes from 7.87\,ms to 7.38, and the time after the backward pass, which holds the
+compression, the exchange, the decoding and the optimiser step, from 4.95 to 4.47\,ms. Loopback is faster than the 1\,000\,MB/s limit of the next listing, at which a quarter of a megabyte takes 0.22\,ms, so the bytes saved are worth almost nothing, while the selection of the top values, the gathering and the sums over ranks cost about as much
+as they save. Only \omterm{def:dt:reducing-communication:local}{local SGD}, which skips seven exchanges in eight, saves more than a third of the step. A claim about time needs a measurement of time, on the
+link the job will use.
+\end{failure}
+
+So we give the link a speed. \texttt{lab.collectives.throttle} makes each rank wait, after each send and receive, until the bytes could have passed a
+link of the given rate in each direction.
+
+\omcodes{code/distributed/09-reducing-communication/steps/s11_injected.py}{151-157}{Change \cref{lst:dt:reducing-communication:cost}: the same steps under injected limits of 1\,000, 100, 10 and 1\,MB/s.}\label{lst:dt:reducing-communication:injected}
+\omoutput{code/distributed/09-reducing-communication/outputs/s11_injected.txt}{Timed on the laptop, under injected limits. As the link slows, the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} grows with its bytes and the compressors barely move.}
+
+At 1\,000\,MB/s no compressor beats the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}: 6.9 to 8.7\,ms against 7.9. At 10\,MB/s the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} takes 31.3\,ms a step and top 1\,\% 8.2. At 1\,MB/s, the
+\omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} takes 234.5\,ms, the compute plus 224\,256 bytes at 1\,MB/s, and top 1\,\% 15.9 (\cref{fig:dt:reducing-communication:links}). The
+\omterm{def:dt:collectives-from-scratch:alphabeta}{latency-bandwidth model} of chapter~2 predicts each cell as $t + n/R$, with $t$ the loopback step time and $n$ the bytes; the weekend problem checks it, and
+adds what a step time leaves out: a compressed run needs more steps to reach the same loss. Top 1\,\% with feedback needs about twice the steps, so it
+wins only when its step is less than half as long, which on this model means below about 28\,MB/s.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=6cm,xmode=log,ymode=log,xmin=0.7,xmax=1400,ymin=4,ymax=300,x dir=reverse,
+  xlabel={injected link rate per rank and direction (MB/s)},ylabel={ms per step},xtick={1,10,100,1000},xticklabels={1,10,100,1\,000},
+  ytick={5,10,20,50,100,200},yticklabels={5,10,20,50,100,200},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left]
+\addplot[omThm,thick,mark=*] table[x=link,y=allreduce]{figdata/distributed/09-reducing-communication/links.csv};
+\addplot[omMeth,thick,mark=o] table[x=link,y=local8]{figdata/distributed/09-reducing-communication/links.csv};
+\addplot[omDef,thick,mark=square*] table[x=link,y=topk]{figdata/distributed/09-reducing-communication/links.csv};
+\addplot[omDef,thick,dashed,mark=square] table[x=link,y=topkfb]{figdata/distributed/09-reducing-communication/links.csv};
+\addplot[omProp,thick,mark=triangle*] table[x=link,y=int8fb]{figdata/distributed/09-reducing-communication/links.csv};
+\addplot[omStrat,thick,mark=diamond*] table[x=link,y=signfb]{figdata/distributed/09-reducing-communication/links.csv};
+\legend{all-reduce,local $H$ = 8,top 1\,\%,top 1\,\% + feedback,8 bits + feedback,sign + feedback}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Step time against the injected link rate, slower to the right, log scales (\cref{lst:dt:reducing-communication:injected}). One run per
+cell, mean of steps 6 to 25 on the slowest rank. The \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} grows with its 224\,256 bytes; the compressors stay near the compute time until the link
+is very slow. Data: \texttt{fig\_all.py}.}\label{fig:dt:reducing-communication:links}
+\end{omfigure}
+
+\section{Staleness}\label{sec:dt:reducing-communication:staleness}
+
+Every method so far keeps the ranks in step: no rank starts step $t+1$ before all have finished step $t$. The other family stops waiting. A worker that
+reads the weights, computes a gradient and sends it back finds that others have updated the weights meanwhile.
+
+\begin{definition}[Stale gradient]\label{def:dt:reducing-communication:stalegrad}
+A \emph{stale gradient}\index{stale gradient} is a gradient applied to weights other than those at which it was computed, because other updates were
+applied in between.
+\end{definition}
+
+\begin{definition}[Staleness]\label{def:dt:reducing-communication:staleness}
+The \emph{staleness}\index{staleness} of a gradient is the number of updates applied between the read of the weights it was computed at and its own
+update.
+\end{definition}
+
+Before building such a system, we measure \omterm{def:dt:reducing-communication:staleness}{staleness} alone, in one process and without randomness from timing: each step applies the gradient computed
+at the weights of $d$ steps before.
+
+\omcode{code/distributed/09-reducing-communication/steps/s12_staleness.py}{1}{38}{A new file: SGD in one process where every step uses a gradient computed $d$ steps late.}\label{lst:dt:reducing-communication:stale}
+\omcode{code/distributed/09-reducing-communication/steps/s12_staleness.py}{41}{46}{Add to \cref{lst:dt:reducing-communication:stale}: delays from 0 to 32, with and without momentum, at three rates each.}\label{lst:dt:reducing-communication:delays}
+\omoutput{code/distributed/09-reducing-communication/outputs/s12_staleness.txt}{Real, deterministic. Every row survives a delay up to a limit and diverges past it; the limit falls as the rate rises.}
+
+Without momentum, rate 4 survives a delay of 1, rate 2 a delay of 2, rate 1 a delay of 4: in all three, rate times largest delay is 4. Below its
+limit, a delay costs little, 4.829 against 4.840 at rate 2. Past it, the run diverges. With momentum 0.9, which multiplies the step along a steady
+direction by ten, the limits are lower still: our rate of 1 cannot take a delay of one step, and rate 0.0625 takes eight
+(\cref{fig:dt:reducing-communication:staleness}).
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.8cm,xmin=-0.3,xmax=6.3,ymin=4.2,ymax=5.5,xtick={0,1,2,3,4,5,6},xticklabels={0,1,2,4,8,16,32},
+  xlabel={delay $d$ (steps)},ylabel={validation loss},unbounded coords=discard,
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left]
+\addplot[omThm,thick,mark=*] table[x=position,y=m09r10000]{figdata/distributed/09-reducing-communication/staleness.csv};
+\addplot[omThm,thick,dashed,mark=o] table[x=position,y=m09r02500]{figdata/distributed/09-reducing-communication/staleness.csv};
+\addplot[omThm,thick,dotted,mark=triangle] table[x=position,y=m09r00625]{figdata/distributed/09-reducing-communication/staleness.csv};
+\addplot[omDef,thick,mark=square*] table[x=position,y=m00r40000]{figdata/distributed/09-reducing-communication/staleness.csv};
+\addplot[omDef,thick,dashed,mark=square] table[x=position,y=m00r20000]{figdata/distributed/09-reducing-communication/staleness.csv};
+\addplot[omDef,thick,dotted,mark=diamond] table[x=position,y=m00r10000]{figdata/distributed/09-reducing-communication/staleness.csv};
+\legend{momentum 0.9 rate 1,momentum 0.9 rate 0.25,momentum 0.9 rate 0.0625,no momentum rate 4,no momentum rate 2,no momentum rate 1}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Validation loss after 300 steps against the delay of every gradient, one process, deterministic (\cref{lst:dt:reducing-communication:delays}).
+A line ends where its run diverged. Rate 1 with momentum has a single point, at delay 0. Data: \texttt{fig\_all.py}.}\label{fig:dt:reducing-communication:staleness}
+\end{omfigure}
+
+Why rate times delay? On a quadratic of curvature $\lambda$, gradient descent with a gradient $d$ steps late is $x_{t+1} = x_t - \eta\lambda\,x_{t-d}$,
+and \cref{exo:dt:reducing-communication:6} finds that it is stable only while $\eta\lambda < 2\sin\bigl(\pi/(2(2d+1))\bigr)$, which tends to
+$\pi/(2d)$. The tolerable delay is inversely proportional to the rate: a worker allowed to lag by $d$ steps requires a rate about $d$ times smaller, and
+the rate is what made the run fast. The same arithmetic explained the sign quantiser's divergence: \omterm{def:dt:reducing-communication:feedback}{error feedback} delivers part of each gradient
+late.
+
+\section{Parameter servers}\label{sec:dt:reducing-communication:ps}
+
+\begin{definition}[Parameter server]\label{def:dt:reducing-communication:ps}
+A \emph{parameter server}\index{parameter server} is a process that holds the model's weights and its optimiser, receives gradients from workers,
+applies them, and sends the updated weights back.
+\end{definition}
+
+\begin{definition}[Asynchronous SGD]\label{def:dt:reducing-communication:async}
+In \emph{asynchronous SGD}\index{asynchronous SGD}, each worker's gradient is applied as soon as it arrives, without waiting for the other workers;
+the gradients are therefore stale.
+\end{definition}
+
+\Cref{fig:dt:reducing-communication:ps} sets the two shapes side by side. We build the left one on sockets: rank 0 is the server, ranks 1 to 3 are
+workers, and the server applies gradients in the order they arrive. It tags each set of weights with a version number, so a gradient's \omterm{def:dt:reducing-communication:staleness}{staleness} is the
+server's version when it arrives minus the version it was computed at.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,node/.style={circle,draw,fill=omDef!25,minimum size=0.55cm,inner sep=0pt}]
+\node[font=\small] at (0,2.1) {parameter server};
+\node[draw,fill=omThm!20,rounded corners,minimum width=1.6cm,minimum height=0.6cm] (ps) at (0,1.2) {server};
+\foreach \w/\x/\a in {1/-1.6/south west,2/0/south,3/1.6/south east} {
+  \node[node] (w\w) at (\x,-0.6) {\w};
+  \draw[->,thick,omThm] (w\w.north) to[bend left=18] (ps.\a);
+  \draw[->,thick,omDef] (ps.\a) to[bend left=18] (w\w.north);
+}
+\node[font=\scriptsize,text=omThm] at (-1.45,0.45) {$g$};
+\node[font=\scriptsize,text=omDef] at (-0.6,0.05) {$w$};
+\node[align=center,font=\scriptsize] at (0,-1.5) {one link carries everything;\\each gradient applied on arrival};
+\begin{scope}[shift={(5.8,0.3)}]
+\node[font=\small] at (0,1.8) {ring all-reduce};
+\foreach \r in {0,...,3} { \node[node] (r\r) at ({90-90*\r}:1.1) {\r}; }
+\foreach \a/\b in {0/1,1/2,2/3,3/0} { \draw[->,thick,omThm] (r\a) to[bend left=25] (r\b); }
+\node[align=center,font=\scriptsize] at (0,-1.8) {every link carries a share;\\all ranks step together};
+\end{scope}
+\end{tikzpicture}
+
+\omcaption{Two ways to share gradients among four processes. Left: workers send gradients $g$ to a server and get weights $w$ back, each on its own
+schedule (\cref{lst:dt:reducing-communication:ps}). Right: the ring of chapter~2, where each rank sends to its neighbour and nobody holds the master copy.
+Schematic.}\label{fig:dt:reducing-communication:ps}
+\end{omfigure}
+
+\omcode{code/distributed/09-reducing-communication/steps/s13_ps.py}{1}{25}{A new file: weights travel as one flat vector.}\label{lst:dt:reducing-communication:psflat}
+\omcode{code/distributed/09-reducing-communication/steps/s13_ps.py}{28}{58}{Add to \cref{lst:dt:reducing-communication:psflat}: the server applies each gradient as it arrives, and counts its \omterm{def:dt:reducing-communication:staleness}{staleness}.}\label{lst:dt:reducing-communication:ps}
+\omcode{code/distributed/09-reducing-communication/steps/s13_ps.py}{61}{99}{Add to \cref{lst:dt:reducing-communication:ps}: workers compute gradients at the weights they last received; three runs of 300 updates.}\label{lst:dt:reducing-communication:psrun}
+
+The rate is 0.0625 with momentum 0.9, the one rate of \cref{lst:dt:reducing-communication:delays} that survived a delay of more than two.
+
+\begin{failure}{wrong}{A parameter server reported from one run}\label{brk:dt:reducing-communication:once}
+\omoutput{code/distributed/09-reducing-communication/outputs/s13_ps.txt}{Timed on the laptop: the order of arrival is a race. Three runs of the same code and seeds end at three losses.}
+
+Every run uses the same seeds, the same data per worker, the same code. They end at 5.215, 5.283 and 5.289, because the order in which gradients reach
+the server depends on scheduling, and each order is a different sequence of updates at different \omterm{def:dt:reducing-communication:staleness}{staleness}. A report that runs the job once and
+compares its 5.215 with a synchronous baseline is comparing one draw of a random variable with a number; a difference of 0.07, the spread of these three, means nothing. Run it several times and report the spread, or make the order deterministic in tests, as \cref{lst:dt:reducing-communication:stale} did.
+\end{failure}
+
+The \omterm{def:dt:reducing-communication:staleness}{staleness} counts explain the loss. With three workers, a gradient typically arrives after the other two have been applied: 160 to 180 of the 300 have \omterm{def:dt:reducing-communication:staleness}{staleness} 2, and the rest scatter from 0 to more than 3. \Cref{lst:dt:reducing-communication:delays} gave 5.236 for a fixed delay of 2 at this rate; the three runs scatter around it, from 5.215 to 5.289, as their delays scatter around 2.
+
+Why would anyone accept this? Because a synchronous step waits for the slowest worker, and chapter~18 returns to how often one worker is slow. We slow
+one worker by 30\,ms per gradient and compare.
+
+\omcodes{code/distributed/09-reducing-communication/steps/s14_straggler_vs_async.py}{3-3,14-14,29-50}{Change \cref{lst:dt:reducing-communication:ps}: a synchronous server that waits for all three gradients and steps once with their mean.}\label{lst:dt:reducing-communication:sync}
+\omcodes{code/distributed/09-reducing-communication/steps/s14_straggler_vs_async.py}{52-52,55-55,60-63,85-85,89-89,98-99,104-104,107-107,112-112,115-115,124-127}{Add to \cref{lst:dt:reducing-communication:sync}: a timer, one slow worker, and three runs.}\label{lst:dt:reducing-communication:straggler}
+\omoutput{code/distributed/09-reducing-communication/outputs/s14_straggler_vs_async.txt}{Timed on the laptop. Asynchronous training does not wait for the straggler and takes less than half the time.}
+
+Both consume 300 gradients. The asynchronous server is done in 2.24\,s, the synchronous one in 5.23, since every synchronous step waits for the slow
+worker. At the same rate the synchronous run ends worse, 5.359 against 5.231, because it takes 100 steps instead of 300. With the rate tripled for its
+batch of three gradients, chapter~8's linear rule, it ends at 5.207, better than the asynchronous run, in more than twice the time. A second, uncaptured
+execution of the asynchronous run ended at 5.393: the failure above applies here too, and with a straggler the spread is wider.
+
+In 2016 Chen and co-authors described distributed training of deep models as typically asynchronous, to maximise the rate of updates, and argued for synchronous training with backup workers instead: start $n + b$ workers and step with the first $n$ gradients to arrive, which keeps the gradients fresh
+while no longer waiting for the slowest (\cref{exo:dt:reducing-communication:8}). Synchronous \omterm{def:dt:data-parallelism:dp}{data parallelism} on fast \omterm{def:dt:collectives-from-scratch:collective}{collectives} is what the rest of this book uses.
+
+\section{Lock-free updates}\label{sec:dt:reducing-communication:lockfree}
+
+One machine can play the same game with shared memory instead of sockets. Several processes update one weight vector; the question is whether they
+must take turns.
+
+\begin{definition}[Lock-free training]\label{def:dt:reducing-communication:lockfree}
+In \emph{lock-free training}\index{lock-free training}, several threads or processes read and update shared weights without any lock, so an update can
+be computed from weights that another is changing, and can overwrite another's update.
+\end{definition}
+
+The setting where this was proved safe is sparse: each example touches a few weights, so two updates rarely meet. We build such a problem, a
+logistic regression where each of 40\,000 examples has 10 non-zero features out of 10\,000.
+
+\omcode{code/distributed/09-reducing-communication/steps/s15_hogwild.py}{1}{37}{A new file: a sparse logistic regression, and SGD that updates a shared vector with a lock or without one.}\label{lst:dt:reducing-communication:hogwildsgd}
+\omcode{code/distributed/09-reducing-communication/steps/s15_hogwild.py}{40}{61}{Add to \cref{lst:dt:reducing-communication:hogwildsgd}: one process, then four with a lock, then four without, twice.}\label{lst:dt:reducing-communication:hogwild}
+\omoutput{code/distributed/09-reducing-communication/outputs/s15_hogwild.txt}{Timed on the laptop. Without locks four processes are twice as fast as one and reach the same loss; with a lock they are six times slower than one.}
+
+Without a lock, four processes run three epochs in 0.29 to 0.34\,s against 0.66 for one, and reach 0.16991 and 0.16985 against 0.16949: within 0.0005. With a lock around each update they take 3.85\,s, more than ten times the lock-free time and slower than one process: every
+update now waits for a lock that the others hold most of the time. Our update, a NumPy subtraction into \texttt{w[j]}, is a read, a computation and a write; two
+processes that touch the same weight can lose one of the two updates. On this problem it happens rarely enough not to show in the loss.
+
+\begin{paperfile}{Niu, Recht, R\'e and Wright 2011, ``Hogwild!: A Lock-Free Approach to Parallelizing Stochastic Gradient Descent''}\label{pap:dt:reducing-communication:hogwild}
+\sfield{The problem} Parallel SGD schemes of the time locked memory or synchronised workers, and the authors call that locking performance-destroying.
+\sfield{The key idea} Let processors update shared memory without locks, with the possibility of overwriting each other's work. When the problem is
+sparse, meaning that most gradient updates modify a small part of the weights, overwrites are rare and introduce little error.
+\sfield{The derivation} Measures of sparsity ($\Omega$, $\Delta$, $\rho$) bound how often two updates touch the same coordinates. With a lag between
+the read and the update of at most $\tau$, the step size is reduced by a factor that grows with $\tau$; for $\tau = 0$ the rate is that of serial SGD,
+and a similar rate holds when $\tau = o(n^{1/4})$. The analysis assumes that adding a scalar to one coordinate is atomic.
+\sfield{What actually mattered} A nearly optimal rate of convergence on sparse problems, a near-linear \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} in the number of processors, and
+experiments where Hogwild! beat a locking round-robin scheme by an order of magnitude.
+\sfield{What superseded it} Dense neural networks, where every update writes every weight: the sparsity the proof assumes is absent, and this book trains them with synchronous \omterm{def:dt:data-parallelism:dp}{data parallelism} instead.
+\sfield{A small reproduction} \Cref{lst:dt:reducing-communication:hogwild}: a 2-times \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} on four processes, the same loss, and a locked version
+more than ten times slower than the lock-free one. On TinyGPT, where every update is dense, \cref{exo:dt:reducing-communication:7} finds almost no
+\omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup}.
+\end{paperfile}
+
+\section{Which one when}\label{sec:dt:reducing-communication:which}
+
+\begin{enumerate}
+\item Measure first. On fast links, the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of a small model costs little, and compression's encoding can eat its savings
+(\cref{brk:dt:reducing-communication:time}).
+\item Overlap before compressing. Chapter~3's buckets hide communication behind the backward pass at no cost in loss.
+\item \omterm{def:dt:reducing-communication:local}{Local SGD} is the cheapest saving with SGD: a few local steps cost nothing measurable here. With Adam, decide what happens to the moments.
+\item Compression needs \omterm{def:dt:reducing-communication:feedback}{error feedback}, and a biased compressor with feedback needs a lower rate. Count the bytes the \omterm{def:dt:collectives-from-scratch:collective}{collective} really sends:
+\omterm{def:dt:collectives-from-scratch:allgather}{all-gathers} grow with the number of ranks.
+\item Compression pays below a break-even link rate that depends on the model's bytes, its compute time and the extra steps. Compute it from your
+measurements before building anything.
+\item Asynchrony trades waiting for \omterm{def:dt:reducing-communication:staleness}{staleness}, and \omterm{def:dt:reducing-communication:staleness}{staleness} costs rate. Prefer synchronous training with backup workers, and if you run
+asynchronously, report several runs.
+\item Lock-free updates pay on sparse problems in shared memory, and only there.
+\end{enumerate}
+
+\begin{dated}{2026-11}{The links compression competes with}\label{dat:dt:reducing-communication:links}
+In November 2026, NVIDIA's adapter page describes the ConnectX-7 network card as providing up to four ports and 400\,Gb/s of throughput, 50\,GB/s; the
+Deep Gradient Compression paper of 2017 targeted commodity 1\,Gb/s Ethernet, 125\,MB/s. At 50\,GB/s our model's 224\,256 bytes take 4.5\,$\mu$s,
+against a step of about 8\,ms: compression cannot pay. Even at 125\,MB/s they take 1.8\,ms, and the weekend problem finds our break-even rate below
+that. Interconnects change faster than this book.
+\end{dated}
+
+\begin{omsources}
+\item Lin, Han, Mao, Wang and Dally, ``Deep Gradient Compression: Reducing the Communication Bandwidth for Distributed Training'', ICLR, 2018.
+\item Niu, Recht, R\'e and Wright, ``Hogwild!: A Lock-Free Approach to Parallelizing Stochastic Gradient Descent'', 2011.
+\item Alistarh, Grubic, Li, Tomioka and Vojnovic, ``QSGD: Communication-Efficient SGD via Gradient Quantization and Encoding'', 2016.
+\item Stich, ``Local SGD Converges Fast and Communicates Little'', 2018.
+\item Karimireddy, Rebjock, Stich and Jaggi, ``Error Feedback Fixes SignSGD and other Gradient Compression Schemes'', 2019.
+\item Chen, Pan, Monga, Bengio and Jozefowicz, ``Revisiting Distributed Synchronous SGD'', 2016.
+\item NVIDIA, ``Ethernet Adapters'' product page, accessed November 2026.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:reducing-communication:1}
+A gradient has $n$ values of 4 bytes. Show that a \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} sends $2(P-1)/P \cdot 4n$ bytes per rank and that an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of a payload of $c$
+bytes per rank sends $(P-1)c$. Recover the four byte counts of \cref{lst:dt:reducing-communication:ratio} from $n = 37\,376$, and find, for each
+compressor, the number of ranks beyond which it sends more than the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:reducing-communication:2}
+\Cref{lst:dt:reducing-communication:accumulate} sends a quarter of the bytes and loses 0.555. Using chapter~8, explain the loss, say what you would
+change to recover it, and say in what situation accumulation is the right choice anyway.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:reducing-communication:3}
+Prove that with SGD and momentum, ranks that average their weights after every step, each keeping its own velocity, follow the run that averages
+gradients, in exact arithmetic. Then show where the argument fails for Adam.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:reducing-communication:4}
+Run \texttt{exercises/topk\_coverage.py}, which counts the weights that top 1\,\% ever updates in 300 steps, with and without \omterm{def:dt:reducing-communication:feedback}{error feedback}, on four
+ranks simulated in one process. Explain both counts, and why \omterm{def:dt:reducing-communication:feedback}{error feedback} still leaves weights untouched.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:reducing-communication:5}
+Run \texttt{exercises/sign\_rates.py}: the sign with and without feedback, and the dense run, at rates 1, 0.5, 0.25 and 0.125, then the size of rank
+0's residual over the first 50 steps at rate 1. At which rates does feedback help, and why does it diverge at the larger ones?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:reducing-communication:6}
+Run \texttt{exercises/delay\_bound.py}, which finds the largest stable $a = \eta\lambda$ of $x_{t+1} = x_t - a\,x_{t-d}$ for delays 0 to 32. Compare
+it with $2\sin(\pi/(2(2d+1)))$, find the limit of $a\,d$, and compare with the product of rate and largest delay in
+\cref{lst:dt:reducing-communication:delays}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:reducing-communication:7}
+Run \texttt{exercises/hogwild\_dense.py}: lock-free SGD on TinyGPT, four processes sharing one model, against one process and a locked version.
+Compare the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} with \cref{lst:dt:reducing-communication:hogwild} and explain the difference. What property of the problem does the lock-free
+\omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} need?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:reducing-communication:8}
+Run \texttt{exercises/backup\_workers.py}, a model of synchronous steps that wait for the first $n = 16$ of $n + b$ workers, when step times are
+lognormal and one in fifty is five times slower. How do the mean step and the useful gradients per machine change with $b$? How many backup workers
+would you buy?
+\end{exercise}
+
+\section{Problem: The bandwidth budget}
+
+\begin{problem}[{Weekend problem --- The bandwidth budget}]\label{pb:dt:reducing-communication:1}
+A method sends $n_m$ bytes per rank per step, takes $t_m$ seconds per step on a link it does not wait for, and needs $1 + \kappa_m$ times the steps of
+the dense run to reach the dense run's loss. \texttt{exercises/break\_even.py} measures $\kappa_m$ on simulated ranks and reads $n_m$ and $t_m$ from
+\cref{lst:dt:reducing-communication:ratio,lst:dt:reducing-communication:cost}.
+
+\medskip\noindent\textbf{Part I --- The model.}
+\begin{enumerate}
+\item With a link of $R$ bytes per second in each direction, model the step time as $t_m + n_m/R$. Check the model against the measured cells of
+\cref{lst:dt:reducing-communication:injected}, and find the cell where it fails worst. Why there?
+\item The time to target is $S(1 + \kappa_m)(t_m + n_m/R)$ for $S$ dense steps. Show that a method beats the dense run exactly when $R$ is below the
+break-even rate
+\[
+R^* = \frac{n_d - (1 + \kappa_m)\,n_m}{(1 + \kappa_m)\,t_m - t_d},
+\]
+and interpret the cases where the numerator or the denominator is negative.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Our model.}
+\begin{enumerate}[resume]
+\item Run the script. Give $\kappa$ and $R^*$ for top 1\,\%, top 1\,\% with feedback, 8 bits with feedback, and the sign with feedback at rate 0.25.
+Which result rests on a difference of step times smaller than the noise of \cref{lst:dt:reducing-communication:injected}?
+\item Why does $\kappa$ need the target reached on the same validation measure, and not the final loss after 300 steps?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Other models and links.}
+\begin{enumerate}[resume]
+\item For a model $k$ times larger in every layer's width, how do $n$ and $t$ scale, and so $R^*$? Is a larger model more or less likely to gain
+from compression on a given link?
+\item With the link of the dated box, what would $\kappa$ have to be for top 1\,\% with feedback to pay on our model? What does this say about where
+compression is used?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:dt:reducing-communication:1}
+Why did synchronous \omterm{def:dt:data-parallelism:dp}{data parallelism} replace asynchronous \omterm{def:dt:reducing-communication:ps}{parameter servers} for training large neural networks?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:dt:reducing-communication:2}
+Top-$k$ sparsification at 1\,\% stalls training. What is missing, and why does it fix the stall?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:reducing-communication:3}
+You compress gradients 25 times and the step time does not change. What do you measure, and what would make compression worth it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:dt:reducing-communication:4}
+You switch a data-parallel run to \omterm{def:dt:reducing-communication:local}{local SGD} with $H = 8$ and it uses AdamW. What can go wrong, and what are the options?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:dt:reducing-communication:5}
+How much \omterm{def:dt:reducing-communication:staleness}{staleness} can SGD tolerate? Give the scaling with the learning rate and the role of momentum.
+\end{interviewq}

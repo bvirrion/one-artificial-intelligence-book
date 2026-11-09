@@ -1,0 +1,85 @@
+import copy
+
+import numpy as np
+import torch
+from lab.rl_control import CartPole
+from lab.rl_replay import ReplayBuffer
+from torch import nn
+
+GAMMA = 0.99
+
+
+def make_net():
+    return nn.Sequential(nn.Linear(4, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 2))
+
+
+def greedy(net, s):
+    with torch.no_grad():
+        return int(net(torch.as_tensor(s, dtype=torch.float32)).argmax())
+
+
+def score(net, episodes=5, seed=1000):
+    """The mean return of the greedy policy, with no exploring, on separate episodes."""
+    env, returns = CartPole(), []
+    for i in range(episodes):
+        s, total, over = env.reset(seed + i), 0.0, False
+        while not over:
+            s, r, terminated, truncated, _ = env.step(greedy(net, s))
+            total += r
+            over = terminated or truncated
+        returns.append(total)
+    return float(np.mean(returns))
+
+
+def explore_rate(t):
+    return max(0.05, 1 - 0.95 * t / 10000)
+
+
+def train(seed, steps=15000, replay=True, target_net=True, watch=None):
+    """Either part can be switched off. No replay means a batch of one, the newest move, every move."""
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    net = make_net()
+    frozen = copy.deepcopy(net)
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+    env = CartPole()
+    buffer = ReplayBuffer(20000, (4,), (), seed)
+    s = env.reset(seed)
+    curve = []
+    for t in range(1, steps + 1):
+        a = int(rng.integers(2)) if rng.random() < explore_rate(t) else greedy(net, s)
+        s2, r, terminated, truncated, _ = env.step(a)
+        buffer.add(s, a, r, s2, terminated)
+        if not replay or (t % 2 == 0 and buffer.size >= 64):
+            batch = buffer.sample(64) if replay else (buffer.s[[buffer.next - 1]], buffer.a[[buffer.next - 1]],
+                                                      buffer.r[[buffer.next - 1]], buffer.s2[[buffer.next - 1]],
+                                                      buffer.terminated[[buffer.next - 1]])
+            xs, acts, rs, xs2, ends = (torch.as_tensor(v) for v in batch)
+            with torch.no_grad():
+                bootstrap = frozen if target_net else net
+                target = rs + GAMMA * (1 - ends) * bootstrap(xs2).max(dim=1).values
+            loss = nn.functional.smooth_l1_loss(net(xs).gather(1, acts[:, None])[:, 0], target)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        if t % 500 == 0:
+            frozen.load_state_dict(net.state_dict())
+        s = env.reset() if terminated or truncated else s2
+        if t % 1000 == 0:
+            curve.append(score(net))
+            if watch is not None:
+                watch(t, net, buffer)
+    return curve
+
+
+print("seed  best check of training   final net, 100 new episodes, greedy")
+best, final = [], []
+for seed in range(5):
+    nets = []
+    curve = train(seed, watch=lambda t, net, buffer, nets=nets: nets.append(copy.deepcopy(net)))
+    fresh = score(nets[int(np.argmax(curve))], episodes=100, seed=5000)
+    last = score(nets[-1], episodes=100, seed=5000)
+    best.append(max(curve))
+    final.append(last)
+    print(f"{seed:4d}  {max(curve):22.1f}  {last:8.1f}  the best net on new episodes: {fresh:.1f}")
+print(f"mean  {np.mean(best):22.1f}  {np.mean(final):8.1f}")

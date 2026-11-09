@@ -1,0 +1,299 @@
+\chapter{The KV Cache}\label{ch:inf:the-kv-cache}
+
+The sampler of chapter~1 repeats its work: to write each token it reads the whole text again, although only the last token is new. We add a cache, and each step becomes several times cheaper, more so as the text grows. Then we plant one off-by-one in a position. The model runs at the same speed, writes the same plausible sentence, raises no error, and is a little worse at every word. Only a test that compares the cached path with the plain one catches it, and we write that test before we need it.
+
+\section{What generation recomputes}
+
+Look at what one decode step does in a model without a cache. To predict token $t + 1$, every block computes a query, a key and a value for every position from $0$ to $t$. But causal attention means that position $i$ only ever looks at positions up to $i$, so the key and value of position $i$ depend on tokens $0$ to $i$ alone. They were the same at the previous step, and the step before. Only the newest position has anything new to compute. Let us count the waste.
+
+\omcode{code/inference/02-the-kv-cache/steps/s01_waste.py}{1}{14}{A new file: key-and-value pairs computed by one generation, with and without a cache.}\label{lst:inf:the-kv-cache:waste}
+\omoutput{code/inference/02-the-kv-cache/outputs/s01_waste.txt}{For 100 tokens after a prompt of 16, 26\,200 pairs without a cache against 460 with one: 57 times as many.}
+
+Without a cache, a generation of $n$ tokens after a prompt of $P$ computes keys and values for $nP + n(n - 1)/2$ positions in each block: the work grows as the square of the output. With a cache each position is computed once. The ratio grows with the length, which is why chapter~1's gaps grew from one token to the next.
+
+\begin{definition}[KV cache, incremental decoding]\label{def:inf:the-kv-cache:cache}
+A \emph{KV cache}\index{KV cache} stores, for every block of a transformer, the key and value vectors of every position processed so far. \emph{Incremental decoding}\index{incremental decoding} uses it: each step computes the query, key and value of the new positions only, appends their keys and values to the cache, and lets the new queries attend to everything stored.
+\end{definition}
+
+\Cref{fig:inf:the-kv-cache:triangle} draws the two ways side by side. Only keys and values are stored. The queries of old positions are never needed again, since no new token's output depends on them, and neither are the outputs of old positions. That is why the cache is named after two of the three projections.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.42cm,y=0.42cm,font=\footnotesize]
+\foreach \r in {0,1,2,3,4,5} {
+  \foreach \c in {0,1,2,3,4,5,6,7,8} {
+    \pgfmathtruncatemacro{\last}{3+\r}
+    \ifnum\c<\last \fill[ocRed!35] (\c,-\r) rectangle ++(0.9,0.9); \fi
+    \ifnum\c=\last \fill[omDef!70] (\c,-\r) rectangle ++(0.9,0.9); \fi
+    \ifnum\c>\last \draw[gray!40] (\c,-\r) rectangle ++(0.9,0.9); \fi
+  }
+  \node[left] at (-0.2,-\r+0.45) {step \r};
+}
+\node[above] at (4.5,1.1) {positions};
+\begin{scope}[xshift=6.2cm]
+\foreach \r in {0,1,2,3,4,5} {
+  \foreach \c in {0,1,2,3,4,5,6,7,8} {
+    \pgfmathtruncatemacro{\last}{3+\r}
+    \ifnum\c<\last \fill[gray!25] (\c,-\r) rectangle ++(0.9,0.9); \fi
+    \ifnum\c=\last \fill[omDef!70] (\c,-\r) rectangle ++(0.9,0.9); \fi
+    \ifnum\c>\last \draw[gray!40] (\c,-\r) rectangle ++(0.9,0.9); \fi
+  }
+}
+\node[above] at (4.5,1.1) {positions};
+\end{scope}
+\end{tikzpicture}
+
+\omcaption{Keys and values computed at each decode step after a prompt of 3 tokens. Left, with no cache: every step recomputes all earlier positions (red) and one new one (blue). Right, with a cache: only the new position is computed; the grey ones are read from memory.}\label{fig:inf:the-kv-cache:triangle}
+\end{omfigure}
+
+\section{Saving keys and values}
+
+We start inside one block, with one new token. Its query attends to the keys of all positions so far, and the weights mix their values. That is the last row of the attention matrix, computed alone.
+
+\omcode{code/inference/02-the-kv-cache/steps/s02_attention_step.py}{1}{18}{A new file: the attention of the newest position only, from stored keys and values.}\label{lst:inf:the-kv-cache:step}
+\omoutput{code/inference/02-the-kv-cache/outputs/s02_attention_step.txt}{One query against 16 keys, one row of weights, and the same output as the full pass to within rounding.}
+
+The newest position needs no mask: it may look at everything before it. Now we grow the stored keys and values one position at a time, as generation does, and compare each step with the full pass.
+
+\omcode{code/inference/02-the-kv-cache/steps/s03_shapes.py}{11}{19}{Replace everything from the first line that starts \texttt{k =} to the end: a cache of 13 positions, then three steps, each appending one key and one value.}\label{lst:inf:the-kv-cache:shapes}
+\omoutput{code/inference/02-the-kv-cache/outputs/s03_shapes.txt}{The time axis of the stored keys grows by one per step, and each step matches the full pass.}
+
+\section{The first cached step}
+
+Now the whole model. A step takes the new token ids and the cache, a list with one pair of keys and values per block. Each new token gets its position, which is the number of positions already cached, then flows through the blocks as in Book~5's model, except that attention reads the stored keys and values. The mask also needs care: the new positions are rows \texttt{start} to \texttt{end} of the full causal mask, and they may see columns \texttt{0} to \texttt{end}. During the prefill there are many new positions and the mask matters; afterwards there is one, and it masks nothing.
+
+\omcode{code/inference/02-the-kv-cache/steps/s04_model.py}{1}{25}{A new file: one cached step through every block of the base model.}\label{lst:inf:the-kv-cache:model}
+\omcode{code/inference/02-the-kv-cache/steps/s04_model.py}{28}{41}{Add this at the end: a greedy loop with one prefill and then one token per step.}\label{lst:inf:the-kv-cache:greedy}
+\omoutput{code/inference/02-the-kv-cache/outputs/s04_model.txt}{The same sentence as chapter~1's greedy run.}
+
+\begin{definition}[Cache position]\label{def:inf:the-kv-cache:position}
+The \emph{cache position}\index{cache position} of a sequence is the number of positions its cache holds. The next token's position embedding, and the first row of the causal mask it uses, are both at the cache position.
+\end{definition}
+
+\section{Testing against the slow path}
+
+The output looks right, but a sentence is a weak test. Here is a strong one: feed real text through the cached path, a prompt of 16 and then one token at a time, and compare the logits at every position with one plain pass of the model over the same text. They should agree to within rounding. We also compute the validation loss through the cache, which should be the model's own.
+
+\omcodes{code/inference/02-the-kv-cache/steps/s05_equal.py}{2-2,4-4,7-7,42-61}{Starting from \cref{lst:inf:the-kv-cache:greedy}: add the imports of \texttt{F} and \texttt{load\_corpus} and the validation text, then replace the end by the comparison.}\label{lst:inf:the-kv-cache:equal}
+\omoutput{code/inference/02-the-kv-cache/outputs/s05_equal.txt}{Agreement to about $2\times10^{-5}$ over 4\,096 positions, and a loss of 2.4901 nats per token on these windows.}
+
+What tolerance? The two paths add the same numbers in different orders, and float32 keeps about seven significant digits. Logits here are of order 10, and they come out of sums of a few hundred terms, so differences of order $10^{-5}$ are rounding. A real bug moves a logit by much more, as we are about to see. A tolerance of $10^{-4}$ separates the two with room on both sides; on another machine, or in float16, it must be recomputed.
+
+\section{An off-by-one that still writes English}
+
+\begin{failure}{wrong}{The position of the last token instead of the new one}\label{brk:inf:the-kv-cache:offbyone}
+Off-by-ones gather around positions: the new token's position is the \omterm{def:inf:the-kv-cache:position}{cache position}, while the last token's is one less, and both are easy to call ``the current position''. Make that one-character mistake.
+\omcode{code/inference/02-the-kv-cache/steps/s06_position_bug.py}{15}{15}{In the file of \cref{lst:inf:the-kv-cache:equal}, change this line: every new position is one too small.}\label{lst:inf:the-kv-cache:bug}
+\omoutput{code/inference/02-the-kv-cache/outputs/s06_position_bug.txt}{The comparison fails by a factor of about $10^5$. The loss rises by only 0.003 nats, and the sentence is word for word the same.}
+Nothing crashes, the speed is the same, and the greedy sample is identical. The loss through the cache is worse by three thousandths of a nat per token: on any held-out score you would round it away. The model was trained with random windows, so it has learned to cope with tokens at any position, and a shift of one position is a small insult. It is still an insult at every token of every request. The logit comparison sees it at once, and \cref{fig:inf:the-kv-cache:parity} shows where: from position 1 onwards, every position differs by a large amount. Run that comparison in your tests, on real text, at the full block size; a sample, a loss and a benchmark will all pass.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=10.5cm,height=5cm,xlabel={position},ylabel={largest logit difference},xmin=0,xmax=127,ymin=1e-7,ymax=100,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.98,0.5)},anchor=east,draw=none,fill=white},table/col sep=comma]
+\addplot[omDef,thick] table[x=position,y=right]{figdata/inference/02-the-kv-cache/parity.csv};
+\addplot[ocRed,thick] table[x=position,y=off_by_one]{figdata/inference/02-the-kv-cache/parity.csv};
+\legend{cache position right,one too small}
+\end{semilogyaxis}
+\end{tikzpicture}
+
+\omcaption{The cached path against one plain pass of the base model, on one validation window of 128 tokens, fed one token at a time. Right, the differences are rounding, near $10^{-5}$. One position too small, they are of order 1 from position 1 on. Data: \texttt{fig\_kv.py}.}\label{fig:inf:the-kv-cache:parity}
+\end{omfigure}
+
+The mask has its own trap. Slice it from row 0 instead of from the \omterm{def:inf:the-kv-cache:position}{cache position}, and the prefill still works, since it starts at 0.
+
+\begin{failure}{crashes}{A mask sliced from the wrong row}\label{brk:inf:the-kv-cache:mask}
+\omcodes{code/inference/02-the-kv-cache/steps/s07_mask_slice.py}{25-25,50-57}{In the file of \cref{lst:inf:the-kv-cache:equal}, change the mask's slice, and replace the end by a prefill and one cached step.}\label{lst:inf:the-kv-cache:mask}
+\omoutput{code/inference/02-the-kv-cache/outputs/s07_mask_slice.txt}{The prefill passes; the first cached step fails, in a reshape.}
+The message is about a reshape, three lines below the mistake. The mask of shape $(17, 17)$ met scores of shape $(1, 4, 1, 17)$, and PyTorch broadcast them into $(1, 4, 17, 17)$ without complaint: 17 rows of output for one token, which the reshape to one token cannot hold. Broadcasting turns many shape errors into wrong shapes later on, so when a reshape fails, look first at the line that made the tensor too large. Had the slice happened to give a shape that broadcasts back to the right one, nothing would have failed at all: the logit comparison is the test that catches both.
+\end{failure}
+
+\section{The speed}
+
+Now the point of all this. We time one decode step with and without the cache, at several context lengths.
+
+\omcodes{code/inference/02-the-kv-cache/steps/s08_speed.py}{1-7,30-45}{Starting from \cref{lst:inf:the-kv-cache:greedy}: import \texttt{time}, take a long text, and replace everything after \texttt{step} by a timing of the next token's cost, from scratch and from the cache.}\label{lst:inf:the-kv-cache:speed}
+\omoutput{code/inference/02-the-kv-cache/outputs/s08_speed.txt}{On the laptop: the cached step costs about the same at any context; the plain one grows, and the ratio reaches about 4 to 5 at the end of the block.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.2cm,xlabel={context, tokens},ylabel={ms for the next token},xmin=0,xmax=128,ymin=0,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white},table/col sep=comma]
+\addplot[ocRed,thick,mark=*,mark size=1pt] table[x=context,y=no_cache_ms]{figdata/inference/02-the-kv-cache/measured_speed.csv};
+\addplot[omDef,thick,mark=square*,mark size=1pt] table[x=context,y=cached_ms]{figdata/inference/02-the-kv-cache/measured_speed.csv};
+\legend{no cache: the whole context again,cached: one position}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Time of one decode step of the base model against the context, on the laptop, one thread, medians of 21 calls. Data: \texttt{bench\_kv.py}, measured.}\label{fig:inf:the-kv-cache:speed}
+\end{omfigure}
+
+The gain is real and it is smaller than the counting of \cref{lst:inf:the-kv-cache:waste} promised, for two reasons that we met in chapter~1. A cached step at this size is mostly fixed cost: about a millisecond of Python and dispatch, against well under a tenth of a millisecond of arithmetic. And the plain pass over 128 positions is cheap per position, since it does them all at once. On a large model the fixed cost is a small share, and the ratio approaches the count. On this laptop, it is the fixed cost that decides how much faster the C++ engine of chapter~8 can go.
+
+Our cache has a cost of its own. \texttt{torch.cat} builds a new tensor at every step and copies the old one into it, so the bytes copied over a generation grow as the square of its length. The usual cure is to allocate the whole block once and write into it. This is the form that \texttt{lab/kv.py} keeps.
+
+\omcode{code/inference/02-the-kv-cache/steps/s09_preallocate.py}{1}{33}{A new file: a cache allocated once, for every block and every row of a batch, and the attention that writes into it.}\label{lst:inf:the-kv-cache:prealloc}
+\omcode{code/inference/02-the-kv-cache/steps/s09_preallocate.py}{36}{66}{Add the cached forward pass, which refuses to pass the block, and time it for one row and for eight.}\label{lst:inf:the-kv-cache:prealloc2}
+\omoutput{code/inference/02-the-kv-cache/outputs/s09_preallocate.txt}{On the laptop: half a megabyte allocated once, where concatenation would copy 27~MB over 100 steps. Eight rows cost little more than one.}
+
+At this size, copying 27~MB over 100 steps costs a few milliseconds in all, and the preallocated cache is about as fast as the other. It wins where caches are large, and it has a second merit: its memory is known before the request starts, which is what a server needs to decide how many requests it can hold (chapter~10). The second line shows something else. Eight rows at once cost little more than one: the fixed cost of a step is shared. Chapter~9 builds a server on that, and also shows how little of it survives in C++.
+
+Last, the sampler. We add Book~5's \texttt{generate} on top of the cache, with one addition: the banned ids of chapter~1. To check it, we ask for the same tokens as \texttt{lab.sampling.generate} with the ban turned off, at three settings.
+
+\omcodes{code/inference/02-the-kv-cache/steps/s10_generate.py}{1-6,50-82}{Starting from \cref{lst:inf:the-kv-cache:prealloc2}: change the imports, replace the long text by the banned ids, and replace everything after \texttt{forward\_cached} by the sampler and its check.}\label{lst:inf:the-kv-cache:generate}
+\omoutput{code/inference/02-the-kv-cache/outputs/s10_generate.txt}{The same tokens as Book~5's sampler, greedy and sampled; and a sampled continuation.}
+
+The sampled check is the stronger one: it shows that the cached logits are close enough to give the same draws from the same generator for 100 tokens, so the two samplers can replace each other. \Cref{lst:inf:the-kv-cache:prealloc,lst:inf:the-kv-cache:prealloc2,lst:inf:the-kv-cache:generate} are \texttt{lab/kv.py}, which the rest of the book imports.
+
+\section{The end of the block}
+
+Book~5's sampler never stops at the block size: it crops its input to the last 128 tokens at every step and carries on. A cache cannot do that. Cropping shifts every token to a new position, and the stored keys were computed at the old ones. So when the cache is full we have three choices: stop the request, start a new cache from the most recent tokens, or slide the cache along and hope. We measure the loss of each on the second half of 256-token validation rows, with the work it costs.
+
+\omcode{code/inference/02-the-kv-cache/steps/s11_block_end.py}{1}{39}{A new file: cropping at every step, and a new cache from the last 96 tokens whenever the block is full.}\label{lst:inf:the-kv-cache:blockend}
+\omoutput{code/inference/02-the-kv-cache/outputs/s11_block_end.txt}{Re-prefilling 96 tokens every 32 does 26 times less work than cropping, and its loss is no worse: on these rows it is 0.02 lower.}
+
+Cropping is the most faithful to the model, with 127 tokens of context for every prediction, and it does a full pass for every token. Re-prefilling keeps between 96 and 127 tokens and pays a prefill of 96 every 32 tokens. That it scores slightly better here is a fact about this small model, not a law: its loss improves with context up to about position 120, but its last four positions are worse than the dozen before them, and cropping always predicts from position 127 (\cref{exo:inf:the-kv-cache:7}). Sliding is the tempting third option, and the reason to measure.
+
+\begin{failure}{wrong}{Sliding a cache under learned positions}\label{brk:inf:the-kv-cache:slide}
+\omcode{code/inference/02-the-kv-cache/steps/s12_drop_oldest.py}{34}{48}{Insert a third way above \texttt{targets}, and add it to the loop: drop the oldest entry and keep going at position 127.}\label{lst:inf:the-kv-cache:slide}
+\omoutput{code/inference/02-the-kv-cache/outputs/s12_drop_oldest.txt}{Sliding the cache doubles the loss.}
+Sliding is the cheapest, one position per token, and it doubles the loss to 5.05 nats, about what a model knowing only the frequency of each token achieves (5.29). Every stored key carries the position it was computed at, and every new token claims position 127, so after a few steps the new tokens sit ``before'' the old ones they follow. With positions that rotate the queries and keys instead of being added to the input, as in most models today (Book~5, chapter~9), attention depends only on the distance between two positions, and a sliding cache becomes possible; that is one reason those encodings won. With learned positions, it is wrong, and nothing but a loss measured beyond the block shows it.
+\end{failure}
+
+\section{What the cache costs}
+
+The cache trades memory for time. Each token of each sequence stores one key and one value of width $d$ in each of $N$ blocks: $2Nd$ numbers, at 4 bytes each in float32.
+
+\omcode{code/inference/02-the-kv-cache/steps/s13_memory.py}{1}{25}{A new file: the cache's bytes by formula, then by measurement.}\label{lst:inf:the-kv-cache:memory}
+\omoutput{code/inference/02-the-kv-cache/outputs/s13_memory.txt}{4\,096 bytes per token per sequence, half a megabyte per full block. The measured growth matches the formula to within the process's other allocations. Measured on the laptop's Core Ultra 7 155H, one thread.}
+
+For our model the cache of a full block is half a megabyte, about an eighth of the weights' 3.8~MB in float32, and 64 sequences of 128 tokens need 32~MiB. That looks harmless. The last line scales the same formula to a hypothetical large model with 80 blocks, 8 key-value heads of width 128 and a context of 32\,768 tokens, in float16: 10~GiB for one sequence. At that size the cache, not the weights, decides how many requests fit on a machine, and reading it, not computing, decides the speed of a decode step. Shazeer made that argument in 2019 and proposed multi-query attention: one key and one value per block, shared by all the query heads. Grouped-query attention, Book~5, chapter~16, keeps a few shared groups instead; the second line of the output shows what each would save on our shape. Both change the model and must be trained in, which is why they appear here as arithmetic and not as an option of our cache.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=8.6cm,height=5.2cm,xlabel={sequences held at once},ylabel={MiB of cache},xmin=1,xmax=256,
+  log basis x=2,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(1.03,0.5)},anchor=west,draw=none},table/col sep=comma]
+\addplot[omDef,thick] table[x=requests,y=T128]{figdata/inference/02-the-kv-cache/kv_bytes.csv};
+\addplot[omMeth,thick] table[x=requests,y=T1024]{figdata/inference/02-the-kv-cache/kv_bytes.csv};
+\addplot[ocRed,thick] table[x=requests,y=T8192]{figdata/inference/02-the-kv-cache/kv_bytes.csv};
+\addplot[gray,dashed,thick] coordinates {(1,3.6) (256,3.6)};
+\legend{128 tokens each,1\,024 tokens each,8\,192 tokens each,the weights}
+\end{loglogaxis}
+\end{tikzpicture}
+
+\omcaption{The base model's \omterm{def:inf:the-kv-cache:cache}{KV cache} in float32, 4\,096 bytes per token, against the number of sequences held, for three context lengths. The model's weights are 3.8~MB: past a few long sequences, the cache is the larger. Data: \texttt{fig\_kv.py}.}\label{fig:inf:the-kv-cache:bytes}
+\end{omfigure}
+
+So a server that reserves a whole block per request, as our preallocated cache does, wastes the rows that short requests never fill. Chapter~10 measures that waste and gives memory out in small blocks instead.
+
+\begin{omsources}
+\item N.~Shazeer, ``Fast transformer decoding: one write-head is all you need'', 2019, arXiv 1911.02150, abstract: decoding limited by loading keys and values; multi-query attention.
+\item J.~Ainslie et al., ``GQA: training generalized multi-query transformer models from multi-head checkpoints'', 2023, arXiv 2305.13245, abstract.
+\item One Artificial Intelligence Book 5, chapters 7--13 and 16, for attention, the block, positions, the sampler and the base model; its INTERFACES file for the frozen \texttt{lab/gpt.py}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:the-kv-cache:1}
+Check the first two rows of \cref{lst:inf:the-kv-cache:waste} by hand, from the formula $nP + n(n-1)/2$ for each block. Then give the ratio for $P = 0$ and large $n$.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:the-kv-cache:2}
+How many bytes does the cache of one full block take for the small model of Book~5 ($d = 64$, $N = 2$, $T = 64$) in float32? And for a model with $d = 4\,096$, $N = 32$, no grouped heads, in float16, per token?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:the-kv-cache:3}
+A generator keeps its cache in a global variable and forgets to reset it between requests. What does the second request see, and which test of this chapter catches it? Write the one-line fix.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:the-kv-cache:4}
+In \cref{lst:inf:the-kv-cache:bug}, the position is one too small. Predict, then measure, what happens with a position one too large. At which token does it fail, and how?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:the-kv-cache:5}
+\Cref{lst:inf:the-kv-cache:prealloc} keeps \texttt{cache.position} for the whole batch. Two prompts of 5 and 9 tokens share a batch. What goes wrong if you pad the short one on the right to 9 and prefill both, and what if you pad it on the left? Which, if either, gives the same tokens as running each alone, with \texttt{lab/gpt.py} as it is?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:the-kv-cache:6}
+Using the cost model of chapter~1, a call over $T$ tokens takes $a + bT$, with $a = 1.5$~ms and $b = 0.035$~ms, and a cached step takes $a$. How long do 100 tokens after a prompt of 16 take with and without a cache? What ratio does this predict at a context of 127, and how does it compare with \cref{lst:inf:the-kv-cache:speed}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:the-kv-cache:7}
+Measure the base model's mean loss at each position of 400 random validation windows of 128, in groups of positions. At which position does more context stop helping? Use your answer to explain why the re-prefill of \cref{lst:inf:the-kv-cache:blockend} is no worse than cropping, and say what you would expect of a model with a block of 2\,048.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:the-kv-cache:8}
+Re-prefilling the last $k$ tokens whenever the cache is full costs a prefill of $k$ tokens every $T - k$ output tokens. With the cost model of \cref{exo:inf:the-kv-cache:6}, write the mean cost per output token as a function of $k$, and the mean context a prediction sees. For $T = 128$, tabulate both for $k = 32, 64, 96, 120$. Which $k$ would you choose if loss improved with context up to 100 tokens and not after?
+\end{exercise}
+
+\section{Problem: Sizing a cache}
+
+\begin{problem}[{Weekend problem --- Sizing a cache}]\label{pb:inf:the-kv-cache:1}
+A cache saves time and costs memory. We find out when it is worth having, for our model and for a large one, using the cost model of \cref{exo:inf:the-kv-cache:6} ($a = 1.5$~ms, $b = 0.035$~ms per token) for our model on this laptop.
+
+\medskip\noindent\textbf{Part I --- Time saved.}
+\begin{enumerate}
+\item Without a cache, give the time to write $n$ tokens after a prompt of $P$, as a formula in $a$, $b$, $P$ and $n$.
+\item With a cache, take the prefill to cost $a + bP$ and each later step $a$. Give the total.
+\item Give the time saved by the cache, and show that it is $b\left((n - 1)P + n(n - 1)/2\right)$.
+\item Evaluate it for $P = 16$, $n = 100$, and for $P = 100$, $n = 28$.
+\item The saving does not depend on $a$. Explain why in one sentence.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Memory held.}
+\begin{enumerate}[resume]
+\item The cache of one sequence grows by 4\,096 bytes per token. How many bytes does a request hold at its end, for each case of question~4?
+\item A request holds its cache for its whole duration. Define the cost of a request in byte-seconds as the integral of its cache size over time. With a cache, give it as a formula, taking the prefill to take no time.
+\item Evaluate it for $P = 16$, $n = 100$.
+\item The laptop gives the server 256~MiB for caches. If requests are all $P = 16$, $n = 100$, and arrive at a steady rate, use the average cache size per request to estimate how many can run at once.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- When does the cache pay?}
+\begin{enumerate}[resume]
+\item Ignore memory for a moment. For which $n$ does the cache save time, for any $P$?
+\item Now suppose memory is scarce: a sequence that holds the cache displaces others. Suppose a sequence without a cache holds nothing between steps. For $P = 16$, with how many output tokens does the cache's time saving per byte-second exceed $10^{-6}$ seconds per byte-second?
+\item What would change in questions~10 and 11 if the fixed cost $a$ were 100 times smaller, as in the C++ engine of chapter~8?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- A large model.}
+Take a model with $N = 80$ blocks, 64 query heads of width 128, and 8 key-value heads, in float16.
+\begin{enumerate}[resume]
+\item Give the cache's bytes per token per sequence.
+\item How many bytes would it take with no grouping, one key-value head per query head?
+\item A machine has 80~GB of memory for caches. How many tokens of cache fit, with and without grouping?
+\item If each request has a context of 8\,192 tokens, how many requests fit at once in each case?
+\item A decode step must read the whole cache of every sequence in the batch. At a memory bandwidth of 3~TB/s, how long does reading the caches of a full batch of question~16 take, with grouping?
+\item Compare that with the time to read 140~GB of weights at the same bandwidth. Which dominates?
+\item From questions 17 and 18, explain in two sentences why grouped-query attention is about speed as well as memory.
+\item Which of the numbers in this problem did this laptop measure, and which are arithmetic on assumed constants?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, research}]\label{iq:inf:the-kv-cache:1}
+Write the cached attention step for one new token from memory: inputs, shapes, what is stored, what the mask is.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:the-kv-cache:2}
+Why is it the keys and values that are cached, and not the queries or the attention outputs?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, evals}]\label{iq:inf:the-kv-cache:3}
+You have rewritten the decoding loop for speed. How do you test that it is still correct, and why is a held-out loss not enough?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, research}]\label{iq:inf:the-kv-cache:4}
+A conversation reaches the model's context length. What are the options, and why do rotary positions make one of them easier than learned ones do?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:the-kv-cache:5}
+Estimate the \omterm{def:inf:the-kv-cache:cache}{KV cache} of one 32\,000-token sequence on a 70-billion-parameter model with grouped-query attention. What does that imply for batch size?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:the-kv-cache:6}
+A cached decode step on your laptop is only twice as fast as a full forward pass over 128 tokens. Where did the rest of the expected gain go?
+\end{interviewq}

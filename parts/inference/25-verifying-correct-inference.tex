@@ -1,0 +1,299 @@
+\chapter{Verifying Correct Inference}\label{ch:inf:verifying-correct-inference}
+
+Chapter~6's first rule for speculative sampling wrote the right tokens for every greedy prompt, and drew its sampled tokens from the wrong distribution, 0.11 away in total variation. Chapter~23's tanh GELU changed none of fifteen greedy continuations, and two of 120. Chapter~12's warm requests differed from cold ones in the sixth decimal of a logit, and nothing was wrong. Each time, a test that looked reasonable gave the wrong answer: it passed a bug, or it would have failed correct code.
+
+This chapter builds the tests that give the right answer, and says what each one can see. Logits are compared with a tolerance set from measured rounding, against a golden file that CI can run. Sampled tokens are compared by a test whose number of draws is computed before it runs. A fleet is watched with \omterm{def:inf:verifying-correct-inference:probe}{probe prompts}, and someone else's server is checked with a proof it sends back. The functions are gathered in \texttt{lab/verify.py}. Every number is exact for these models, seeds and libraries; nothing is timed.
+
+\section{What same means}\label{sec:inf:verifying-correct-inference:same}
+
+\begin{definition}[Inference parity test]\label{def:inf:verifying-correct-inference:parity}
+An \emph{inference parity test}\index{inference parity test} runs a candidate path, a faster or differently built way of computing a model's output, and a reference path on the same inputs, and checks that they agree in a stated sense: identical bits, every logit within a stated tolerance, the same top token at every position, or the same distribution of sampled tokens.
+\end{definition}
+
+The four senses are different tests, and each passes or fails different paths. \Cref{lst:inf:verifying-correct-inference:same} asks three of them about four paths of BASE on eight windows of the validation text, with every position computed on the same text, so that one changed token does not change everything after it. The paths are \texttt{lab.kv}'s cache, fed one token or 16 tokens a call; BASE with its weights rounded to 8 bits (chapter~3); and chapter~9's right-padded batch, the bug in which a short prompt continues at the position of the longest. The last lines replay chapter~6's speculative sampling with a new mistake in its rule:
+
+\omcodes{code/inference/25-verifying-correct-inference/steps/s01_same.py}{1-24,27-41}{A new file: four paths against BASE's single forward on eight texts, bits, logits within 1e-4 and the top token at every position; then speculation whose refusals draw from the target instead of the residual, compared token for token in greedy mode.}\label{lst:inf:verifying-correct-inference:same}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s01_same.txt}{Exact for these models and seeds: no path gives the same bits; the cache is within the tolerance and the padded batch far outside it; the broken sampler writes the greedy tokens of plain decoding for all eight prompts.}
+
+Not one path gives the same bits as the reference, including the two that are correct. The cache computes the same sums in another order, one row at a time instead of 64, and float addition is not associative (chapter~23), so its logits differ by up to $1.2 \times 10^{-5}$. A bitwise test fails correct code. The 8-bit weights differ by 0.31 and change the top token at 7 of 512 positions: an approximation, chosen for its size, whose contract is the loss budget of chapter~3, not parity. The padded batch differs by 11 and changes the top token at 62 positions, and every test catches it. A top-token test alone is weak: of the padded batch's 448 positions after the prompts, 386 keep their top token although their logits are wrong by units (\cref{exo:inf:verifying-correct-inference:3}).
+
+\begin{failure}{wrong}{A sampler that passes every greedy test}\label{brk:inf:verifying-correct-inference:greedy}
+The last line of the output is a sampler with a bug, and all eight greedy prompts pass. Its rule keeps a drafted token $d$ with probability $\min(1, p(d)/q(d))$, as it should, and on a refusal draws from the target's $p$, where it should draw from the residual $\max(0, p - q)$ (chapter~6). At temperature~0, $p$ and $q$ are both one-hot: the argmax is kept when drafted, anything else is refused, and the replacement, from $p$ or from the residual, is the argmax again. Greedy decoding cannot tell the two rules apart, and neither can any test built on it. At temperature~1 the bug over-weights the tokens that both models like, and \cref{sec:inf:verifying-correct-inference:distributions} needs a different kind of test to see it. A suite that checks a sampler only in greedy mode checks the forward pass and the argmax; it says nothing about sampling.
+\end{failure}
+
+The bitwise test is not useless: on one machine with fixed libraries the same path gives the same bits every time, and a change of bits says that something changed. Across paths, batch sizes and machines, bits change for reasons that are not bugs, and engines that serve many users at once meet one of them constantly.
+
+\begin{dated}{2026-11}{Batch size and the same prompt}\label{dat:inf:verifying-correct-inference:batch}
+A post by Horace He and others at Thinking Machines (10 September 2025, read 2026-11-07) reports 1\,000 completions of 1\,000 tokens at temperature~0 of one prompt from Qwen3-235B served by vLLM: 80 different completions, identical for 102 tokens and diverging at the 103rd. It attributes the difference to kernels whose results depend on the batch size, which varies with the server's load, rather than to concurrency, and reports identical completions with batch-invariant kernels, at a cost in speed (26 seconds against 42 on its benchmark of 1\,000 sequences).
+\end{dated}
+
+\section{Logits with a tolerance}\label{sec:inf:verifying-correct-inference:tolerance}
+
+A tolerance needs two numbers: how far correct code can drift by rounding alone, and how small a real change must be caught. \Cref{lst:inf:verifying-correct-inference:tolerance} measures both against a float64 copy of BASE, whose spacing between numbers is $2^{29}$ times, about half a billion times, finer than float32's, so that every float32 path's difference from it is that path's rounding. It adds three changes that are not bugs but approximations, float16 keys and values in the cache, chapter~23's tanh GELU and 8-bit weights, and one that is a fault, a single bit flipped in one weight:
+
+\omcode{code/inference/25-verifying-correct-inference/steps/s02_tolerance.py}{1}{40}{A new file: eight paths against a float64 copy of BASE on the same eight texts, from float32 rounding to the padded batch, with the largest difference in a logit and the top tokens changed.}\label{lst:inf:verifying-correct-inference:tolerance}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s02_tolerance.txt}{Exact: correct float32 paths sit at $10^{-5}$; the smallest real change, float16 keys and values, at $8.5 \times 10^{-3}$, about 650 times higher.}
+
+The three float32 paths are within $1.3 \times 10^{-5}$ of float64: that is the noise floor of this model, and every correct path will sit near it. Near 16, the size of BASE's largest logits, two neighbouring float32 numbers are $1.9 \times 10^{-6}$ apart, so the floor is about 7 of those spacings (\cref{exo:inf:verifying-correct-inference:1}). The smallest change in the table, float16 keys and values, moves a logit by $8.5 \times 10^{-3}$, and changes no top token at all. Between the two lies a gap of about 650 times, and the tolerance goes in it: $10^{-4}$, about 8 times the floor and 85 times below the smallest change, which is the value \cref{lst:inf:verifying-correct-inference:same} used. Placed at the floor, it would fail correct code on the next library update; placed at $10^{-2}$, it would pass float16 caches and tanh GELUs, which may be wanted, but should be decided, not discovered. \Cref{fig:inf:verifying-correct-inference:tolerance} draws the table.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.6cm,xbar,bar width=0.32cm,xmode=log,log origin x=infty,xmin=1e-6,xmax=100,
+  xlabel={largest difference in a logit from float64},
+  ytick={0,1,2,3,4,5,6,7},yticklabels={float32 forward,cached by 1,cached by 16,float16 cache,tanh GELU,8-bit weights,one bit flipped,padded batch},
+  y dir=reverse,ymin=-0.6,ymax=7.6,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma]
+\addplot[fill=ocBlue!50,draw=ocBlue,bar shift=0pt] table[x=max,y=y]{figdata/inference/25-verifying-correct-inference/tolerance.csv};
+\draw[dashed,ocRed,thick] (axis cs:1e-4,-0.6) -- (axis cs:1e-4,7.6);
+\node[font=\scriptsize,text=ocRed,anchor=west] at (axis cs:1.3e-4,1) {tolerance};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the largest difference in a logit between each path of \cref{lst:inf:verifying-correct-inference:tolerance} and a float64 copy of BASE, on a log axis, with the tolerance of $10^{-4}$ dashed: the first three bars are float32 rounding, the rest real changes. Exact (\texttt{fig\_verify.py}).}\label{fig:inf:verifying-correct-inference:tolerance}
+\end{omfigure}
+
+The floor is a property of the model, not a constant. It grows with the size of the logits, the width of the sums and the depth, and it is proportional to the spacing of the format: a model with logits near 1 has a floor near $10^{-6}$ (\cref{exo:inf:verifying-correct-inference:2}), and a model computed in bfloat16, whose spacing is $2^{16}$ times wider than float32's, has a floor about that much higher. Measure it for each model and format, and set the tolerance from it. A tolerance carried over from another model is a guess.
+
+The approximations show what a tolerance does not decide. Float16 keys and values, the tanh GELU and 8-bit weights all fail it and change almost no top token. Whether to ship them is a question of quality, answered by the loss and the evaluations of chapter~3 and by the drift of \cref{sec:inf:verifying-correct-inference:drift}; parity's job is to say that a path claimed to be exact is exact, and that an approximation is the one that was approved.
+
+\section{Golden vectors}\label{sec:inf:verifying-correct-inference:golden}
+
+\begin{definition}[Golden vector]\label{def:inf:verifying-correct-inference:golden}
+A \emph{golden vector}\index{golden vector} is a stored output of a reference computation, the logits of a model after fixed prompts, kept with a fingerprint of the weights it belongs to, so that later code, on any machine, can be compared with it without the reference at hand.
+\end{definition}
+
+CI has no trained BASE: training takes a cache it does not have. It does have \texttt{lab.export}'s LATENCY, an untrained model of BASE's shape whose weights come from a fixed seed, the same wherever this version of PyTorch runs. The script \texttt{golden/make\_golden.py} wrote its logits after four prompts of the validation text once into \texttt{golden/latency.json}, about 46\,kB with the prompts, the weights' fingerprint (Book~6, chapter~13) and a digest of the logits; it holds no weights, and refuses to overwrite the file without \texttt{--force}. \Cref{lst:inf:verifying-correct-inference:golden} checks three paths against the file:
+
+\omcode{code/inference/25-verifying-correct-inference/steps/s03_golden.py}{1}{30}{A new file: LATENCY's logits after the golden prompts through three paths, against the committed file, by digest and within a tolerance of 1e-5, after checking that the weights are the file's.}\label{lst:inf:verifying-correct-inference:golden}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s03_golden.txt}{Exact on this machine: the path that wrote the file matches its digest; the cache fails the digest and passes the tolerance; float16 keys and values fail both.}
+
+The check refuses to run if the weights are not the ones the file was made from, since logits of other weights would fail for the wrong reason. LATENCY's logits are near 1, its floor under $10^{-6}$, so its tolerance is $10^{-5}$; the float16 cache, at $9.2 \times 10^{-5}$, is caught. The digest matches only the path that wrote it, on this machine. \Cref{lst:inf:verifying-correct-inference:kernels} runs the same check of that same path in four processes, three of which tell the libraries to keep off some of this processor's instructions, as a machine without them would: PyTorch's own kernels at their default level instead of AVX2, Intel's MKL, which does the matrix products, limited to SSE4.2, and MKL in its compatible mode, a path of SSE2 without approximate reciprocals that Intel documents for reproducibility:
+
+\omcode{code/inference/25-verifying-correct-inference/steps/s04_other_kernels.py}{1}{32}{A new file: the golden check of the single forward, run in four processes, three with an environment variable that restricts the instructions of PyTorch or MKL, comparing digests exact and rounded to 4 and 3 decimals, and the tolerance.}\label{lst:inf:verifying-correct-inference:kernels}
+
+\begin{failure}{wrong}{An exact fingerprint of logits, checked on another machine}\label{brk:inf:verifying-correct-inference:digest}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s04_other_kernels.txt}{Exact: correct code on other kernels never matches the exact digest; rounding before hashing passes some kernels and fails others; the tolerance passes all four.}
+The same code, the same weights, the same prompts: three of four runs fail the digest, by at most $6.0 \times 10^{-7}$ in a logit. On a CI runner with another processor, or after a library update, the golden test fails on correct code, someone investigates, finds nothing, and turns it off; the next real bug then goes through. Rounding to fewer decimals before hashing does not fix it. A value that sits near a rounding boundary moves across it for a change of one spacing, and with 2\,112 values some do: rounded to 4 decimals, two of three kernels fail, and to 3 decimals one still does. The test then fails on some machines and not others, which is worse than failing everywhere, because it gets ignored. The rule is the one this book's own tests follow: compare with a tolerance in CI, and keep exact digests as reference tests, run on the machine that wrote them, where a change of bits is information.
+\end{failure}
+
+\section{A test for distributions}\label{sec:inf:verifying-correct-inference:distributions}
+
+\begin{definition}[Distribution equivalence test]\label{def:inf:verifying-correct-inference:distribution}
+A \emph{distribution equivalence test}\index{distribution equivalence test} decides from samples whether two samplers draw from the same distribution: it draws from each, computes a statistic that is small when they agree, and rejects when the statistic is larger than chance would make it with a stated probability, the false-alarm rate.
+\end{definition}
+
+A sampler's output is random, and a black box gives only its tokens: there is no logit to compare. Chapter~6 tested its rules against the target's probabilities, which were known. Here neither side is trusted, so the test compares two sets of counts, plain sampling from BASE and speculation with the bug of \cref{brk:inf:verifying-correct-inference:greedy}, at the first drafted position of the eight prompts. \texttt{lab.verify.two\_sample\_chi2} is Pearson's chi-squared test on the two-row table of counts, with the tokens drawn fewer than 5 times a side on average pooled into one bin, as chapter~6 pooled its rare tokens; SciPy's documentation gives the same guideline of 5:
+
+\omcodes{code/inference/25-verifying-correct-inference/steps/s05_chi2.py}{1-22,25-41}{A new file: draws at the first drafted position, by speculation with or without the residual, against plain sampling from the target, compared by a two-sample chi-squared test at 500 and at 20,000 draws a side.}\label{lst:inf:verifying-correct-inference:chi}
+
+\begin{failure}{wrong}{Five hundred draws, and a real bug passes}\label{brk:inf:verifying-correct-inference:few}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s05_chi2.txt}{Exact for these seeds: at 500 draws a side, four of eight prompts give a p-value above 1 \%; at 20,000 every prompt rejects the bug and none rejects the correct rule.}
+With 500 draws a side, a sensible size for a test that runs on every commit, the bug is rejected at 1\,\% for four prompts and passes for the other four: prompt~3's p-value is 0.81. Five hundred looked like many draws. The test was run before anyone asked how many draws it needed, and the answer depends on the size and shape of the bug, which no one knew. At 20\,000 draws every prompt rejects, the largest p-value $3.5 \times 10^{-36}$, and the correct rule is rejected by none, its p-values between 0.03 and 0.37. A test that passes says only that its power was not enough to see a difference, if there was one; the number to compute first is the power, the chance that the test rejects a bug of a stated size.
+\end{failure}
+
+\section{How many samples}\label{sec:inf:verifying-correct-inference:samples}
+
+When two samplers differ, the chi-squared statistic of $n$ draws a side follows, approximately, a noncentral chi-squared law with as many degrees of freedom as the bins minus one and noncentrality
+\[
+\lambda = n \sum_i \frac{(p_i - q_i)^2}{p_i + q_i}.
+\]
+The power at false-alarm rate $\alpha$ is the chance that this law exceeds the threshold the test uses when they agree. \Cref{lst:inf:verifying-correct-inference:power} computes it, with the same pooling as the test, and searches for the fewest draws that reach a wanted power:
+
+\omcode{code/lab/verify.py}{101}{134}{lab/verify.py: the two-sample test on pooled counts, its power for n draws a side from the noncentral chi-squared approximation, and the fewest draws for a wanted power, by doubling and bisection.}\label{lst:inf:verifying-correct-inference:power}
+
+The approximation needs a check. \Cref{lst:inf:verifying-correct-inference:planned} computes the bug's distribution exactly, $\min(p, q) + (1 - \sum \min(p, q))\,p$, asks for 90\,\% power at 1\,\% at each prompt, and runs 200 tests at the number of draws it gives:
+
+\omcodes{code/inference/25-verifying-correct-inference/steps/s06_power.py}{1-1,6-6,29-43}{In the file of \cref{lst:inf:verifying-correct-inference:chi}, change the header and replace the main: the bug's exact distribution at each prompt, the draws for 90 percent power at 1 percent, and 200 simulated tests at that number.}\label{lst:inf:verifying-correct-inference:planned}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s06_power.txt}{Exact for these seeds: the draws needed range from 240 to 3,975; the simulated tests reject 84 \% to 94 \% of the time against the 90 \% asked.}
+
+The bug's distance from the target runs from 0.049 to 0.20 in total variation, and the draws it takes from 240 to 3\,975 a side; prompt~3, which passed at 500, needs 3\,975. The simulated tests reach 84 to 94\,\%: the approximation is close, slightly optimistic at most prompts, and a plan should round up. The distance alone does not set the number: prompt~6, at 0.049, needs 1\,739 draws, fewer than prompt~3 at 0.066, because the statistic weighs a change by the probability of the token it touches; \cref{exo:inf:verifying-correct-inference:7} moves the same mass between common or rare tokens. \Cref{fig:inf:verifying-correct-inference:power} draws the power against the draws for three prompts.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xmode=log,xmin=50,xmax=20000,ymin=0,ymax=1.05,xlabel={draws a side},
+  ylabel={power at 1\,\%},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=3,
+  /tikz/every even column/.append style={column sep=6pt}},legend cell align=left]
+\addplot[ocRed,thick] table[x=n,y=a]{figdata/inference/25-verifying-correct-inference/power.csv};
+\addlegendentry{distance 0.20}
+\addplot[ocBlue,thick] table[x=n,y=b]{figdata/inference/25-verifying-correct-inference/power.csv};
+\addlegendentry{0.095}
+\addplot[omProp,thick] table[x=n,y=c]{figdata/inference/25-verifying-correct-inference/power.csv};
+\addlegendentry{0.066}
+\draw[dashed,black!50] (axis cs:50,0.9) -- (axis cs:20000,0.9);
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the power of the two-sample test at 1 \% against the draws a side, from the approximation of \cref{lst:inf:verifying-correct-inference:power}, for the bug of \cref{lst:inf:verifying-correct-inference:chi} at prompts 2, 0 and 3, with 90 \% dashed; the small steps come from the pooling, which changes with the draws. Exact (\texttt{fig\_verify.py}).}\label{fig:inf:verifying-correct-inference:power}
+\end{omfigure}
+
+Samples are for black boxes. When both paths give logits, the distributions themselves can be compared, at every position, with no draw at all. \Cref{lst:inf:verifying-correct-inference:exact} computes the total variation between BASE's next-token distribution and each path's at the 512 positions of the eight texts, and what a sampling test would have needed to see the median and the largest:
+
+\omcode{code/inference/25-verifying-correct-inference/steps/s07_exact.py}{1}{30}{A new file: the exact distance between the next-token distributions of BASE and of three paths at 512 positions, and the draws a sampling test would need to see the median and the largest one.}\label{lst:inf:verifying-correct-inference:exact}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s07_exact.txt}{Exact: a forward of each path gives every distance; a sampling test would need 7,261 draws for the 8-bit weights' worst position and more than a billion for most of the float16 cache's.}
+
+The 8-bit weights' median position differs by 0.0065, which takes 562\,755 draws a side to see; the float16 cache's largest difference, 0.00081, takes 62 million; the cache's rounding, more than a billion. Two forward passes measured all of it exactly. Drawing samples from a path whose logits are available is a slower, noisier way to compute a number already at hand. Sample when the path gives only tokens: a server behind an API, or a sampler whose randomness is the thing under test.
+
+Testing many prompts brings its own trap. \Cref{lst:inf:verifying-correct-inference:many} tests 100 prompts, each with 2\,000 draws a side, for the correct rule and for the bug, at 5\,\% each:
+
+\omcodes{code/inference/25-verifying-correct-inference/steps/s08_many.py}{1-1,6-6,11-14,32-40}{In the file of \cref{lst:inf:verifying-correct-inference:chi}, change the header, take 100 prompts, and replace the main: one test a prompt for each rule, counted at 5 percent each and after Holm's correction.}\label{lst:inf:verifying-correct-inference:many}
+
+\begin{failure}{wrong}{A hundred tests at 5 \%, and the correct sampler fails}\label{brk:inf:verifying-correct-inference:many}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s08_many.txt}{Exact for these seeds: the correct rule fails 3 tests of 100 at 5 \% each and none after Holm's correction; the bug fails 84 and 75.}
+The correct rule fails three tests of 100. Each test keeps its promise, a false alarm 5\,\% of the time, and 100 of them make about five false alarms a run: a suite of 100 such tests is red on almost every run of a correct engine, 363 nights of 365 (\cref{exo:inf:verifying-correct-inference:4}), until someone stops looking. The false-alarm rate that matters is the suite's. Holm's correction controls it: sort the $m$ p-values, compare the smallest with $\alpha/m$, the next with $\alpha/(m-1)$, and so on, stopping at the first that is above its threshold; the chance of any false alarm in the suite is then at most $\alpha$. The correct rule now fails none, and the bug is still caught at 75 prompts of 100. The correction costs power at each prompt, which the plan pays for with more draws: \cref{pb:inf:verifying-correct-inference:1} counts them.
+\end{failure}
+
+\section{Drift}\label{sec:inf:verifying-correct-inference:drift}
+
+\begin{definition}[Numerical drift]\label{def:inf:verifying-correct-inference:drift}
+\emph{Numerical drift}\index{numerical drift} is the way the difference between an approximate path and its reference changes along a sequence: an error made at one position, in a stored key or in an activation, can be carried into every later position that attends to it, and grow, stay level or shrink with the context.
+\end{definition}
+
+A parity test on short texts says nothing about long ones if the error grows. \Cref{lst:inf:verifying-correct-inference:drift} runs the two approximations that changed no top token in \cref{lst:inf:verifying-correct-inference:tolerance}, float16 keys and values and the tanh GELU, over sixteen whole blocks of 128 tokens, and reports the error by position:
+
+\omcode{code/inference/25-verifying-correct-inference/steps/s09_drift.py}{1}{32}{A new file: the largest logit error at every position of sixteen blocks of 128 tokens, for float16 keys and values and for the tanh GELU, by groups of 16 positions, with the top tokens changed.}\label{lst:inf:verifying-correct-inference:drift}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s09_drift.txt}{Exact: the float16 cache's mean error goes from 0.0014 to 0.0022 along the block; the tanh GELU's stays near 0.004; each changes one top token of 2,048.}
+
+The two errors behave differently. The GELU's is the same at every position, about 0.004 on average: each position computes its own activations, and the approximation is applied once per position, not passed along. The float16 cache's error is smaller and grows towards the end of the block, from a mean of 0.0014 in the first sixteen positions to 0.0022 in the last, because each new token attends to more rounded keys and values. One block of 128 tokens is too short to say whether that growth continues. On LATENCY with a block of 1\,024, the float16 cache's error shrinks along the block instead (\cref{exo:inf:verifying-correct-inference:5}), but LATENCY is untrained, and a trained model's attention, often concentrated on a few positions, may average away less of the rounding. Neither result transfers to a model with a longer context. Measure drift on the lengths the service sees, and log, in every parity run, the largest difference by position, so that a growth shows up as a trend. \Cref{fig:inf:verifying-correct-inference:drift} draws the mean errors.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.2cm,xmin=0,xmax=128,ymin=0,ymax=0.005,xlabel={position in the block},
+  ylabel={mean largest logit error},scaled y ticks=false,yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=3},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=2,/tikz/every even column/.append style={column sep=6pt}},
+  legend cell align=left]
+\addplot[ocBlue,thick,mark=*,mark size=1.5pt] table[x=start,y=half_mean]{figdata/inference/25-verifying-correct-inference/drift.csv};
+\addlegendentry{float16 keys and values}
+\addplot[ocRed,thick,mark=square*,mark size=1.5pt] table[x=start,y=tanh_mean]{figdata/inference/25-verifying-correct-inference/drift.csv};
+\addlegendentry{tanh GELU}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the mean, over sixteen blocks and sixteen positions, of the largest logit error of each approximation of \cref{lst:inf:verifying-correct-inference:drift} against the position in the block. Exact (\texttt{fig\_verify.py}).}\label{fig:inf:verifying-correct-inference:drift}
+\end{omfigure}
+
+\section{Checking a live fleet}\label{sec:inf:verifying-correct-inference:fleet}
+
+\begin{definition}[Probe prompt]\label{def:inf:verifying-correct-inference:probe}
+A \emph{probe prompt}\index{probe prompt} is a fixed request sent to every replica of a deployed model, on a schedule, whose logits or tokens are compared with values recorded when the release was approved, so that a replica that computes differently from the others is found by a direct comparison instead of through user traffic.
+\end{definition}
+
+A fleet's dashboards show means over traffic: loss where it can be computed, output lengths, refusals, error rates. They are good at faults that touch every request a lot and poor at faults that touch some requests a little. Book~8, chapter~18 described silent data corruption, a processor that computes a wrong value without any error. \Cref{lst:inf:verifying-correct-inference:probes} gives one of four replicas of BASE a flipped bit, the same as in \cref{lst:inf:verifying-correct-inference:tolerance}, and compares what each replica's own traffic shows with what four probes show:
+
+\omcodes{code/inference/25-verifying-correct-inference/steps/s10_probes.py}{1-13,16-19,22-24,27-44}{A new file: four replicas of BASE, replica 2 with one flipped bit, each serving 50 windows of its own traffic with the mean loss and its standard error, and four \omterm{def:inf:verifying-correct-inference:probe}{probe prompts} compared with logits kept at release.}\label{lst:inf:verifying-correct-inference:probes}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s10_probes.txt}{Exact: the replicas' mean losses differ by up to 0.45 with their traffic; the bit moves the loss by 0.00005; the probes find replica 2 at once.}
+
+The traffic hides the fault completely. The four replicas' mean losses range from 2.35 to 2.80 because they serve different requests, with standard errors near 0.04; on the same 50 windows, the broken weights change the loss by 0.00005, a thousandth of that noise. The probes see it at once: replica 2 is 0.18 away from the logits recorded at release, the healthy replicas exactly at them, since every replica runs the same code on the same machine type and the same probe. A probe is a parity test run in production. Its tolerance is set as in \cref{sec:inf:verifying-correct-inference:tolerance}, against the release's own floor across the fleet's machine types, so that a replica on a different processor does not raise an alarm.
+
+Not every flip matters, and probes see more than the loss does. Of 200 random single-bit flips in BASE's weights (\cref{exo:inf:verifying-correct-inference:8}), the 93 in the low bits of a fraction change a logit by more than $10^{-4}$ only three times; flips in the exponent are caught by the probes 53 times of 55, and move the mean loss by more than 0.01 only 6 times. Probes complement the evaluations, which measure quality, and the traffic dashboards, which measure load: they answer a narrower question, whether each replica still computes what was approved.
+
+\begin{dated}{2026-11}{Three serving bugs, one post-mortem}\label{dat:inf:verifying-correct-inference:fleet}
+Anthropic's engineering post-mortem of 17 September 2025 (read 2026-11-07) describes three bugs that degraded some responses between August and early September 2025. Short-context requests were sometimes routed to servers configured for a longer context window, 0.8\,\% of one model's requests at first and 16\,\% in the worst hour. A misconfiguration of TPU servers gave high probability to tokens that should rarely appear. And an approximate top-k operation, miscompiled for some batch sizes, sometimes dropped the most probable token, a bug that a workaround had masked and that depended on the operations around it. The post says that its evaluations did not capture the degradation users reported, and lists as changes more sensitive evaluations, run continuously on production systems, and better tooling for debugging users' reports.
+\end{dated}
+
+Two of those three bugs changed which tokens were drawn, not whether a request succeeded: the kind of fault that \cref{sec:inf:verifying-correct-inference:distributions} tests for, in production rather than before release.
+
+\section{Checking someone else's server}\label{sec:inf:verifying-correct-inference:remote}
+
+\begin{definition}[Verifiable inference]\label{def:inf:verifying-correct-inference:verifiable}
+\emph{Verifiable inference}\index{verifiable inference} is inference whose output comes with evidence, checkable by a party that does not trust the server, that it was computed by the claimed model and configuration on the given input; the evidence is cheaper to check than the computation was to perform.
+\end{definition}
+
+A customer of an API sees tokens. Whether the provider ran the model it names, at the precision it states, cannot be read from a single response, and two-sample tests against one's own copy need open weights and many draws. A provider can instead return a small proof with each response, built from intermediate values of the computation, that the customer, holding the same weights, checks by recomputing.
+
+\begin{dated}{2026-11}{TOPLOC: top-k activations as a proof}\label{dat:inf:verifying-correct-inference:toploc}
+Ong and others, \emph{TOPLOC: A Locality Sensitive Hashing Scheme for Trustless Verifiable Inference} (arXiv 2501.16007, version 2 of 30 May 2025, read 2026-11-07), commit to the top 128 values of the last hidden layer's activations every 32 new tokens, encoded as a polynomial, 258 bytes for 32 tokens in the abstract. The verifier recomputes all positions in one prefill and compares exponents and mantissas within stated thresholds. The paper reports that every change of model, prompt or precision in its tests was detected, with no false alarm, across GPU types, tensor-parallel setups and attention kernels; it states that the method cannot detect \omterm{def:inf:speculative-decoding:speculative}{speculative decoding}, and that small changes, such as a minor prompt tweak, are much harder to detect.
+\end{dated}
+
+\Cref{lst:inf:verifying-correct-inference:remote} reproduces the idea at the scale of BASE, without the polynomial encoding: the server returns, every 16 positions, the indices and values of the 8 largest of the 128 final features, and the verifier runs one forward over the whole text and compares them, indices exactly and values within $10^{-4}$:
+
+\omcodes{code/inference/25-verifying-correct-inference/steps/s11_remote.py}{1-11,14-27,30-35,38-46}{A new file: a server that samples 64 tokens with a cache and keeps the top 8 final features every 16 positions, a verifier that recomputes them in one forward, and four servers, honest or not.}\label{lst:inf:verifying-correct-inference:remote}
+\omoutput{code/inference/25-verifying-correct-inference/outputs/s11_remote.txt}{Exact for these seeds: the honest server is accepted at $2.1 \times 10^{-6}$; float16 keys and values and 8-bit weights are rejected; a server that samples at the wrong temperature is accepted.}
+
+The honest server computes with its cache, one token a call, and the verifier with one forward over 80 positions: the two differ in the last bits, $2.1 \times 10^{-6}$, and the tolerance accepts it, which a digest would not. A server that saves memory with float16 keys and values keeps the same top indices but moves the values by $5.5 \times 10^{-4}$, and is rejected; one that serves 8-bit weights changes the indices themselves. The proof covers the computation, given the text: the verifier recomputes the features of the tokens it received, and those are right whatever chose the tokens. A server that samples at temperature 0.5 instead of 1 sends tokens of the right model and an honest proof, and passes. So would one that used another sampling rule, or a \omterm{def:inf:speculative-decoding:speculative}{draft model}, as the TOPLOC paper states. Checking the sampling needs the draws themselves, with the samples-based tests above, or a shared seed that lets the verifier replay them.
+
+\section{What the chapter measured}
+
+\textbf{Exact, for these models, seeds and libraries.} Bits, logits and top tokens of four paths; the float32 floor of BASE and the differences of seven paths from float64; a golden check of LATENCY on four kernel configurations; two-sample tests of a speculative sampler with a bug, at 500, 2\,000 and 20\,000 draws, their power by formula and by simulation, and Holm's correction over 100 prompts; exact distances between next-token distributions; drift along a block; a fleet with a flipped bit; a proof of top features from four servers.
+
+\textbf{Measured on the laptop.} Nothing: no step is timed. The kernel configurations of \cref{lst:inf:verifying-correct-inference:kernels} are this processor's instructions restricted by environment variables, not other processors.
+
+\textbf{Not measured here.} Any GPU, any batch-variant kernel, any model larger than BASE, and any real provider's server.
+
+\begin{omsources}
+\item H.~He and Thinking Machines Lab, \emph{Defeating Nondeterminism in LLM Inference}, read, accessed 2026-11-07.
+\item Anthropic, \emph{A postmortem of three recent issues}, read, accessed 2026-11-07.
+\item J.~M.~Ong and others, \emph{TOPLOC: A Locality Sensitive Hashing Scheme for Trustless Verifiable Inference}, arXiv 2501.16007, abstract and version 2 read, accessed 2026-11-07.
+\item Intel, \emph{oneMKL Developer Guide}, instruction set dispatch and conditional numerical reproducibility; PyTorch, \texttt{DispatchStub.cpp}; SciPy, \texttt{chi2\_contingency}; statsmodels, \texttt{multipletests}; read, accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:verifying-correct-inference:1}
+\texttt{exercises/ex1\_ulp.py} prints the spacing of float32 numbers near 1, 2, 16 and 14.6, the machine epsilon of float32 and float16, and the floor and tolerance of \cref{lst:inf:verifying-correct-inference:tolerance} counted in spacings near 16. Run it. Why is a tolerance in spacings, or relative to the logits, better than an absolute one?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:verifying-correct-inference:2}
+\texttt{exercises/ex2\_floors.py} measures the float32 floor of BASE and of LATENCY against float64, and divides it by each model's largest logit. Run it. What tolerance would you set for each, and what stays the same between them?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:verifying-correct-inference:3}
+\texttt{exercises/ex3\_padding\_positions.py} prints, position by position, how far the right-padded batch's logits are from the model's. Run it. Which positions are right, and why would a test of the first generated token pass the bug?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:verifying-correct-inference:4}
+\texttt{exercises/ex4\_nights.py} runs a year of nightly suites of 100 tests on a correct engine, whose p-values are uniform, at 5\,\% each and with Holm's correction. Run it. How many nights are red, and what does the correction promise?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:verifying-correct-inference:5}
+\texttt{exercises/ex5\_long\_drift.py} runs LATENCY with a block of 1\,024 and float16 keys and values, and prints the error by groups of 128 positions. Run it. Does the error grow, and why can you not conclude the same for a trained model?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:verifying-correct-inference:6}
+\texttt{exercises/ex6\_top\_p.py} compares BASE's next-token distribution at eight prompts with the same one filtered by top-p 0.95, the default of an imagined engine where the reference has none, exactly and in draws needed. Run it. Would a parity test of logits see this difference, and what should a verification suite compare besides the model?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:verifying-correct-inference:7}
+\texttt{exercises/ex7\_shape.py} moves the same mass, 0.03 or 0.01, from BASE's top token either to the second token or onto the 100 least likely ones, and computes the draws needed for each, with a simulated check. Run it. Why does the shape of a bias change the draws, and what does that say about planning a test from a distance alone?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:verifying-correct-inference:8}
+\texttt{exercises/ex8\_bit\_flips.py} flips 200 random bits of BASE's matrices, one at a time, and asks whether four probes at $10^{-4}$, the top tokens of those probes, or the mean loss of 50 windows see each one. Run it. Which flips does each check catch, and which flips does no check need to catch?
+\end{exercise}
+
+\section{Problem: Proving a fast path}
+
+\begin{problem}[{Weekend problem --- Proving a fast path}]\label{pb:inf:verifying-correct-inference:1}
+A team replaces BASE's serving path by a faster one that caches, batches and samples differently, and asks you for a verification plan that ends in a named result: the bugs it would find, and those it could not. \texttt{exercises/pb\_plan.py} computes the draws of Part~II; reason through each part first.
+
+\textbf{Part I --- Logits.} Which parts of the new path can be tested by logits, with what tolerance, and what does the tolerance of this chapter catch and let through?
+
+\textbf{Part II --- Sampling.} To catch a sampler bias of total variation 0.01, moved between the two most likely tokens, with 90\,\% power and a false-alarm rate of 1\,\% for the whole suite of 20 prompts, how many draws does each prompt need, and how many in all? And for 0.03 and 0.003?
+
+\textbf{Part III --- What it cannot find.} Name the bugs the plan would miss, and say what it would take to find each.
+
+\textbf{Part IV --- In production.} What runs after release, and what tolerance does it use across a fleet of mixed processors?
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, research}]\label{iq:inf:verifying-correct-inference:1}
+Your new engine's logits differ from PyTorch's in the sixth decimal. Is it a bug?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:verifying-correct-inference:2}
+How would you test a new inference engine against a reference implementation before it serves traffic?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, research}]\label{iq:inf:verifying-correct-inference:3}
+You want to check that a sampler draws from the right distribution. How many samples do you need?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:verifying-correct-inference:4}
+Golden tests pass on your machine and fail in CI on a different processor. What do you do?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{inference, research}]\label{iq:inf:verifying-correct-inference:5}
+How could a customer check that an API provider serves the model and precision it claims?
+\end{interviewq}

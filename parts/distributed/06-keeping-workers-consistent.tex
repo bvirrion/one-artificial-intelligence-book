@@ -1,0 +1,352 @@
+\chapter{Keeping Workers Consistent}\label{ch:dt:keeping-workers-consistent}
+
+A run trains for 300 steps at four ranks with no error, and the loss rank 0 logs falls. Rank 0 steps the learning-rate schedule and the other three do
+not. At the end rank 0, the rank that logs and saves, holds one model, and ranks 1 to 3 hold another, better one. Nothing in the log says so. \omterm{def:dt:data-parallelism:dp}{Data
+parallelism} rests on a promise: the \omterm{def:dt:data-parallelism:dp}{replicas} are the same model. This chapter lists what must be equal across ranks for that to hold, what must differ,
+and how to check, with one run for each way to break it.
+
+\section{What must be equal, and what must differ}\label{sec:dt:keeping-workers-consistent:what}
+
+\begin{definition}[Desynchronisation]\label{def:dt:keeping-workers-consistent:desync}
+A \emph{desynchronisation}\index{desynchronisation} is a state in which \omterm{def:dt:data-parallelism:dp}{replicas} that should hold the same model hold different ones, or ranks that
+should work on different data work on the same.
+\end{definition}
+
+\begin{definition}[Shared seed, per-rank seed]\label{def:dt:keeping-workers-consistent:seed}
+A \emph{shared seed}\index{shared seed} is a random seed set to the same value on every rank, for draws that must be equal everywhere. A
+\emph{per-rank seed}\index{per-rank seed} is one that differs between ranks, usually derived from the rank, for draws that must differ.
+\end{definition}
+
+\Cref{fig:dt:keeping-workers-consistent:table} is the chapter on one page. Everything that defines the model and its update must be equal; everything
+that picks or perturbs data must differ, or be cut into disjoint pieces. Every row has a section below.
+
+\begin{omfigure}
+\small
+\begin{tabular}{p{4.1cm}p{2.1cm}p{7.6cm}}
+\toprule
+State & Across ranks & What breaks it, in this chapter \\
+\midrule
+initial weights & equal & a seed per rank before building the model (\cref{lst:dt:keeping-workers-consistent:seeds}) \\
+learning-rate schedule, optimiser & equal & a schedule stepped on rank 0 only (\cref{brk:dt:keeping-workers-consistent:sched}) \\
+order of the parameters & equal & layers registered from a set of names (\cref{brk:dt:keeping-workers-consistent:order}) \\
+batch-norm statistics & equal at evaluation & each rank's own running statistics (\cref{lst:dt:keeping-workers-consistent:buffers}) \\
+the examples of a step & disjoint & every rank drawing the whole batch from the \omterm{def:dt:keeping-workers-consistent:seed}{shared seed}; or no \texttt{set\_epoch} across epochs (\cref{brk:dt:keeping-workers-consistent:epoch}) \\
+dropout masks & differ & the \omterm{def:dt:keeping-workers-consistent:seed}{shared seed} reused for dropout (\cref{lst:dt:keeping-workers-consistent:dropout}) \\
+evaluation examples & disjoint, each once & padding to a multiple of the ranks (\cref{brk:dt:keeping-workers-consistent:padding}) \\
+\bottomrule
+\end{tabular}
+
+\omcaption{What must be equal across ranks and what must differ, with the run of this chapter that breaks each.}\label{fig:dt:keeping-workers-consistent:table}
+\end{omfigure}
+
+\section{Seeds}\label{sec:dt:keeping-workers-consistent:seeds}
+
+The run of this chapter is chapter~3's loop on the running project's own \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, \texttt{lab.ddp}: TinyGPT of width 32 on the sample corpus, four
+ranks, AdamW with a cosine schedule over 300 steps. Every rank draws the same global batch from one generator and keeps its slice of it, so the slices
+are disjoint. At the end each rank prints a fingerprint of its weights and its validation loss.
+
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s01_table_run.py}{1}{24}{A new file: the model, the data and a validation loss.}\label{lst:dt:keeping-workers-consistent:setup}
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s01_table_run.py}{27}{57}{The worker and the run: one seed for the model, one for the batches, our \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of the gradients.}\label{lst:dt:keeping-workers-consistent:run}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s01_table_run.txt}{Real. Four ranks, one model: the same bits and the same loss.}
+
+Unlike PyTorch's DDP, which copies rank 0's weights to every rank when it is built, \texttt{lab.ddp} copies nothing: the \omterm{def:dt:data-parallelism:dp}{replicas} start equal only
+because every rank builds the model after the same seed. Seed it by rank instead.
+
+\omcodes{code/distributed/06-keeping-workers-consistent/steps/s02_seeds.py}{29-29}{Change one line of \cref{lst:dt:keeping-workers-consistent:run}: a seed per rank for the model.}\label{lst:dt:keeping-workers-consistent:seeds}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s02_seeds.txt}{Real. Four models, each trained with the mean of the four models' gradients; all four end worse.}
+
+Each rank applies the same averaged update to its own weights, so four different models move in step, each pushed by gradients that were computed on the
+other three. They all end near 5.29, against 5.09 for the consistent run.
+
+\section{A schedule on one rank}\label{sec:dt:keeping-workers-consistent:sched}
+
+\begin{failure}{wrong}{The schedule stepped on rank 0 only}\label{brk:dt:keeping-workers-consistent:sched}
+\omcodes{code/distributed/06-keeping-workers-consistent/steps/s03_sched.py}{40-41}{Change \cref{lst:dt:keeping-workers-consistent:run}: the schedule steps where the logging happens.}\label{lst:dt:keeping-workers-consistent:sched}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s03_sched.txt}{Real. Rank 0 decays its learning rate, the others keep 0.003. Two models; the one rank 0 saves is the worse.}
+
+Rank 0 follows the cosine to zero; ranks 1 to 3 never leave the starting rate. They receive the same averaged gradient, but AdamW scales it by
+different rates, so after the first step the weights differ and from then on the gradients are averaged over two models. Ranks 1 to 3 end at 4.66,
+rank 0 at 5.10. The run raised nothing, and a log written by rank 0 shows a falling loss. The fix is to step the schedule on every rank, or to compute the
+rate from the step number, which every rank knows.
+\end{failure}
+
+On this model the decayed schedule is itself a poor choice at 300 steps, which is why the ranks left at 0.003 do better; the point is not which rate is
+right, but that the run trained two models and saved one. \Cref{fig:dt:keeping-workers-consistent:val} sets the three runs side by side.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[ybar,bar width=8pt,width=11cm,height=5.4cm,ymin=4.4,ymax=5.45,ytick={4.4,4.6,4.8,5.0,5.2,5.4},yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=1},xtick={0,1,2,3},xticklabels={rank 0,rank 1,rank 2,rank 3},
+  ylabel={validation loss},tick label style={font=\small},label style={font=\small},table/col sep=comma,enlarge x limits=0.18,
+  legend style={font=\scriptsize,at={(0.5,1.02)},anchor=south,legend columns=3,draw=none},legend cell align=left]
+\addplot[fill=omDef!70,draw=omDef] table[x=rank,y=clean]{figdata/distributed/06-keeping-workers-consistent/validation.csv};
+\addplot[fill=omStrat!60,draw=omStrat] table[x=rank,y=seeds]{figdata/distributed/06-keeping-workers-consistent/validation.csv};
+\addplot[fill=omThm!70,draw=omThm] table[x=rank,y=rank0]{figdata/distributed/06-keeping-workers-consistent/validation.csv};
+\legend{consistent,a seed per rank,schedule on rank 0 only}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Validation loss of each rank's model after 300 steps, in \cref{lst:dt:keeping-workers-consistent:run,lst:dt:keeping-workers-consistent:seeds,lst:dt:keeping-workers-consistent:sched}.
+Consistent ranks agree to the bit; the two broken runs hold four and two models. Data: \texttt{fig\_all.py}.}\label{fig:dt:keeping-workers-consistent:val}
+\end{omfigure}
+
+\begin{definition}[Consistency check]\label{def:dt:keeping-workers-consistent:check}
+A \emph{consistency check}\index{consistency check} compares, at chosen steps, a fingerprint of the state that must be equal on every rank, and stops
+the run when any rank disagrees.
+\end{definition}
+
+\texttt{lab.ddp} has the two pieces: \texttt{digest}, a hash of every weight's bytes, and \texttt{agree}, which fails unless every rank sends rank 0
+the same string. We call them every 25 steps, on the broken run and on a clean one, and time them.
+
+\omcodes{code/distributed/06-keeping-workers-consistent/steps/s04_check.py}{2-2,7-7,11-12,35-37,44-44,46-55,70-76}{Change \cref{lst:dt:keeping-workers-consistent:sched}: compare the fingerprints every 25 steps, on the broken schedule and on a correct one.}\label{lst:dt:keeping-workers-consistent:check}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s04_check.txt}{Timed on the laptop. The check stops the broken run at its first comparison and costs about 1\,\% of the step time of the clean one.}
+
+The broken run stops at step 25, its first check: rank 0 raises, the others lose their connection. On the clean run the checks cost about 1\,\% of the
+time, on a model whose step is itself a few milliseconds. The weights differed from step 2; checking every step would have caught it there, at about
+25 times the cost.
+
+\section{Dropout across ranks}\label{sec:dt:keeping-workers-consistent:dropout}
+
+A \omterm{def:dt:keeping-workers-consistent:seed}{shared seed} makes the \omterm{def:dt:data-parallelism:dp}{replicas} equal. If the same generator then draws dropout masks, every rank draws the same masks too, in the same order. The
+masks fall on different examples, since each rank holds its own slice. Does it matter? We measure how much the averaged gradient varies from one draw of
+masks to the next, with one seed on every rank and with a seed per rank, on a small model with dropout.
+
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s05_dropout.py}{1}{28}{A new file: four ranks simulated in one process, each with a quarter of the batch, with shared or per-rank dropout seeds.}\label{lst:dt:keeping-workers-consistent:dropout}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s05_dropout.txt}{Real, over 400 draws. Shared masks make the averaged gradient 6\,\% noisier here.}
+
+Six per cent. Masks are meant to be independent across examples; shared across ranks, the mask of example $i$ in one slice equals that of example $i$
+in another, and the four slices' noises no longer average out as independent draws would. But the examples differ, so the noises are far from equal, and
+the loss is small (\cref{exo:dt:keeping-workers-consistent:4}). Draw dropout from a \omterm{def:dt:keeping-workers-consistent:seed}{per-rank seed} anyway: it costs nothing, and the \omterm{def:dt:keeping-workers-consistent:seed}{shared seed} is
+then kept for what must be equal.
+
+\section{Samplers}\label{sec:dt:keeping-workers-consistent:samplers}
+
+Our runs cut one global batch into slices. A training set read in epochs is usually cut by a sampler instead.
+
+\begin{definition}[Distributed sampler]\label{def:dt:keeping-workers-consistent:sampler}
+A \emph{distributed sampler}\index{distributed sampler} gives each of $P$ ranks a disjoint share of a dataset's indices for one epoch: it shuffles them
+with a seed shared by all ranks and an epoch number, pads them to a multiple of $P$, and gives rank $r$ positions $r$, $r + P$, $r + 2P$, and so on.
+\end{definition}
+
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s06_sampler.py}{1}{8}{A new file: PyTorch's \texttt{DistributedSampler} on ten examples and four ranks.}\label{lst:dt:keeping-workers-consistent:sampler}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s06_sampler.txt}{Real. Twelve places for ten examples: two examples are given twice.}
+
+Ten indices do not divide by four, so the sampler repeats the first two of its order, to reach twelve (\cref{fig:dt:keeping-workers-consistent:sampler}).
+Shuffled, the two repeated are 4 and 1, the first two of the shuffled order. The shuffle depends on the seed and on the epoch, which the sampler does not
+know unless it is told.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=0.95cm,y=0.6cm]
+\foreach \i/\k/\c in {0/0/omDef,1/1/omThm,2/2/omStrat,3/3/omMeth,4/4/omDef,5/5/omThm,6/6/omStrat,7/7/omMeth,8/8/omDef,9/9/omThm,10/0/omStrat,11/1/omMeth} {
+  \fill[\c!35] (\i,0) rectangle (\i+0.9,0.9);
+  \draw (\i,0) rectangle (\i+0.9,0.9); \node at (\i+0.45,0.45) {\k};
+  \node[font=\scriptsize] at (\i+0.45,-0.45) {\i};
+}
+\draw[very thick,dashed] (9.95,-0.05) rectangle (11.95,0.95);
+\node[anchor=east,font=\scriptsize] at (-0.1,-0.45) {position};
+\node[anchor=east] at (-0.1,0.45) {index};
+\node[font=\scriptsize,anchor=south] at (10.95,1.0) {padding: repeats};
+\foreach \r/\c in {0/omDef,1/omThm,2/omStrat,3/omMeth} { \fill[\c!35] (0.2+2.9*\r,-2.0) rectangle (0.6+2.9*\r,-1.6); \node[anchor=west,font=\scriptsize] at (0.65+2.9*\r,-1.8) {rank \r}; }
+\end{tikzpicture}
+
+\omcaption{\texttt{DistributedSampler} with ten examples and four ranks, unshuffled, as in \cref{lst:dt:keeping-workers-consistent:sampler}, schematic.
+Position $i$ goes to rank $i \bmod 4$; positions 10 and 11 repeat indices 0 and 1.}\label{fig:dt:keeping-workers-consistent:sampler}
+\end{omfigure}
+
+\begin{failure}{wrong}{A sampler never told the epoch}\label{brk:dt:keeping-workers-consistent:epoch}
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s07_set_epoch.py}{1}{12}{A new file: 640 windows read for 8 epochs by four ranks' samplers, simulated in one process.}\label{lst:dt:keeping-workers-consistent:epochsetup}
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s07_set_epoch.py}{15}{44}{Train with and without \texttt{set\_epoch}, for two sampler seeds; count the different batches.}\label{lst:dt:keeping-workers-consistent:epoch}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s07_set_epoch.txt}{Real. Without \texttt{set\_epoch} the same 20 batches come back every epoch; the validation loss moves by less than the seed moves it.}
+
+Without \texttt{set\_epoch}, every epoch has the same order, so the run sees the same 20 batches eight times instead of 160 different ones. On 640 windows
+and eight epochs the loss barely notices: 0.001 and 0.003 worse, while the two sampler seeds differ by 0.013 and 0.014. We claim no effect at this scale. With 64
+windows and 40 epochs, where the model memorises, the same mistake costs about 0.3 (\cref{exo:dt:keeping-workers-consistent:5}). Call
+\texttt{set\_epoch(epoch)} on every rank's sampler at the start of every epoch.
+\end{failure}
+
+\section{Padding and evaluation}\label{sec:dt:keeping-workers-consistent:padding}
+
+Padding is harmless in training: two examples are seen twice in an epoch. In evaluation it changes the number reported. We score ten positions of the
+validation text with a smoothed bigram model, split them over 1 to 4 ranks with the sampler, add the sums and counts over ranks, and divide.
+
+\begin{failure}{wrong}{A score that depends on the number of ranks}\label{brk:dt:keeping-workers-consistent:padding}
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s08_padding.py}{1}{28}{A new file: ten losses of a bigram model, averaged over the sampler's shares at 1 to 4 ranks.}\label{lst:dt:keeping-workers-consistent:padding}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s08_padding.txt}{Real. At 3 and 4 ranks the mean covers twelve examples, two of them twice, and is 0.093 lower.}
+
+The same model scores 4.9952 at one or two ranks and 4.9023 at three or four: the two repeated examples are easy ones, 4.53 and 4.34. Change the number of
+ranks and the reported loss moves by more than many of the improvements it is used to judge.
+\end{failure}
+
+The sampler offers \texttt{drop\_last}, which removes examples instead of repeating them. The exact fix is to pad, as the sampler does, and skip the
+padded positions when scoring.
+
+\omcodes{code/distributed/06-keeping-workers-consistent/steps/s09_drop_last.py}{16-23,30-31}{Replace the end of \cref{lst:dt:keeping-workers-consistent:padding}: pad, drop the tail, or pad and skip the positions past the end.}\label{lst:dt:keeping-workers-consistent:droplast}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s09_drop_last.txt}{Real. Dropping the tail is worse than padding here: at three ranks it drops the hardest example. Masking gives the true mean at every world.}
+
+Dropping is no better: at three ranks it drops the last example, the hardest at 10.4, and reports 4.3952. Masking scores each example once and gives
+4.9952 at every world. The weekend problem bounds the error of padding.
+
+\section{Buffers}\label{sec:dt:keeping-workers-consistent:buffers}
+
+Batch normalisation keeps running statistics, buffers that are not parameters: no gradient touches them, so the gradient \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} does not either. Each
+rank updates them from its own slice. We train a small model with batch norm at four ranks and print, at the end, the weights and the statistics.
+
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s10_buffers.py}{1}{21}{A new file: a model with batch norm, its data, and a fingerprint.}\label{lst:dt:keeping-workers-consistent:bnsetup}
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s10_buffers.py}{24}{55}{The worker, trained with our \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, then each rank's model evaluated with its own statistics.}\label{lst:dt:keeping-workers-consistent:buffers}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s10_buffers.txt}{Real. The weights agree to the bit; the statistics do not, and the four ranks score four different validation losses.}
+
+The four ranks hold one set of weights and four sets of statistics, and evaluate to four losses from 0.0438 to 0.0469. PyTorch's DDP copies rank 0's
+buffers to the others at each forward pass by default, which makes them equal but makes them rank 0's. SyncBatchNorm computes the statistics over every
+rank's slice instead.
+
+\begin{failure}{crashes}{SyncBatchNorm on a machine without an accelerator}\label{brk:dt:keeping-workers-consistent:syncbn}
+\omcodes{code/distributed/06-keeping-workers-consistent/steps/s11_syncbn.py}{1-1,4-4,7-7,11-11,39-41,59-66}{Change \cref{lst:dt:keeping-workers-consistent:buffers}: try SyncBatchNorm, then average the statistics over the ranks before evaluating.}\label{lst:dt:keeping-workers-consistent:syncbn}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s11_syncbn.txt}{Real. SyncBatchNorm refuses the CPU; averaging the statistics gives every rank the same model and the same loss.}
+
+SyncBatchNorm needs a GPU per process and stops at the first forward pass. In its place we average the running mean and variance over ranks once, before
+evaluation, with the gradient \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}: it reads \texttt{.grad}, \texttt{.shape} and \texttt{numel}, so a small wrapper hands it the buffers. Every
+rank then evaluates the same model, at 0.0438. \Cref{exo:dt:keeping-workers-consistent:8} compares this with rank 0's statistics and with statistics
+computed afresh.
+\end{failure}
+
+\section{Order}\label{sec:dt:keeping-workers-consistent:order}
+
+\texttt{lab.ddp.all\_reduce\_mean} flattens the gradients in the order of \texttt{parameters()} and sends a vector; it checks nothing but the length.
+That order is the order in which layers were registered. Here the layers are registered from a set of names, and Python orders a set of strings by their
+hashes, which are salted per process unless \texttt{PYTHONHASHSEED} is fixed.
+
+\begin{failure}{wrong}{Parameters in a different order on each rank}\label{brk:dt:keeping-workers-consistent:order}
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s12_param_order.py}{1}{21}{A new file: layers registered in the order of a set, with weights that do not depend on that order.}\label{lst:dt:keeping-workers-consistent:ordersetup}
+\omcode{code/distributed/06-keeping-workers-consistent/steps/s12_param_order.py}{24}{53}{Four ranks as separate processes, with one hash seed for all, then one per rank.}\label{lst:dt:keeping-workers-consistent:order}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s12_param_order.txt}{Real. With one hash seed the ranks agree; with one per rank they hold three orders, three models, and train to worse losses, with no error.}
+
+The total length is the same in every order, so the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} adds the gradient of one rank's \texttt{third} layer to another's \texttt{first} and
+nothing raises. Ranks 0 and 2 share an order and a model, ranks 1 and 3 each have their own, and all three end worse than the consistent 0.0386. Our
+\texttt{fork} runs never met this: forked processes inherit the parent's hash seed. Processes started separately, as launchers start them, do not. Build
+the model in a fixed order (\texttt{sorted}), or check the names and shapes across ranks before the first step.
+\end{failure}
+
+\section{Bits and tolerance}\label{sec:dt:keeping-workers-consistent:bits}
+
+The check of \cref{lst:dt:keeping-workers-consistent:check} compares bits. That is right within one run: every rank applies the same averaged gradient
+to the same weights, so the \omterm{def:dt:data-parallelism:dp}{replicas} must be bit-identical, and any difference is a \omterm{def:dt:keeping-workers-consistent:desync}{desynchronisation}. Between runs, bits are the wrong test. We compare
+rank 0's final weights from two runs at four ranks, from one run at one rank, and from the broken schedule.
+
+\omcodes{code/distributed/06-keeping-workers-consistent/steps/s13_tolerance.py}{6-18,34-36,51-61}{Change \cref{lst:dt:keeping-workers-consistent:run}: return the weights, and compare four runs.}\label{lst:dt:keeping-workers-consistent:tolerance}
+\omoutput{code/distributed/06-keeping-workers-consistent/outputs/s13_tolerance.txt}{Real. Two runs at four ranks agree to the bit; one rank against four differs by $2.4 \times 10^{-6}$; the broken schedule by $7.9 \times 10^{-2}$.}
+
+Two runs at four ranks are bit-identical: \texttt{lab.ddp} adds the gradients in rank order, whatever order they arrive in. One rank against four
+differs by $2.4 \times 10^{-6}$ on weights up to 4.2, because a mean of four slice means is not summed in the order of one mean over the whole batch
+(chapter~3). The broken schedule is $7.9 \times 10^{-2}$ away. A tolerance between them, say $10^{-4}$ relative to the largest weight, separates rounding
+from a mistake on this run; it must be set from two unbroken runs of the same kind, since rounding grows with steps and with depth (chapter~4 met a model
+that amplified it to 0.08). On a GPU, some kernels are not deterministic at all, and two runs at the same world differ too; the PyTorch documentation lists
+them under \texttt{torch.use\_deterministic\_algorithms}, and Book~6 treats the determinism of a single process.
+
+\begin{dated}{2026-11}{Consistency in PyTorch 2.14}\label{dat:dt:keeping-workers-consistent:torch}
+In PyTorch~2.14, \texttt{DistributedSampler} pads with repeated indices unless \texttt{drop\_last=True}, and shuffles the same way every epoch unless
+\texttt{set\_epoch} is called; its documentation says both. \texttt{SyncBatchNorm} supports DDP with one GPU per process, and on a CPU it raises
+``SyncBatchNorm expected input tensor to be on GPU or XPU or privateuseone'' at the first forward pass. Defaults of this kind change between versions.
+\end{dated}
+
+\begin{omsources}
+\item PyTorch 2.14 documentation: ``torch.utils.data'' (DistributedSampler), ``torch.nn.SyncBatchNorm'' and ``Reproducibility''.
+\item Python 3.10 documentation: ``Command line and environment'' (PYTHONHASHSEED).
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:keeping-workers-consistent:1}
+Without running it, list what \texttt{DistributedSampler} gives each of three ranks for ten examples, unshuffled, and which examples are scored twice. Then do
+the same for seven ranks.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:keeping-workers-consistent:2}
+In \cref{lst:dt:keeping-workers-consistent:seeds}, every rank's model ends worse than the consistent run's, although each received the mean gradient.
+Explain why, in terms of what that mean is the gradient of.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:keeping-workers-consistent:3}
+Using \cref{lst:dt:keeping-workers-consistent:check}, how many steps can a run with a check every $k$ steps waste at most after a \omterm{def:dt:keeping-workers-consistent:desync}{desynchronisation},
+and what share of time do the checks take? The checks cost 1\,\% at $k = 25$. Choose $k$ so that a \omterm{def:dt:keeping-workers-consistent:desync}{desynchronisation} wastes at most 2\,\% of the
+run's steps, for a run of 300 steps and for one of 100\,000, and give the cost of the checks in each case.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:keeping-workers-consistent:4}
+Run \texttt{exercises/dropout\_batch.py}, which repeats \cref{lst:dt:keeping-workers-consistent:dropout} at 1, 4, 16 and 64 examples per rank. Why does the
+ratio stay near 1 even at one example per rank? Describe a model in which shared masks would matter.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:keeping-workers-consistent:5}
+Run \texttt{exercises/epochs.py}, the run of \cref{lst:dt:keeping-workers-consistent:epoch} on 64 windows for 40 epochs. Compare the gap with the gap
+between seeds, and explain why the mistake shows here and not on 640 windows.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:keeping-workers-consistent:6}
+Run \texttt{exercises/hash\_order.py}, which prints the order of the three layer names under sixteen hash seeds. What is the chance that four ranks
+started with independent random hash seeds agree, if the six orders were equally likely? Why is fixing \texttt{PYTHONHASHSEED} a weaker fix than
+\texttt{sorted}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:keeping-workers-consistent:7}
+Run \texttt{exercises/check\_cost.py}, which compares a sum of the weights with a hash of their bytes. Which \omterm{def:dt:keeping-workers-consistent:desync}{desynchronisations} of this chapter would a sum
+miss? Design a check that sends 8 bytes per rank and catches all three changes of the script, and say what it still misses.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:keeping-workers-consistent:8}
+Run \texttt{exercises/buffer\_choices.py}, which settles the statistics of \cref{lst:dt:keeping-workers-consistent:buffers} in four ways: each rank's own,
+rank 0's for all, the average, and statistics computed afresh over 64 large batches. Rank the four, explain why the average is close to the fresh ones,
+and say which DDP's default gives.
+\end{exercise}
+
+\section{Problem: The padded metric}
+
+\begin{problem}[{Weekend problem --- The padded metric}]\label{pb:dt:keeping-workers-consistent:1}
+An evaluation set of $n$ examples with losses $\ell_1, \dots, \ell_n$ and mean $\bar\ell$ is split over $P$ ranks by a sampler that pads to the next
+multiple of $P$ by repeating $r = (-n) \bmod P$ examples. \texttt{exercises/padded\_metric.py} prints what this problem asks for.
+
+\medskip\noindent\textbf{Part I --- The bias.}
+\begin{enumerate}
+\item Write the padded mean in terms of $\bar\ell$, $r$ and the mean $\bar\ell_R$ of the repeated examples, and show that its error is
+$\frac{r}{n+r}(\bar\ell_R - \bar\ell)$. This is the padded-metric bias.
+\item Check it against \cref{lst:dt:keeping-workers-consistent:padding} at three and four ranks, and against the script at $P = 1$ to $8$.
+\item What is the largest $r$ for given $P$, and the largest bias for given $n$, $P$ and range of losses?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- When it matters.}
+\begin{enumerate}[resume]
+\item With the sampler unshuffled, which examples are repeated? With it shuffled, what is the expected bias, and what is its standard deviation, for
+examples drawn at random?
+\item Compare the worst case at $n = 10$ and $P = 4$ with the standard error of the mean of the ten losses, both printed by the script.
+\item For the 10\,000 invented losses of the script, compare the bias at $P = 3$, 7, 64 and 1\,024 with the standard error. When can the padding be
+ignored, and when not?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Fixes.}
+\begin{enumerate}[resume]
+\item With \texttt{drop\_last=True}, write the error of the mean, and show that it can be larger than the padding's (\cref{lst:dt:keeping-workers-consistent:droplast}).
+\item Show that masking positions $\ge n$ gives $\bar\ell$ exactly, whatever $P$.
+\item An evaluation compares two models whose true losses differ by 0.01, on a set of $n = 1\,000$ examples, at $P = 64$ ranks. Could padding reverse the
+comparison? Under what condition on the repeated examples?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:dt:keeping-workers-consistent:1}
+In data-parallel training, which random draws should be the same on every rank, and which should differ?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:keeping-workers-consistent:2}
+Your logged loss looks fine, but a colleague reloads the checkpoint and evaluates it worse than the log. What do you suspect, and how do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:dt:keeping-workers-consistent:3}
+Your validation accuracy changed when you moved the evaluation from 8 to 6 GPUs. Nothing else changed. Why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:dt:keeping-workers-consistent:4}
+How would you detect, cheaply and early, that the \omterm{def:dt:data-parallelism:dp}{replicas} of a data-parallel run have diverged?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, pretraining}]\label{iq:dt:keeping-workers-consistent:5}
+Two runs of the same configuration on the same cluster give different final losses. How do you decide whether that is a bug?
+\end{interviewq}

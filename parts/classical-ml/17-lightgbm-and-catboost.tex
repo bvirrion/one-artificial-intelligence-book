@@ -1,0 +1,355 @@
+\chapter{LightGBM and CatBoost}\label{ch:cml:lightgbm-and-catboost}
+
+Take a generated table of 3\,000 training rows, five noisy columns and a customer ID with no information at all, about two training rows per ID. Boosted trees on the five columns reach a test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} of 0.876. Now add one column, the mean label of each row's ID, the way many tutorials encode a category. Training \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} goes up to 0.998, and test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} falls to 0.650. Give the same raw ID to CatBoost and it scores 0.879, as if the column were not there. The difference is one rule: never let a row see its own label. This chapter reaches that rule at the end. First come the ideas that made LightGBM fast: splits found on histograms, trees grown leaf by leaf, and two ways of reading fewer rows and columns.
+
+\section{Histogram splits}
+
+\Cref{ch:cml:xgboost} ended on the \texttt{hist} method. Here we build it. Each column is cut once, before training, into a few bins. Then, at every node, the split search sums $g$ and $h$ per bin and sweeps the bins, and never touches a row again.
+
+\begin{definition}[Histogram split]\label{def:cml:lightgbm-and-catboost:histogram}
+A \emph{histogram split}\index{histogram split} is a split found on binned columns. Each column is mapped once to at most a fixed number of bins. At a node, one pass over its rows sums $g$ and $h$ into a histogram per column. The candidate cuts are the bin edges, and the gain of \cref{eq:cml:xgboost:gain} is computed from the cumulative sums of the histogram.
+\end{definition}
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s01_histogram.py}{1}{23}{A new file: bin edges at quantiles, and the best cut read from a histogram of $g$ and $h$.}\label{lst:cml:lightgbm-and-catboost:hist}
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s01_histogram.py}{24}{42}{The new file continues: the exact sweep of \cref{ch:cml:xgboost}, and both on two columns of the breast cancer table, in the first round.}\label{lst:cml:lightgbm-and-catboost:histrun}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s01_histogram.txt}{With 63 bins or more the histogram finds the exact cut on both columns. With four bins it loses about a sixth of the gain on the mean radius and a fifth on the worst concave points.}
+
+The loss is small because the best cut of a column rarely needs to be precise to the row. The histogram can only cut at a bin edge, so it loses gain when no edge falls near the best cut. Exercise \ref{exo:cml:lightgbm-and-catboost:1} runs all thirty columns, and \cref{fig:cml:lightgbm-and-catboost:bins} shows what it finds. LightGBM's default is at most 255 bins per column.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=0.6\linewidth,height=4.6cm,xlabel={bins per column},ylabel={share of the exact gain},xmin=3,xmax=300,ymin=0.2,ymax=1.05,xtick={4,8,15,31,63,127,255},xticklabels={4,8,15,31,63,127,255},legend pos=south east,legend cell align=left]
+\addplot[omThm,very thick,mark=*] table[x=bins,y=median,col sep=comma]{figdata/classical-ml/17-lightgbm-and-catboost/bins.csv};
+\addplot[omDef,very thick,mark=square*,dashed] table[x=bins,y=worst,col sep=comma]{figdata/classical-ml/17-lightgbm-and-catboost/bins.csv};
+\legend{median column,worst column}
+\end{semilogxaxis}
+\end{tikzpicture}
+
+\omcaption{The gain of the best histogram cut as a share of the exact best cut, over the thirty columns of the breast cancer table in the first round (exercise \ref{exo:cml:lightgbm-and-catboost:1}). The median column keeps 84 percent with four bins and 98 percent with 63. The worst column keeps 29 percent with four bins, and 88 percent even with 255.}\label{fig:cml:lightgbm-and-catboost:bins}
+\end{omfigure}
+
+Histograms bring a second saving. A node's rows are split between its two children, so the parent's histogram is the sum of theirs. Build the histogram of the smaller child from its rows, and the larger child's is the parent's minus the smaller's, at the cost of a pass over the bins and none over the rows.
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s02_subtraction.py}{1}{36}{A new file: a tree grown on binned columns, with the larger child's histogram obtained by subtraction, and checked against one built from its rows.}\label{lst:cml:lightgbm-and-catboost:sub}
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s02_subtraction.py}{37}{47}{The new file continues: a tree of depth 4 on the breast cancer table, 63 bins per column.}\label{lst:cml:lightgbm-and-catboost:subrun}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s02_subtraction.txt}{Twelve splits. Building both children from their rows reads 2\,091 rows; building only the smaller child reads 291. Every subtracted histogram is equal to the one built from rows.}
+
+The smaller child of any split holds at most half its parent's rows, so subtraction at least halves the reading. Here it does much better, because the first split cuts off 190 rows from 569 and the later splits mostly peel small groups off large nodes. Exercise \ref{exo:cml:lightgbm-and-catboost:2} counts depth by depth.
+
+\section{Leaf-wise growth}
+
+XGBoost's default grows a tree level by level: every node of a level is split before the next level begins. LightGBM grows it one leaf at a time.
+
+\begin{definition}[Leaf-wise growth]\label{def:cml:lightgbm-and-catboost:leafwise}
+\emph{Leaf-wise growth}\index{leaf-wise growth}, also called best-first growth, splits at each step the one leaf whose best split has the largest gain, anywhere in the tree, until the tree has a given number of leaves. \emph{Depth-wise growth} splits every leaf of a level before going deeper. With the same number of leaves, a leaf-wise tree can be much deeper and lopsided.
+\end{definition}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[name=dw,width=0.47\linewidth,height=4.2cm,axis lines=none,unbounded coords=jump,ymin=-4.3,ymax=0.3,xmin=-0.5,xmax=7.5,title={depth-wise, depth 3},title style={font=\small}]
+\addplot[ocInk,thick,mark=*,mark size=1.6pt,mark options={fill=omDef}] table[x=x,y=y,col sep=comma]{figdata/classical-ml/17-lightgbm-and-catboost/depthwise.csv};
+\end{axis}
+\begin{axis}[at={(dw.east)},anchor=west,xshift=0.6cm,width=0.47\linewidth,height=4.2cm,axis lines=none,unbounded coords=jump,ymin=-4.3,ymax=0.3,xmin=-0.5,xmax=7.5,title={leaf-wise, 8 leaves},title style={font=\small}]
+\addplot[ocInk,thick,mark=*,mark size=1.6pt,mark options={fill=omThm}] table[x=x,y=y,col sep=comma]{figdata/classical-ml/17-lightgbm-and-catboost/leafwise.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Two first trees of eight leaves, grown on the training rows of \cref{lst:cml:lightgbm-and-catboost:leaves}: XGBoost with depth 3, and LightGBM with \texttt{num\_leaves} 8. The leaf-wise tree spends its splits where the gain is, and one branch goes a level deeper while another stops at depth 2.}\label{fig:cml:lightgbm-and-catboost:shapes}
+\end{omfigure}
+
+The parameter that controls a leaf-wise tree is the number of leaves, \texttt{num\_leaves}, 31 by default, and with it the minimum number of rows per leaf, \texttt{min\_data\_in\_leaf}, 20 by default. That second number is the first trap.
+
+\begin{failure}{nolearn}{Thirty rows, no split}\label{brk:cml:lightgbm-and-catboost:tiny}
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s03_tiny.py}{1}{10}{A new file: a pilot study of 30 rows, the library's defaults.}\label{lst:cml:lightgbm-and-catboost:tiny}
+\omoutput[1-3,5-5,8-8,108-109]{code/classical-ml/17-lightgbm-and-catboost/outputs/s03_tiny.txt}{One warning at the start, a hundred more after it, and a model that predicts 0.6333 for every row: the share of label 1 in the 30 rows.}
+A split needs 20 rows on each side, so 30 rows can never be split. The library sees it while binning, keeps no feature at all (\emph{used features: 0}), and then trains 100 trees of one leaf each, which all predict the starting score. Nothing fails, and on a laptop the warnings scroll past. The check is cheap: count the leaves of the trained trees, or the distinct predictions. On a small table, lower \texttt{min\_child\_samples} (the scikit-learn name) and \texttt{min\_data\_in\_bin}, as exercise \ref{exo:cml:lightgbm-and-catboost:3} does.
+\end{failure}
+
+On larger tables the trap is the other way. A tree of 255 leaves sounds like a tree of depth 8, which has $2^8 = 256$, and LightGBM's tuning guide gives that equivalence before it warns against it.
+
+\begin{failure}{wrong}{Leaves counted as if the tree were full}\label{brk:cml:lightgbm-and-catboost:leaves}
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s04_leaf_wise.py}{1}{20}{A new file: a generated noisy table of 1\,000 training rows; the number of leaves set as for depth 8, then constrained.}\label{lst:cml:lightgbm-and-catboost:leaves}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s04_leaf_wise.txt}{With 255 leaves and no depth limit, trees reach depth 23 to 25. With one row allowed per leaf as well, the test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} is the worst of the five, 0.840.}
+Two changes make the worst row: 255 leaves, and a minimum of one row per leaf. Restoring the minimum of 20 brings it to 0.856, and a depth limit of 8 to 0.861. The default of 31 leaves still grows trees 25 deep on 1\,000 rows, and scores as well as the constrained ones here. The lesson is about the unit: \texttt{num\_leaves} counts leaves, not levels, and a leaf-wise tree with $2^d$ leaves is not a tree of depth $d$. The guide recommends fewer leaves than $2^{\texttt{max\_depth}}$, and a large \texttt{min\_data\_in\_leaf}.
+\end{failure}
+
+\section{GOSS and exclusive feature bundling}
+
+A histogram costs one pass over the rows of a node for every column. The LightGBM paper attacks both factors: fewer rows by sampling, fewer columns by bundling.
+
+\begin{definition}[Gradient-based one-side sampling]\label{def:cml:lightgbm-and-catboost:goss}
+\emph{Gradient-based one-side sampling}\index{GOSS}, or \emph{GOSS}, keeps for each tree the share $a$ of rows with the largest $|g|$, draws a share $b$ of all rows at random from the others, and multiplies the $g$ and $h$ of the drawn rows by $(1 - a)/b$ in the histograms. Rows with small gradients are already fitted, so they are thinned; the weight restores their total.
+\end{definition}
+
+The paper measures a split by its \emph{variance gain}, $\big[(\sum_L g)^2/n_L + (\sum_R g)^2/n_R\big]/n$, and estimates it from the sample, with the weights. We compare that estimate with the one from a uniform sample of the same size, 20 percent of the rows, at one cut, over 200 draws.
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s05_goss.py}{1}{22}{A new file: the weighted variance gain at one cut, and the \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} sample.}\label{lst:cml:lightgbm-and-catboost:goss}
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s05_goss.py}{23}{41}{The new file continues: the gradients of a real model on a generated table after 2 and after 300 rounds, and the error of each estimate over 200 draws.}\label{lst:cml:lightgbm-and-catboost:gossrun}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s05_goss.txt}{After two rounds the gradients are spread out, and \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} is a little worse than a uniform sample. After 300 rounds the top tenth of rows holds 62 percent of $|g|$, and the \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} estimate is three times less spread.}
+
+\omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} helps when the gradients are concentrated, which they become as training goes on: the rows it keeps for certain are the ones that carry the gain. Early on, its weighted draws are only noisier than a plain sample. Exercise \ref{exo:cml:lightgbm-and-catboost:4} checks the weight itself, and finds that the paper's text and its Algorithm 2 disagree on what $b$ is a share of.
+
+The paper reports \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} saving time. On a laptop, with one thread:
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s06_goss_library.py}{1}{21}{A new file: LightGBM with its default sampling and with \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS}, 200 trees, generated tables of 20\,000 and 100\,000 rows, three seeds.}\label{lst:cml:lightgbm-and-catboost:gosslib}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s06_goss_library.txt}{Measured on the author's laptop, one thread. \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} is slower at both sizes, by 21 and 14 percent, and the test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} is the same to three decimals.}
+
+At this size the histograms are not where the time goes, and \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} adds the work of sorting the gradients each round. Its paper's setting was different: tables of millions of rows, sampled at $a = b = 0.05$ or $0.1$, on a server with 24 cores. The default sampling strategy of the pinned version is \texttt{bagging}, not \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS}.
+
+The second idea removes columns. A category of 40 values, one-hot encoded as in \cref{ch:cml:linear-regression}, makes 40 columns, and in each row only one of them is non-zero. Such columns never conflict, so one column can hold them all.
+
+\begin{definition}[Exclusive feature bundling]\label{def:cml:lightgbm-and-catboost:efb}
+\emph{Exclusive feature bundling}\index{exclusive feature bundling}, or EFB, merges columns that are rarely non-zero in the same row into one column, a bundle. Each column's values get their own range of bins in the bundle, shifted by an offset, so a single histogram of the bundle holds every column's histogram. Finding the fewest bundles is NP-hard, so columns are added greedily, allowing at most a set number of conflicts.
+\end{definition}
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s07_bundling.py}{1}{25}{A new file: conflicts between two columns, and the greedy bundling of the paper's Algorithm 3.}\label{lst:cml:lightgbm-and-catboost:efb}
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s07_bundling.py}{26}{41}{The new file continues: a generated one-hot category and three dense columns; the largest bundle merged with offsets, as in Algorithm 4, and its histogram checked.}\label{lst:cml:lightgbm-and-catboost:efbrun}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s07_bundling.txt}{The 40 one-hot columns become one bundle and the dense columns stay alone. One histogram of the bundle gives all 40 columns' sums, from 5\,000 rows read instead of 200\,000.}
+
+Bundling is on by default in LightGBM. It pays on wide sparse tables; on dense ones, like most tables in this book, there is nothing to bundle. Exercise \ref{exo:cml:lightgbm-and-catboost:5} allows a few conflicts.
+
+\begin{paperfile}{Ke et al., 2017, LightGBM: A Highly Efficient Gradient Boosting Decision Tree}\label{pap:cml:lightgbm-and-catboost:ke}
+\sfield{The problem} Histogram-based \omterm{def:cml:adaboost-and-gradient-boosting:boosting}{boosting} costs $O(\#\text{data} \times \#\text{feature})$ to build histograms, and on large, wide tables that dominates training.
+\sfield{The key idea} Cut both factors. \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} keeps the rows with large gradients and samples the rest, with a weight that keeps the sums unbiased. EFB bundles mutually exclusive columns, which turns $\#\text{feature}$ into $\#\text{bundle}$. The work comes from Microsoft Research with Peking University.
+\sfield{The derivation} Theorem 3.2 bounds the error of the \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} estimate of the variance gain, and argues it beats uniform sampling when gradients are concentrated. Theorem 4.1 proves optimal bundling NP-hard by reduction from graph colouring; Algorithms 3 and 4 give the greedy bundling and the offsets.
+\sfield{What actually mattered} On five public tables, speed-ups over their own histogram baseline of 21, 6, 1.6, 14 and 13 times, and up to over 20 times in the abstract, with almost the same accuracy. \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} alone gave nearly a factor of two. All on a server with two 12-core processors.
+\sfield{What superseded it} Nothing replaced the library; the paper's two ideas became options. Bundling is on by default; \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} is a sampling strategy to choose, not the default. \omterm{def:cml:lightgbm-and-catboost:leafwise}{Leaf-wise growth}, which the paper uses and credits to earlier work on best-first trees, stayed the library's way.
+\sfield{A small reproduction} \Cref{lst:cml:lightgbm-and-catboost:hist,lst:cml:lightgbm-and-catboost:sub,lst:cml:lightgbm-and-catboost:goss,lst:cml:lightgbm-and-catboost:efb} rebuild histograms, subtraction, \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} and bundling at laptop scale. The speed-ups are not reproduced: in \cref{lst:cml:lightgbm-and-catboost:gosslib} \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} is slower.
+\end{paperfile}
+
+\section{Categorical features: the leak inside target encoding}
+
+Trees need numbers. A column of city names must become one, and the library will not guess how.
+
+\begin{failure}{crashes}{City names as text}\label{brk:cml:lightgbm-and-catboost:strings}
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s08_strings.py}{1}{11}{A new file: a generated table whose city column arrives as text, from a file.}\label{lst:cml:lightgbm-and-catboost:strings}
+\omoutput[1-5,24-25]{code/classical-ml/17-lightgbm-and-catboost/outputs/s08_strings.txt}{The library refuses the object column and names it.}
+A good error. The fix is a decision, not a cast: the cities can become integer codes, one-hot columns, the pandas \texttt{category} type that LightGBM splits natively, or a number computed from the labels.
+\end{failure}
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s09_categories.py}{1}{32}{A new file: a generated table where the label flips for an arbitrary third of 30 cities, as planted; three encodings, small trees and larger ones.}\label{lst:cml:lightgbm-and-catboost:cats}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s09_categories.txt}{The \texttt{category} type wins at both sizes. Integer codes need many cuts to isolate scattered cities; one-hot columns isolate one city per cut.}
+
+The native split sorts the categories at each node by their sum of $g$ over sum of $h$, and then cuts the sorted list like a number, which the LightGBM documentation traces to an old result of Fisher's on grouping. Integer codes impose an arbitrary order instead, and one-hot columns let a cut separate one city from the 29 others. Twenty trees of four leaves are where the difference shows.
+
+The fourth way is the one of this chapter's opening: replace each category by a number computed from the labels of its rows.
+
+\begin{definition}[Target statistic]\label{def:cml:lightgbm-and-catboost:ts}
+A \emph{target statistic}\index{target statistic} replaces a category by an estimate of the mean label given that category: the sum of the labels of the rows with that category, plus $a p$, over their count plus $a$, where $p$ is a prior, usually the mean label, and $a > 0$ a smoothing weight. Computed over all training rows, as here, it is the \emph{greedy} target statistic; it is often called target encoding.
+\end{definition}
+
+\begin{failure}{wrong}{An ID that predicts its own label}\label{brk:cml:lightgbm-and-catboost:greedy}
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s10_greedy_ts.py}{1}{33}{A new file: the generated table of the opening, with an ID drawn from 1\,500 values, and its greedy \omterm{def:cml:lightgbm-and-catboost:ts}{target statistic} as a sixth column.}\label{lst:cml:lightgbm-and-catboost:greedy}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s10_greedy_ts.txt}{The ID column lifts training \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} to 0.998 and drops test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} from 0.876 to 0.650.}
+Each training row's statistic is computed with its own label. An ID with two rows has a statistic that already says half of its rows' labels, and an ID seen once has a statistic that says its whole label: the trees learn to read it. On test rows the statistic comes from other rows and says nothing, but the trees still trust it. This is the \omterm{def:cml:data-leakage:target}{target leakage} of \cref{ch:cml:data-leakage}, hidden inside a preprocessing step. The weekend problem counts how many rows are seen once.
+\end{failure}
+
+The repair is to compute each row's statistic from rows other than itself. Three ways come first: a hold-out half that only computes statistics, $K$ folds that compute each other's, and leave-one-out.
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s11_other_ts.py}{1}{37}{A new file: hold-out, 5-fold and leave-one-out statistics; then leave-one-out on a column with a single category.}\label{lst:cml:lightgbm-and-catboost:other}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s11_other_ts.txt}{All three repair the ID column: test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} 0.863 to 0.879. On the constant column, leave-one-out separates the labels perfectly in training, and the model scores 0.500 on test.}
+
+Hold-out is safe but trains on half the rows, and loses about 0.014 of \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} to the others. Leave-one-out looks the best of the three on the ID, and the last two lines show why it cannot be trusted.
+
+\begin{failure}{wrong}{Leave-one-out leaks too}\label{brk:cml:lightgbm-and-catboost:loo}
+A constant column holds no information. With leave-one-out, a row's statistic is $(n_1 - y_i + a p)/(n - 1 + a)$: one fixed number minus a small amount if the row's own label is 1. So every label-1 row gets a smaller value than every label-0 row, 0.51617 against 0.51651, and one cut between them classifies the training rows perfectly. The model takes that cut first, its training \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} is 1.000, and on test rows, where the column is constant, it predicts one value for everyone: 0.500. The CatBoost paper gives this example. Removing a row's label from its own statistic is not enough when the remaining sum still depends on it.
+\end{failure}
+
+\section{Ordered boosting}
+
+The CatBoost paper proposes another order of computation. Put the rows in a random order, as if they arrived one at a time, and give each row the statistic computed only from the rows before it.
+
+\begin{definition}[Ordered target statistic]\label{def:cml:lightgbm-and-catboost:ordered}
+The \emph{ordered target statistic}\index{ordered target statistic} of a training row is the \omterm{def:cml:lightgbm-and-catboost:ts}{target statistic} computed only from the rows that come before it in a random permutation of the training rows. A test row uses all training rows. No training row's value depends on its own label.
+\end{definition}
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s12_ordered_ts.py}{1}{25}{A new file: the ordered statistic by hand on five rows of one ID, then on the ID column of the opening.}\label{lst:cml:lightgbm-and-catboost:orderedts}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s12_ordered_ts.txt}{The first row in the order sees no history and gets the prior, 0.6. Each later row sees only those before it. On the ID column, test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} 0.878, with all training rows used.}
+
+Check the third row by hand: rows 4 and 0 came first, with labels 0 and 1, so its statistic is $(1 + 1 \times 0.6)/(2 + 1) = 0.533$. The cost is variance: the first rows of the order have little history. CatBoost reduces it by using several permutations.
+
+The paper's second point is that \omterm{def:cml:adaboost-and-gradient-boosting:boosting}{boosting} itself has the same \omterm{def:cml:data-leakage:leakage}{leak}. The gradient of row $i$ at round $t$ is computed from a model trained on row $i$, so its distribution is not the distribution of the gradient on a new row.
+
+\begin{definition}[Prediction shift, ordered boosting]\label{def:cml:lightgbm-and-catboost:shift}
+\emph{Prediction shift}\index{prediction shift} is the difference between the distribution of a boosted model's prediction on its own training rows and on new rows, caused by training each tree on residuals of a model that has already seen those rows' labels. \emph{Ordered boosting}\index{ordered boosting} removes it in the same way as the ordered statistic: the residual of a row is computed by a model trained only on the rows before it in a random permutation.
+\end{definition}
+
+Keeping one model per prefix of the order would cost $n$ models; the paper keeps only the prefixes of length $2^j$, about $\log_2 n$ of them per permutation, and CatBoost calls this the \texttt{Ordered} mode. The \texttt{Plain} mode is classical \omterm{def:cml:adaboost-and-gradient-boosting:boosting}{boosting}, and it still uses ordered statistics for categories.
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s13_catboost.py}{1}{18}{A new file: CatBoost given the raw ID as a categorical column, in both modes, and without the ID.}\label{lst:cml:lightgbm-and-catboost:catboost}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s13_catboost.txt}{Neither mode falls for the ID: test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} 0.879 and 0.884, against 0.885 without it. Plain is a little better here.}
+
+So the ordered statistic is what protects CatBoost from the ID, in both modes. \omterm{def:cml:lightgbm-and-catboost:shift}{Ordered boosting} is a separate guard, against a smaller effect; the paper finds it helps most on tables under 40\,000 rows, and exercise \ref{exo:cml:lightgbm-and-catboost:7} measures it on small generated tables, where it helps by very little.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[table/col sep=comma,width=0.86\linewidth,height=5cm,ybar,bar width=7pt,ymin=0.5,ymax=1.02,ylabel={AUC},xtick=data,xticklabels from table={figdata/classical-ml/17-lightgbm-and-catboost/statistics.csv}{name},xticklabel style={rotate=30,anchor=north east,font=\footnotesize},legend style={at={(0.5,1.03)},anchor=south},legend columns=2,legend cell align=left,enlarge x limits=0.08]
+\addplot[fill=omDef!35,draw=omDef] table[x=k,y=train,col sep=comma]{figdata/classical-ml/17-lightgbm-and-catboost/statistics.csv};
+\addplot[fill=omThm!45,draw=omThm] table[x=k,y=test,col sep=comma]{figdata/classical-ml/17-lightgbm-and-catboost/statistics.csv};
+\legend{train,test}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Training and test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} on the ID table, read from the outputs of \cref{lst:cml:lightgbm-and-catboost:greedy,lst:cml:lightgbm-and-catboost:other,lst:cml:lightgbm-and-catboost:orderedts,lst:cml:lightgbm-and-catboost:catboost}. Only the greedy statistic opens a gap; every statistic that hides a row's label from itself lands near the score without the column.}\label{fig:cml:lightgbm-and-catboost:stats}
+\end{omfigure}
+
+CatBoost's trees have one more peculiarity: every node of a level asks the same question.
+
+\begin{definition}[Oblivious tree]\label{def:cml:lightgbm-and-catboost:oblivious}
+An \emph{oblivious tree}\index{oblivious tree} uses one split, the same column and threshold, for every node of a level. A tree of depth $d$ is then $d$ questions and $2^d$ leaves, and the answers, read as bits, are the index of the leaf. The CatBoost paper notes that such trees are also called decision tables.
+\end{definition}
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s14_oblivious.py}{1}{25}{A new file: fifty trees of depth 4 on the breast cancer table, read from the saved model and evaluated with bit operations.}\label{lst:cml:lightgbm-and-catboost:oblivious}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s14_oblivious.txt}{Four questions and sixteen leaves per tree, and our bit arithmetic gives the library's margins exactly. A prediction is 200 comparisons.}
+
+A balanced tree with one question per level is a weaker learner than a free one, and the paper argues it \omterm{def:cml:what-learning-is:capacity}{overfits} less. It is also fast to evaluate: no branches to follow, just $d$ comparisons whose results form an index. Exercise \ref{exo:cml:lightgbm-and-catboost:8} counts the comparisons a leaf-wise LightGBM model needs.
+
+\begin{paperfile}{Prokhorenkova et al., 2018, CatBoost: unbiased boosting with categorical features}\label{pap:cml:lightgbm-and-catboost:catboost}
+\sfield{The problem} \omterm{def:cml:lightgbm-and-catboost:ts}{Target statistics} computed with a row's own label shift the distribution of the column between training and test, and \omterm{def:cml:adaboost-and-gradient-boosting:boosting}{boosting} has a similar shift in its gradients.
+\sfield{The key idea} The ordering principle: an artificial time given by a random permutation, and every quantity about a row computed only from its past. That gives \omterm{def:cml:lightgbm-and-catboost:ordered}{ordered target statistics} and \omterm{def:cml:lightgbm-and-catboost:shift}{ordered boosting}. The work comes from Yandex with the Moscow Institute of Physics and Technology.
+\sfield{The derivation} Section 3 states two properties a statistic should have: the same distribution given the label on training and test rows, and the use of all training data. It shows that greedy statistics break the first, hold-out breaks the second, and leave-one-out breaks the first, with the constant column. Theorem 1 proves a \omterm{def:cml:lightgbm-and-catboost:shift}{prediction shift} in a simple regression case. Algorithm 1 is \omterm{def:cml:lightgbm-and-catboost:shift}{ordered boosting}; Algorithm 2 the practical tree building, with \omterm{def:cml:lightgbm-and-catboost:oblivious}{oblivious trees} and several permutations.
+\sfield{What actually mattered} In the paper's comparison on nine public tables, CatBoost in Ordered mode has a lower log-loss than tuned XGBoost and LightGBM on every one, significantly on all but three; Ordered mode helps most on the tables under 40\,000 rows.
+\sfield{What superseded it} On a CPU the library's default is now the Plain mode, which keeps the ordered statistics; \omterm{def:cml:lightgbm-and-catboost:shift}{ordered boosting} is an option. Other tools take the $K$-fold route: scikit-learn's \texttt{TargetEncoder} cross-fits inside \texttt{fit\_transform}.
+\sfield{A small reproduction} \Cref{lst:cml:lightgbm-and-catboost:greedy,lst:cml:lightgbm-and-catboost:other,lst:cml:lightgbm-and-catboost:orderedts,lst:cml:lightgbm-and-catboost:catboost}: the greedy \omterm{def:cml:data-leakage:leakage}{leak}, the leave-one-out \omterm{def:cml:data-leakage:leakage}{leak} on a constant column, and the ordered statistic, on a generated table. The \omterm{def:cml:lightgbm-and-catboost:shift}{prediction shift} itself is measured only as Ordered against Plain, in exercise \ref{exo:cml:lightgbm-and-catboost:7}, and is small there.
+\end{paperfile}
+
+\section{Three libraries, one table}
+
+Which library is best? We run the three, with their defaults, on three tables: generated numbers, the generated table with its ID as a category, and the bundled breast cancer table, each on two random splits.
+
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s15_three_libraries.py}{1}{31}{A new file: three tables and three libraries, each told which column is a category.}\label{lst:cml:lightgbm-and-catboost:three}
+\omcode{code/classical-ml/17-lightgbm-and-catboost/steps/s15_three_libraries.py}{32}{45}{The new file continues: two \omterm{def:cml:metrics-and-cross-validation:stratified}{stratified splits} per table, test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} and time per fit.}\label{lst:cml:lightgbm-and-catboost:threerun}
+\omoutput{code/classical-ml/17-lightgbm-and-catboost/outputs/s15_three_libraries.txt}{Measured on the author's laptop, one thread. CatBoost's range is the highest on all three tables, by a few thousandths, and it is 20 to 180 times slower.}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=3 by 1,horizontal sep=1.0cm},width=0.34\linewidth,height=4.6cm,xtick={0,1,2},xticklabels={XGB,LGBM,Cat},xmin=-0.5,xmax=2.9,ylabel style={font=\footnotesize},title style={font=\small},yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=3,font=\footnotesize},scaled y ticks=false,nodes near coords,point meta=explicit,every node near coord/.append style={font=\scriptsize,anchor=west,xshift=2pt,/pgf/number format/fixed,/pgf/number format/precision=2,/pgf/number format/fixed zerofill}]
+\nextgroupplot[title={generated numbers},ylabel={test AUC}]
+\addplot[omDef,only marks,mark=*,error bars/.cd,y dir=both,y explicit] table[x expr=\coordindex,y=mid,y error=half,meta=seconds,col sep=comma]{figdata/classical-ml/17-lightgbm-and-catboost/libraries_numeric.csv};
+\nextgroupplot[title={with the ID}]
+\addplot[omDef,only marks,mark=*,error bars/.cd,y dir=both,y explicit] table[x expr=\coordindex,y=mid,y error=half,meta=seconds,col sep=comma]{figdata/classical-ml/17-lightgbm-and-catboost/libraries_with.csv};
+\nextgroupplot[title={breast cancer}]
+\addplot[omDef,only marks,mark=*,error bars/.cd,y dir=both,y explicit] table[x expr=\coordindex,y=mid,y error=half,meta=seconds,col sep=comma]{figdata/classical-ml/17-lightgbm-and-catboost/libraries_breast.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{The two test \omterm{def:cml:metrics-and-cross-validation:roc}{AUCs} of each library as a bar from the lower to the higher, from the measured output of \cref{lst:cml:lightgbm-and-catboost:threerun}. The number beside each point is the seconds per fit. The ranges overlap on two of the three tables.}\label{fig:cml:lightgbm-and-catboost:three}
+\end{omfigure}
+
+Read the table with care. Two splits are not enough to rank three libraries, and the ranges overlap on the generated numbers and on breast cancer. The defaults are not the same budget either: CatBoost trains 1\,000 trees by default and chooses its own learning rate, while XGBoost and LightGBM train 100. Part of CatBoost's lead and most of its time come from that, not from its ideas. On the ID table its lead is the clearest, and that is the table its ideas are for. \Cref{ch:cml:project-boosting-from-scratch-against-xgboost} tunes and stops early before comparing.
+
+\begin{dated}{2026-11}{The defaults of the pinned versions}\label{dat:cml:lightgbm-and-catboost:defaults}
+This book pins LightGBM 4.7.0 and CatBoost 1.2.10. LightGBM's parameter page gives \texttt{num\_leaves} 31, \texttt{max\_depth} $-1$ (no limit), \texttt{min\_data\_in\_leaf} 20, \texttt{min\_data\_in\_bin} 3, \texttt{max\_bin} 255, \texttt{learning\_rate} 0.1, 100 iterations, \texttt{data\_sample\_strategy} \texttt{bagging}, \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} rates 0.2 and 0.1 when chosen, and bundling on. CatBoost's training parameters page gives 1\,000 iterations, depth 6, \texttt{l2\_leaf\_reg} 3, symmetric (oblivious) trees, a learning rate chosen automatically for the log-loss, and, on a CPU, \texttt{boosting\_type} \texttt{Plain}. Defaults change between versions; read them for yours.
+\end{dated}
+
+\begin{omsources}
+\item G.~Ke, Q.~Meng, T.~Finley, T.~Wang, W.~Chen, W.~Ma, Q.~Ye and T.-Y.~Liu, ``LightGBM: a highly efficient gradient boosting decision tree'', NIPS 2017 (read in full).
+\item L.~Prokhorenkova, G.~Gusev, A.~Vorobev, A.~V.~Dorogush and A.~Gulin, ``CatBoost: unbiased boosting with categorical features'', NeurIPS 2018, arXiv:1706.09516 (read in full, version 5).
+\item LightGBM documentation: the parameter page, the features page and the parameter tuning guide; CatBoost documentation: the common training parameters; the docstring of scikit-learn's \texttt{TargetEncoder}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:cml:lightgbm-and-catboost:1}
+Run \cref{lst:cml:lightgbm-and-catboost:hist} on all thirty columns of the breast cancer table, for 4, 8, 15, 31, 63, 127 and 255 bins. Give the median and the worst share of the exact gain, and the number of columns where the histogram finds the exact best gain. Why is that number not increasing with the bins?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:cml:lightgbm-and-catboost:2}
+Count the rows read by \cref{lst:cml:lightgbm-and-catboost:sub} for depths 1 to 6. Prove that subtraction reads at most half of the naive count at every split. Why are depths 5 and 6 the same?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:cml:lightgbm-and-catboost:3}
+On a generated column $0, 1, \ldots, n - 1$ with label 1 on its upper half, find the smallest even $n$ for which LightGBM's defaults make a split, then the same with \texttt{min\_child\_samples} 2 and \texttt{min\_data\_in\_bin} 1. How many rows go to each leaf at the first $n$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:cml:lightgbm-and-catboost:4}
+Generate 10\,000 heavy-tailed gradients. With $a = 0.2$ and $b = 0.1$, compare the sum of $g$ over the rows not kept with its \omterm{def:cml:lightgbm-and-catboost:goss}{GOSS} estimate over 4\,000 draws, when $b$ is a share of all rows, as in the paper's Algorithm 2, and when it is a share of the rest, as its text says. Which reading makes the weight $(1 - a)/b$ unbiased?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:cml:lightgbm-and-catboost:5}
+Make 40 one-hot columns, then turn on a few stray ones at random, one entry in 500. Count the bundles of \cref{lst:cml:lightgbm-and-catboost:efb} when 0, 10, 50 and 200 conflicts are allowed. What does a conflict cost the histogram?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:cml:lightgbm-and-catboost:6}
+On the constant column, compute the \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} of the $K$-fold statistic as a predictor of the training labels, for $K = 2$, 5, 20 and 200, and of leave-one-out. Explain the trend, and why it is below one half.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:cml:lightgbm-and-catboost:7}
+On generated tables of 200 and 2\,000 training rows, ten columns, five seeds, compare CatBoost's \texttt{Ordered} and \texttt{Plain} modes by the test log-loss. How often does Ordered win, and by how much? Relate it to the paper's claim about table size.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:cml:lightgbm-and-catboost:8}
+Train 100 LightGBM trees with the defaults on the breast cancer table, and count, for every row, the comparisons each tree makes before it reaches a leaf. Compare the mean and the deepest leaf with CatBoost's default depth, 6. Which model is cheaper to evaluate per tree, and which would you rather run on one core, and why?
+\end{exercise}
+
+\section{Problem: The singleton leak}
+
+\begin{problem}[{Weekend problem --- The singleton leak}]\label{pb:cml:lightgbm-and-catboost:1}
+A category seen once in training has a greedy statistic that is a function of its own label. The named result is \emph{the singleton \omterm{def:cml:data-leakage:leakage}{leak}}: the expected share of training rows whose category occurs once, $(1 - 1/K)^{n - 1}$ for $n$ rows drawn uniformly among $K$ categories, against its measured value; the training \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} of the statistic, and the test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} it costs, as $K$ grows; and the ordered statistic on the same tables. Generated tables of 3\,000 training and 3\,000 test rows, five noisy columns, an ID with no information. Script: \texttt{exercises/singleton\_leak.py}.
+
+\emph{Part I: the formula.}
+\begin{enumerate}
+\item Derive the probability that a given training row's category appears in no other training row.
+\item Evaluate it for $n = 3\,000$ and $K = 30$, 300, 1\,500, 3\,000 and 30\,000.
+\item Approximate it by an exponential. What is it at $K = n$?
+\item With $a = 1$ and the mean label $p$ as prior, what values can a singleton's greedy statistic take?
+\item Run the script and compare the measured shares with the formula.
+\end{enumerate}
+
+\emph{Part II: what it buys in training.}
+\begin{enumerate}[resume]
+\item Read the \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} of the statistic alone on the training labels, for each $K$. Why does it grow with $K$?
+\item At $K = 30$ there are no singletons, yet the \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} is 0.556. Where does that come from?
+\item At $K = 30\,000$, 92.5 percent of the rows are singletons. Why is the \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} then almost 1?
+\item Why can the trees use the column better than its \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} suggests?
+\item What is the training \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} of the model with the column at $K = 1\,500$ in \cref{lst:cml:lightgbm-and-catboost:greedy}?
+\end{enumerate}
+
+\emph{Part III: what it costs on test.}
+\begin{enumerate}[resume]
+\item Read the test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} with the greedy statistic for each $K$, against 0.8762 without the column.
+\item Why is the loss small at $K = 30$ and 300?
+\item Why is the loss smaller at $K = 30\,000$ than at 3\,000?
+\item What value does a test row get when its category never appeared in training?
+\item Read the ordered statistic's test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} for each $K$. What does it cost against no column?
+\end{enumerate}
+
+\emph{Part IV: what it says.}
+\begin{enumerate}[resume]
+\item Give a rule, in terms of rows per category, for when greedy target encoding is dangerous.
+\item Which of the three libraries of \cref{lst:cml:lightgbm-and-catboost:three} would you trust with a raw ID column, and why?
+\item A colleague says smoothing with a large $a$ fixes the \omterm{def:cml:data-leakage:leakage}{leak}. What does $a$ change, and what does it not?
+\item How would you detect this \omterm{def:cml:data-leakage:leakage}{leak} in a \omterm{def:cml:data-leakage:pipeline}{pipeline} you did not write?
+\item State the named result as one sentence that a reviewer could check.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:cml:lightgbm-and-catboost:1}
+What is the difference between leaf-wise and depth-wise tree growth, and which parameters control \omterm{def:cml:what-learning-is:capacity}{overfitting} in LightGBM?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:cml:lightgbm-and-catboost:2}
+Your LightGBM model on a small table predicts the same value for every row. What happened?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:cml:lightgbm-and-catboost:3}
+How would you encode a categorical column with 10\,000 values for a gradient-boosted model, and what can go wrong with target encoding?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:cml:lightgbm-and-catboost:4}
+Why does leave-one-out target encoding still \omterm{def:cml:data-leakage:leakage}{leak}? Give the smallest example.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:cml:lightgbm-and-catboost:5}
+How does histogram-based split finding work, and what is the subtraction trick?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:cml:lightgbm-and-catboost:6}
+What is \omterm{def:cml:lightgbm-and-catboost:shift}{prediction shift} in \omterm{def:cml:adaboost-and-gradient-boosting:gradient}{gradient boosting}, and how does CatBoost's \omterm{def:cml:lightgbm-and-catboost:shift}{ordered boosting} address it?
+\end{interviewq}

@@ -1,0 +1,76 @@
+import random
+
+from lab.servesim import Cost, fleet, latency_report
+from lab.trace import chat_trace, describe
+
+# Chapter 13's 6.7B model at 16 bits, one A100 a worker, from the datasheet's constants.
+GPU = Cost(t_a=13.4e9 / 2039e9, t_b=13.4e9 / 312e12, per_ctx=524_288 / 2039e9,
+           prefill_per_token=13.4e9 / 156e12)
+WORKERS, SLOTS, SECONDS = 16, 32, 120
+CACHE = 4096  # blocks of 16 tokens each worker keeps: 34 GB of keys and values at 6.7B
+
+
+class RoundRobin:
+    """Worker 0, 1, 2, and so on in turn, whatever each one holds."""
+
+    def __init__(self):
+        self.turn = -1
+
+    def route(self, req, workers, now):
+        self.turn += 1
+        return self.turn % len(workers)
+
+
+TRACE = chat_trace(SECONDS, 120, seed=1)  # sessions; each turn resends the conversation
+
+
+def run(router):
+    return fleet(TRACE, router, GPU, WORKERS, SLOTS, cache_blocks=CACHE)
+
+
+class LeastLoaded:
+    """The worker holding the fewest requests, by the loads it last read; it reads them again
+    when they are period seconds old (0: before every request)."""
+
+    def __init__(self, period=0.0):
+        self.period, self.read_at, self.loads = period, 0.0, None
+
+    def seen(self, workers, now):
+        if self.loads is None or now - self.read_at >= self.period:
+            self.loads, self.read_at = [w.load for w in workers], now
+        return self.loads
+
+    def route(self, req, workers, now):
+        loads = self.seen(workers, now)
+        return loads.index(min(loads))
+
+
+class TwoChoices(LeastLoaded):
+    """Two workers at random; the less loaded of the two, by the same loads."""
+
+    def __init__(self, period=0.0, seed=1):
+        super().__init__(period)
+        self.rng = random.Random(seed)
+
+    def route(self, req, workers, now):
+        loads = self.seen(workers, now)
+        a, b = self.rng.sample(range(len(loads)), 2)
+        return a if loads[a] <= loads[b] else b
+
+
+def table(routers):
+    print("router                    hit rate   TTFT p50      p99   busiest worker")
+    for name, make in routers.items():
+        records = run(make())
+        hit = sum(r.cached for r in records) / sum(r.prompt for r in records)
+        ttft = latency_report(records)["ttft"]
+        busiest = max(sum(r.worker == k for r in records) for k in range(WORKERS))
+        print(f"{name:24} {hit:8.1%} {ttft[50]:10.3f} {ttft[99]:8.3f}"
+              f" {busiest * WORKERS / len(records):8.2f} x mean")
+
+
+d = describe(TRACE)
+print(f"{d['count']} requests, {d['rate']:.0f} a second, {d['sessions']} sessions; an endless"
+      f" cache would hold {d['block_hit']:.0%} of their full blocks")
+table({"round robin": RoundRobin, "least loaded": LeastLoaded,
+       "two choices, 0.5 s": lambda: TwoChoices(0.5)})

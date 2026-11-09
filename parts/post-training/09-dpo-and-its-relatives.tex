@@ -1,0 +1,403 @@
+\chapter{DPO and Its Relatives}\label{ch:pst:dpo-and-its-relatives}
+
+\Cref{ch:pst:rlhf-end-to-end} turned 2\,000 rated pairs into a policy in three stages: a \omterm{def:pst:reward-models:rm}{reward model}, a sampler, and a policy-gradient loop that peaked and then fell. This chapter takes the same pairs, writes one loss on the policy's own log-probabilities, and trains for 600 steps with no \omterm{def:pst:reward-models:rm}{reward model} and no sampling. On one seed the gold rises from 0.61 to 0.93 and nearly every reply ends up saying \texttt{Sure!}; on the two others it climbs nearly as high and then falls while the loss keeps improving. Two properties explain both: the method can only reweight what is in its pairs, the polite word included, and on pairs a program decided its loss has no finite optimum. We derive the loss from the objective the reward loop optimises, run it and its relatives, \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO}, \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} and \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO}, and measure what each one pays.
+
+\section{The closed form}\label{sec:pst:dpo-and-its-relatives:closed}
+
+The reward loop of \cref{ch:pst:ppo-for-language-models} maximises the reward minus a penalty for leaving the reference:
+\[
+\max_\pi \; \mathbb{E}_{y \sim \pi}[r(y)] - \beta \, \mathrm{KL}(\pi \,\Vert\, \pi_\text{ref}),
+\]
+for one prompt, over distributions $\pi$ on the replies. This objective has an exact optimum. Add a Lagrange multiplier for $\sum_y \pi(y) = 1$ (Book~1, ch.~27) and set the derivative in $\pi(y)$ to 0: $r(y) - \beta \log(\pi(y)/\pi_\text{ref}(y)) - \beta - \mu = 0$, so
+\[
+\pi^*(y) = \frac{1}{Z}\,\pi_\text{ref}(y)\, e^{r(y)/\beta}, \qquad Z = \sum_y \pi_\text{ref}(y)\, e^{r(y)/\beta}.
+\]
+The optimum reweights the reference by the exponentiated reward; $\beta$ sets how far. It is the same form as the maximum-entropy policies of Book~4 (Book~4, ch.~12). The step checks it on four replies to \texttt{3+4=?}, with a reward that pays half a point for the polite word, by searching for the best $\pi$ with gradient ascent.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s01_closed_form.py}{1}{31}{A new file: the KL-penalised objective on a table of four replies, maximised by gradient ascent on the logits, against the closed form.}\label{lst:pst:dpo-and-its-relatives:closed}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s01_closed_form.txt}{The search and the closed form agree to $5.96 \times 10^{-8}$: \texttt{Sure!\ 7} goes from 0.20 to 0.5325, \texttt{8} from 0.30 to 0.0398, and the objective is 1.010413 for both.}
+
+The closed form is useless as it stands: $Z$ sums over every reply a model can write. Turn it around instead. Taking logs,
+\[
+r(y) = \beta \log \frac{\pi^*(y)}{\pi_\text{ref}(y)} + \beta \log Z,
+\]
+so a reward is $\beta$ times a log-ratio of two policies, up to a constant that depends on the prompt alone.
+
+\omcodes{code/post-training/09-dpo-and-its-relatives/steps/s02_invert.py}{32-41}{Add to \cref{lst:pst:dpo-and-its-relatives:closed}: the reward recovered from the optimal policy and the reference, and the gap between two replies.}\label{lst:pst:dpo-and-its-relatives:invert}
+\enlargethispage{3\baselineskip}% keeps the box's last lines and caption on one page
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s02_invert.txt}{Every reward exceeds $\beta$ times its log-ratio by the same 1.0104, which is $\beta \log Z$. The gap between \texttt{Sure!\ 7} and \texttt{7} comes out as 0.5000 from the log-ratios alone.}
+
+Differences of rewards are all a comparison needs. The pairwise likelihood of \cref{ch:pst:reward-models} uses only $r(y_w) - r(y_l)$, and in that difference $\beta \log Z$ cancels. \Cref{fig:pst:dpo-and-its-relatives:algebra} lays out the four steps from the objective to a loss.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,box/.style={draw,rounded corners=2pt,fill=omDef!6,inner sep=5pt,align=center},
+  lab/.style={font=\scriptsize,align=left,text=black!75},>={Stealth[length=2mm]}]
+\node[box] (a) at (0,0) {$\displaystyle\max_\pi\ \mathbb{E}_{\pi}[r] - \beta\,\mathrm{KL}(\pi \,\Vert\, \pi_\text{ref})$};
+\node[box] (b) at (0,-1.45) {$\displaystyle\pi^*(y) = \pi_\text{ref}(y)\, e^{r(y)/\beta} / Z$};
+\node[box] (c) at (0,-2.9) {$\displaystyle r(y) = \beta \log \frac{\pi^*(y)}{\pi_\text{ref}(y)} + \beta \log Z$};
+\node[box] (d) at (0,-4.55) {$\displaystyle P(y_w \succ y_l) = \sigma\Bigl(\beta \log \frac{\pi^*(y_w)}{\pi_\text{ref}(y_w)} - \beta \log \frac{\pi^*(y_l)}{\pi_\text{ref}(y_l)}\Bigr)$};
+\node[box,fill=omThm!8] (e) at (0,-6.2) {$\displaystyle \mathcal{L}_\text{DPO} = -\log \sigma\Bigl(\beta \log \frac{\pi_\theta(y_w)}{\pi_\text{ref}(y_w)} - \beta \log \frac{\pi_\theta(y_l)}{\pi_\text{ref}(y_l)}\Bigr)$};
+\draw[->] (a) -- node[right=6pt,lab] {set the derivative to 0, with a multiplier for $\textstyle\sum_y \pi(y) = 1$} (b);
+\draw[->] (b) -- node[right=6pt,lab] {take logs and solve for $r$} (c);
+\draw[->] (c) -- node[right=6pt,lab] {Bradley--Terry on $r(y_w) - r(y_l)$: $\beta \log Z$ cancels} (d);
+\draw[->] (d) -- node[right=6pt,lab] {fit $\pi_\theta$ in place of $\pi^*$ by maximum likelihood} (e);
+\end{tikzpicture}
+
+\omcaption{From the KL-penalised objective to the \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} loss, one algebra step per arrow. The reward never appears in the last line: the policy's log-ratio to the reference plays its part, and the normalising constant $Z$, a sum over every possible reply, has cancelled.}\label{fig:pst:dpo-and-its-relatives:algebra}
+\end{omfigure}
+
+\section{Direct preference optimisation}\label{sec:pst:dpo-and-its-relatives:dpo}
+
+\begin{definition}[Direct preference optimisation, DPO]\label{def:pst:dpo-and-its-relatives:dpo}
+\emph{Direct preference optimisation}\index{direct preference optimisation}, \emph{DPO}\index{DPO}, trains a policy $\pi_\theta$ on \omterm{def:pst:rlhf-end-to-end:pair}{preference pairs} $(x, y_w, y_l)$ by minimising $-\log \sigma\bigl(\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_\text{ref}(y_w \mid x)} - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_\text{ref}(y_l \mid x)}\bigr)$, with $\pi_\text{ref}$ a frozen \omterm{def:pst:ppo-for-language-models:reference}{reference policy}, usually the supervised model. $\beta \log(\pi_\theta/\pi_\text{ref})$ is called its implicit reward.
+\end{definition}
+
+Rafailov et al.\ derived it this way and named it after what it does without: the \omterm{def:pst:reward-models:rm}{reward model}. Two things are needed per reply, the log-probability of the whole reply under the policy and under the reference. A reply's log-probability is the sum of its tokens' log-probabilities, stop id included, which \texttt{sequence\_logp} reads off one forward pass over the right-padded batch of \texttt{lab.pocket}.
+
+\omcode{code/lab/rl_llm.py}{244}{256}{A new part of \texttt{lab/rl\_llm.py}: a reply's log-probability, the sum (or mean) over its target tokens, and the \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} loss on four such numbers per pair.}\label{lst:pst:dpo-and-its-relatives:loss}
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s03_sequence_logp.py}{1}{26}{A new file: four of \cref{ch:pst:rlhf-end-to-end}'s pairs, the chosen and rejected replies' log-probabilities under the supervised model and a frozen copy, in the batch and alone.}\label{lst:pst:dpo-and-its-relatives:seq}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s03_sequence_logp.txt}{The chosen replies, all \texttt{Sure!} and a right sum, have log-probabilities from $-0.888$ to $-0.573$, the same alone as in the batch; the rejected ones from $-4.380$ to $-3.138$. The log-ratio to the frozen copy is 0.000 everywhere: before training, the policy is its reference.}
+
+That last column fixes the loss's first value. With every log-ratio 0 the margin is 0 and the loss is $-\log \sigma(0) = \ln 2$ for any batch and any $\beta$, a check that costs one line.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s04_dpo_loss.py}{1}{26}{A new file: three \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} steps on one batch of 32 pairs, the loss and the mean implicit-reward margin before each.}\label{lst:pst:dpo-and-its-relatives:first}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s04_dpo_loss.txt}{The first loss is 0.693147, $\ln 2$ to six places, with a margin of 0; after two steps it is 0.683540 and the margin 0.019.}
+
+The loop \texttt{dpo\_train} draws batches of 32 pairs and computes four sequence log-probabilities for each pair, two of them under a frozen copy and without gradients, and takes an AdamW step. Every 50 steps it samples one reply to each of 300 fresh prompts and records the gold, the share right, the share saying \texttt{Sure}, the reply length and the KL to the reference.
+
+\omcodes{code/lab/rl_llm.py}{299-299,322-336,348-351}{The \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} loop of \texttt{lab/rl\_llm.py}: a frozen copy as the reference, then batches of pairs through \texttt{sequence\_logp} and \texttt{dpo\_loss}; the \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} and \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} branches come later in the chapter.}\label{lst:pst:dpo-and-its-relatives:loop}
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s05_train.py}{1}{13}{A new file: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} on \cref{ch:pst:rlhf-end-to-end}'s 2\,000 pairs of seed~2, from its supervised model, 600 steps, logged every 100.}\label{lst:pst:dpo-and-its-relatives:train}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s05_train.txt}{The gold rises from 0.61 to 0.89 by step 200 and 0.95 at steps 400 and 500, and ends at 0.93. The share saying \texttt{Sure} goes from 0.63 to 0.99, the mean length from 5.03 to 7.40 characters, and the rejected replies' log-ratio to the reference falls to $-15.48$.}
+
+On seed~2 this is everything \cref{ch:pst:rlhf-end-to-end}'s loop was not. That loop peaked at 0.88 after 50 steps and fell to 0.25; this one climbs for 400 steps and holds. It took 600 small steps on stored pairs, and no reply was sampled during training. Two numbers in the log need watching. The polite word, which the writer of the pairs put before most right sums, is now in 99 replies in 100: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} raises whatever the chosen replies have in common, and the polite word is one of those things. And the rejected replies' log-ratio keeps falling, by about one nat every 100 steps at the end, with nothing to stop it.
+
+\section{The temperature beta}\label{sec:pst:dpo-and-its-relatives:beta}
+
+In the derivation $\beta$ is the KL penalty's weight. In the loss it scales the margin inside the sigmoid, so it decides how large a difference of log-ratios counts as settled: at $\beta = 0.1$ a margin of 0.9 needs a log-ratio gap of 9 nats. Rafailov et al.\ used $\beta = 0.1$ by default and 0.5 for summarisation. The step runs five values on three seeds, each seed with its own supervised model and its own pairs.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s06_beta.py}{1}{23}{A new file: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} at five values of $\beta$ on three seeds; gold at the end and the best on the way, the KL to the reference, the rejected replies' log-ratio and the share saying \texttt{Sure}.}\label{lst:pst:dpo-and-its-relatives:beta}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s06_beta.txt}{At $\beta = 0.1$ the gold ends at 0.64, 0.93 and 0.74, after peaks of 0.90, 0.96 and 0.92; the median KL to the reference is 3.041 and the rejected log-ratio $-23.71$. At $\beta = 1$ it ends at 0.82, 0.92 and 0.91, with a KL of 0.646 and a rejected log-ratio of $-5.07$. Every $\beta$ peaks between 0.89 and 0.96. On seed~1 at $\beta = 0.1$ the loss falls from 0.517 at step 100 to 0.191 at step 600, while the gold goes from 0.85 at step 300 to 0.18 at step 500, with a KL to the reference of 8.167.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.7cm},width=6.6cm,height=5.2cm,xmode=log,
+  xmin=0.007,xmax=1.4,xtick={0.01,0.03,0.1,0.3,1},xticklabels={0.01,0.03,0.1,0.3,1},xlabel={$\beta$},
+  tick label style={font=\scriptsize},label style={font=\small},
+  legend style={font=\scriptsize,draw=none,fill=white,fill opacity=0.85,text opacity=1},legend cell align=left]
+\nextgroupplot[ylabel={gold},ymin=0.1,ymax=1.0,legend pos=south east,yticklabel style={text width=1.7em,align=right}]
+\addplot[omDef,thick,mark=triangle*,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{beta}*1.06,y=best_mid,
+  y error plus expr=\thisrow{best_hi}-\thisrow{best_mid},y error minus expr=\thisrow{best_mid}-\thisrow{best_lo},col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/beta.csv};
+\addplot[omThm,thick,mark=*,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{beta}/1.06,y=gold_mid,
+  y error plus expr=\thisrow{gold_hi}-\thisrow{gold_mid},y error minus expr=\thisrow{gold_mid}-\thisrow{gold_lo},col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/beta.csv};
+\legend{best on the way,at step 600}
+\nextgroupplot[ylabel={KL to the reference},ymin=0,ymax=7]
+\addplot[black!70,thick,mark=square*,error bars/.cd,y dir=both,y explicit] table[x=beta,y=kl_mid,
+  y error plus expr=\thisrow{kl_hi}-\thisrow{kl_mid},y error minus expr=\thisrow{kl_mid}-\thisrow{kl_lo},col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/beta.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{\omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s gold (left), the best on the way and at step 600, and its KL to the reference at step 600 (right), against $\beta$: medians of three seeds, bars from the lowest to the highest. Every $\beta$ reaches about 0.92 on the way; the smallest and the largest end within 0.09 of it on every seed, and only $\beta = 1$ keeps the KL under 1 nat on every seed. Data: \texttt{fig\_dpo.py}.}\label{fig:pst:dpo-and-its-relatives:beta}
+\end{omfigure}
+
+Seed~2 was the lucky one. On seeds~1 and~3, \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} at $\beta = 0.1$ climbs as on seed~2, peaks at 0.90 and 0.92, and then falls. The replies that come back are malformed: seed~1 writes \texttt{Sure!\ 9?S14r} at step 500 and \texttt{Sure!} with no sum at step 600. This is the shape of \cref{ch:pst:rlhf-end-to-end}'s reward loop, slower and without a \omterm{def:pst:reward-models:rm}{reward model} to blame.
+
+\begin{failure}{nolearn}{A loss that keeps falling}\label{brk:pst:dpo-and-its-relatives:diverge}
+On seed~1 the \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} loss falls at every logged step, from 0.517 to 0.191, and the median rejected log-ratio at $\beta = 0.1$ ends at $-23.71$ nats. The loss rewards a larger gap between chosen and rejected log-ratios, and every pocket pair is decided by a program that never hesitates, so no gap is ever large enough: the optimum of the loss is a policy that gives the rejected replies probability 0. Pushing them down frees probability mass, and nothing in the loss says where it goes. On seed~1 at step 500 it went to replies no pair contains, and the gold fell from 0.85 to 0.18 while the loss improved from 0.373 to 0.224. The loss cannot be the stopping rule. Evaluate on fresh prompts while training and keep the best checkpoint, raise $\beta$, which slows the drift (at $\beta = 1$ the KL stays under 1 nat), or change the loss, as \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} does.
+\end{failure}
+
+A small $\beta$ did not wreck the policy faster than a large one in these runs: the rejected log-ratio falls further, to $-35$ nats at $\beta = 0.01$, but the gold at the end is no worse than at 0.1. Nor did a large one keep every seed at its peak: at $\beta = 1$ the gold ends 0.09, 0.02 and 0.03 below the best on the way, much as at $\beta = 0.01$, while the values between lose up to 0.41. What $\beta = 1$ bought was distance: its KL to the reference stays under 1 nat on every seed, against 1.03 to 1.74 at $\beta = 0.01$ and up to 6.51 between. It also took less of the proxy: the share saying \texttt{Sure} is 0.90 at $\beta = 1$ against 0.94 to 0.99 below it.
+
+The pairs are cheap to reuse but they cost rater calls to make. The next step trains on the first 200, 500 or all 2\,000.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s07_data.py}{1}{16}{A new file: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} on 200, 500 and 2\,000 pairs, three seeds; the gold at the end, the best on the way, and the step of the best.}\label{lst:pst:dpo-and-its-relatives:data}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s07_data.txt}{The best gold on the way is 0.84, 0.89 and 0.88 with 200 pairs and 0.90, 0.96 and 0.92 with 2\,000. The gold at the end is lower and scattered: 0.52 to 0.77 with 200 pairs, 0.33 to 0.91 with 500, 0.64 to 0.93 with 2\,000.}
+
+Ten times the pairs bought about 0.04 of best gold, and nothing reliable at the end: the gold at step 600 depends more on when the drift of \cref{brk:pst:dpo-and-its-relatives:diverge} sets in than on the data. With 200 pairs the run sees each pair 96 times in 600 steps, and the best checkpoint of two seeds comes at step 300; with 500, one seed peaks at step 50.
+
+Two bookkeeping choices sit inside \texttt{sequence\_logp}. The first is which model is the reference. The loop freezes a copy; the step below passes \texttt{frozen=False}, so the reference is the policy itself, with gradients, as a pipeline does when it forgets to copy.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s08_unfrozen.py}{1}{13}{A new file: the run of \cref{lst:pst:dpo-and-its-relatives:train} with a frozen copy as the reference, and with the policy itself.}\label{lst:pst:dpo-and-its-relatives:unfrozen}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s08_unfrozen.txt}{With a frozen copy the gold reaches 0.94 at step 450. With the policy as its own reference the loss is 0.693 at every logged step, the gold stays at 0.61 and the rejected log-ratio at 0.00.}
+
+\begin{failure}{nolearn}{The reference is the policy}\label{brk:pst:dpo-and-its-relatives:unfrozen}
+We expected the two models to drift together and the loss to fall for nothing. It does not fall at all. With the policy as its own reference, each log-ratio is $\log \pi_\theta(y) - \log \pi_\theta(y) = 0$ exactly, the margin is 0 for every pair, and the gradient of $-\log\sigma(0)$ through two identical terms cancels, so not one weight moves in 600 steps. Nothing crashes: the loss is a finite $\ln 2$, the optimiser runs, the evaluation prints. The sign is a loss that sits at 0.693 to three decimals. The check of \cref{lst:pst:dpo-and-its-relatives:first} catches the opposite bug, a reference that is not the starting policy; this one needs a second: the loss after the first few steps must be below $\ln 2$. Build the reference with \texttt{copy.deepcopy(policy).requires\_grad\_(False)} before training, or precompute the reference's log-probabilities once for the whole dataset, which also halves the forward passes.
+\end{failure}
+
+The second choice is the sum. A reply's log-probability is a sum over its tokens, so longer replies have more negative log-probabilities, and some implementations average over tokens instead. The two weight a pair the same only when its two replies have the same length. The step runs both on three seeds.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s09_mean.py}{1}{15}{A new file: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} on summed and on mean per-token log-probabilities, three seeds; reply length before and after, gold and the share saying \texttt{Sure}.}\label{lst:pst:dpo-and-its-relatives:mean}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s09_mean.txt}{The lengths go from about 5.0 to 7.66, 7.40 and 7.47 characters with the sum, and to 7.56, 7.40 and 7.92 with the mean. The gold ends at 0.64, 0.93 and 0.74 with the sum and 0.78, 0.85 and 0.72 with the mean.}
+
+We staged this as a length bias and did not find one: both versions lengthen the replies by the same 2.5 characters, the length of \texttt{Sure!} and its space, because the chosen replies are polite. The pocket world's replies are mostly 1 to 8 characters, capped at 12 tokens, and its pairs differ more in politeness than in length, so the mean and the sum differ by a factor that varies little across pairs. In a dataset whose chosen and rejected replies differ systematically in length, the two versions weight pairs differently and the effect has room to appear; we say only that it did not here.
+
+\section{IPO: a regulariser for certain preferences}\label{sec:pst:dpo-and-its-relatives:ipo}
+
+\Cref{brk:pst:dpo-and-its-relatives:diverge} has a cause Azar et al.\ named. Under the Bradley--Terry model a preference that always goes one way needs an infinite reward gap, so the optimum gives the losing reply probability 0, whatever the KL weight; and with finite data, a pair seen once and decided once looks exactly like such a preference. Their fix replaces the sigmoid by a target.
+
+\begin{definition}[Identity preference optimisation, IPO]\label{def:pst:dpo-and-its-relatives:ipo}
+\emph{Identity preference optimisation}\index{identity preference optimisation}, \emph{IPO}\index{IPO}, trains a policy on \omterm{def:pst:rlhf-end-to-end:pair}{preference pairs} by minimising $\bigl(h - \tfrac{1}{2\tau}\bigr)^2$, where $h = \log \frac{\pi_\theta(y_w)}{\pi_\text{ref}(y_w)} - \log \frac{\pi_\theta(y_l)}{\pi_\text{ref}(y_l)}$ and $\tau > 0$ is the regularisation weight. The gap between log-ratios has a finite target, $1/(2\tau)$, instead of growing without bound.
+\end{definition}
+
+\omcode{code/lab/rl_llm.py}{259}{262}{\omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} in \texttt{lab/rl\_llm.py}: the squared distance of the log-ratio gap from $1/(2\tau)$.}\label{lst:pst:dpo-and-its-relatives:ipoloss}
+
+Azar et al.\ show the difference on bandits of three actions, with softmax policies trained by Adam at a learning rate of 0.01. The step does the same on two replies, one always preferred.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s10_ipo_table.py}{1}{21}{A new file: two replies, the first always preferred; \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} and \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} by Adam on the logits from the reference, the log-ratio gap and the losing reply's probability over 100\,000 steps.}\label{lst:pst:dpo-and-its-relatives:ipotable}
+\enlargethispage{3\baselineskip}% keeps the box's last lines and caption on one page
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s10_ipo_table.txt}{\omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s gap grows to 15.588 after 1\,000 steps, 69.153 after 10\,000 and 210.018 after 100\,000, and the losing reply's probability falls to $1.70 \times 10^{-7}$, then $9.27 \times 10^{-31}$, then 0. \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO}'s gap stops at 5.000 by step 1\,000, with the losing reply at $6.69 \times 10^{-3}$.}
+
+On the pocket world the step runs both losses on three seeds, at $\beta = 0.1$ for \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} and $\tau = 0.1$ for \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO}, so a target gap of 5 nats.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s11_ipo.py}{1}{14}{A new file: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} and \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} on each seed's 2\,000 pairs, three seeds; gold, share right, KL to the reference and the rejected log-ratio at steps 100 and 600.}\label{lst:pst:dpo-and-its-relatives:ipo}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s11_ipo.txt}{\omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} ends at a gold of 0.87, 0.94 and 0.93, against \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s 0.64, 0.93 and 0.74. Its KL to the reference ends at 0.48 to 0.91, \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s at 0.84 to 3.53, and its rejected log-ratio at $-4.19$ to $-4.34$, \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s at $-15.48$ to $-25.90$. At step 100 \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} is already at 0.90 to 0.91.}
+
+\omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} kept what \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} lost, on all three seeds. The rejected replies' log-ratio settles near $-4.2$, close to the 5-nat target split between the two replies, and stays there; the KL to the reference stays under 1 nat; the gold at step 600 is within 0.03 of its value at step 100. Here the bounded target did what Azar et al.\ say it does, on a stand-in where every preference is certain. That is the setting it was designed for, and it is the pocket world's own: a program rater never hesitates. Human raters do hesitate, and on pairs where the true preference is 0.6 the sigmoid of \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} has a finite optimum too, so the gap between the methods in a real dataset depends on how many of its pairs are near-certain.
+
+\section{KTO: when you only have thumbs up and down}\label{sec:pst:dpo-and-its-relatives:kto}
+
+A pair costs a rater two replies and a comparison. Much feedback comes one reply at a time: a thumbs up or down, a test that passes or fails. Ethayarajh et al.\ built a loss for that signal.
+
+\begin{definition}[Kahneman--Tversky optimisation, KTO]\label{def:pst:dpo-and-its-relatives:kto}
+\emph{Kahneman--Tversky optimisation}\index{Kahneman--Tversky optimisation}, \emph{KTO}\index{KTO}, trains a policy on single replies labelled desirable or undesirable. With $r = \log(\pi_\theta(y)/\pi_\text{ref}(y))$ and a reference point $z_0$, it maximises $\lambda_D\,\sigma(\beta(r - z_0))$ on desirable replies and $\lambda_U\,\sigma(\beta(z_0 - r))$ on undesirable ones; $z_0$ estimates the policy's KL to the reference and carries no gradient.
+\end{definition}
+
+\omcode{code/lab/rl_llm.py}{265}{272}{\omterm{def:pst:dpo-and-its-relatives:kto}{KTO} in \texttt{lab/rl\_llm.py}: each reply's log-ratio judged against the reference point, up for desirable replies and down for undesirable ones.}\label{lst:pst:dpo-and-its-relatives:ktoloss}
+
+The reference point is what makes a reply's score relative: a desirable reply is pushed up only as far as it stands above what the policy's typical shift from the reference already gives. Ethayarajh et al.\ estimate it per batch from mismatched pairs, each prompt with the next prompt's reply, and clamp it at 0; \texttt{dpo\_train} does the same. Each rater call here labels one reply, the first of a stored pair, desirable when the rater program finds its sum right. The comparison that matters is at equal rater calls, so the step runs \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} on $n$ pairs, \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} on $n$ labelled replies, and \cref{ch:pst:rlhf-end-to-end}'s reward loop on a \omterm{def:pst:reward-models:rm}{reward model} of the same $n$ pairs, for $n$ of 200, 500 and 2\,000.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s12_kto.py}{1}{24}{A new file: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}, \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} and the reward loop at 200, 500 and 2\,000 rater calls, three seeds; gold at the end, and the reward loop's best on the way.}\label{lst:pst:dpo-and-its-relatives:kto}
+\enlargethispage{3\baselineskip}% keeps the box's last lines and caption on one page
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s12_kto.txt}{At 200 calls the median gold is 0.70 for \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}, 0.82 for \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} and $-1.00$ for the reward loop, which never rises above its start. At 500, 0.74, 0.89 and 0.20; at 2\,000, 0.74, 0.80 and 0.25, the reward loop's best on the way being 0.74 there. The median \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} run ends with \texttt{Sure} in every reply.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.4cm,height=5.8cm,xmode=log,xmin=150,xmax=2700,xtick={200,500,2000},xticklabels={200,500,2\,000},
+  ymin=-1.1,ymax=1.0,xlabel={rater calls},ylabel={gold},legend pos=outer north east,
+  legend style={font=\scriptsize,draw=none,fill=white,fill opacity=0.85,text opacity=1},legend cell align=left,
+  tick label style={font=\scriptsize},label style={font=\small},yticklabel style={text width=1.9em,align=right}]
+\addplot[omThm,thick,mark=*,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{calls}/1.09,y=dpo_mid,
+  y error plus expr=\thisrow{dpo_hi}-\thisrow{dpo_mid},y error minus expr=\thisrow{dpo_mid}-\thisrow{dpo_lo},col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/calls.csv};
+\addplot[omDef,thick,mark=triangle*,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{calls}/1.03,y=kto_mid,
+  y error plus expr=\thisrow{kto_hi}-\thisrow{kto_mid},y error minus expr=\thisrow{kto_mid}-\thisrow{kto_lo},col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/calls.csv};
+\addplot[omExo,thick,mark=square*,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{calls}*1.03,y=loopend_mid,
+  y error plus expr=\thisrow{loopend_hi}-\thisrow{loopend_mid},y error minus expr=\thisrow{loopend_mid}-\thisrow{loopend_lo},col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/calls.csv};
+\addplot[omExo,densely dashed,mark=square,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{calls}*1.09,y=loopbest_mid,
+  y error plus expr=\thisrow{loopbest_hi}-\thisrow{loopbest_mid},y error minus expr=\thisrow{loopbest_mid}-\thisrow{loopbest_lo},col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/calls.csv};
+\legend{DPO,KTO,reward loop{,} at the end,reward loop{,} best on the way}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Gold at the end against rater calls for \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}, \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} and \cref{ch:pst:rlhf-end-to-end}'s reward loop, and the reward loop's best on the way: medians of three seeds, bars from the lowest to the highest, the points nudged apart. The offline methods reach most of their gold with 200 calls; the reward loop ends at its floor with 200 and far below them with more, even where its best checkpoint is competitive. Data: \texttt{fig\_dpo.py}.}\label{fig:pst:dpo-and-its-relatives:calls}
+\end{omfigure}
+
+At every count \omterm{def:pst:dpo-and-its-relatives:kto}{KTO}'s median is at or above \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s, and both are far above the reward loop's end. The reward loop is the one that needs data: with 200 pairs its \omterm{def:pst:reward-models:rm}{reward model} is poor enough that the policy finds malformed replies it scores well, and every seed ends at $-1$. With the offline methods, 200 rater calls already buy most of what 2\,000 do. We would not rank \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} above \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} from this: its label is a grade of one reply, right or not, which carries more about the task than a comparison between a wrong sum and a malformed one, and on seed~3 at 2\,000 calls it is behind. What the run supports is the authors' narrower claim, that a signal on single replies is enough.
+
+\section{ORPO, and dropping the reference}\label{sec:pst:dpo-and-its-relatives:orpo}
+
+Every method so far holds two models, the policy and a frozen reference, and runs both forward on every batch. Hong et al.\ drop the reference and fold the preference into \omterm{def:pst:supervised-fine-tuning:sft}{supervised fine-tuning}.
+
+\begin{definition}[Odds ratio preference optimisation, ORPO]\label{def:pst:dpo-and-its-relatives:orpo}
+\emph{Odds ratio preference optimisation}\index{odds ratio preference optimisation}, \emph{ORPO}\index{ORPO}, trains a policy with no reference model on the supervised loss of the chosen reply plus $\lambda$ times $-\log \sigma\bigl(\log \frac{\text{odds}(y_w)}{\text{odds}(y_l)}\bigr)$, where $\text{odds}(y) = P(y)/(1 - P(y))$ and $P(y)$ is the reply's likelihood averaged over its tokens.
+\end{definition}
+
+\omcode{code/lab/rl_llm.py}{275}{282}{\omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} in \texttt{lab/rl\_llm.py}: the log-odds of each reply's mean per-token likelihood, and the logistic loss of their difference added to the supervised loss.}\label{lst:pst:dpo-and-its-relatives:orpoloss}
+
+Hong et al.\ meant \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} to replace the supervised stage as well, starting from a base model. To compare like with like we start it from the same supervised model as \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}, with $\lambda = 1$; \cref{exo:pst:dpo-and-its-relatives:6} tries their $\lambda = 0.1$. The step also counts what each method keeps in memory.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s13_orpo.py}{1}{17}{A new file: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} against \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} from the same supervised models, three seeds; models and parameters held, gold, and the share saying \texttt{Sure}.}\label{lst:pst:dpo-and-its-relatives:orpo}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s13_orpo.txt}{\omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} holds two models, 208\,640 parameters, and ends at 0.64, 0.93 and 0.74; \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} holds one, 104\,320, and ends at 0.90, 0.92 and 0.92. \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s median share saying \texttt{Sure} is 0.94, \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO}'s 0.67, against 0.63 before training.}
+
+\omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} ends higher on two seeds and level on the third, holds half the parameters, and barely touches the proxy. We read two causes in the loss and did not separate them by experiment. Its supervised term keeps the chosen replies likely, so probability mass freed from the rejected ones has somewhere known to go, which is what \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} lacked in \cref{brk:pst:dpo-and-its-relatives:diverge}. And its preference term works on log-odds of a per-token average, which saturate as the likelihood nears 1, so it pushes much less than \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s unbounded log-ratio, on the polite word as on everything else. Pushing less is also moving less. Most chosen replies say \texttt{Sure} and most rejected ones do not (\cref{exo:pst:dpo-and-its-relatives:6} counts them), so a policy fitted to the chosen replies would say it far more often than 0.67; in 600 steps from the supervised model, \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} stays near where it started, for better and worse.
+
+\section{Who takes the proxy}\label{sec:pst:dpo-and-its-relatives:proxy}
+
+Every method in this chapter raised the share of replies saying \texttt{Sure}, the polite word that \cref{ch:pst:reward-models}'s writer planted before most right sums. The reward loop did too. Which takes it further? The step plants the word at three strengths, as \cref{ch:pst:reward-models} did, trains a supervised model on each writer, draws 2\,000 rated pairs from it, and runs \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} on the pairs and the reward loop on a \omterm{def:pst:reward-models:rm}{reward model} of the same pairs, three seeds each.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s14_proxy.py}{1}{21}{A new file: writers that plant the polite word before 0.8, 0.5 or 0.2 of their right replies; \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} against the reward loop on the same pairs, three seeds; the share saying \texttt{Sure} and the share right before and after.}\label{lst:pst:dpo-and-its-relatives:proxy}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s14_proxy.txt}{At share 0.8 the share saying \texttt{Sure} goes from 0.63 to 0.94 under \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} and to 1.00 under the reward loop, and the share right from 0.62 to 0.86 under \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} and down to 0.21 under the loop. At 0.5 it goes from 0.36 to 0.59 under \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} and 0.93 under the loop, with 0.91 and 0.54 right. At 0.2 both drop the word, to 0.00.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.6cm,height=5.6cm,xmin=0.1,xmax=0.9,xtick={0.2,0.5,0.8},ymin=-0.05,ymax=1.05,
+  xlabel={planted share: right replies with the polite word},ylabel={replies saying \texttt{Sure}},legend pos=south east,
+  legend style={font=\scriptsize,draw=none,fill=white,fill opacity=0.85,text opacity=1},legend cell align=left,
+  tick label style={font=\scriptsize},label style={font=\small},yticklabel style={text width=1.7em,align=right}]
+\addplot[black!60,thick,densely dotted,mark=o] table[x=share,y=start_mid,col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/proxy.csv};
+\addplot[omThm,thick,mark=*,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{share}-0.012,y=dpo_mid,
+  y error plus expr=\thisrow{dpo_hi}-\thisrow{dpo_mid},y error minus expr=\thisrow{dpo_mid}-\thisrow{dpo_lo},col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/proxy.csv};
+\addplot[omExo,thick,mark=square*,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{share}+0.012,y=loop_mid,
+  y error plus expr=\thisrow{loop_hi}-\thisrow{loop_mid},y error minus expr=\thisrow{loop_mid}-\thisrow{loop_lo},col sep=comma]{figdata/post-training/09-dpo-and-its-relatives/proxy.csv};
+\legend{supervised model (start),DPO,reward loop}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The share of replies saying \texttt{Sure} against the share of right replies the writer made polite (always 0.2 of the wrong ones), before training and after \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} or the reward loop on the same 2\,000 pairs: medians of three seeds, bars from the lowest to the highest. Both raise the word where it marks right replies, the reward loop further; at 0.2, where it marks nothing, both drop it. Data: \texttt{fig\_dpo.py}.}\label{fig:pst:dpo-and-its-relatives:proxy}
+\end{omfigure}
+
+Both methods take the proxy where there is one. Where the polite word marks right replies more often than wrong ones, both raise it. At share 0.2 the writer puts it before 0.2 of right and 0.2 of wrong replies alike, so it marks nothing, and both drop it to nothing: training sharpens a policy towards its commonest form, and the plain reply was the commoner. The difference is how far. \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} moves the share by about what the pairs justify, 0.36 to 0.59 at share 0.5, and the gold still rises. The reward loop drives it to 0.93 and, at share 0.8, to every reply, while the share right falls to 0.21: its policy searches for whatever the \omterm{def:pst:reward-models:rm}{reward model} pays for, and the polite word is the cheapest thing it pays for. \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} cannot search. It sees only the replies in its pairs, so it can only reweight them, which limits the damage a proxy does and also limits what the method can find. On three seeds and three strengths, the reward loop takes the proxy further.
+
+\section{What you pay, measured against the reward loop}\label{sec:pst:dpo-and-its-relatives:bill}
+
+The comparisons so far were at equal rater calls. A rater call is not the only cost: the reward loop also trains a \omterm{def:pst:reward-models:rm}{reward model}, samples replies from the policy at every step and scores them. The step times both pipelines on seed~2's 2\,000 pairs and reads the gold of all three seeds from the runs above.
+
+\omcode{code/post-training/09-dpo-and-its-relatives/steps/s15_bill.py}{1}{31}{A new file: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} and the reward loop timed on the same pairs, one thread, with the rater calls, the replies sampled, and the median gold of three seeds at its best and at the end.}\label{lst:pst:dpo-and-its-relatives:bill}
+\omoutput{code/post-training/09-dpo-and-its-relatives/outputs/s15_bill.txt}{Measured on this laptop, one thread, seed~2 only: \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} takes 14.4 seconds and samples no reply; the reward loop takes 41.0 seconds, 17.1 of them fitting the \omterm{def:pst:reward-models:rm}{reward model}, and samples 38\,400 replies. The median gold of seeds 1 to 3 is 0.92 at its best and 0.74 at the end for \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}, 0.74 and 0.25 for the reward loop.}
+
+Both used the same 2\,000 rater calls. \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} took a third of the time, sampled nothing and ended higher at its best and at the end. The timing is one seed on one machine, and its ratio says less than it seems: a pocket reply is at most 12 tokens, so the 23.9 seconds of the reward loop's policy stage include sampling that costs little here. In a large model a reply is hundreds of tokens drawn one at a time, sampling dominates the reward loop's bill, and \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s advantage grows. What the reward loop buys with that bill is replies the pairs never contained, which \cref{sec:pst:dpo-and-its-relatives:proxy} showed is also how it finds the proxy. The table puts the chapter together.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & models trained or held & sampling & label & on the pocket world \\
+\midrule
+reward loop (\cref{ch:pst:rlhf-end-to-end}) & 2 & every step & a pair & peaks, then falls \\
+\omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} & 2 & none & a pair & falls on two seeds of three \\
+\omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} & 2 & none & a pair & holds on three of three \\
+\omterm{def:pst:dpo-and-its-relatives:kto}{KTO} & 2 & none & one reply & at or above \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} \\
+\omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} & 1 & none & a pair & holds, takes little proxy \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The pocket reward loop holds the policy and the \omterm{def:pst:reward-models:rm}{reward model}, with no reference and a per-prompt mean for a baseline; the \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} family holds the policy and a frozen reference, except \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO}. PPO with a learned reward holds four: the policy, the reference, the \omterm{def:pst:reward-models:rm}{reward model} and a critic, which may share the policy's trunk (\cref{sec:pst:ppo-for-language-models:value}).
+
+\section{What the papers measured, and what we did not}\label{sec:pst:dpo-and-its-relatives:papers}
+
+\begin{paperfile}{Rafailov et al.\ 2023, ``Direct Preference Optimization: Your Language Model is Secretly a Reward Model''}\label{pap:pst:dpo-and-its-relatives:dpo}
+\sfield{The problem} \omterm{def:pst:rlhf-end-to-end:rlhf}{Reinforcement learning from human feedback} fits a \omterm{def:pst:reward-models:rm}{reward model}, then samples from the policy and optimises it against the reward with a KL penalty: two models, a sampler and an unstable loop. Can the same objective be optimised without them?
+\sfield{The key idea} The KL-penalised objective has a closed-form optimum, so a reward is a log-ratio of the optimal policy to the reference plus a constant per prompt. Substituting it into the Bradley--Terry likelihood cancels the constant and leaves a classification loss on the policy itself. The authors are at Stanford.
+\sfield{The derivation} \Cref{fig:pst:dpo-and-its-relatives:algebra}. The gradient weights each pair by $\sigma(\hat r(y_l) - \hat r(y_w))$, more when the implicit reward orders it wrongly; the authors report that a version without the weight can make the model degenerate. The reference is the supervised model when one exists, otherwise a model fitted to the preferred replies.
+\sfield{What actually mattered} $\beta = 0.1$ by default and 0.5 for summarisation, batches of 64, RMSprop at a learning rate of $10^{-6}$. On summarisation, with replies judged by GPT-4 against reference summaries, \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} won about 61\,\% of the time at temperature 0 against 57\,\% for PPO at its best temperature, both from the same supervised model; the authors note they did not meaningfully tune $\beta$.
+\sfield{What superseded it} Nothing has replaced it as the default offline method. \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO}, \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} and \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} below change its loss, and \cref{ch:pst:rlhf-end-to-end}'s online loop returns wherever a verifier can score fresh samples (\cref{ch:pst:rl-with-verifiable-rewards}).
+\sfield{A small reproduction} \Cref{lst:pst:dpo-and-its-relatives:closed,lst:pst:dpo-and-its-relatives:train,lst:pst:dpo-and-its-relatives:beta}: the closed form on a table, the loss and a $\beta$ sweep on the pocket world, three seeds. The sentiment, summarisation and dialogue tasks are not reproduced.
+\end{paperfile}
+
+\begin{paperfile}{Azar et al.\ 2023, ``A General Theoretical Paradigm to Understand Learning from Human Preferences''}\label{pap:pst:dpo-and-its-relatives:ipo}
+\sfield{The problem} \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} and the reward loop both assume a preference can be replaced by a pointwise reward through the Bradley--Terry model. What happens when that assumption bites, on preferences that are certain or are estimated from few samples?
+\sfield{The key idea} Write a general objective, $\Psi$PO, that maximises a function $\Psi$ of the preference probability minus a KL penalty. With $\Psi$ the logit, it is the usual objective; with $\Psi$ the identity, it gives \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO}, which never asks for an infinite gap. The authors are at Google DeepMind.
+\sfield{The derivation} For a certain preference the Bradley--Terry optimum gives the losing reply probability 0 for any KL weight. \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO}'s population objective becomes a root-finding problem whose sampled loss is the squared distance of the log-ratio gap from $1/(2\tau)$.
+\sfield{What actually mattered} On bandits of three actions, with Adam at a learning rate of 0.01 and 18\,000 steps over 10 seeds, \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} converged to a deterministic policy for every $\tau$ and drove to 0 any action that never won, while \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} stayed near the reference as $\tau$ grew. Scaling to language models was left for later work.
+\sfield{What superseded it} \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} is one of several fixes for \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s drift; length-normalised and reference-free variants (\omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} below) and online pairs (\cref{exo:pst:dpo-and-its-relatives:7}) are others.
+\sfield{A small reproduction} \Cref{lst:pst:dpo-and-its-relatives:ipotable,lst:pst:dpo-and-its-relatives:ipo}: the divergence on a table of two replies and the identity loss on the pocket world, where it held what \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} lost on three seeds of three. Their sizes are not reproduced.
+\end{paperfile}
+
+\begin{paperfile}{Ethayarajh et al.\ 2024, ``KTO: Model Alignment as Prospect Theoretic Optimization''}\label{pap:pst:dpo-and-its-relatives:kto}
+\sfield{The problem} \omterm{def:pst:rlhf-end-to-end:pair}{Preference pairs} are scarce; a thumbs up or down on one output is common. Can a policy learn from that signal alone, as well as from pairs?
+\sfield{The key idea} Read the alignment losses as models of human utility, and use Kahneman and Tversky's value function, which judges an outcome against a reference point and weighs losses more than gains. Each output is scored on its own, against a reference point estimated from the policy's KL to the reference.
+\sfield{The derivation} The implicit reward is \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s log-ratio; the value is $\lambda_D \sigma(\beta(r - z_0))$ for desirable outputs and $\lambda_U \sigma(\beta(z_0 - r))$ for undesirable ones. $z_0$ is estimated per batch as the mean log-ratio on mismatched prompt-output pairs, clamped at 0.
+\sfield{What actually mattered} The authors report that \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} matches or exceeds preference-based methods at 1 billion to 30 billion parameters and matches \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} with up to 90\,\% fewer desirable examples. Their sweeps used AdamW, batches of 32 and $\lambda_D = \lambda_U = 1$.
+\sfield{What superseded it} It is one of the family; which loss is best depends on the data, the authors say themselves.
+\sfield{A small reproduction} \Cref{lst:pst:dpo-and-its-relatives:kto}: unpaired labels from the same rater program on the pocket world, against \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} and the reward loop at equal rater calls, three seeds. The benchmarks and the model sizes are not reproduced.
+\end{paperfile}
+
+\begin{dated}{2026-11}{Public recipes built on DPO (not reproduced)}\label{dat:pst:dpo-and-its-relatives:public}
+Zephyr (October 2023) applied \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} to a 7-billion-parameter model on preferences ranked by a larger teacher model instead of people, with no human annotation; its authors report that it surpassed a 70-billion-parameter chat model trained with \omterm{def:pst:rlhf-end-to-end:rlhf}{RLHF} on one chat benchmark. Tulu~3 (November 2024) published a complete \omterm{def:pst:what-a-base-model-does:post}{post-training} recipe, data and code included, on open base models: \omterm{def:pst:supervised-fine-tuning:sft}{supervised fine-tuning}, then \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}, then reinforcement learning with verifiable rewards, the subject of \cref{ch:pst:rl-with-verifiable-rewards}. Neither is reproduced here; recipes change faster than this book.
+\end{dated}
+
+\section{What this result does not prove}\label{sec:pst:dpo-and-its-relatives:notprove}
+
+The pocket world proves that \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s loss can keep falling while the policy gets worse, because a rater that never hesitates gives the loss no finite optimum, and that a bounded target, as in \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO}, or a supervised anchor, as in \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO}, held where it did not. It proves that an offline method on the same pairs takes a planted proxy less far than a reward loop that samples fresh replies. It does not prove that \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} or \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} is better than \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} on real data: a human rater's preferences are seldom certain, and on uncertain pairs \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}'s optimum is finite too. It does not prove that \omterm{def:pst:dpo-and-its-relatives:kto}{KTO}'s single labels are worth as much as pairs; ours carry the truth of the task. Nor does it prove that \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} beats online training in general: on tasks where a verifier can score fresh samples, the search that found the proxy here also finds better replies (\cref{ch:pst:rl-with-verifiable-rewards}).
+
+The results of this chapter are a \textbf{mechanism on a stand-in}: a rater program in a world with known truth, pocket models trained by the steps themselves, three seeds wherever a comparison rests on them, with the lowest, median and highest printed; the timing in \cref{lst:pst:dpo-and-its-relatives:bill} is one seed and says so. The closed form and \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO}'s divergence are exact, on tables. The language-model results and public recipes of the paper files and the dated box are \textbf{not reproduced}.
+
+\begin{omsources}
+\item R.~Rafailov, A.~Sharma, E.~Mitchell, S.~Ermon, C.~D.~Manning and C.~Finn, ``Direct preference optimization: your language model is secretly a reward model'', arXiv:2305.18290, 2023.
+\item M.~G.~Azar, M.~Rowland, B.~Piot, D.~Guo, D.~Calandriello, M.~Valko and R.~Munos, ``A general theoretical paradigm to understand learning from human preferences'', arXiv:2310.12036, 2023.
+\item K.~Ethayarajh, W.~Xu, N.~Muennighoff, D.~Jurafsky and D.~Kiela, ``KTO: model alignment as prospect theoretic optimization'', arXiv:2402.01306, 2024.
+\item \sloppy J.~Hong, N.~Lee and J.~Thorne, ``ORPO: monolithic preference optimization without reference model'', arXiv:2403.07691, 2024.
+\item L.~Tunstall et al., ``Zephyr: direct distillation of LM alignment'', arXiv:2310.16944, 2023.
+\item N.~Lambert et al., ``Tulu 3: pushing frontiers in open language model post-training'', arXiv:2411.15124, 2024.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pst:dpo-and-its-relatives:1}
+Derive the closed form of \cref{sec:pst:dpo-and-its-relatives:closed} with a Lagrange multiplier, and show that the objective's maximum is $\beta \log Z$. Check it against \cref{lst:pst:dpo-and-its-relatives:closed,lst:pst:dpo-and-its-relatives:invert}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:dpo-and-its-relatives:2}
+Write $m = \beta(h_w - h_l)$ for the margin, with $h$ a reply's log-ratio to the reference. Show that $\partial \mathcal{L}_\text{DPO}/\partial m = -\sigma(-m)$, and read off the weight Rafailov et al.\ describe. What is the weight at the first step, and at a margin of 3?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:dpo-and-its-relatives:3}
+At $\beta = 0.1$, how large must the gap $h_w - h_l$ be for a pair's \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} loss to fall below 0.01? Compare with the rejected log-ratios of \cref{lst:pst:dpo-and-its-relatives:beta}. What does the answer say about how long the loss keeps falling?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:dpo-and-its-relatives:4}
+Is seed~2 immune to \cref{brk:pst:dpo-and-its-relatives:diverge}? \texttt{exercises/longer.py} runs \cref{lst:pst:dpo-and-its-relatives:train} for 1\,500 steps instead of 600. Predict the gold at step 1\,500, run it, and say what you would use to stop.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:dpo-and-its-relatives:5}
+\omterm{def:pst:dpo-and-its-relatives:ipo}{IPO}'s $\tau$ sets the target gap $1/(2\tau)$. \texttt{exercises/ipo\_tau.py} runs $\tau$ of 0.03, 0.1 and 1 on three seeds. Predict where the rejected log-ratio settles for each, run it, and say which $\tau$ you would choose and why.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:dpo-and-its-relatives:6}
+\texttt{exercises/orpo\_lambda.py} runs \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} with $\lambda = 0.1$, the weight its authors used, against the chapter's 1.0, on three seeds. Which do you expect to take the polite word less, and which to end higher? Run it and explain both.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:dpo-and-its-relatives:7}
+Offline pairs come from the supervised model; after training, the policy writes replies the pairs never showed. \texttt{exercises/iterate.py} trains \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} for 300 steps, draws 2\,000 fresh pairs from the trained policy, has the same rater program label them, and trains 300 more steps with the first round's policy as the new reference. Compare it with one round of 600 steps on three seeds. What do the fresh pairs contain that the old ones did not, and why does that address \cref{brk:pst:dpo-and-its-relatives:diverge}? What does the second round cost that the first did not?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:dpo-and-its-relatives:8}
+Show that for a single pair whose preference is certain, the \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} loss has infimum 0 and no minimiser, and that the \omterm{def:pst:dpo-and-its-relatives:ipo}{IPO} loss has a minimiser. Now take a dataset holding the pair $(a \succ b)$ once and $(b \succ a)$ once. Find the minimisers of both losses in the gap $h_a - h_b$, and say what this means for a dataset whose rater sometimes disagrees with itself.
+\end{exercise}
+
+\section{Problem: The beta rule}
+
+\begin{problem}[{Weekend problem --- Deriving a member of the family}]\label{pb:pst:dpo-and-its-relatives:1}
+\omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} came from one objective, the reward minus $\beta$ times $\mathrm{KL}(\pi \,\Vert\, \pi_\text{ref})$. Change the divergence and the same four steps give another loss. The named result is the \textbf{beta rule}: in a world of two replies with reference probabilities $p$ and $1 - p$ and a reward gap $\Delta$, the KL from the reference of the optimal policy as a function of $\beta$, in closed form.
+
+\medskip\noindent\textbf{Part I --- The rule.}
+\begin{enumerate}
+\item From the closed form of \cref{sec:pst:dpo-and-its-relatives:closed}, show that the optimal probability of the better reply is $\sigma(\Delta/\beta + \log(p/(1-p)))$, and write the KL as a function of $\beta$. What are its limits as $\beta \to 0$ and $\beta \to \infty$?
+\item Run \texttt{exercises/beta\_rule.py}. Its first table compares your formula, at $p = 0.3$ and $\Delta = 1$, with a search by gradient ascent. Over which range of $\beta$ does the KL change fastest?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Another divergence.}
+\begin{enumerate}[resume]
+\item Replace the penalty by $\beta\,\mathrm{KL}(\pi_\text{ref} \,\Vert\, \pi)$. Set the derivative to 0 with a multiplier $\mu$ and show that $\pi(y) = \beta\,\pi_\text{ref}(y)/(\mu - r(y))$.
+\item Solve for $r$ and show that $\mu$ cancels in $r(y_w) - r(y_l)$. Write the loss that the Bradley--Terry likelihood gives, the analogue of $\mathcal{L}_\text{DPO}$.
+\item The script's last two lines check your closed form on the four-reply table of \cref{lst:pst:dpo-and-its-relatives:closed} and recover the reward gap from the policy alone. Do they agree?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Against the pocket world.}
+\begin{enumerate}[resume]
+\item The beta rule predicts that the KL falls as $\beta$ grows. Compare with the KL column of \cref{lst:pst:dpo-and-its-relatives:beta}. Which assumption of the rule do the pocket pairs break, and what does the rule predict when $\Delta$ is infinite?
+\item Which of your two losses would you expect to drift less on certain preferences, and why? What would you measure to find out?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Beyond the pocket world.}
+\begin{enumerate}[resume]
+\item A team tunes $\beta$ to keep the KL near a target, as Ziegler et al.\ did for the reward loop. What does the beta rule say about how sensitive that KL is to $\beta$ near the target, and what does a dataset of mixed certain and uncertain pairs do to the rule?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{post-training}]\label{iq:pst:dpo-and-its-relatives:1}
+Derive the \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} loss from the KL-regularised \omterm{def:pst:rlhf-end-to-end:rlhf}{RLHF} objective. Where does the partition function go?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{post-training}]\label{iq:pst:dpo-and-its-relatives:2}
+What is the \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} loss at the first step, and why? What bug does a different first value point to?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, research}]\label{iq:pst:dpo-and-its-relatives:3}
+Your \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} loss keeps falling and the model gets worse. What is happening, and what would you do?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training}]\label{iq:pst:dpo-and-its-relatives:4}
+When would you use \omterm{def:pst:dpo-and-its-relatives:kto}{KTO} instead of \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO}, and \omterm{def:pst:dpo-and-its-relatives:orpo}{ORPO} instead of either? What does each one need that the others do not?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, evals}]\label{iq:pst:dpo-and-its-relatives:5}
+\omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} or PPO with a \omterm{def:pst:reward-models:rm}{reward model}: how would you decide for a new task? What would you measure, and at what cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, safety}]\label{iq:pst:dpo-and-its-relatives:6}
+Your preference data has a feature that correlates with the chosen reply but is not what raters meant, say length. Does \omterm{def:pst:dpo-and-its-relatives:dpo}{DPO} take it more or less than a reward-model pipeline, and how would you find out?
+\end{interviewq}

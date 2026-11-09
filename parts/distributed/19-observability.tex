@@ -1,0 +1,457 @@
+\chapter{Observability}\label{ch:dt:observability}
+
+A dashboard shows the mean compute time of a thousand workers, flat at 210 milliseconds. One worker has been taking 900 milliseconds for
+an hour, and every step of the run has waited for it; the mean moved by less than one millisecond, less than its own noise from one step to
+the next. Chapter~\ref{ch:dt:failure-modes-at-scale} found such a worker from its wait, with four ranks and a print. This chapter builds the
+three kinds of signal a large run keeps, logs, metrics and traces, on four real ranks, and asks what each costs and what it can answer at a
+thousand. We have four processes, not a thousand: where the thousand matter, a labelled emitter of simulated numbers stands in for them, and
+the bytes are computed.
+
+\section{Print, and what it costs}\label{sec:dt:observability:print}
+
+The four ranks of this chapter are those of chapter~\ref{ch:dt:project-a-fault-tolerant-trainer}, on the mesh of
+chapter~\ref{ch:dt:collectives-from-scratch}, with every step cut into five timed phases: data, forward, backward, \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} and optimiser.
+After each step a hook gets the loss and the five durations.
+
+\omcode{code/distributed/19-observability/steps/ranks.py}{21}{54}{The chapter's helper: each phase of a step runs inside a \omterm{def:dt:observability:span}{span}, and a hook
+sees the step's numbers; a rank that fails reports how.}\label{lst:dt:observability:ranks}
+
+The first observability is a print. Each rank writes one line per step to its own file.
+
+\omcode{code/distributed/19-observability/steps/s01_print.py}{1}{31}{A new file: a line per rank per step, its size and the time to write
+it, and the arithmetic for a thousand workers.}\label{lst:dt:observability:print}
+\omoutput{code/distributed/19-observability/outputs/s01_print.txt}{Measured on a laptop: a line of 43 bytes costs about a tenth of a
+millisecond; a thousand workers would write 18 gigabytes a day.}
+
+In our run a line took 118 microseconds to write, half a per cent of a 22.9-millisecond step, with the file opened and closed every time;
+cheap here. The arithmetic is less kind: at 210 milliseconds a step, one 43-byte line per worker per step is 17.9 gigabytes a day for a
+thousand workers, and every engineer who adds a line adds as much again. Worse, these lines are for people. To ask which rank spent longest
+in backward on step 1\,234, someone must parse ``forward 4.65 ms'' out of free text, and the next person to change the line breaks the
+parser.
+
+\section{Structured logs}\label{sec:dt:observability:logs}
+
+\begin{definition}[Structured log]\label{def:dt:observability:structured}
+A \emph{structured log}\index{structured log} records each event as a set of named fields, such as one JSON object per line, so that a
+program can select, group and compare events by field without parsing prose.
+\end{definition}
+
+\omcode{code/distributed/19-observability/steps/telemetry.py}{10}{12}{The whole of a \omterm{def:dt:observability:structured}{structured log} line.}\label{lst:dt:observability:logline}
+\omcode{code/distributed/19-observability/steps/s02_json.py}{1}{25}{A new file: every event as a JSON line, then a question asked of all
+four files: which rank was slowest in backward, step by step.}\label{lst:dt:observability:json}
+\omoutput{code/distributed/19-observability/outputs/s02_json.txt}{Measured on a laptop: 800 events, and the answer to the question, by
+rank.}
+
+The question took five lines of Python and no regular expression. No rank is slow here; the counts say only that the slowest rank in
+backward changes from step to step, which is what four processes sharing a laptop look like. The question is now cheap, and the answer is
+honest about being noise.
+
+One file per rank is a choice. Four ranks appending to one shared file would make collection simpler, if the lines survived.
+
+\omcode{code/distributed/19-observability/steps/s03_torn.py}{1}{26}{A new file: four writers, lines of 100\,000 bytes, three ways of
+appending to one file.}\label{lst:dt:observability:torn}
+\omcode{code/distributed/19-observability/steps/s03_torn.py}{27}{43}{The same file, continued: count the lines that are whole and from one
+writer.}\label{lst:dt:observability:torncheck}
+\omoutput{code/distributed/19-observability/outputs/s03_torn.txt}{Measured on a laptop: only one way keeps every line whole.}
+
+A logger that writes a line in two calls lets another process write between them: in our run 309 of 1\,200 lines survived whole. Seeking
+to the end and then writing is two steps as well: two writers find the same end and overwrite each other, and the file held 341 lines where
+1\,200 were written. With \texttt{O\_APPEND} and the whole line in one \texttt{write}, every line survived. The Linux manual page says why:
+with \texttt{O\_APPEND}, ``the adjustment of the file offset and the write operation are performed as an atomic step''. It is a property of
+one system call on one machine, not of every file system; on a network file system the same page warns that less is guaranteed. A file per
+rank needs no such promise, which is why the helper writes one.
+
+\section{Metrics}\label{sec:dt:observability:metrics}
+
+Logs keep every event. Most questions about a run are about a number over time: steps done, the current loss, how long steps take. Keeping
+only the numbers is far cheaper.
+
+\begin{definition}[Telemetry metric]\label{def:dt:observability:metric}
+A \emph{telemetry metric}\index{telemetry metric} is a named number that a program updates as it runs and that a collector reads at
+intervals: a counter only increases, a gauge holds the last value set, and a histogram counts observed values in fixed buckets.
+\end{definition}
+
+\omcode{code/distributed/19-observability/steps/telemetry.py}{31}{57}{A histogram with fixed buckets, its merge and its quantile.}\label{lst:dt:observability:histogram}
+\omcode{code/distributed/19-observability/steps/s04_metrics.py}{1}{20}{A new file: the three kinds of metric, fed 10\,000 simulated backward
+times, one in a hundred eight times slower.}\label{lst:dt:observability:metrics}
+\omoutput{code/distributed/19-observability/outputs/s04_metrics.txt}{The gauge knows only the last value; the histogram brackets each
+quantile, to within its bucket.}
+
+The gauge says 4.06 milliseconds and nothing else: it is the right metric for the current learning rate and the wrong one for a step time.
+The histogram keeps 14 counts instead of 10\,000 values and still says that the median is at most 5 milliseconds (it is 4.49) and the p99 at
+most 30 (it is 21.07). That is all a histogram promises: a quantile to within the bucket that holds it. Where the buckets are wide, as
+between 20 and 30, the answer is coarse; exercise~8 chooses buckets that grow by a constant factor, so that the error is the same share at
+every scale.
+
+Every rank has its own metrics. To see them all, something must collect them. The obvious way inside a training job is a \omterm{def:dt:collectives-from-scratch:collective}{collective}: an
+\omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of each rank's step time, at every step.
+
+\omcode{code/distributed/19-observability/steps/s05_gather.py}{1}{33}{A new file: an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of one number per rank, never, every step
+and every 50 steps, timed against the gradient's \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}.}\label{lst:dt:observability:gather}
+\omoutput{code/distributed/19-observability/outputs/s05_gather.txt}{Measured on a laptop: gathering 16 bytes costs a third as much as
+reducing 149\,504; the last four lines are the failure below.}
+
+Sixteen bytes cost 2.8 milliseconds against 8.9 for the gradient: a message's cost on a laptop's loopback is mostly its latency, not its
+size, the $\alpha$ of chapter~\ref{ch:dt:collectives-from-scratch}'s \omterm{def:dt:collectives-from-scratch:alphabeta}{latency-bandwidth model}. Every step, the gather made the run 10~per cent
+longer; every 50 steps, it cost almost nothing. At a thousand ranks a ring takes 999 rounds, so exercise~6 asks how often a gather can run.
+
+\begin{failure}{crashes}{A metrics collective called by one rank}\label{brk:dt:observability:rank0}
+\omcode{code/distributed/19-observability/steps/s05_gather.py}{34}{41}{The end of \cref{lst:dt:observability:gather}: rank~0 alone gathers
+the step times at step~10, the way one would write a dashboard that only rank~0 feeds.}\label{lst:dt:observability:rank0}
+
+Rank~0 sends its one number to rank~1 and waits for one from rank~3. Rank~1 is already in the next step's \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} and takes rank~0's
+message as a chunk of gradient: 1 value where it expected 9\,344. Rank~0 receives a chunk of 9\,344 values where it expected 1. Both crash
+on the shape, and ranks 2 and 3 lose their peers. This is chapter~\ref{ch:dt:sharding-the-model}'s hang in another form: a \omterm{def:dt:collectives-from-scratch:collective}{collective} is
+a contract that every rank must call, in the same order. Here the shapes differed and the run crashed; had they matched, rank~1 would have
+averaged a step time into its gradient and gone on. Collect metrics by a \omterm{def:dt:collectives-from-scratch:collective}{collective} that every rank calls, or outside the training's
+\omterm{def:dt:collectives-from-scratch:collective}{collectives} entirely, from files or a separate connection.
+\end{failure}
+
+\section{The mean and the tail}\label{sec:dt:observability:tail}
+
+A thousand workers' metrics come down to a few numbers on a dashboard. Which numbers decides what can be seen. Here the emitter stands in
+for the fleet: a thousand workers whose compute takes about 210 milliseconds, with worker 617 at 900 from step 50 on.
+
+\begin{failure}{wrong}{The mean hides one slow worker}\label{brk:dt:observability:mean}
+\omcode{code/distributed/19-observability/steps/s06_mean_hides.py}{1}{20}{A new file, simulated: the labelled emitter, and four summaries
+of the thousand values at eight steps.}\label{lst:dt:observability:emitter}
+\omoutput{code/distributed/19-observability/outputs/s06_mean_hides.txt}{Simulated: the mean, the median and the p99 do not move at step 50;
+the max does, and says who.}
+
+Before step 50 the mean wanders between 208.7 and 211.4 milliseconds; after it, between 210.9 and 212.0. The slow worker adds
+$690/1\,000 = 0.69$ milliseconds to the mean, less than the mean's own noise, and nothing to the median or the p99, since it is one worker
+in a thousand and the p99 is the tenth largest. The max jumps from about 300 to about 900, and the step lasts as long as the max: the run
+now goes at a third of its speed, and the three summaries most dashboards show say nothing. The max, together with the worker that holds
+it, is the number to keep for a synchronous job, because it is the step time. \Cref{fig:dt:observability:emitter} draws the four over
+100 steps.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.4cm,xmin=0,xmax=99,ymin=150,ymax=1000,xlabel={step},ylabel={compute time of 1\,000 workers, ms},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.02,0.97)},anchor=north west,draw=none,fill=white},legend cell align=left]
+\addplot[thick,omThm] table[x=step,y=max]{figdata/distributed/19-observability/emitter.csv};
+\addplot[thick,omProp] table[x=step,y=p99]{figdata/distributed/19-observability/emitter.csv};
+\addplot[thick,omDef,dashed] table[x=step,y=mean]{figdata/distributed/19-observability/emitter.csv};
+\addplot[thin,gray] table[x=step,y=median]{figdata/distributed/19-observability/emitter.csv};
+\legend{max (the step time),p99,mean,median}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Four summaries of the compute times of 1\,000 workers, simulated by the emitter of \cref{lst:dt:observability:emitter}; worker
+617 takes 900~ms from step 50. Only the max moves. Data: \texttt{fig\_all.py}.}\label{fig:dt:observability:emitter}
+\end{omfigure}
+
+A p99 across workers at one step is one thing. A p99 over time, per worker, then summarised over the fleet, is another, and the natural
+way to summarise it is wrong.
+
+\begin{failure}{wrong}{The mean of the p99s is not the p99}\label{brk:dt:observability:meanp99}
+\omcode{code/distributed/19-observability/steps/s07_mean_of_p99.py}{1}{20}{A new file, simulated: 1\,000 workers, 600 steps each, a rack
+of 20 workers slow on every step; the fleet's p99 three ways.}\label{lst:dt:observability:meanp99}
+\omoutput{code/distributed/19-observability/outputs/s07_mean_of_p99.txt}{Simulated: averaging the p99s says 292~ms; the p99 of the
+values is 900.}
+
+Two per cent of the values are slow, so the fleet's p99 lies inside the slow rack: 900 milliseconds. Each healthy worker's own p99 is about
+280 and each slow worker's about 920; their mean, 291.6, describes no value that ever occurred. Averaging p99s answers no question, and
+exercise~2 shows it can err in either direction. Prometheus's documentation says the same of its precomputed quantiles: averaging them
+``yields statistically nonsensical values''. The pooled values are not available at scale; the merged histogram is.
+\end{failure}
+
+\section{Merging histograms}\label{sec:dt:observability:merge}
+
+\begin{definition}[Histogram merge]\label{def:dt:observability:merge}
+A \emph{histogram merge}\index{histogram merge} combines histograms that share the same buckets by adding their counts bucket by bucket;
+the result is exactly the histogram of all the values pooled, so its quantiles carry the same bucket-width error as any one histogram's.
+\end{definition}
+
+The merged histogram of \cref{lst:dt:observability:meanp99} puts the p99 in the bucket from 900 to 1\,200 milliseconds, the right bucket,
+and the p95 at most 275. Its error is one bucket, never a confusion between workers. Merging needs identical buckets everywhere, chosen
+before the run: a fleet whose workers chose their own buckets cannot be merged. And merging must add counts, not average fractions:
+exercise~4 shows a mutant that averages each worker's share per bucket, and what it does when workers have run different numbers of steps.
+The tests of this chapter check that a merge equals the histogram of the pooled values, bucket by bucket, on seeded data.
+
+\section{Cardinality}\label{sec:dt:observability:cardinality}
+
+A metric with labels, such as a step time labelled by rank, is many series: one per combination of label values.
+
+\begin{definition}[Metric cardinality]\label{def:dt:observability:cardinality}
+The \emph{metric cardinality}\index{metric cardinality} of a metric is the number of distinct series it makes: the number of distinct
+combinations of its label values that occur. Storage and query cost grow with it.
+\end{definition}
+
+\omcode{code/distributed/19-observability/steps/s08_cardinality.py}{1}{16}{A new file, computed: series and bytes a day for five label
+sets, at an assumed 16 bytes a sample every 10 seconds.}\label{lst:dt:observability:cardinality}
+\omoutput{code/distributed/19-observability/outputs/s08_cardinality.txt}{Computed: a rank label costs a thousand times one series; a
+step label is unbounded.}
+
+Twenty metrics per rank across a thousand ranks are 20\,000 series and 2.8 gigabytes a day at our assumed 16 bytes a sample; a label for
+the phase multiplies that by five. A label whose values grow without bound, such as the step, makes a new series at every step: 41 billion a
+day, a number that only says the design is wrong. A step is a time, and belongs in the sample, not in the label. Prometheus's naming guide
+says it in one line: every combination of label values ``represents a new time series''; do not use labels for ``unbounded sets of
+values''. The rank label is bounded, and it is the one that \cref{brk:dt:failure-modes-at-scale:mean} said to keep: what makes it
+affordable is keeping few metrics per rank, and exercise~3 counts what a label for the node adds to one for the rank.
+
+\section{Traces}\label{sec:dt:observability:traces}
+
+A metric says how long backward took; it cannot say what a rank was doing while another waited. For that we keep intervals.
+
+\begin{definition}[Span]\label{def:dt:observability:span}
+A \emph{span}\index{span} is a named interval of work on one process: a start time, a duration, and fields that place it, such as the
+rank and the step.
+\end{definition}
+
+\begin{definition}[Distributed trace]\label{def:dt:observability:trace}
+A \emph{distributed trace}\index{distributed trace} is the set of \omterm{def:dt:observability:span}{spans} that one unit of work produced across several processes, placed on
+one time line, so that the intervals of different processes can be compared and their causes followed.
+\end{definition}
+
+These \omterm{def:dt:observability:span}{spans} are ours, written by our code around our phases; they are not the device timeline of One Artificial Intelligence Book~7's
+tracing profiler, which records kernels on one accelerator. The \texttt{Tracer} writes them in the Chrome trace event format, which trace
+viewers open as they are.
+
+\omcode{code/distributed/19-observability/steps/telemetry.py}{59}{81}{\omterm{def:dt:observability:span}{Spans} as complete events, with times in microseconds; and the clock
+offset estimate used at the end of the chapter.}\label{lst:dt:observability:tracer}
+\omcode{code/distributed/19-observability/steps/s09_spans.py}{1}{24}{A new file: every rank's \omterm{def:dt:observability:span}{spans} written to its own file; the five \omterm{def:dt:observability:span}{spans}
+of rank~0's step~100.}\label{lst:dt:observability:spans}
+\omoutput{code/distributed/19-observability/outputs/s09_spans.txt}{Measured on a laptop: 125 kilobytes of \omterm{def:dt:observability:span}{spans} per rank for 200 steps,
+and one step that happened to be slow.}
+
+Five \omterm{def:dt:observability:span}{spans} a step cost 125 bytes each, half a megabyte for four ranks and 200 steps; a thousand ranks at a step every 210 milliseconds
+would write about 257 gigabytes a day, fourteen times the print of \cref{lst:dt:observability:print}. In our run, step~100's
+\omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} took 65 milliseconds where the next listing's took 7: a pause on a shared laptop, caught because the step had a \omterm{def:dt:observability:span}{span}.
+A log line would have said that step~100 was slow; the \omterm{def:dt:observability:span}{span} says in which phase. \omterm{def:dt:observability:span}{Spans} from several ranks, put on one line, say more.
+
+\omcode{code/distributed/19-observability/steps/s10_timeline.py}{1}{20}{A new file: the backward and \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} \omterm{def:dt:observability:span}{spans} of the four ranks for
+one step, on one time line.}\label{lst:dt:observability:timeline}
+\omoutput{code/distributed/19-observability/outputs/s10_timeline.txt}{Measured on a laptop: the ranks enter the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} at different
+times and leave it together.}
+
+In our run the four \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} ended within 0.2 milliseconds of each other and began up to 5.6 milliseconds apart: rank~3 entered at 8.3
+and waited, rank~2 entered last at 13.9, and the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} could end only after rank~2's gradient arrived. The rank that enters last is the
+one the others wait for, the inversion of chapter~\ref{ch:dt:failure-modes-at-scale} read from a trace instead of a counter.
+\Cref{fig:dt:observability:timeline} draws three steps.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=4.6cm,ymin=-0.6,ymax=3.6,ytick={0,1,2,3},yticklabels={rank 0,rank 1,rank 2,rank 3},y dir=reverse,
+  xlabel={ms from the start of step 100},tick label style={font=\small},label style={font=\small},xmajorgrids,grid style={gray!25},
+  table/col sep=comma,unbounded coords=jump,legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none,fill=white},
+  legend columns=5]
+\addplot[line width=7pt,gray!50] table[x=ms,y=rank]{figdata/distributed/19-observability/timeline_data.csv};
+\addplot[line width=7pt,omDef!70] table[x=ms,y=rank]{figdata/distributed/19-observability/timeline_forward.csv};
+\addplot[line width=7pt,omDef] table[x=ms,y=rank]{figdata/distributed/19-observability/timeline_backward.csv};
+\addplot[line width=7pt,omThm!60] table[x=ms,y=rank]{figdata/distributed/19-observability/timeline_allreduce.csv};
+\addplot[line width=7pt,omProp] table[x=ms,y=rank]{figdata/distributed/19-observability/timeline_optimiser.csv};
+\legend{data,forward,backward,all-reduce,optimiser}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The \omterm{def:dt:observability:span}{spans} of four real ranks for steps 100 to 102, measured on a laptop, on one time line. Each \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} ends at the same time
+on every rank, and begins when that rank's backward ends: the long ones belong to the ranks that waited. Data: \texttt{fig\_all.py}, a run
+separate from \cref{lst:dt:observability:timeline}.}\label{fig:dt:observability:timeline}
+\end{omfigure}
+
+\section{Clocks that disagree}\label{sec:dt:observability:clocks}
+
+The four ranks share one laptop and one clock. Machines do not.
+
+\begin{definition}[Clock skew]\label{def:dt:observability:skew}
+\emph{Clock skew}\index{clock skew} is the difference between the times that two machines' clocks read at the same instant. \omterm{def:dt:observability:span}{Spans} recorded
+on different machines can be placed on one time line only after correcting for it, and only to within the error of that correction.
+\end{definition}
+
+\begin{failure}{wrong}{Spans that travel backwards in time}\label{brk:dt:observability:skew}
+\omcode{code/distributed/19-observability/steps/s11_skew.py}{1}{19}{A new file: rank~2's clock made 20~ms fast, and a rule that every
+trace of a \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} must obey.}\label{lst:dt:observability:skew}
+\omoutput{code/distributed/19-observability/outputs/s11_skew.txt}{Measured on a laptop: with true clocks the rule always holds; with one
+fast clock, it breaks at almost every step.}
+
+In a \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} no rank can finish before every rank has started, since every rank's data passes through every other. With the true
+clocks, the rule held at every step. With rank~2's clock 20 milliseconds fast, rank~2 seemed to start its \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} after the others had
+finished theirs, at 187 of 200 steps in our run: a trace in which an effect precedes its cause. Read naively, such a trace accuses rank~2
+of being the \omterm{def:dt:failure-modes-at-scale:straggler}{straggler}, which it is not; or it is read as a mystery and ignored. A trace across machines is only as good as the agreement of
+their clocks, and the agreement must be measured.
+\end{failure}
+
+The standard measurement is the exchange of the Network Time Protocol: we send at $t_0$ by our clock, they receive at $t_1$ and reply at
+$t_2$ by theirs, and we receive at $t_3$ by ours. If the two directions take equally long, their clock is ahead of ours by
+\[ \theta = \tfrac{1}{2}\bigl[(t_1 - t_0) + (t_2 - t_3)\bigr], \]
+and whatever the directions take, the error is at most half the time spent on the wire, $\tfrac{1}{2}\bigl[(t_3 - t_0) - (t_2 -
+t_1)\bigr]$: the true offset lies within that bound of $\theta$, because each direction took a non-negative time. RFC~5905 gives the same
+two formulas. Of many exchanges, the one with the shortest round trip has the tightest bound.
+
+\omcode{code/distributed/19-observability/steps/s12_offset.py}{1}{32}{A new file: 50 exchanges between rank~0 and rank~2, the tightest
+estimate, and the trace corrected by it.}\label{lst:dt:observability:offset}
+\omoutput{code/distributed/19-observability/outputs/s12_offset.txt}{Measured on a laptop: the injected 20~ms found to within a tenth of a
+millisecond, and the rule holds again.}
+
+The estimate in our run was 19.997 milliseconds, with a bound of 0.067: the injected 20 lies inside it. After subtracting it from rank~2's
+\omterm{def:dt:observability:span}{spans}, no step breaks the rule. On a laptop's loopback the round trip is a fraction of a millisecond; between machines it is larger, and an
+asymmetric route biases the estimate by half the asymmetry, which exercise~5 measures. A trace whose \omterm{def:dt:observability:span}{spans} are shorter than the bound
+cannot be ordered across machines at all, however carefully it is drawn.
+
+\section{Sampling}\label{sec:dt:observability:sampling}
+
+Every \omterm{def:dt:observability:span}{span} of every step of every worker is too much to keep for a long run. Keeping a share of them is the usual answer.
+
+\begin{definition}[Log sampling]\label{def:dt:observability:sampling}
+\emph{Log sampling}\index{log sampling} keeps only some of the events a system produces: one in $N$ chosen at random when the event is
+made (head sampling), or those that meet a condition known only once the event is complete, such as a duration over a threshold (tail
+sampling).
+\end{definition}
+
+\omcode{code/distributed/19-observability/steps/s13_sampling.py}{1}{16}{A new file, simulated: a worker slow on one step in a hundred; the
+chance that one in $N$ keeps one of its slow traces within an hour, and what each scheme keeps.}\label{lst:dt:observability:sampling}
+\omoutput{code/distributed/19-observability/outputs/s13_sampling.txt}{Simulated: one in a thousand catches the slow worker within an hour
+16~per cent of the time; keeping the slow traces catches it every time, and keeps fewer.}
+
+The slow worker is slow some 171 times an hour. Keeping one trace in $N$ keeps one of those with probability $1 - (1 - 0.01/N)^{17\,143}$:
+0.82 at one in 100, which keeps 171\,430 traces an hour, and 0.158 at one in 1\,000. Keeping every trace slower than 500 milliseconds keeps
+171 an hour and all of the slow worker's, because the condition is the thing we want to see. It costs a decision after the step: each worker
+must hold its step's \omterm{def:dt:observability:span}{spans} until the step ends, a few hundred bytes here. Google's Dapper, as described in 2010, began with one trace in
+1\,024 chosen uniformly, found it adequate for services of high volume, and moved to a rate fixed per unit of time; the training job's
+version of the same lesson is that the rare event is the one to keep, and that a uniform sample of a thousand workers is mostly samples of
+healthy ones. \Cref{fig:dt:observability:sampling} draws the chance against $N$, and the weekend problem turns it into a budget;
+\cref{fig:dt:observability:signals} sums up what each of the three signals is for.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5cm,xmode=log,xmin=10,xmax=1e6,ymin=0,ymax=1.05,xlabel={keep one trace in $N$},
+  ylabel={chance of a slow trace within an hour},tick label style={font=\small},label style={font=\small},grid=major,
+  grid style={gray!25},table/col sep=comma]
+\addplot[thick,omDef] table[x=n,y=chance]{figdata/distributed/19-observability/sampling.csv};
+\draw[omThm,dashed] (axis cs:10,1) -- (axis cs:1e6,1) node[pos=0.98,below left,font=\scriptsize]{keep every trace slower than 500~ms};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The chance of keeping at least one trace of a worker slow on one step in a hundred, within an hour of steps of 210~ms, against
+the head-sampling rate, from the formula of \cref{lst:dt:observability:sampling}; tail sampling keeps all of them. Data:
+\texttt{fig\_all.py}.}\label{fig:dt:observability:sampling}
+\end{omfigure}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,box/.style={draw,rounded corners,align=left,text width=4.1cm,minimum height=2.3cm,fill=#1}]
+\node[box=omDef!10] (l) at (0,0) {\textbf{Logs}\\ every event, with its fields\\[2pt] \emph{what happened, to whom, when?}\\[2pt] cost: per event};
+\node[box=omThm!10] (m) at (4.6,0) {\textbf{Metrics}\\ numbers, read at intervals\\[2pt] \emph{how much, how fast, how often?}\\[2pt] cost: per series};
+\node[box=omProp!10] (t) at (9.2,0) {\textbf{Traces}\\ intervals on one time line\\[2pt] \emph{who waited for whom, and why?}\\[2pt] cost: per span, sampled};
+\node[below=0.25cm of m,align=center,text width=12cm] {keep each per rank before it is summed; summaries that drop the rank answer only ``is something wrong?''};
+\end{tikzpicture}
+
+\omcaption{The three signals and the question each answers best. A large run keeps all three, each at the resolution it can
+afford.}\label{fig:dt:observability:signals}
+\end{omfigure}
+
+\begin{dated}{2026-11}{The tools of the trade}\label{dat:dt:observability:tools}
+OpenTelemetry describes a \omterm{def:dt:observability:span}{span} as ``a unit of work or operation'', with a name, a parent, start and end times and attributes, and defines
+traces, metrics and logs as its signals. Prometheus's documentation warns that the quantiles a summary precomputes cannot be aggregated,
+that the error of a histogram's quantile ``is limited by the width of the bucket'', and that every combination of label values is a new
+series. Google's Dapper (2010) sampled one trace in 1\,024 at first, then a fixed rate of traces per unit of time.
+\end{dated}
+
+\begin{omsources}
+\item B.~H. Sigelman, L.~A. Barroso, M.~Burrows, P.~Stephenson, M.~Plakal, D.~Beaver, S.~Jaspan and C.~Shanbhag, ``Dapper, a Large-Scale
+Distributed Systems Tracing Infrastructure'', Google Technical Report dapper-2010-1, 2010.
+\item OpenTelemetry documentation, ``Traces''.
+\item Prometheus documentation, ``Histograms and summaries'' and ``Metric and label naming''.
+\item Perfetto documentation, on Chrome's JSON trace event format.
+\item D.~Mills, J.~Martin, J.~Burbank and W.~Kasch, ``Network Time Protocol Version 4: Protocol and Algorithms Specification'', RFC~5905,
+2010.
+\item Linux man-pages, \texttt{write(2)}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:observability:1}
+Run \texttt{exercises/bytes.py}. How many bytes a day do five lines of 200 bytes per step make at 10\,000 workers, and in how many days do
+they fill a disk of 10 terabytes? Which single change cuts the most?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:observability:2}
+Run \texttt{exercises/percentile\_avg.py}: two fleets, a slow rack and workers that joined late. Explain why the mean of the workers' p99s is
+too low in one and too high in the other.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:observability:3}
+Run \texttt{exercises/cardinality.py}. Why do a rank label and a node label together make far fewer series than their product, and which
+label in the list must go?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:observability:4}
+Run \texttt{exercises/merge\_mutant.py}. A fast worker ran 9\,900 steps and a slow one 100. Compare the merged histogram with the mutant
+that averages each worker's fractions per bucket, and say when the mutant is right.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:observability:5}
+Run \texttt{exercises/ntp\_bound.py}. Show that the estimate's error is half the difference between the two directions' times, and that
+it always lies within the bound. Can any exchange of timestamps remove the error of an asymmetric link?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:observability:6}
+Run \texttt{exercises/gather\_every.py}, which assumes 50 microseconds per message round. How often may a ring \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of step times run
+at 1\,000 and 10\,000 ranks, if it is to cost under 0.1~per cent of the run? And a tree?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:observability:7}
+Run \texttt{exercises/tail\_sampling.py}: keep every slow trace, plus one in $N$ of the others as a baseline. What does the baseline buy that
+the slow traces cannot, and what happens to the budget when the slow share rises from 0.01~per cent to 1?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:observability:8}
+Run \texttt{exercises/buckets.py}. Prove that buckets growing by a factor $1 + \epsilon$ give every quantile to within a relative error
+$\epsilon$, and count the buckets from 1~ms to 10~s for $\epsilon = 0.05$. What does a linear histogram need?
+\end{exercise}
+
+\section{Problem: The telemetry budget}\label{sec:dt:observability:problem}
+
+\begin{problem}[{Weekend problem --- The telemetry budget}]\label{pb:dt:observability:1}
+A run has $W$ workers, each with $M$ metrics sampled $f$ times a second at $B$ bytes a sample, and makes a trace of each worker's step every
+$s$ seconds. One worker is bad: a share $q$ of its steps are slow. The script \texttt{exercises/budget.py} evaluates what follows for $W =
+1\,000$, $M = 30$, $f = 0.1$, $B = 16$ and $s = 0.21$.
+
+\textbf{Part I: metrics.}
+\begin{enumerate}
+\item Show that the metrics cost $W M f B$ bytes a second, and compute it per day. Which of the four factors does a label multiply?
+\item The run wants the step time per rank at every step, not every ten seconds. What does that cost, and what cheaper metric answers ``is
+one rank slow?''
+\end{enumerate}
+
+\textbf{Part II: the sampling budget.}
+\begin{enumerate}[resume]
+\item With head sampling of one trace in $N$, show that the chance of keeping at least one slow trace of the bad worker within a time $T$
+is $1 - (1 - q/N)^{T/s} \approx 1 - e^{-qT/(sN)}$.
+\item The sampling budget is the largest $N$ that still gives a chance $c$: show that $N = qT / (s \ln\frac{1}{1 - c})$. Evaluate it for $q
+= 0.01$ and $0.001$, $T$ of one hour and one day, $c = 0.95$, with the traces and bytes kept, at 625 bytes a trace.
+\end{enumerate}
+
+\textbf{Part III: the trade.}
+\begin{enumerate}[resume]
+\item Compare with tail sampling at a threshold, plus a baseline of one in 10\,000. What does tail sampling need from every worker that
+head sampling does not?
+\item A fault that makes a worker slow only one step in ten thousand: what can each scheme promise within a day, and at what cost?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:observability:1}
+What would you log, per worker and per step, in a training run of a thousand GPUs, and what would you not?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:observability:2}
+Your dashboard averages each host's p99 latency to show a fleet p99. What is wrong with it, and how do you fix it?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:observability:3}
+Every step of a synchronous job got slower, and the mean step time per worker barely moved. How do you find the slow rank from the
+telemetry you have?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:observability:4}
+Someone proposes labelling the loss metric with the step number. What happens, and what do you suggest instead?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:observability:5}
+A merged trace shows a rank finishing an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} before another rank has started it. What is going on, and how do you make the trace
+trustworthy?
+\end{interviewq}

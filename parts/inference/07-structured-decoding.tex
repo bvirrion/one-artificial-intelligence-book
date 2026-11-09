@@ -1,0 +1,376 @@
+\chapter{Structured Decoding}\label{ch:inf:structured-decoding}
+
+Ask BASE for a record in JSON and it writes prose: not one sample in a hundred starts with an object. Forbid, at every step, each token that cannot continue a valid record, and the same model writes a record that parses every time. Some of those records have no sensible content at all. This chapter builds the machinery, from a mask on the logits to an automaton over bytes, an index over tokens and a stack for nesting, and measures what it costs per token. Then it measures what a constraint cannot do. Validity is cheap. Being right is not something a mask can give.
+
+\section{Masking a logit}
+
+\begin{definition}[Constrained decoding, token mask]\label{def:inf:structured-decoding:constrained}
+\emph{Constrained decoding}\index{constrained decoding} generates only text that a given rule accepts. At each step a \emph{token mask}\index{token mask}, a boolean over the vocabulary, marks the tokens that can still lead to accepted text; every other logit is set to $-\infty$ before the choice, so those tokens get probability zero and the remaining ones are renormalised.
+\end{definition}
+
+The simplest rule is a set of tokens fixed in advance. Our tokeniser (Book~5, chapter~3) has one token for each of the ten digits and one, \texttt{' 1'}, that holds a digit after a space; keep the ten and nothing else.
+
+\omcode{code/inference/07-structured-decoding/steps/s01_mask.py}{1}{23}{A new file: greedy decoding from BASE with every token but the ten digits masked, on four prompts.}\label{lst:inf:structured-decoding:mask}
+\omoutput{code/inference/07-structured-decoding/outputs/s01_mask.txt}{The model writes a number every time, and the same number whatever was asked.}
+
+The mask did its job: four digits, four times. It also shows the whole chapter in small. The model's logits still rank the digits, and the ranking it learnt from its corpus puts \texttt{2000} first after any prompt; nothing in the mask knows that water boils at 100. A constraint chooses the shape of the answer. The model still chooses its content, as well or as badly as before.
+
+A fixed set is too weak for JSON, where what may come next depends on what came before: after a field's name only its colon, after an opening quote any character but a few. The rule has to carry state.
+
+\section{Regular expressions to automata}
+
+\begin{definition}[Deterministic finite automaton]\label{def:inf:structured-decoding:dfa}
+A \emph{deterministic finite automaton}\index{deterministic finite automaton} reads a text one symbol at a time. It has a finite set of states, a start state, a set of accepting states, and a transition table that gives, for each state and symbol, the next state or nothing. A text is accepted if reading it never hits nothing and ends in an accepting state.
+\end{definition}
+
+Every regular expression has such an automaton. Before building one in general, write one by hand for the integers of JSON: an optional minus sign, then either a lone zero or a digit from 1 to 9 followed by any digits.
+
+\omcode{code/inference/07-structured-decoding/steps/s02_regex.py}{1}{21}{A new file: the automaton of an integer as four dictionaries, and a run over eight texts.}\label{lst:inf:structured-decoding:hand}
+\omoutput{code/inference/07-structured-decoding/outputs/s02_regex.txt}{The automaton rejects a leading zero, a lone sign and the empty text, and accepts integers of any length.}
+
+The table is the automaton, and it is the only thing a constrained decoder needs from the rule: in each state, which symbols lead somewhere. Writing tables by hand does not scale, so \texttt{lab/grammar.py} compiles them. It parses a small regular-expression dialect, builds a nondeterministic automaton by Thompson's construction (one small fragment per operator, joined by empty moves), and turns it into a deterministic one by the subset construction: each deterministic state is the set of nondeterministic states the text so far could be in. Last, it removes every state from which no accepting state can be reached, so that a missing entry in the table means ``this text can no longer be finished''. The whole module, with the index and the decoder of the next sections, is about 340 lines.
+
+\omcode{code/inference/07-structured-decoding/steps/s03_compile.py}{1}{13}{A new file: the same integer compiled by \texttt{regex\_to\_dfa}, its table printed state by state.}\label{lst:inf:structured-decoding:compile}
+\omoutput{code/inference/07-structured-decoding/outputs/s03_compile.txt}{Five states and the same eight answers; state 2, a lone zero, accepts and has no way out.}
+
+The compiled automaton has five states where the hand-written one had four: states 3 and 4 accept the same continuations and could be merged. The subset construction does not minimise, and \cref{exo:inf:structured-decoding:2} measures how much a minimisation would save on the chapter's schema. The table is a $5 \times 256$ array of integers, one row per state and one column per byte, $-1$ for nowhere.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,st/.style={circle,draw,minimum size=0.8cm,inner sep=0pt},acc/.style={st,double,fill=omDef!12}]
+\node[st] (s0) at (0,0) {0};
+\node[st] (s1) at (2.4,1.5) {1};
+\node[acc] (s2) at (4.8,1.5) {2};
+\node[acc] (s3) at (2.4,-1.5) {3};
+\node[acc] (s4) at (4.8,-1.5) {4};
+\draw[<-] (s0.west) -- ++(-0.6,0) node[left] {start};
+\draw[->] (s0) -- node[above left] {\texttt{-}} (s1);
+\draw[->] (s1) -- node[below] {\texttt{0}} (s2);
+\draw[->] (s0) to[out=80,in=120,looseness=1.1] node[pos=0.45,above] {\texttt{0}} (s2);
+\draw[->] (s0) -- node[above right] {\texttt{1-9}} (s3);
+\draw[->] (s1) -- node[right] {\texttt{1-9}} (s3);
+\draw[->] (s3) -- node[above] {\texttt{0-9}} (s4);
+\draw[->] (s4) to[loop right] node[right] {\texttt{0-9}} (s4);
+\draw[->,ocRed,very thick,dashed] (-0.15,-0.55) -- (1.75,-1.75);
+\draw[->,ocRed,very thick,dashed] (2.75,-2.05) to[bend right=25] (4.45,-2.05);
+\node[ocRed,anchor=north,align=center] at (2.4,-2.55) {the token \texttt{12}: one step of the decoder,\\two steps of the automaton, from 0 to 4};
+\node[anchor=west,align=left] at (7.0,0.8) {allowed in state 0: \texttt{-}, \texttt{0}, \texttt{12}, \texttt{-0}\\refused in state 0: \texttt{07}, \texttt{a}};
+\node[anchor=west,align=left] at (7.0,-0.6) {allowed in state 2: nothing,\\the integer is finished};
+\end{tikzpicture}
+
+\omcaption{The automaton of \cref{lst:inf:structured-decoding:compile} for the integers, accepting states shaded. A token of two characters moves it two steps in one decoding step, and is allowed only if both steps exist. The token \texttt{07} starts well, since 0 leads to state 2, and then has nowhere to go.}\label{fig:inf:structured-decoding:dfa}
+\end{omfigure}
+
+\section{From bytes to tokens}
+
+The automaton reads bytes; the model writes tokens, and a token is a string of one or more bytes. A token is allowed in a state if the automaton can read all its bytes from there, one after the other, and the state after the token is where the automaton ends. Take the field of a record, one of three words between quotes, and look at the state after the opening quote.
+
+\omcode{code/inference/07-structured-decoding/steps/s04_tokens.py}{1}{22}{A new file: an automaton for three quoted words, every token walked through it after the opening quote, and a check on the first character only.}\label{lst:inf:structured-decoding:tokens}
+\omoutput{code/inference/07-structured-decoding/outputs/s04_tokens.txt}{Four tokens fit after the quote; eight start with a character that fits, and four of those then fail.}
+
+Four tokens of 512 can follow the quote: three letters and the merge \texttt{ph}. A check on the first character alone would let through eight, among them \texttt{pe}, \texttt{per}, \texttt{pl} and \texttt{ment}, which start like \emph{physics} or \emph{math} and then leave the word. The tokeniser's own spelling of \texttt{\textquotedbl{}physics\textquotedbl{}} takes seven tokens, so the decoder takes seven steps through this one word while the automaton makes nine moves, one per byte.
+
+\begin{failure}{wrong}{Checking only each token's first character}\label{brk:inf:structured-decoding:first}
+\omcode{code/inference/07-structured-decoding/steps/s05_first_char.py}{1}{31}{A new file: the chapter's schema as an automaton, and sampling at temperature 1 where a token is allowed if its first byte fits, and the automaton reads that first byte only.}\label{lst:inf:structured-decoding:first1}
+
+\omcode{code/inference/07-structured-decoding/steps/s05_first_char.py}{32}{45}{Add to the file of \cref{lst:inf:structured-decoding:first1}: 100 samples, how many parse, and four that do not match.}\label{lst:inf:structured-decoding:first2}
+\omoutput{code/inference/07-structured-decoding/outputs/s05_first_char.txt}{Not one sample of a hundred is valid; each looks almost like a record, with extra letters inside every word.}
+The shortcut is natural: the transition table is indexed by bytes, and a token's first byte is one lookup away. Then the automaton believes it read an \texttt{m} when the text received \texttt{mmet}. Every multi-byte token puts text and state further apart, and since the model writes mostly multi-byte tokens, the text drifts within a few steps. The output looks like JSON at a glance; \texttt{json.loads} rejects all 100. On a vocabulary of long tokens the result is the same with more confidence. The parse test over many samples found it at once, and it is the test to run on any constrained decoder: one sample that happens to be valid proves nothing.
+\end{failure}
+
+The fix is to walk every byte. Do it at every step, for every token: the mask is then computed online, from scratch, from the current state.
+
+\omcodes{code/inference/07-structured-decoding/steps/s06_online.py}{2-2,15-31,36-48,60-66}{In the file of \cref{lst:inf:structured-decoding:first2}, add a \texttt{walk} through all of a token's bytes and replace the first-byte mask by the walk over all 528 tokens, timing the mask and the model separately.}\label{lst:inf:structured-decoding:online}
+\omoutput{code/inference/07-structured-decoding/outputs/s06_online.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: every sample valid, and the mask costs a sixth of a model step.}
+
+All 100 samples parse and match. The names are noise, the fields and ages are possible ones; the next sections come back to both. The cost is the interesting number: walking 528 tokens through the automaton takes about a sixth of BASE's own step, in Python, every step. That ratio grows with the vocabulary, since the walk visits every token, while the model step does not grow with it much at our sizes. A vocabulary of 100\,000 tokens would make this mask cost many model steps.
+
+\section{Paying once, in an index}
+
+The walk depends only on the state and the token, never on the text before the state. So it can be done once, for every pair, before generation starts.
+
+\begin{definition}[Token index]\label{def:inf:structured-decoding:index}
+A \emph{token index}\index{token index} for an automaton and a vocabulary is the table, for every state $s$ and token $t$, of the state the automaton reaches after reading $t$'s bytes from $s$, or nothing. Built once per automaton; at each step the mask is the row of the current state, and advancing is one lookup.
+\end{definition}
+
+\texttt{TokenIndex} builds it with one vectorised walk per token over all states at once, and stores the next states as an array of states by tokens. Compare it with the online walk on the chapter's schema and two larger versions of it, where the name may be 48 or 192 characters long.
+
+\omcode{code/inference/07-structured-decoding/steps/s07_index.py}{1}{29}{A new file: three schemas that differ only in the name's length, and the online mask of \cref{lst:inf:structured-decoding:online} as a function.}\label{lst:inf:structured-decoding:index1}
+
+\omcode{code/inference/07-structured-decoding/steps/s07_index.py}{30}{48}{Add to the file of \cref{lst:inf:structured-decoding:index1}: for each schema, its states, the index's allowed entries, its build time, and the time of one mask both ways, checked to be the same mask.}\label{lst:inf:structured-decoding:index2}
+\omoutput{code/inference/07-structured-decoding/outputs/s07_index.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the index takes milliseconds to build, and turns a mask of about 0.2\,ms into one of about 5\,µs.}
+
+The table moves the cost from every step to the start. Building it takes a few milliseconds for our vocabulary, once per schema; after that a mask is a row lookup, some 30 to 60 times cheaper than the walk, and its cost no longer depends on the number of tokens that fit. The index is mostly empty: of the $75 \times 528 = 39\,600$ entries of the chapter's schema, 3,832 are allowed, under a tenth. Most states sit in the fixed text of the record, where exactly one byte, and so a handful of tokens, can follow. A larger schema adds states, rows of the table, and the build time grows with them; the weekend problem asks what a larger vocabulary does.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=6cm,xlabel={states of the automaton},ylabel={ms per step},ymode=log,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left]
+\addplot[ocRed,thick,mark=square*,mark size=1.6pt] table[x=states,y=online_ms]{figdata/inference/07-structured-decoding/measured_cost.csv};
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=states,y=index_ms]{figdata/inference/07-structured-decoding/measured_cost.csv};
+\addplot[gray,dashed,thick] table[x=states,y=model_ms]{figdata/inference/07-structured-decoding/measured_cost.csv};
+\legend{mask by walking,mask from the index,one model step}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The mask's cost per step against the size of the automaton, for the schema with names of up to 12 to 384 characters, on a log scale. Walking all 528 tokens costs a fixed share of a model step; reading the index costs under a hundredth of it. Measured on the laptop's Core Ultra 7 155H, one thread. Data: \texttt{bench\_grammar.py}.}\label{fig:inf:structured-decoding:cost}
+\end{omfigure}
+
+\begin{paperfile}{Willard and Louf, 2023, Efficient Guided Generation for Large Language Models}\label{pap:inf:structured-decoding:willard}
+\sfield{The problem} Guided generation masks the logits at each step, and the usual way computes the mask by checking every token of the vocabulary against the constraint, a cost of order $N$ per token for a vocabulary of $N$, plus partial matching that some libraries restart from the beginning of the text each time.
+\sfield{The key idea} Treat the regular expression as a finite-state machine, and treat generation as moving between its states. Then the tokens a state allows can be found before generation starts, for every state, by walking each token's characters from every state that reads its first one: an index from states to sets of tokens, so that the mask costs $O(1)$ on average per step.
+\sfield{The derivation} Algorithms 3 and 4: the sub-sequences of states that read a token, and the map from each state to the tokens that start there. The memory is of the order of the number of states, and the paper notes that for non-pathological expressions and vocabularies only a few tokens are accepted in a state. A section extends the idea to context-free grammars through pushdown automata and LALR(1) parsers, where the index has to become a trie over the parser's stack.
+\sfield{What actually mattered} That the work moves out of the sampling loop, and that the method is independent of the model. The implementation, the Outlines library, made constrained generation a standard feature. The paper's examples are worth reading for a second reason: GPT-2 medium, held to \texttt{19[0-9]\{2\}}, gives 1952 for Noam Chomsky's birth year, a valid answer and a wrong one, since he was born in 1928.
+\sfield{What superseded it} For grammars, engines that split tokens into those that can be decided from the automaton alone and those that need the stack, and check only the second kind at run time; XGrammar is one, in the dated box. Its timing against the Guidance library, one sample per point, is in the source list as a record and is not reproduced.
+\sfield{A small reproduction} \Cref{lst:inf:structured-decoding:index2}: the index for the chapter's schema on our 528 tokens, the same masks as the online walk, at a hundredth of its cost per step.
+\end{paperfile}
+
+\section{JSON schema}
+
+Applications rarely write regular expressions; they describe the record they want with a JSON Schema, which names the fields, their types and their limits.
+
+\begin{definition}[Schema constraint]\label{def:inf:structured-decoding:schema}
+A \emph{schema constraint}\index{schema constraint} holds generation to the texts that parse as JSON and satisfy a given schema. For schemas without unbounded nesting it is a regular expression, and so an automaton and an index.
+\end{definition}
+
+\texttt{json\_schema\_to\_regex} handles a small part of the standard: objects with their properties in order and all present, strings with a maximum length, integers with a minimum of 0 and an exact maximum, booleans, enums of strings and arrays with a maximum length. It writes compact JSON with one space after each colon and comma; JSON allows any whitespace there, and \cref{exo:inf:structured-decoding:6} measures what allowing it costs. Strings are printable ASCII without the quote or the backslash, so that no escape is ever needed. The chapter's schema has a name of up to 12 characters, a field from three, and an age from 0 to 120.
+
+\omcode{code/inference/07-structured-decoding/steps/s08_schema.py}{1}{29}{A new file: the schema as a regular expression, its index, and three samples through \texttt{constrained\_generate}, each checked against the schema by plain Python.}\label{lst:inf:structured-decoding:schema}
+\omoutput{code/inference/07-structured-decoding/outputs/s08_schema.txt}{The regular expression, an automaton of 75 states, and three records that the independent check accepts.}
+
+The integer from 0 to 120 needs care: \texttt{[0-9]\{1,3\}} would allow 999 and 007. \texttt{up\_to(120)} writes the exact set as four alternatives, zero, one or two digits without a leading zero, 100 to 119, and 120. The independent check, \texttt{follows\_schema}, matters more than it seems: it tests the parsed record against the schema's rules without using the automaton, so a bug in the compiler cannot pass its own test. Now the claim of the hook, on 100 samples with and without the constraint.
+
+\omcode{code/inference/07-structured-decoding/steps/s09_valid.py}{1}{37}{A new file: 100 samples at temperature 1 without and with the constraint, how many start with a JSON value, and what the constrained records contain.}\label{lst:inf:structured-decoding:valid}
+\omoutput{code/inference/07-structured-decoding/outputs/s09_valid.txt}{Without the constraint, 8 samples in 100 begin with some JSON value and none with an object; with it, all 100 are records.}
+
+The unconstrained model writes prose, as the first sample shows; the 8 that begin with a JSON value all begin with a number, such as 1891, followed by more prose. Constrained, every sample is a record with the three fields in order. The model was not trained on JSON and does not know what a record is; the mask carried all of it.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,box/.style={draw,rounded corners=2pt,align=center,minimum height=1.0cm,inner sep=3pt,fill=omDef!8},
+  run/.style={draw,rounded corners=2pt,align=center,minimum height=1.0cm,inner sep=3pt,fill=omProp!18}]
+\node[box] (sch) at (0,0) {JSON\\schema};
+\node[box] (re) at (2.5,0) {regular\\expression};
+\node[box] (nfa) at (4.9,0) {NFA\\{\scriptsize\color{gray}Thompson}};
+\node[box] (dfa) at (7.1,0) {DFA\\{\scriptsize\color{gray}subsets, pruned}};
+\node[box] (idx) at (9.9,0) {token index\\$S \times V$};
+\node[run] (mask) at (9.9,-2.2) {row of the\\current state};
+\node[run] (lg) at (7.0,-2.2) {logits,\\$-\infty$ outside};
+\node[run] (smp) at (4.2,-2.2) {sample\\a token};
+\node[run] (adv) at (1.5,-2.2) {next state\\$=$ one lookup};
+\draw[->] (sch) -- (re); \draw[->] (re) -- (nfa); \draw[->] (nfa) -- (dfa); \draw[->] (dfa) -- (idx);
+\draw[->] (idx) -- (mask); \draw[->] (mask) -- (lg); \draw[->] (lg) -- (smp); \draw[->] (smp) -- (adv);
+\draw[->,rounded corners] (adv.south) -- ++(0,-0.5) -- node[below] {every step} ++(8.4,0) -- (mask.south);
+\node[anchor=west,font=\scriptsize,gray] at (-0.7,0.95) {once per schema, before generation};
+\node[anchor=west,font=\scriptsize,gray] at (-0.7,-1.3) {once per token, in the loop};
+\end{tikzpicture}
+
+\omcaption{From a schema to a mask: a nondeterministic automaton (NFA) by Thompson's construction, a deterministic one (DFA) by subsets, and the index over every state and token. Everything in the top row is done once per schema, and cached by schema in a server; the bottom row is the per-step work of \texttt{constrained\_generate}, a row read and a lookup beside the model's forward pass.}\label{fig:inf:structured-decoding:pipeline}
+\end{omfigure}
+
+\subsection{An ending that never comes}
+
+The chapter's schema bounds every part of the record. Drop the bound on a string and see what the mask allows.
+
+\begin{failure}{hangs}{An unbounded string, no stop and no budget}\label{brk:inf:structured-decoding:noend}
+\omcode{code/inference/07-structured-decoding/steps/s10_no_end.py}{1}{39}{A new file: a record with one string of any length, sampled until the text is finished and only then; then 100 samples cut at 40 tokens.}\label{lst:inf:structured-decoding:noend}
+\omoutput{code/inference/07-structured-decoding/outputs/s10_no_end.txt}{Two of three samples run until the model's block is full; cut at 40 tokens, half the samples are not finished, and the cut text does not parse.}
+The automaton allows a closing quote at every step of the note, and allows everything else too, so the record ends only when the model happens to choose the quote. BASE rarely does: its corpus has few short quoted strings, and in two runs of three it writes until its block of 128 tokens is full, where the cache refuses the next token. On a model with a long context the loop would run for thousands of tokens instead of failing, which is a hang in a server. The usual guard, a maximum number of new tokens, stops the loop and returns a text cut in the middle of the string: 52 samples in 100 do not parse. Valid JSON was the promise, and the guard broke it. The test that found it is a limit on time, or on tokens, around a constrained call; the fix is to make the mask aware of the limit.
+\end{failure}
+
+The automaton knows, for every state, the fewest bytes to an accepting one, and the index knows the fewest tokens. \texttt{TokenIndex} computes that number, \texttt{left}, for every state, by working backwards from the accepting states. With $n - i$ tokens still allowed, a token is allowed only if the state after it can be finished in the $n - i - 1$ that remain.
+
+\omcode{code/inference/07-structured-decoding/steps/s11_budget.py}{1}{28}{A new file: the same unbounded note through \texttt{constrained\_generate}, whose mask uses the budget, at limits of 40, 20 and the shortest possible.}\label{lst:inf:structured-decoding:budget}
+\omoutput{code/inference/07-structured-decoding/outputs/s11_budget.txt}{Every sample parses at every limit, and at the smallest limit the note is empty.}
+
+With the budget, all 100 samples parse at each limit. At a limit of 40, 47 notes closed on the model's own choice and the rest were closed by the mask, which at the last possible step allows only the quote. At the shortest limit, 11 tokens, the mask allows nothing but the empty note. The model never decides when to stop here; the budget decides, and \cref{exo:inf:structured-decoding:8} measures how little the model wanted the quote where it was forced.
+
+\begin{definition}[Dead-end state]\label{def:inf:structured-decoding:deadend}
+A \emph{dead-end state}\index{dead-end state} of constrained generation is one from which no accepted text can be reached within the tokens left. The automaton's \omterm{def:inf:pruning-and-sparsity:pruning}{pruning} removes states that can never be finished; the budget mask avoids entering states that cannot be finished in time.
+\end{definition}
+
+The budget mask avoids dead ends only if the start state is not one.
+
+\begin{failure}{crashes}{A budget shorter than the shortest record}\label{brk:inf:structured-decoding:short}
+\omcode{code/inference/07-structured-decoding/steps/s12_too_short.py}{1}{34}{A new file: budget-masked sampling of the chapter's schema without the check that the budget can hold a record, at 40 tokens and at 20.}\label{lst:inf:structured-decoding:short}
+\omoutput{code/inference/07-structured-decoding/outputs/s12_too_short.txt}{Forty tokens give a record; twenty give a crash in the sampler.}
+The shortest record takes 33 tokens: our tokeniser has no merge with a quote, a colon or a brace, so the fixed text is written almost byte by byte. At a budget of 20, no token can be finished in time from the very first state, so the mask is all false, every logit is $-\infty$, the softmax divides zero by zero, and \texttt{torch.multinomial} refuses the resulting probabilities. The error names the sampler, not the cause. \texttt{constrained\_generate} checks \texttt{left} at the start state before the first call and raises a \texttt{ValueError} that says no text fits; any decoder that masks needs the same check, and a mask that may be all false is worth an assertion in the loop as well.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=6cm,xlabel={maximum new tokens},ylabel={valid records of 100},ymin=-5,ymax=105,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=tokens,y=mask_and_budget]{figdata/inference/07-structured-decoding/valid.csv};
+\addplot[omProp,thick,mark=triangle*,mark size=2pt] table[x=tokens,y=mask]{figdata/inference/07-structured-decoding/valid.csv};
+\addplot[ocRed,thick,mark=square*,mark size=1.6pt] table[x=tokens,y=unconstrained]{figdata/inference/07-structured-decoding/valid.csv};
+\legend{mask and budget,mask alone,no constraint}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Records that parse and follow the schema, of 100 samples at temperature 1, against the limit on new tokens, from 33, the shortest record. The mask alone needs room for the model to finish on its own; with the budget every sample is valid at every limit; without a constraint none is. Exact for this model and these seeds. Data: \texttt{fig\_grammar.py}.}\label{fig:inf:structured-decoding:valid}
+\end{omfigure}
+
+\section{Nesting needs a stack}
+
+JSON nests: lists in lists, objects in objects, to any depth. A finite automaton has finitely many states, and to check that every opening bracket is closed it would need one state per depth. A regular expression can describe lists of lists to a fixed depth, and only that.
+
+\omcode{code/inference/07-structured-decoding/steps/s13_nesting.py}{1}{15}{A new file: a regular expression for lists of integers and of lists of integers, tested at depths 1, 2 and 3.}\label{lst:inf:structured-decoding:nest1}
+
+The expression accepts depth 2 and rejects depth 3, as it must; \cref{exo:inf:structured-decoding:7} finds that each further level doubles the automaton. The way out is a stack.
+
+\begin{definition}[Pushdown constraint]\label{def:inf:structured-decoding:pushdown}
+A \emph{pushdown constraint}\index{pushdown constraint} holds generation to a context-free language, such as JSON of any depth, with an automaton plus a stack: an opening bracket pushes, a closing one pops, and a token is allowed if its bytes can be read from the current state and stack.
+\end{definition}
+
+For lists of integers the stack holds only brackets, so its depth is all we keep. A configuration is the depth and what is expected next.
+
+\omcode{code/inference/07-structured-decoding/steps/s13_nesting.py}{16}{47}{Add to the file of \cref{lst:inf:structured-decoding:nest1}: one step of the pushdown checker on a character, a walk over a token's characters, and the fewest tokens to a finished list.}\label{lst:inf:structured-decoding:nest2}
+
+\omcode{code/inference/07-structured-decoding/steps/s13_nesting.py}{48}{71}{Add to the file of \cref{lst:inf:structured-decoding:nest2}: sampling held to the checker, with a budget, after prefixes that start the list at different depths.}\label{lst:inf:structured-decoding:nest3}
+\omoutput{code/inference/07-structured-decoding/outputs/s13_nesting.txt}{The regular expression stops at depth 2; the stack reaches depth 5, and every list parses.}
+
+The model does not open lists of its own accord, so the prefixes force the depth; from there the checker keeps every bracket matched and the budget closes them all. Note what is missing: there is no index. A configuration includes the depth, which is unbounded, so the table of configurations by tokens cannot be built in advance, and this checker walks all 528 tokens at every step, as \cref{lst:inf:structured-decoding:online} did. Real grammar engines recover most of the index by noticing that most tokens do not touch the stack at all: a token of letters inside a string is allowed or not whatever the depth, and only tokens with brackets need the stack. That split, made once per grammar, is XGrammar's, in the dated box.
+
+\section{What a constraint cannot fix}
+
+A mask removes probability and renormalises what remains. Where the model already put most of its probability on allowed tokens, little changes; where it did not, the sample is the model's choice among options it did not want. How much does the mask remove, and where?
+
+\omcode{code/inference/07-structured-decoding/steps/s14_distortion.py}{1}{39}{A new file: 100 constrained samples, and at every step the share of the model's probability that the mask removed, by the part of the record being written.}\label{lst:inf:structured-decoding:distortion}
+\omoutput{code/inference/07-structured-decoding/outputs/s14_distortion.txt}{The mask removes most of the probability in the fixed text, the field and the age, and almost none in the name.}
+
+In the fixed text, where only one token is allowed, the model gave that token 18\,\% of its probability on average, and at 722 of the 2,938 steps under 1\,\%. In the field and the age the mask removed 85 to 92\,\% on average: the model had other plans, and the record holds what was left of them. In the name it removed a median of 0.4\,\%: almost anything is a valid name, so the mask hardly acts there, and the name is whatever the model writes after a quote, noise like \texttt{ED, H3CisO3}. The mask decides the form everywhere and the content nowhere; in the field and age, the model's preference is followed only among the values it barely wanted.
+
+\begin{failure}{wrong}{Schema-valid and false}\label{brk:inf:structured-decoding:false}
+\omcode{code/inference/07-structured-decoding/steps/s15_false.py}{1}{22}{A new file: the field of three famous scientists, constrained to the three values, greedy and over 100 samples, against the right answer.}\label{lst:inf:structured-decoding:false}
+\omoutput{code/inference/07-structured-decoding/outputs/s15_false.txt}{The same answer for all three at greedy, and the same mixture of answers whatever the name.}
+Every answer is valid and the field is chosen without regard to the name: biology for Newton and Gauss at greedy, and 63 to 66 in 100 samples for biology whoever the scientist is. Darwin is right two times in three for the same reason Newton is wrong 99 times in 100: the model prefers to start the value with \texttt{b}. Nothing in the output marks the difference; a schema check passes all 300, and so does any check that only parses. Only an external check, a known answer or a second source, can tell a valid record from a true one, and validation and repair loops in applications are Book~16's, chapter~4. A much larger model would know these three answers, and would still be held to answer when it does not know, with the same confidence of form.
+\end{failure}
+
+The paper of the paper file shows the same thing at a larger scale, with its 1952 for a man born in 1928. And \cref{exo:inf:structured-decoding:4} finds one more effect of the mask, invisible in the text: the constrained samples are written in token sequences that the tokeniser never produces, because the mask allows every spelling of an allowed text.
+
+Last, what does the whole method cost per token, with the model in the loop? The fair comparison runs the same loop three ways on the same answers: with every token allowed, with the index, and with the online mask.
+
+\omcode{code/inference/07-structured-decoding/steps/s16_speed.py}{1}{30}{A new file: the online mask of \cref{lst:inf:structured-decoding:online} as a subclass of \texttt{TokenIndex}, with the budget too.}\label{lst:inf:structured-decoding:speed1}
+
+\omcode{code/inference/07-structured-decoding/steps/s16_speed.py}{31}{59}{Add to the file of \cref{lst:inf:structured-decoding:speed1}: a rule that allows everything, ten answers' lengths, and the best of three timed rounds for each setting on those lengths.}\label{lst:inf:structured-decoding:speed2}
+\omoutput{code/inference/07-structured-decoding/outputs/s16_speed.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the index adds a few per cent per token, the online mask about a quarter.}
+
+With the index the constraint costs a few per cent of a token's time, within the noise of this laptop between runs; the online mask costs about a quarter more per token, and would cost more with a larger vocabulary. The per-token cost is small here because BASE's step is itself slow and the vocabulary small. On a large model on an accelerator, the step is fast and the vocabulary is 100\,000 tokens or more, and engines work to keep the mask off the critical path, by computing it on the CPU while the accelerator runs the forward pass.
+
+\begin{dated}{2026-11}{Structured outputs in providers and engines}\label{dat:inf:structured-decoding:public}
+OpenAI's documentation of Structured Outputs, accessed 2026-11-07, supports a subset of JSON Schema: every field must be listed as required, \texttt{additionalProperties} must be false on every object, and a schema may have up to 5000 object properties in all, up to 10 levels of nesting and up to 1000 enum values; the first request with a new schema has extra latency while the schema is processed, and later requests with the same schema do not. llama.cpp's grammar documentation describes its GBNF format for constraining output, converts a subset of JSON Schema to it, and warns that unsupported features are skipped silently. The XGrammar paper splits the vocabulary into tokens that can be checked in advance and tokens that need the stack at run time, and reports up to 100 times faster grammar processing than existing solutions, with near-zero overhead in end-to-end serving. None of these figures is reproduced here.
+\end{dated}
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here, for this model and these seeds.} A first-character check gives 0 valid samples of 100; walking every byte gives 100. Without a constraint 0 samples of 100 begin with an object; with the \omterm{def:inf:structured-decoding:schema}{schema constraint} all 100 are valid records. An unbounded string runs into the block in two runs of three, and a cut at 40 tokens leaves 52 records unparsable; the budget mask makes all 100 valid at every limit. A budget below the shortest record, 33 tokens, crashes the sampler unless it is checked first. A regular expression stops at a fixed depth and a stack does not. The mask removes 85 to 92\,\% of the probability in the field and the age, and the field is chosen regardless of the name.
+\item \textbf{Measured, and only on this laptop.} The online mask costs about a sixth of a model step, and its cost grows with the vocabulary; the index costs a few microseconds per step and a few milliseconds to build. Per token, constrained generation with the index costs a few per cent more than unconstrained.
+\item \textbf{Not measured here.} Large vocabularies on real tokenisers, engines for full grammars, any accelerator; the figures in the dated box.
+\end{itemize}
+
+\begin{omsources}
+\item B.~T.~Willard and R.~Louf, ``Efficient guided generation for large language models'', 2023, arXiv 2307.09702, read in full.
+\item Y.~Dong, C.~F.~Ruan, Y.~Cai, R.~Lai, Z.~Xu, Y.~Zhao and T.~Chen, ``XGrammar: flexible and efficient structured generation engine for large language models'', 2024, arXiv 2411.15100, abstract.
+\item T.~Bray (editor), ``The JavaScript Object Notation (JSON) data interchange format'', RFC 8259, December 2017.
+\item JSON Schema specification, version 2020-12, json-schema.org, accessed 2026-11-07.
+\item llama.cpp, \emph{grammars/README.md}, GitHub repository, accessed 2026-11-07.
+\item OpenAI API documentation, ``Structured Outputs'', accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:structured-decoding:1}
+Take the automaton of \cref{fig:inf:structured-decoding:dfa} and a vocabulary of seven tokens: \texttt{-}, \texttt{0}, \texttt{1}, \texttt{12}, \texttt{-0}, \texttt{07}, \texttt{a}. Write the \omterm{def:inf:structured-decoding:index}{token index}: for each of the five states, the tokens allowed and the state after each. How many of the 35 entries are allowed? Which state allows none, and why is it still useful?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:structured-decoding:2}
+The subset construction does not minimise. Implement Moore's refinement: start from two groups, accepting and not, and split a group while two of its states go, on some byte, to different groups. Count the minimal states for the integer of \cref{lst:inf:structured-decoding:compile}, the chapter's schema and a string of up to 48 characters. Which states merge, and why does the string not shrink at all?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:structured-decoding:3}
+The index of \cref{lst:inf:structured-decoding:schema} stores a 64-bit integer for each of 75 states and 528 tokens. How many bytes is that? How many for the same schema and a vocabulary of 128\,000 tokens, and for a schema of 10\,000 states with that vocabulary? Of the 39\,600 entries here, 3,832 are allowed: how many bytes would a sparse table of (state, token, next state) triples of 32-bit integers take, and what does a step then cost to build its mask?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:structured-decoding:4}
+Over 100 constrained samples of the chapter's schema, count those whose tokens differ from \texttt{tok.encode} of their own text, and tabulate how the field's value was spelled in tokens. What does the mask allow that the tokeniser never produces, why does the model take it, and what could a decoder do about it?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:structured-decoding:5}
+Repeat \cref{lst:inf:structured-decoding:false} with a sentence about each scientist's work before the record, then with a sentence that states the field outright. Does either help BASE? What does that say about where the field's choice comes from, and what would you expect of a larger model?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:structured-decoding:6}
+RFC 8259 allows whitespace around every colon, comma and bracket. Write the chapter's schema as a pattern that allows up to four spaces or newlines there, and compare 50 samples with the compact pattern: tokens per record and blank characters per record. Does the freedom help the model or cost it?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:structured-decoding:7}
+Write the regular expression for lists of integers nested to depth $d$, for $d$ from 1 to 6, and count its characters and its automaton's states. Find formulas for both, and show that no single regular expression accepts every depth.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:structured-decoding:8}
+In \cref{lst:inf:structured-decoding:budget} the budget closes the note when the tokens run out. At limits of 40 and 20, record the model's own probability of the closing quote at the step it was written, separately for the notes closed by force and those closed freely. What does the comparison say about the end of a forced record?
+\end{exercise}
+
+\section{Problem: An index for a schema}
+
+\begin{problem}[{Weekend problem --- An index for a schema}]\label{pb:inf:structured-decoding:1}
+We size the index for one small schema on our tokeniser's 528 pieces, from the schema to a named result: the number of allowed (state, token) entries, the table's memory and the per-step cost of the mask, and then what a vocabulary 4 to 64 times larger does to each. \texttt{pb\_index.py} prints the numbers; the larger vocabularies are made up, the 512 pieces and then random joins of two pieces.
+
+The schema. An object with \texttt{ok}, a boolean; \texttt{score}, an integer from 0 to 10; and \texttt{tags}, an array of at most 3 values from \emph{red}, \emph{green} and \emph{blue}.
+
+\medskip\noindent\textbf{Part I --- The automaton and its index.}
+\begin{enumerate}
+\item Write the schema's regular expression by hand, as \texttt{json\_schema\_to\_regex} would, and compare.
+\item How many states does the automaton have, and how many of its (state, token) entries are allowed? Why do most states allow a single token?
+\item What is the shortest record in tokens? Why is it close to its length in bytes with our tokeniser, and what would merges such as \texttt{true} or a colon followed by a space do to it?
+\item How many bytes does the table take as 64-bit integers? As 16-bit integers, and why is that enough? As a sparse list of allowed entries?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The cost per step.}
+\begin{enumerate}[resume]
+\item What does one mask from the index cost here, and what did the online walk cost in \cref{lst:inf:structured-decoding:index2}? What share of a model step is each?
+\item When is the build time paid, and what should a server do so that it is paid once? Which line of the dated box describes the same choice?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- A larger vocabulary.}
+\begin{enumerate}[resume]
+\item For vocabularies of 528, 2,048, 8,192 and 32,768 tokens, tabulate the allowed entries, the table's memory and the build and mask times. Why do the allowed entries not change at all?
+\item The build time grows faster than the vocabulary. Why? Estimate it for 128\,000 tokens.
+\item The mask from a dense table grows with the vocabulary even though the allowed entries do not. Why? Estimate it at 128\,000 tokens and compare with BASE's step, then with a step of 20\,ms on a large model.
+\item With a sparse table, what is left of the per-step cost, and which part of it still grows with the vocabulary?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The decision.}
+\begin{enumerate}[resume]
+\item A real tokeniser of 128\,000 tokens has merges made for code and JSON. Which of your answers in Part~III would change, and in which direction?
+\item Which numbers in your answers are exact, which are measured on this laptop, and which are assumptions of the problem?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:structured-decoding:1}
+Why are tokens hard for an automaton written over characters? What goes wrong if the mask checks only each token's first character, and how would you catch it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, research}]\label{iq:inf:structured-decoding:2}
+Why can a regular expression not constrain generation to JSON in general? What do you add, and what does it cost the index?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:structured-decoding:3}
+What does \omterm{def:inf:structured-decoding:constrained}{constrained decoding} cost per token, where does the time go, and what does an index change? What happens to the cost as the vocabulary grows?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:structured-decoding:4}
+A constrained request with \texttt{max\_tokens} set returns JSON that does not parse. Give two causes and the fix for each.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, evals}]\label{iq:inf:structured-decoding:5}
+Does a constraint change what the model believes? What does it change in the distribution of its outputs, and how would you measure it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, evals}]\label{iq:inf:structured-decoding:6}
+Every response of a structured-output endpoint passes schema validation, and a customer reports wrong values. What do you tell them, and what do you build?
+\end{interviewq}

@@ -1,0 +1,319 @@
+\chapter{Deploying a Model}\label{ch:inf:deploying-a-model}
+
+A new version of the model passes every test, and it goes out. Latency is unchanged, the error rate is zero, and the answers are worse, because the new weights went out with last month's tokeniser. Nothing on the service's dashboards moved: each request still took its few milliseconds and came back whole. Shipping a model means shipping several things that only work together, changing them on machines that are serving while it happens, and finding out from the traffic itself, early and on a small share of it, whether the new version does what it should. This chapter does all of that with chapter~16's engine: two engines on the laptop, a stream of requests, and a new version to put in their place.
+
+\section{What gets shipped}
+
+A model in service is more than its weights. The tokeniser turns text into the ids the weights were trained on; the configuration says how many layers and heads to build; the engine's code computes the step; the sampler decides which token to keep. Change any one of them alone and the service still runs. So the first thing a release needs is a list of everything that goes out together, each part named by a digest of its bytes, as Book~8's fingerprints named a model.
+
+\begin{definition}[Release artefact]\label{def:inf:deploying-a-model:artefact}
+A \emph{release artefact}\index{release artefact} is everything a model version needs in order to serve, named and shipped as one unit: the weights, the tokeniser, the configuration, the engine's code, the sampler's settings and the expected answers of a fixed probe, each recorded by a digest, so that what runs can be compared with what was released.
+\end{definition}
+
+Our two versions are the lab's models: v1 is SMALL, the model in service, and v2 is BASE, which replaces it. Both read the tokeniser of Book~5. The release is a dictionary written as one line of JSON, the manifest, and its last entry is a probe: the greedy tokens of eight fixed prompts from the corpus, as one digest.
+
+\omcode{code/inference/17-deploying-a-model/steps/s01_artefact.py}{1}{26}{A new file: eight fixed prompts from the corpus, a short digest of some bytes, and a probe: the greedy tokens each prompt gets, as one digest.}\label{lst:inf:deploying-a-model:probe}
+\omcode{code/inference/17-deploying-a-model/steps/s01_artefact.py}{29}{45}{The rest of the file: a release names its weights, tokeniser, configuration, engine and sampler by digests, with the probe's; print v1's and v2's.}\label{lst:inf:deploying-a-model:artefact}
+\omoutput{code/inference/17-deploying-a-model/outputs/s01_artefact.txt}{Exact: the two manifests share their tokeniser, engine and sampler, and differ in weights, configuration and probe.}
+
+The weights' digest is the one \texttt{lab.export} writes into the weight file, so the engine checks it again at load (chapter~8). The tokeniser's digest is taken from the merges as loaded, not from a file name: a file can be renamed, and two files with one name can differ. The probe is the only entry that is not a digest of a part. It is a digest of behaviour, and it catches what the others cannot: a part that is the right bytes but is used wrongly.
+
+\subsection{Weights and tokeniser out of step}
+
+Here is the failure the chapter opened with. A tokeniser is trained on a text and its merges are numbered in the order it learnt them; one trained on another text gives other merges with the same numbers. Suppose v2 goes out with last month's tokeniser, trained on another slice of the corpus:
+
+\omcode{code/inference/17-deploying-a-model/steps/s02_skew.py}{1}{21}{A new file: BASE with its own tokeniser and with one trained on another text; the characters a token, the loss on 60\,000 characters of validation text, and a reply to one prompt, for each.}\label{lst:inf:deploying-a-model:skew}
+
+\begin{failure}{wrong}{New weights with last month's tokeniser}\label{brk:inf:deploying-a-model:skew}
+\omoutput{code/inference/17-deploying-a-model/outputs/s02_skew.txt}{Exact: the same compression and no error, a loss of 6.37 nats against 2.30, and a reply that is not English.}
+Everything an operator watches is the same. The old tokeniser compresses the text as well, 1.73 characters a token, so each request has as many tokens and takes as long; nothing raises an error, since every id is below 512 and the model accepts it. Only 14 of the 256 merges have the same id in both, so the model reads most of its input as other words. Its loss is 6.37 nats a token, worse than a uniform guess over 512 ids ($\ln 512 = 6.24$), against 2.30 with its own tokeniser, and the reply is letters in no language. Latency, throughput and the error rate cannot see this. A check that compares the parts with the manifest can, before any request is served, and so can a probe of the answers.
+\end{failure}
+
+\begin{definition}[Version skew]\label{def:inf:deploying-a-model:skew}
+\emph{Version skew}\index{version skew} is the state of a system whose parts come from different versions: weights with another version's tokeniser, a client with another server's protocol, or a fleet whose machines run two versions at once. Some skew is harmless and some is silent corruption; a release must say which.
+\end{definition}
+
+The engine's start is the place to refuse skew. Before it serves, it computes the digests of what it was handed and compares them with the manifest; a mismatch stops it there, with a message that says which part:
+
+\omcode{code/inference/17-deploying-a-model/steps/s03_manifest_check.py}{1}{27}{A new file: check the weight file and the tokeniser about to be served against v2's manifest, and refuse with the parts that differ; then hand it last month's tokeniser.}\label{lst:inf:deploying-a-model:check}
+
+\begin{failure}{crashes}{A manifest mismatch at load}\label{brk:inf:deploying-a-model:mismatch}
+\omoutput{code/inference/17-deploying-a-model/outputs/s03_manifest_check.txt}{Exact: today's tokeniser passes; last month's stops the start with the two digests.}
+This crash is the one we want. It happens at load, before any client sees an answer, and it names the part and both digests. A start that fails is caught by any deployment, which waits for a new engine to answer before it sends traffic (\cref{sec:inf:deploying-a-model:rolling}); a start that succeeds with the wrong part is caught only by whoever reads the answers. The test of the chapter checks that the digest moves when two merges trade places, so the check is not blind to a small change.
+\end{failure}
+
+\section{All at once}
+
+Now the engines. The fleet is two engines of chapter~16, each a worker and its router, on ports 30170 and 30172; a load generator sends 20 short requests a second for 24 seconds, round robin. Each request has 24 prompt tokens and asks for 24, which fits SMALL's block of 64. Loading a large model takes minutes, ours a fraction of a second, so \texttt{begin} waits \texttt{LOAD}, 2 seconds, before it starts an engine: a stand-in, said in the code, so that the load is visible at the scale of the run. The simplest deployment stops both engines at 10 seconds and starts v2 on both:
+
+\omcodes{code/inference/17-deploying-a-model/steps/s04_all_at_once.py}{1-13,16-20,23-40,42-45}{A new file: two ports, the two versions, a load time, a generated stream of short requests, and a fleet that knows each engine's version and sends request $i$ round robin.}\label{lst:inf:deploying-a-model:fleet}
+\omcode{code/inference/17-deploying-a-model/steps/s04_all_at_once.py}{48}{75}{The rest of the file: stop both engines at 10 seconds and start v2 on both; replay the stream and count the requests lost.}\label{lst:inf:deploying-a-model:allatonce}
+\omoutput{code/inference/17-deploying-a-model/outputs/s04_all_at_once.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: every request of the four seconds of loading is lost.}
+
+For four seconds nothing listens on either port, and every request of those seconds fails to connect: 62 of 484. The load generator counts a request it could not deliver as \texttt{unreachable}, and one whose answer stopped before its end as \texttt{cut}; a stop that waited for no one would also cut the requests in flight, and here they are short enough to be done. On a real service the hole is the load time of the model, minutes, and every client of those minutes sees an error. Stopping everything is still the right way in one case: when the old and new versions must never run at once, because they write to some shared state in incompatible ways. Kubernetes calls that strategy Recreate (\cref{dat:inf:deploying-a-model:rollout}).
+
+\section{A rolling update}\label{sec:inf:deploying-a-model:rolling}
+
+The fix is to change one engine at a time and keep the others serving. Before an engine stops, it must hold nothing: it gets no new request, and the deployment waits until it has finished what it holds, then a moment more for the router's last tokens. Then it stops, starts with v2, and goes back into the rotation once it answers.
+
+\begin{definition}[Rolling update]\label{def:inf:deploying-a-model:rolling}
+A \emph{rolling update}\index{rolling update} replaces a service's machines with the new version a few at a time: each is drained of its requests, stopped, started with the new version and put back once it answers, while the others serve. The service never stops, its capacity dips by the machines being changed, and for the length of the update it runs two versions at once.
+\end{definition}
+
+\omcodes{code/inference/17-deploying-a-model/steps/s05_rolling.py}{54-71,92-95}{In the file of \cref{lst:inf:deploying-a-model:allatonce}, add a drain that stops sending to an engine and waits until it holds nothing, and a \omterm{def:inf:deploying-a-model:rolling}{rolling update} that drains, swaps and puts back one engine at a time; replace the main and count the requests each version served.}\label{lst:inf:deploying-a-model:rollingcode}
+\omoutput{code/inference/17-deploying-a-model/outputs/s05_rolling.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: no request lost; twice, for the drain and the load, one engine takes all the traffic.}
+
+Nothing is lost. For the drain and the load of each engine, about two and a half seconds, the other engine takes every request, so the fleet runs at half its capacity during the update: at our rate one engine is plenty, but a fleet that runs near its knee (chapter~15) would go late, and the plan must add machines first or update fewer at a time. And from the first swap to the second, the fleet serves both versions: a client's two requests may get two models. \Cref{fig:inf:deploying-a-model:timeline} shows the phases.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.5cm,y=0.6cm,font=\small]
+\node[anchor=east] at (-0.3,3) {engine 0};
+\node[anchor=east] at (-0.3,2) {engine 1};
+\node[anchor=east] at (-0.3,-0.1) {engine 0};
+\node[anchor=east] at (-0.3,-1.1) {engine 1};
+\node[anchor=west,font=\small\bfseries] at (0,4) {a rolling update};
+\node[anchor=west,font=\small\bfseries] at (0,0.9) {a canary that is rolled back};
+\fill[ocBlue!45] (0,2.75) rectangle (6,3.25); \fill[black!25] (6,2.75) rectangle (7,3.25);
+\draw[black!60] (7,2.75) rectangle (9.5,3.25); \fill[ocRed!45] (9.5,2.75) rectangle (24,3.25);
+\fill[ocBlue!45] (0,1.75) rectangle (12,2.25); \fill[black!25] (12,1.75) rectangle (13,2.25);
+\draw[black!60] (13,1.75) rectangle (15.5,2.25); \fill[ocRed!45] (15.5,1.75) rectangle (24,2.25);
+\fill[ocBlue!45] (0,-0.35) rectangle (24,0.15);
+\node[font=\scriptsize] at (12,-0.1) {all the traffic, then nine requests in ten};
+\fill[ocBlue!15] (0,-1.35) rectangle (2,-0.85); \fill[black!25] (2,-1.35) rectangle (3,-0.85);
+\draw[black!60] (3,-1.35) rectangle (5.5,-0.85); \fill[ocRed!45] (5.5,-1.35) rectangle (8.5,-0.85);
+\fill[black!25] (8.5,-1.35) rectangle (9.5,-0.85); \draw[black!60] (9.5,-1.35) rectangle (12,-0.85);
+\fill[ocBlue!15] (12,-1.35) rectangle (24,-0.85);
+\node[font=\scriptsize] at (7,-1.75) {one in ten, probed};
+\draw[->] (0,-2.3) -- (24.6,-2.3) node[right] {time};
+\fill[ocBlue!45] (0,-3.2) rectangle (0.8,-2.8); \node[anchor=west,font=\scriptsize] at (0.9,-3) {v1 serving};
+\fill[ocBlue!15] (5,-3.2) rectangle (5.8,-2.8); \node[anchor=west,font=\scriptsize] at (5.9,-3) {v1, no traffic};
+\fill[black!25] (10.5,-3.2) rectangle (11.3,-2.8); \node[anchor=west,font=\scriptsize] at (11.4,-3) {draining};
+\draw[black!60] (15,-3.2) rectangle (15.8,-2.8); \node[anchor=west,font=\scriptsize] at (15.9,-3) {loading};
+\fill[ocRed!45] (19.5,-3.2) rectangle (20.3,-2.8); \node[anchor=west,font=\scriptsize] at (20.4,-3) {v2 serving};
+\end{tikzpicture}
+
+\omcaption{Follow the two plans of the chapter on two engines: a \omterm{def:inf:deploying-a-model:rolling}{rolling update} drains, loads and restarts one engine at a time while the other serves (\cref{lst:inf:deploying-a-model:rollingcode}); a canary gives one request in ten to the new version, and when the probe fails the engine is drained and goes back to v1 (\cref{lst:inf:deploying-a-model:rollback}). A schematic: the lengths are not to scale.}\label{fig:inf:deploying-a-model:timeline}
+\end{omfigure}
+
+There is a third way, between the two. Start a complete second fleet with the new version beside the old, and when it answers, send every new request to it at once; keep the old fleet until the new one has proved itself, then stop it.
+
+\begin{definition}[Blue-green deployment]\label{def:inf:deploying-a-model:bluegreen}
+A \emph{blue-green deployment}\index{blue-green deployment} runs the new version on a second, complete set of machines beside the old one, switches all traffic to it at once, and keeps the old set ready until the new one has proved itself, so that going back is one more switch. It never mixes versions and never loses capacity, and it pays for two fleets while it lasts.
+\end{definition}
+
+\Cref{exo:inf:deploying-a-model:7} builds it with four engines. For a language model the price is real: a fleet of accelerators, doubled for as long as the switch is in doubt, and accelerators may not be there to rent when they are needed (\cref{dat:inf:deploying-a-model:clouds}).
+
+\begin{dated}{2026-11}{\omterm{def:inf:deploying-a-model:rolling}{Rolling updates} in Kubernetes}\label{dat:inf:deploying-a-model:rollout}
+Accessed 2026-11-07. The Kubernetes documentation describes two strategies for a Deployment. RollingUpdate replaces Pods a few at a time, within two limits: \texttt{maxUnavailable}, the most Pods that may be unavailable during the update, and \texttt{maxSurge}, the most Pods that may be created above the desired number; both default to 25\,\%. Recreate kills all existing Pods before new ones are created. A Deployment keeps old ReplicaSets so that it can roll back, by default the last 10 (\texttt{revisionHistoryLimit}).
+\end{dated}
+
+\section{Canaries}
+
+A \omterm{def:inf:deploying-a-model:rolling}{rolling update} checks that each new engine starts and answers. It does not check that the answers are good: the bad release of \cref{brk:inf:deploying-a-model:skew} starts, answers and passes. A canary sends a small share of real traffic to the new version for a while and compares it with the rest before going further.
+
+\begin{definition}[Canary rollout]\label{def:inf:deploying-a-model:canary}
+A \emph{canary rollout}\index{canary rollout} sends a small share of traffic to a new version for a fixed time and compares its metrics with those of the old version serving the rest at the same time, the control; the rollout continues only if the canary is no worse, so a bad version reaches few requests before it is stopped.
+\end{definition}
+
+Google's SRE workbook describes canarying in these terms: a partial, time-limited deployment of a change, evaluated against a control, the rest of the service at the same time; a canary large and long enough to be representative, metrics split between canary and control rather than compared before and after, and one canary at a time (source ledger). Ours gives one request in ten to engine 1 once it serves v2; engine 0 keeps v1 and the rest. A dashboard shows each version's requests, errors and latency; at the end a probe sends the eight fixed prompts through each engine and compares their tokens with its release's digest:
+
+\omcodes{code/inference/17-deploying-a-model/steps/s06_canary.py}{1-19,48-51}{In the file of \cref{lst:inf:deploying-a-model:rollingcode}, import the manifests of \cref{lst:inf:deploying-a-model:artefact}; send one request in ten to engine 1 once it serves the new version.}\label{lst:inf:deploying-a-model:canary1}
+\omcodes{code/inference/17-deploying-a-model/steps/s06_canary.py}{68-99,122-123}{Add a probe of one engine through its router, a canary that loads v2 on engine 1 and probes both engines at the end, and a dashboard by version; replace the main.}\label{lst:inf:deploying-a-model:canary2}
+\omoutput{code/inference/17-deploying-a-model/outputs/s06_canary.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: v2 takes 39 requests, none fails, and both engines answer the probe as their releases did.}
+
+The canary works: v2 answers its 39 requests with no error, and its probe gives the release's digest, token for token, so the engine computes what Python computed when the manifest was written. Its first token takes about twice as long as v1's and its whole answer three times, as it should: BASE is the larger model. Now the same rollout with a broken v2: the right weights, on a worker with chapter~16's first mutant, which reads each position's embedding one place early.
+
+\omcodes{code/inference/17-deploying-a-model/steps/s07_bad_canary.py}{1-12,45-47,84-88}{In the file of \cref{lst:inf:deploying-a-model:canary2}, let an engine start from another source directory, and the canary pass it on.}\label{lst:inf:deploying-a-model:bad1}
+\omcode{code/inference/17-deploying-a-model/steps/s07_bad_canary.py}{125}{136}{Add a copy of the engine with the position read one place early, and run the canary on it.}\label{lst:inf:deploying-a-model:bad2}
+
+\begin{failure}{wrong}{A canary compared on latency only}\label{brk:inf:deploying-a-model:latency}
+\omoutput{code/inference/17-deploying-a-model/outputs/s07_bad_canary.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the same requests, no error, the same latency as the good canary, and a probe that says NOT as released.}
+Read the dashboard against the good canary's: 39 requests, no error, a first token in about 5\,ms and an answer in about 12. Nothing tells the broken engine from the good one, because the broken one does the same work: it reads one wrong row of a table, at the same cost. Its answers are another text. A canary judged on errors and latency would promote it to the whole fleet. Only the probe, which compares what the engine writes with what the release wrote, says \texttt{NOT as released}.
+\end{failure}
+
+\Cref{fig:inf:deploying-a-model:canary} draws both runs over time. The two canaries' curves cross each other all along; what separates them is not on the chart.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5cm,xlabel={seconds into the run},ylabel={median TTFT (ms)},xmin=0,xmax=24,ymin=0,
+  ymax=8,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,unbounded coords=jump,legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=2,
+  /tikz/every even column/.append style={column sep=6pt}},legend cell align=left]
+\addplot[ocBlue,thick,mark=*,mark size=1.2pt] table[x=t,y=good_v1]{figdata/inference/17-deploying-a-model/measured_canary.csv};
+\addlegendentry{good run: v1}
+\addplot[ocBlue,thick,dashed,mark=o,mark size=1.4pt] table[x=t,y=bad_v1]{figdata/inference/17-deploying-a-model/measured_canary.csv};
+\addlegendentry{bad run: v1}
+\addplot[omDef,thick,mark=square*,mark size=1.2pt] table[x=t,y=good_v2]{figdata/inference/17-deploying-a-model/measured_canary.csv};
+\addlegendentry{good run: v2 canary}
+\addplot[ocRed,thick,dashed,mark=triangle*,mark size=1.6pt] table[x=t,y=bad_v2]{figdata/inference/17-deploying-a-model/measured_canary.csv};
+\addlegendentry{bad run: broken v2 canary}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot each version's median time to the first token, in windows of 2 seconds, during the good canary of \cref{lst:inf:deploying-a-model:canary2} and the broken one of \cref{lst:inf:deploying-a-model:bad2}; neither run had an error. The canary starts at about 4.6 seconds. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_canary.py}).}\label{fig:inf:deploying-a-model:canary}
+\end{omfigure}
+
+The probe is a strong test for one kind of fault: the engine computes something other than the model that was released. It is no test of whether v2 is better than v1, which is what a new version is for. For that the canary must measure quality on its own traffic, a rate of answers that pass some check, and compare it with the control's. That comparison is a statistical test on two samples, and with a canary of a few percent the sample is small.
+
+\begin{failure}{wrong}{A canary too small to see a drop}\label{brk:inf:deploying-a-model:small}
+Say 80\,\% of v1's answers pass a quality check and v2 passes 10\,\% fewer, 72\,\%. The service takes one request a second. A one-sided test at 5\,\% compares the canary's pass rate with the control's; a simulation of 4\,000 canaries for each share and duration says how often the test raises the alarm, for the bad v2 and for v1 against itself:
+\omcode{code/inference/17-deploying-a-model/steps/s08_small_sample.py}{1}{31}{A new file: a pass rate of 80\,\% and a drop of a tenth; the share of 4\,000 simulated canaries in which a one-sided test at 5\,\% says the canary is worse, for three shares and three durations, and the requests needed with equal arms.}\label{lst:inf:deploying-a-model:small}
+\omoutput{code/inference/17-deploying-a-model/outputs/s08_small_sample.txt}{Exact, by seeded simulation: a 1\,\% canary for ten minutes catches the drop one time in five, and alarms on itself about as often as on the drop.}
+A 1\,\% canary for ten minutes sees six requests. It catches the drop 20\,\% of the time, and it raises a false alarm on the very same version 8.4\,\% of the time: a canary that says ``worse'' is as likely to be noise as a regression. It takes a 5\,\% canary an hour, or a 25\,\% canary ten minutes, to catch the drop most of the time, and six hours at 1\,\%. The last line is the formula for two equal arms: 484 requests in each to see the drop nine times in ten. Every column of false alarms stays near the 5\,\% the test was built for, which is how one checks the test itself: run the same version against itself first.
+\end{failure}
+
+\Cref{fig:inf:deploying-a-model:detection} draws the same simulation for more durations. The share buys time, not certainty: what decides is the number of canary requests, and a busier service gets there sooner. Book~15, chapter~22 treats A/B tests, their power and their pitfalls in full; \cref{exo:inf:deploying-a-model:4} shows the one that hurts canaries most, looking at the result again and again.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xmode=log,xlabel={canary duration (minutes)},ylabel={drop detected (\%)},
+  xmin=5,xmax=720,ymin=0,ymax=100,xtick={5,10,30,60,180,360,720},xticklabels={5,10,30,60,180,360,720},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.97,0.03)},anchor=south east},legend cell align=left]
+\addplot[ocRed,thick,mark=*,mark size=1.2pt] table[x=minutes,y expr=100*\thisrow{share25}]{figdata/inference/17-deploying-a-model/detection.csv};
+\addlegendentry{25\,\% of traffic}
+\addplot[omDef,thick,mark=square*,mark size=1.2pt] table[x=minutes,y expr=100*\thisrow{share5}]{figdata/inference/17-deploying-a-model/detection.csv};
+\addlegendentry{5\,\% of traffic}
+\addplot[ocBlue,thick,mark=triangle*,mark size=1.6pt] table[x=minutes,y expr=100*\thisrow{share1}]{figdata/inference/17-deploying-a-model/detection.csv};
+\addlegendentry{1\,\% of traffic}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot how often the test of \cref{lst:inf:deploying-a-model:small} catches a drop from 80\,\% to 72\,\% against the canary's duration, for a service of one request a second and three canary shares; 4\,000 simulated canaries a point. Exact, by seeded simulation (\texttt{fig\_deploy.py}).}\label{fig:inf:deploying-a-model:detection}
+\end{omfigure}
+
+\section{Stopping and rolling back}
+
+A canary that fails must stop by itself. The deployment probes the canary every two seconds from the moment it serves; on a failed probe it stops sending it requests, drains it and starts the old version in its place.
+
+\begin{definition}[Version rollback]\label{def:inf:deploying-a-model:rollback}
+A \emph{version rollback}\index{version rollback} returns a service to the version it ran before a release, on a trigger: a failed probe, a metric past a limit, or an operator. It is a deployment like any other, of a version known to work, and it must be as fast and as safe as the release it undoes.
+\end{definition}
+
+\omcode{code/inference/17-deploying-a-model/steps/s09_rollback.py}{84}{98}{In the file of \cref{lst:inf:deploying-a-model:bad2}, replace the canary: probe the canary every two seconds from the moment it serves, and on a failed probe drain it and start v1 in its place.}\label{lst:inf:deploying-a-model:rollback}
+\omoutput{code/inference/17-deploying-a-model/outputs/s09_rollback.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the first probe fails a tenth of a second after the canary serves, and the rollback is complete less than three seconds after the canary began.}
+
+The first probe runs the moment the canary serves, and fails; the canary is out of the rotation within a tenth of a second. No client request reached it in this run; in others one did, a request that came during the probe's tenth of a second. The rollback is complete 2.7 seconds after the canary began, most of which is loading v1 again. Two things made it fast. The trigger was a probe with a fixed answer, which decides in one run, not a quality rate, which needs hundreds of requests (\cref{brk:inf:deploying-a-model:small}). And the first step of the rollback was to stop routing: the reload only gives the capacity back. \Cref{exo:inf:deploying-a-model:8} measures that the bad answers stop at the routing change, whatever comes after.
+
+A real rollback has a harder case: a version whose fault shows only on some traffic, or slowly. The probe passes, and the quality rate needs its hundreds of requests. That is the reason to keep the old version deployable for as long as the new one is in doubt: the weights, the tokeniser and the engine of v1 in the registry, and machines on which to load them. Book~15, chapter~5 treats the model registry, and shadow deployments, which send a copy of real traffic to the new version without serving its answers.
+
+\section{Old versions that must stay}
+
+Some traffic cannot move when a version changes. A conversation's earlier turns were written by v1; its next turn is a prompt that holds them. Sent to v2, the turn finds none of its blocks in v2's prefix cache, since a cached block holds keys and values computed by v1's weights, and the reply is written by another model in the middle of a conversation:
+
+\omcode{code/inference/17-deploying-a-model/steps/s10_sessions.py}{1}{29}{A new file: a session's first two turns on v1, then its third turn on v1 and on v2, with the prompt blocks each finds in its cache.}\label{lst:inf:deploying-a-model:sessions}
+\omoutput{code/inference/17-deploying-a-model/outputs/s10_sessions.txt}{Exact: the third turn finds one of its two prompt blocks in v1's cache and none in v2's, and the two replies differ.}
+
+The third turn's prompt, 43 tokens, has two full blocks; v1's cache holds the first, written by the second turn's prompt, and v2's cache holds nothing of the session at all. A block computed by one model is meaningless to another, so no engine could share it across versions even if it tried. The replies differ: v1 continues with ``the quote'', v2 with ``the quotient''. Both models are small and neither reply is good; what matters is that the conversation changes author mid-way. The answer is to keep a session on the version it started with.
+
+\begin{definition}[Version pinning]\label{def:inf:deploying-a-model:pinning}
+\emph{Version pinning}\index{version pinning} keeps a client, a session or a request on a named version of a model, so that a release does not change its answers under it: a conversation stays on the version that began it, and an application that asked for a dated version gets that version until it moves on, or until the version is retired.
+\end{definition}
+
+Chapter~14's \omterm{def:inf:routing-and-multi-model-serving:affinity}{session affinity} sent a session to the worker that held its cache; pinning sends it to a version, which may be several workers. It means the old version keeps running after the release, for as long as sessions started on it are alive (\cref{exo:inf:deploying-a-model:6}), and, for an application pinned to it, for months. Each version kept is a pool of chapter~14 with its own floor of machines, which costs the same whether one request a second uses it or a hundred:
+
+\omcode{code/inference/17-deploying-a-model/steps/s11_old_versions.py}{1}{18}{A new file: four versions sharing a month's traffic, each with workers for its share of the peak and a floor of two; the cost of each a month and per million requests, against one version for everything.}\label{lst:inf:deploying-a-model:old}
+\omoutput{code/inference/17-deploying-a-model/outputs/s11_old_versions.txt}{Exact: the oldest version takes 1\,\% of the requests at three times the cost per request.}
+
+With an assumed price of \$2.50 a worker-hour, the version that carries 80\,\% of the traffic costs \$234 per million requests; the one that carries 1\,\% costs \$694, three times as much, because its two workers of floor are idle most of the month. All four cost 3\,\% more than one version would. The sum is small here because the peak needs 67 workers and the floors add only a few; at a smaller service, or with a floor of a whole multi-accelerator machine, the old versions are most of the bill. An honest retirement rule follows: a version is retired when the cost of its floor exceeds what its remaining users are worth, with notice long enough for them to move, as the providers of \cref{dat:inf:deploying-a-model:retire} publish.
+
+\begin{dated}{2026-11}{Retiring a model version}\label{dat:inf:deploying-a-model:retire}
+Accessed 2026-11-07. Anthropic's documentation describes a model's lifecycle as active, legacy, deprecated and retired, gives at least 60 days' notice before it retires a publicly released model, and states a commitment to preserve the weights of publicly released models for the long term. OpenAI's documentation gives at least 6 months' notice for generally available models, at least 3 months for specialised variants and possibly as little as 2 weeks for preview models; a legacy model receives no more updates, and a model past its shutdown date is no longer accessible.
+\end{dated}
+
+\section{Across clouds}
+
+A release that runs on one machine of the laptop runs anywhere the laptop's processor runs. A real one names hardware: a type of accelerator, how many per machine and how much memory each, and the engine's build for it. The clouds that rent such machines differ in what they offer, where and to whom:
+
+\begin{dated}{2026-11}{Accelerators and quotas on two clouds}\label{dat:inf:deploying-a-model:clouds}
+Accessed 2026-11-07. AWS documents the EC2 instance p5.48xlarge with 8 NVIDIA H100 GPUs, 640\,GiB of GPU memory and 192 vCPUs, and p4d.24xlarge with 8 A100 GPUs and 320\,GiB; its On-Demand quota for P instances is counted in vCPUs, starts at 0 for an account and is raised on request. Google Cloud documents that the availability of each GPU model varies by region and zone, lists its A3 High machines (H100) in some zones only, for example us-central1-a, -b and -c and europe-west4-b, and marks some as of limited capacity that requires the account team.
+\end{dated}
+
+Each of these facts reaches the release. A quota that starts at zero means the capacity for a \omterm{def:inf:deploying-a-model:rolling}{rolling update}'s extra machine, or a blue-green fleet, must be asked for before the release, not during it. A model that fits in 640\,GiB on one cloud may need two machines on another, which is another configuration and another engine build, so a release for two clouds is two artefacts with one set of weights, and the probe must pass on each, since two kinds of hardware round differently. And an accelerator available in some zones only ties the version to those zones: a rollback to a version built for hardware that is no longer rented is no rollback.
+
+\section{What the chapter measured}
+
+\textbf{Exact.} The manifests of v1 and v2 and the probe's digests; BASE with another text's tokeniser, loss 6.37 against 2.30 nats a token at the same compression; the manifest check's refusal; the canary test's detection and false-alarm rates by simulation; the cache blocks a session's turn finds on each version; the cost of old versions under an assumed price.
+
+\textbf{Measured on the laptop.} Requests lost by a swap of both engines (62 of 484, all in the load time) and by a \omterm{def:inf:deploying-a-model:rolling}{rolling update} (none); two canaries with the same dashboard, one of them broken, told apart only by the probe; a rollback complete 2.7 seconds after the canary's start, the broken engine out of the rotation after a tenth of a second.
+
+\textbf{Not measured here.} A real model's load time; quality on real traffic judged by a real check; any cloud. The load time is a stand-in of two seconds, said in the code, and the quality rates are assumed.
+
+\begin{omsources}
+\item Google, \emph{The Site Reliability Workbook}, chapter 16, ``Canarying releases'', read, accessed 2026-11-07.
+\item Kubernetes documentation, Deployments; Anthropic, Claude documentation, Model deprecations; OpenAI API documentation, Deprecations; AWS documentation, accelerated computing instance specifications and EC2 instance quotas; Google Cloud documentation, GPU regions and zones; all read, accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:deploying-a-model:1}
+Run \texttt{exercises/ex1\_manifest.py}, which prints the fields in which v1's and v2's manifests differ and those they share. Which field would change, and which would not, if a release changed only the banned ids of the sampler? And if it changed only a comment in \texttt{router.rs}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:deploying-a-model:2}
+A Kubernetes Deployment of 8 replicas rolls out with the defaults of \cref{dat:inf:deploying-a-model:rollout}. How many Pods may be unavailable at once, and how many may exist at once? If each new Pod takes 5 minutes to load its model and the update proceeds in steps of the largest allowed size, about how long does the update take, and what share of the fleet's capacity is missing at its worst? What does \texttt{maxSurge}~$=0$ change, and why might a fleet of accelerators need it?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:deploying-a-model:3}
+\texttt{exercises/ex3\_probe\_blind.py} swaps two neighbouring merges of the tokeniser, for 16 pairs, and asks whether the tokeniser's digest notices and whether the probe does. Run it. When does the probe miss a wrong tokeniser, and what does that say about choosing the probe's prompts?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:deploying-a-model:4}
+A canary of 5\,\% at one request a second runs for six hours, and its owner looks at the test every ten minutes, ready to stop at the first alarm. \texttt{exercises/ex4\_peeking.py} simulates it for v1 against itself and for the drop of \cref{brk:inf:deploying-a-model:small}. Run it, compare the false-alarm rate of one test at the end with that of 36 looks, and explain the difference. How would you keep 36 looks and a false alarm at 5\,\%?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:deploying-a-model:5}
+With the control so large that its pass rate is known, how many canary requests does a test at 5\,\% need to see a drop from 80\,\% nine times in ten, for drops of 2, 5, 10 and 20\,\% of the pass rate? Derive the formula, then check it with \texttt{exercises/ex5\_needed.py}, which also gives the canary's duration at 5\,\% of a service of 1 and of 100 requests a second. Which drops can a small service hope to catch with a canary at all?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:deploying-a-model:6}
+A service switches every new session to v2 at five minutes and pins every open session to v1. \texttt{exercises/ex6\_pinned.py} replays chapter~9's chat trace, with a think time between turns of 20 seconds and of two minutes, and says how many sessions are open at the switch, how many of their turns v1 must still serve and how long it must stay up. Run it. What sets that time, and what would you do about a session that never ends?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:deploying-a-model:7}
+Build a \omterm{def:inf:deploying-a-model:bluegreen}{blue-green deployment}: \texttt{exercises/ex7\_blue\_green.py} starts v1 on two engines, loads v2 on two more at 6 seconds, switches every new request to them, drains v1 and stops it. Run it and compare with \cref{lst:inf:deploying-a-model:rollingcode}: requests lost, versions mixed, and the engines held. When is the doubled fleet worth paying for?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:deploying-a-model:8}
+\texttt{exercises/ex8\_rollback\_by\_routing.py} rolls back the broken canary of \cref{lst:inf:deploying-a-model:rollback} twice: as the step does, by reloading v1 on the canary's engine, and by routing alone, sending nothing more to the canary while engine 0 keeps v1. Run it. Which one stops the broken answers sooner, and what does the other buy? What would change if engine 0 could not carry all the traffic alone?
+\end{exercise}
+
+\section{Problem: A rollout plan}
+
+\begin{problem}[{Weekend problem --- A rollout plan}]\label{pb:inf:deploying-a-model:1}
+A service takes 20 requests a second by day. A quality check passes 80\,\% of v1's answers. The new version must not ship if it passes 5\,\% fewer, 76\,\%: the plan must catch such a drop nine times in ten, and raise a false alarm on a version as good as v1 at most once in a hundred rollouts. \texttt{exercises/pb\_plan.py} computes what follows; work each part by hand first.
+
+\textbf{Part I --- The requests.} With a control so large that its rate is known, how many canary requests does the test need? Explain why a drop of 5\,\% needs so many more than the 10\,\% of \cref{brk:inf:deploying-a-model:small}.
+
+\textbf{Part II --- Share against time.} For canaries of 1, 5, 10, 25 and 50\,\% of the traffic, with the control the rest, how many canary requests, how long, and how many extra failed answers does the canary serve if v2 is bad? Why does the last number barely change with the share?
+
+\textbf{Part III --- Check the plan.} Take the 5\,\% plan. Simulate it for the bad v2 and for v1 against itself, and compare with the targets. Why may the simulated rates differ a little from 90\,\% and 1\,\%?
+
+\textbf{Part IV --- At night.} At night the service takes 30\,\% of its day rate. How long does the same plan take then, and how long a 25\,\% canary? Write the plan you would run: the share, the duration, when in the day, the probe that runs first and the rollback that follows a failed probe or a failed test.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:deploying-a-model:1}
+What must be versioned together when a language model is released, and how would you check at start-up that the parts belong together?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:deploying-a-model:2}
+Which metrics would you compare in a canary of a new language model, and why are latency and errors not enough?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:deploying-a-model:3}
+A canary of 1\,\% ran for an hour and its quality metric is 3\,\% below the control's. Do you roll back? What do you need to know first?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:inf:deploying-a-model:4}
+\omterm{def:inf:deploying-a-model:rolling}{Rolling update}, blue-green or recreate: when would you choose each for a fleet that serves a model on accelerators?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:deploying-a-model:5}
+Why can't a conversation's \omterm{def:inf:the-kv-cache:cache}{KV cache} move from one model version to the next, and what does that imply for a release?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:deploying-a-model:6}
+How would you decide when to retire an old model version that a few customers still use?
+\end{interviewq}

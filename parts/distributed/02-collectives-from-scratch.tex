@@ -1,0 +1,545 @@
+\chapter{Collectives from Scratch}\label{ch:dt:collectives-from-scratch}
+
+Two processes swap a tensor over a socket: each sends its own, then reads the other's. At a thousand bytes it works, and at a million
+bytes it works. At eight million bytes the same code stops. Nothing crashes and nothing is printed; both processes wait, each for the
+other, and they would wait forever if we had not set a timeout. The code is correct by every test a reader would think of writing first,
+which is how such code reaches a cluster.
+
+This chapter builds the operations that distributed training is made of, from a socket upwards: \omterm{def:dt:collectives-from-scratch:collective}{broadcast}, \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} and \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce},
+each in more than one way. We count the messages, the rounds and the bytes of every algorithm, time them on the laptop, and then inject a
+slow link to see what the laptop hides. The result is a cost model with two numbers in it, and an answer to the question every trainer
+must settle: which \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, and for which size. The answer on this laptop is not the textbook's for every size, and we will see why.
+
+\section{Frames over a socket}\label{sec:dt:collectives-from-scratch:frames}
+
+A TCP socket carries a stream of bytes, not messages. If one side writes 4\,000 bytes, the other may read them in one piece or in
+ten, so the receiver needs to know where a message ends. We prefix every message with its length in eight bytes, and read until we
+have exactly that many. The two processes find each other through a port: rank 0 listens, and rank 1 calls until it answers.
+
+\omcode{code/distributed/02-collectives-from-scratch/steps/s01_pair.py}{1}{29}{A new file: a frame is eight bytes of length followed by the bytes of a float tensor.}\label{lst:dt:collectives-from-scratch:frames}
+\omcode{code/distributed/02-collectives-from-scratch/steps/s01_pair.py}{32}{68}{The rest of the new file: one socket between two processes, and one tensor sent from rank 0 to rank 1.}\label{lst:dt:collectives-from-scratch:pair}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s01_pair.txt}{The sum of 0 to 999 is 499\,500, so every byte arrived.}
+
+The function \texttt{read\_exactly} matters more than it looks. A single \texttt{recv} returns whatever has arrived, possibly a part of
+what was sent; a receiver that called it once would work on small tensors and fail on large ones, at sizes that depend on the machine.
+
+\section{The swap that hangs}\label{sec:dt:collectives-from-scratch:hang}
+
+Training needs more than one direction. In the simplest exchange both ranks send their tensor, then both receive the other's.
+
+\omcode{code/distributed/02-collectives-from-scratch/steps/s02_swap.py}{53}{77}{Replace everything from the worker onwards: both ranks send first, then both receive, at two sizes.}\label{lst:dt:collectives-from-scratch:swap}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s02_swap.txt}{Both sizes work.}
+
+It works, and a test at these sizes would pass. Now the same at eight million bytes, with a socket timeout of three seconds so that the
+program reports what happened instead of waiting forever. We also print the limits the Linux kernel sets on the buffers of a TCP socket.
+
+\begin{failure}{hangs}{A swap that waits forever}\label{brk:dt:collectives-from-scratch:hang}
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s03_swap_large.py}{32-32,53-63,78-80}{Change the file of \cref{lst:dt:collectives-from-scratch:swap} at these lines: a timeout of three seconds, a report when the send gives up, and a third size.}\label{lst:dt:collectives-from-scratch:large}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s03_swap_large.txt}{On the laptop. Both ranks are still sending when the timeout fires; neither has read a byte.}
+Each rank is inside \texttt{sendall}, which returns only when all of its bytes have been handed to the kernel. The kernel keeps them in two
+buffers, the sender's send buffer and the receiver's receive buffer, and once both are full it accepts nothing more until the receiving
+program reads. Here neither program reads, since each is still sending. At a megabyte the whole message fitted into the buffers, so
+\texttt{sendall} returned and the receive could begin; at eight it did not.
+\end{failure}
+
+The Linux manual page for TCP says that the kernel adjusts a socket's buffers by itself, between the smallest and the largest values
+printed above, and that the default send buffer is 16\,kB. The size at which the swap stops therefore depends on the machine, its
+settings and its load, and on no line of our program. \Cref{exo:dt:collectives-from-scratch:4} measures it on yours.
+
+\begin{definition}[Send-send deadlock]\label{def:dt:collectives-from-scratch:deadlock}
+A \emph{send-send deadlock}\index{send-send deadlock} occurs when two processes each send to the other before receiving, with sends that
+block until the data has been taken. Each waits for the other's receive, which never starts. Whether it happens depends on the size of
+the messages and the buffers in between, so it can pass every small test.
+\end{definition}
+
+There are two classic fixes. One orders the operations: the even rank sends then receives, the odd rank receives then sends
+(\cref{exo:dt:collectives-from-scratch:6}). The other sends and receives at the same time. We take the second, with a thread that sends
+while the main thread receives, because it will serve every \omterm{def:dt:collectives-from-scratch:collective}{collective} of this chapter.
+
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s04_swap_fixed.py}{4-4,54-61,78-78}{Change the file of \cref{lst:dt:collectives-from-scratch:large} at these lines: import \texttt{threading}, send in a thread while the main thread receives, and try a fourth size.}\label{lst:dt:collectives-from-scratch:fixed}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s04_swap_fixed.txt}{On the laptop. Every size goes through, up to 64 million bytes.}
+
+\section{A world of ranks}\label{sec:dt:collectives-from-scratch:world}
+
+Now four processes. Each needs a socket to each of the others, six sockets in all. Process $r$ listens on the port $29530 + r$, calls
+every process with a lower number, and accepts a call from every process with a higher one, which reads its caller's number from the first
+four bytes. We keep the sockets in a \texttt{Group}, with counters of the messages, bytes and rounds that the \omterm{def:dt:collectives-from-scratch:collective}{collectives} will need.
+
+\begin{definition}[Process rank and world size]\label{def:dt:collectives-from-scratch:rank}
+A job of $P$ cooperating processes numbers them from $0$ to $P - 1$. A process's number is its \emph{process rank}\index{process rank},
+and $P$ is the \emph{world size}\index{world size}. Code that runs on every process reads its rank to decide what to do.
+\end{definition}
+
+\omcode{code/distributed/02-collectives-from-scratch/steps/s05_mesh.py}{1}{40}{A new file. A group with counters, and frames sent and received by rank.}\label{lst:dt:collectives-from-scratch:mesh}
+\omcode{code/distributed/02-collectives-from-scratch/steps/s05_mesh.py}{43}{59}{The fix of \cref{lst:dt:collectives-from-scratch:fixed}, as a function of the new file: send to one rank while receiving from another.}\label{lst:dt:collectives-from-scratch:exchange}
+\omcode{code/distributed/02-collectives-from-scratch/steps/s05_mesh.py}{62}{85}{The new file goes on: every pair of ranks gets its own socket.}\label{lst:dt:collectives-from-scratch:connect}
+\omcode{code/distributed/02-collectives-from-scratch/steps/s05_mesh.py}{88}{118}{The end of the new file: every rank exchanges its number with every other, and reports who called whom.}\label{lst:dt:collectives-from-scratch:meshrun}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s05_mesh.txt}{Every rank heard from the three others.}
+
+The rule ``call the lower ranks, accept the higher'' makes the connection order the same on every run, so nothing depends on which process
+the operating system started first. A worker that fails puts its error in the queue and keeps its sockets open for a second, so that the
+others see an error message rather than a closed connection.
+
+\section{Broadcast: star and tree}\label{sec:dt:collectives-from-scratch:broadcast}
+
+The first operation copies one rank's tensor to every rank. Training needs it at the start, to give every worker the same initial weights.
+
+\begin{definition}[Collective and broadcast]\label{def:dt:collectives-from-scratch:collective}
+A \emph{collective}\index{collective} is an operation that every process of a group calls, and that returns once the data it promises is in
+place on each of them. In a \emph{broadcast}\index{broadcast}, one process, the root, holds a tensor, and every process ends with a copy.
+\end{definition}
+
+The plainest \omterm{def:dt:collectives-from-scratch:collective}{broadcast} is a star: the root sends to rank 1, then to rank 2, then to rank 3. We count a \emph{round} each time a rank
+sends or receives one message in turn, so that rounds are the steps on a rank's own clock.
+
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s06_bcast_star.py}{88-109,133-143}{Add a star \omterm{def:dt:collectives-from-scratch:collective}{broadcast} to the file of \cref{lst:dt:collectives-from-scratch:meshrun}, and replace its check and its printing: every rank compares its copy with the root's tensor, and we sum the counters.}\label{lst:dt:collectives-from-scratch:star}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s06_bcast_star.txt}{The root sends three copies, one after another.}
+
+The column \texttt{identical} compares the sum of the result across the ranks, so a \omterm{def:dt:collectives-from-scratch:collective}{broadcast} that gave rank 3 a slightly different tensor
+would show it. The root does all the sending. A tree spreads the work: after the first round two ranks hold the tensor, and both can send.
+
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s07_bcast_tree.py}{99-112,118-118}{Add a tree \omterm{def:dt:collectives-from-scratch:collective}{broadcast} after the star, and change the check to run both.}\label{lst:dt:collectives-from-scratch:tree}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s07_bcast_tree.txt}{The tree takes two rounds where the star takes three, and its busiest rank sends two copies.}
+
+\begin{definition}[Binomial tree]\label{def:dt:collectives-from-scratch:tree}
+Number the ranks from the root, $v = (r - \mathrm{root}) \bmod P$. In round $k = 0, 1, \dots$ every rank $v < 2^k$ that holds the data sends it
+to rank $v + 2^k$, if that rank exists. The ranks holding the data double each round, so $\lceil \log_2 P \rceil$ rounds reach all of them.
+This pattern of messages is a \emph{binomial tree}\index{binomial tree}.
+\end{definition}
+
+At four ranks the gain is one round. At 1\,024 the star needs 1\,023 rounds, and the \omterm{def:dt:collectives-from-scratch:tree}{binomial tree} needs ten. The total number of messages
+is the same, $P - 1$, since every rank but the root must receive one; the tree only spreads them over time and over senders.
+\Cref{fig:dt:collectives-from-scratch:shapes} draws both at eight ranks, with the ring that comes next.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,node/.style={circle,draw,fill=omDef!25,minimum size=0.48cm,inner sep=0pt},
+  lab/.style={fill=white,inner sep=0.6pt,font=\scriptsize}]
+\node[font=\small] at (0,2.05) {star};
+\node[node] (s0) at (0,0) {0};
+\foreach \r in {1,...,7} {
+  \node[node] (s\r) at ({90 - 360/7*(\r-1)}:1.45) {\r};
+  \draw[->,omThm,thick] (s0) -- node[lab,pos=0.58] {\r} (s\r);
+}
+\begin{scope}[shift={(4.5,0)}]
+\node[font=\small] at (0,2.05) {binomial tree};
+\node[node] (t0) at (0,1.45) {0};
+\node[node] (t1) at (-1.6,0.45) {1};
+\node[node] (t2) at (0,0.45) {2};
+\node[node] (t4) at (1.6,0.45) {4};
+\node[node] (t3) at (-1.6,-0.55) {3};
+\node[node] (t5) at (-0.8,-0.55) {5};
+\node[node] (t6) at (0,-0.55) {6};
+\node[node] (t7) at (-1.6,-1.55) {7};
+\foreach \s/\t/\k in {0/1/1,0/2/2,0/4/3,1/3/2,1/5/3,2/6/3,3/7/3} {
+  \draw[->,omThm,thick] (t\s) -- node[lab] {\k} (t\t);
+}
+\end{scope}
+\begin{scope}[shift={(9,0)}]
+\node[font=\small] at (0,2.05) {ring};
+\foreach \r in {0,...,7} { \node[node] (n\r) at ({90 - 45*\r}:1.45) {\r}; }
+\foreach \s in {0,...,7} {
+  \pgfmathtruncatemacro{\t}{mod(\s+1,8)}
+  \draw[->,omMeth,thick] (n\s) to[bend left=18] (n\t);
+}
+\node[align=center] at (0,0) {every rank\\every round};
+\end{scope}
+\end{tikzpicture}
+
+\omcaption{Who sends to whom at eight ranks. Numbers on the arrows are rounds. The star \omterm{def:dt:collectives-from-scratch:collective}{broadcast} needs seven rounds and the \omterm{def:dt:collectives-from-scratch:tree}{binomial tree} three. In the ring every rank sends a chunk to its right-hand neighbour in every round. Schematic.}\label{fig:dt:collectives-from-scratch:shapes}
+\end{omfigure}
+
+\section{All-gather}\label{sec:dt:collectives-from-scratch:allgather}
+
+\begin{definition}[All-gather]\label{def:dt:collectives-from-scratch:allgather}
+In an \emph{all-gather}\index{all-gather}, every process holds a tensor of the same shape, and every process ends with all $P$ of them,
+concatenated in rank order.
+\end{definition}
+
+Chapter~4 needs this operation to rebuild a layer whose weights are split across ranks. We do it on a ring. Each rank sends to its right
+neighbour, $r + 1$, and receives from its left, $r - 1$, modulo $P$. In the first round each rank passes on its own piece; in every later
+round it passes on the piece it has just received. After $P - 1$ rounds every piece has gone round the ring to every rank.
+
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s08_allgather.py}{113-135,170-170}{Replace the \omterm{def:dt:collectives-from-scratch:collective}{broadcasts} of \cref{lst:dt:collectives-from-scratch:tree} by a ring \omterm{def:dt:collectives-from-scratch:allgather}{all-gather}, and change the check: every rank's input is seeded by its rank, so every rank knows the right answer.}\label{lst:dt:collectives-from-scratch:allgather}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s08_allgather.txt}{Four ranks, three rounds, and every rank sends and receives exactly three pieces.}
+
+Every rank sends three megabytes and receives three, and no rank does more than another. That is the property of a ring: the load is
+the same everywhere, whatever the \omterm{def:dt:collectives-from-scratch:rank}{world size}.
+
+\section{All-reduce: star, recursive doubling, ring}\label{sec:dt:collectives-from-scratch:allreduce}
+
+Data parallelism needs one operation above all. Each rank computes the gradient of the loss on its own slice of the batch, and before the
+optimiser step every rank must hold the same sum, or mean, of all of them.
+
+\begin{definition}[All-reduce and reduce-scatter]\label{def:dt:collectives-from-scratch:allreduce}
+In an \emph{all-reduce}\index{all-reduce}, every process holds a tensor of the same shape, and every process ends with their elementwise sum,
+or another reduction such as the mean. In a \emph{reduce-scatter}\index{reduce-scatter}, the summed tensor is cut into $P$ chunks, and process
+$r$ ends with chunk $r$ only.
+\end{definition}
+
+The \texttt{all\_reduce\_mean} of the running project's \texttt{lab/ddp.py}, which chapter~1 used, is a star: every rank sends to rank 0,
+which adds in rank order and sends the total back.
+
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s09_allreduce_star.py}{128-149,184-184}{Add an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} by star after the \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of \cref{lst:dt:collectives-from-scratch:allgather}, and change the check to compare with the sum.}\label{lst:dt:collectives-from-scratch:arstar}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s09_allreduce_star.txt}{Rank 0 receives three tensors and sends three: six rounds on its clock.}
+
+Rank 0 adds in rank order, whatever order the tensors arrive in. Floating-point addition is not associative, so a sum in order of arrival
+could differ in its last bits from one run to the next; \cref{exo:dt:collectives-from-scratch:5} measures by how much, and chapter~7 builds
+the trainer on this rule.
+
+The star makes rank 0 a bottleneck. In \emph{\omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling}}, every rank swaps its whole tensor with a partner and adds. Partners are found
+by flipping one bit of the rank: in round 0 rank 0 pairs with 1 and 2 with 3, in round 1 rank 0 pairs with 2 and 1 with 3. After round 0 each
+pair holds its pair's sum, and after round 1 every rank holds the sum of all four.
+
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s10_doubling.py}{141-155,161-161}{Add \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} after the star, and change the check to run both.}\label{lst:dt:collectives-from-scratch:doubling}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s10_doubling.txt}{Two rounds instead of six, and two megabytes sent by the busiest rank instead of three.}
+
+Each pair adds the lower rank's tensor first, so both partners compute the same sum bit for bit, and the column \texttt{identical} stays true.
+Now three ranks, a \omterm{def:dt:collectives-from-scratch:rank}{world size} that is not a power of two.
+
+\begin{failure}{crashes}{Recursive doubling at three ranks}\label{brk:dt:collectives-from-scratch:three}
+\omcode{code/distributed/02-collectives-from-scratch/steps/s11_doubling_three.py}{190}{193}{Replace the last two lines of the file of \cref{lst:dt:collectives-from-scratch:doubling} by these: run at \omterm{def:dt:collectives-from-scratch:rank}{world size} 3.}\label{lst:dt:collectives-from-scratch:three}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s11_doubling_three.txt}{Ranks 1 and 2 look for a rank 3 that does not exist; rank 0 then loses its partner.}
+In round 1 rank 2 flips its second bit and looks for rank 0, which is fine, but rank 1 flips the same bit and looks for rank 3. There is no
+socket to rank 3, so the dictionary of peers raises \texttt{KeyError}. Rank 2's error comes from the same place one round later, and rank 0,
+whose partner has stopped, sees its connection closed. The socket may report that as an end of file or as a reset, whichever
+arrives first; the last lines print both the same way, so that the output does not depend on the race.
+\end{failure}
+
+\begin{definition}[Recursive doubling]\label{def:dt:collectives-from-scratch:doubling}
+For $P$ a power of two, \emph{recursive doubling}\index{recursive doubling} runs $\log_2 P$ rounds. In round $k$ every rank $r$ exchanges its
+current tensor with rank $r \oplus 2^k$, where $\oplus$ is the bitwise exclusive or, and both replace it with the sum of the two. If $P$ is not a
+power of two, the ranks beyond the largest power of two $2^m < P$ first hand their tensors to a partner below $2^m$, and get the result back at the end.
+\end{definition}
+
+The second sentence is the fix, called folding. At three ranks, rank 2 sends its tensor to rank 0 and waits; ranks 0 and 1 run \omterm{def:dt:collectives-from-scratch:doubling}{recursive
+doubling} as a world of two; then rank 0 sends the total to rank 2.
+
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s12_fold.py}{152-164,210-212}{Change the file of \cref{lst:dt:collectives-from-scratch:doubling} at these lines: fold the extra ranks in, and run at \omterm{def:dt:collectives-from-scratch:rank}{world sizes} 3, 4 and 5.}\label{lst:dt:collectives-from-scratch:fold}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s12_fold.txt}{Folding costs two extra rounds and one extra copy for the ranks that do it, at 3 and 5.}
+
+The last algorithm is the one that deep-learning frameworks made famous. It is a \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} followed by an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather}, both on a ring.
+Cut each rank's tensor into $P$ chunks. In the \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter}, each rank sends one chunk to its right neighbour, and adds the chunk it receives
+from its left into its own copy of that chunk; after $P - 1$ rounds, rank $r$ holds the full sum of chunk $r$. The \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of the previous section
+then circulates the summed chunks. \Cref{fig:dt:collectives-from-scratch:ringsteps} follows the chunks at four ranks.
+
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s13_ring.py}{167-181,187-187,225-226}{Add a ring \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} and a \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce}, and change the check to run all three algorithms at \omterm{def:dt:collectives-from-scratch:rank}{world size} 4.}\label{lst:dt:collectives-from-scratch:ring}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s13_ring.txt}{The ring sends the most messages and the fewest bytes per rank.}
+
+\begin{definition}[Ring all-reduce]\label{def:dt:collectives-from-scratch:ring}
+A \emph{ring all-reduce}\index{ring all-reduce} on $P$ ranks cuts a tensor of $n$ bytes into $P$ chunks and runs a \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} on a ring, then an
+\omterm{def:dt:collectives-from-scratch:allgather}{all-gather} on the same ring, $P - 1$ rounds each. In every round every rank sends one chunk of $n/P$ bytes to its right-hand neighbour and receives
+one from its left.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\scriptsize,x=0.62cm,y=0.5cm]
+\foreach \panel/\dx/\title in {0/0/{start},1/6.4/{after the reduce-scatter},2/12.8/{after the all-gather}} {
+  \node[font=\footnotesize] at (\dx+2,1.1) {\title};
+  \foreach \c in {0,...,3} { \node at (\dx+\c+0.5,0.45) {$c_{\c}$}; }
+  \foreach \r in {0,...,3} {
+    \ifnum\panel=0 \node[anchor=east] at (\dx-0.1,-\r-0.5) {rank \r}; \fi
+    \foreach \c in {0,...,3} {
+      \ifnum\panel=0
+        \draw[fill=omDef!15] (\dx+\c,-\r) rectangle (\dx+\c+1,-\r-1);
+        \node at (\dx+\c+0.5,-\r-0.5) {$x^{\r}_{\c}$};
+      \fi
+      \ifnum\panel=1
+        \ifnum\c=\r
+          \draw[fill=omThm!60] (\dx+\c,-\r) rectangle (\dx+\c+1,-\r-1);
+          \node at (\dx+\c+0.5,-\r-0.5) {$\Sigma_{\c}$};
+        \else
+          \draw[pattern=north east lines,pattern color=omThm!60] (\dx+\c,-\r) rectangle (\dx+\c+1,-\r-1);
+        \fi
+      \fi
+      \ifnum\panel=2
+        \draw[fill=omThm!60] (\dx+\c,-\r) rectangle (\dx+\c+1,-\r-1);
+        \node at (\dx+\c+0.5,-\r-0.5) {$\Sigma_{\c}$};
+      \fi
+    }
+  }
+}
+\draw[->,thick] (4.3,-2) -- node[above] {3 rounds} (6.1,-2);
+\draw[->,thick] (10.7,-2) -- node[above] {3 rounds} (12.5,-2);
+\end{tikzpicture}
+
+\omcaption{A \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} at four ranks, as in \cref{lst:dt:collectives-from-scratch:ring}. Rank $r$ starts with its four chunks $x^r_c$. In every round each rank sends one chunk to rank $r + 1$ and adds the one it receives from rank $r - 1$, so that after three rounds rank $r$ holds the sum $\Sigma_r$ of chunk $r$ over all ranks, and other chunks only partial sums (hatched). Three more rounds pass the sums round the ring. Schematic.}\label{fig:dt:collectives-from-scratch:ringsteps}
+\end{omfigure}
+
+\section{Counting messages and bytes}\label{sec:dt:collectives-from-scratch:counting}
+
+The counters of \cref{lst:dt:collectives-from-scratch:ring} at four ranks follow from the algorithms, so we can write them as formulas, check
+them against the counters, and carry them to \omterm{def:dt:collectives-from-scratch:rank}{world sizes} this laptop cannot run. Let every rank hold $n$ bytes. On its critical rank, the star
+takes $2(P - 1)$ rounds and sends $(P - 1)n$ bytes; \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} takes $\log_2 P$ rounds and sends $n$ bytes in each; the ring takes
+$2(P - 1)$ rounds of $n/P$ bytes each.
+
+\omcode{code/distributed/02-collectives-from-scratch/steps/s14_counts.py}{1}{23}{A new file, with no sockets: the counts of each \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} as formulas.}\label{lst:dt:collectives-from-scratch:counts}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s14_counts.txt}{Counts, not measurements. At $P = 4$ they equal the counters of \cref{lst:dt:collectives-from-scratch:ring}.}
+
+The row for $P = 4$ and the last line repeat the counters that the sockets measured: six rounds and 3\,MB for the star, two rounds and 2\,MB for
+\omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling}, six rounds and 1.5\,MB for the ring, and 6, 8 and 24 messages. Down the columns the three algorithms part ways. The star's
+bytes grow like $P$. \omterm{def:dt:collectives-from-scratch:doubling}{Recursive doubling}'s grow like $\log_2 P$. The ring's tend to $2n$ and never reach it, but its rounds grow like $P$.
+No algorithm here is best on both counts, and a bound shows that the ring's bytes cannot be beaten.
+
+\begin{proposition}[The bytes of an all-reduce]\label{prop:dt:collectives-from-scratch:optimal}
+Let $P \ge 2$ processes each hold $n$ bytes, and suppose that every message carries elements, or partial sums of elements, at single positions
+of the tensor. Then in any \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} the processes send at least $2(P - 1)n$ bytes in total, so that some process sends at least $2(P - 1)n/P$.
+The \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} sends exactly this much from every process.
+\end{proposition}
+
+\begin{proof}
+Fix one position $i$ of the tensor, and count the messages that carry a value at that position. Consider the first moment a process holds the
+complete sum at $i$. It has just combined a received value with its own, and the two cover disjoint sets of processes, $A$ and $B$, of sizes
+adding to $P$. Gathering the inputs of $A$ at one process needed at least $|A| - 1$ messages, since each message brings together at most two
+groups of inputs, and likewise $|B| - 1$ for $B$; with the final message, at least $P - 1$ messages reached their receivers by that moment.
+Every other process must also come to hold the sum, and each can only do so on receiving a message, at that moment or later: that is $P - 1$ more
+messages. They are distinct from one another, since their receivers differ, and from the first $P - 1$: the final message has yet another
+receiver, and the gathering messages arrived before it was even sent. So at least $2(P - 1)$ messages carry position $i$, and
+summing over all positions gives $2(P - 1)n$ bytes. Spread over $P$ senders, the largest share is at least the mean, $2(P - 1)n/P$. The ring's
+$2(P - 1)$ rounds of $n/P$ bytes attain it.
+\end{proof}
+
+Patarasuk and Yuan proved this bound in 2009 for a general class of algorithms, and showed that a ring meets it. In 2018 the
+Horovod paper made \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} a standard of deep learning: its authors, at Uber, adopted it after a 2017 article by Baidu, and
+described every one of $N$ nodes as talking to two peers $2(N - 1)$ times. The bound is about bytes. The ring pays for it with $2(P - 1)$
+rounds, and whether that matters depends on what a round costs.
+
+\section{What a laptop hides}\label{sec:dt:collectives-from-scratch:laptop}
+
+From here on we use the \omterm{def:dt:collectives-from-scratch:collective}{collectives} of the running project's new module \texttt{lab/collectives.py}, which gathers the functions of this
+chapter in one place: \texttt{connect\_mesh}, \texttt{broadcast}, \texttt{all\_gather}, \texttt{reduce\_scatter}, \texttt{barrier}, and
+\texttt{all\_reduce}, whose argument \texttt{algo} is \texttt{star}, \texttt{doubling} or \texttt{ring}. Its \texttt{all\_reduce} also folds extra
+ranks into \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling}, and \texttt{lab/ddp.py} stays as chapter~7 will use it. We time each algorithm at three sizes on four
+ranks, starting every call with a barrier so that no rank's clock includes waiting for a late one, and keep the slowest rank's median.
+
+\omcode{code/distributed/02-collectives-from-scratch/steps/s15_loopback.py}{1}{25}{A new file. Each rank times every algorithm at three sizes.}\label{lst:dt:collectives-from-scratch:loopback}
+\omcode{code/distributed/02-collectives-from-scratch/steps/s15_loopback.py}{28}{44}{The rest of the new file: start four ranks, keep the slowest rank's median, print a table.}\label{lst:dt:collectives-from-scratch:loopbackrun}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s15_loopback.txt}{On the laptop, through loopback sockets. Rerun, the digits move; in four runs the star was fastest at 4\,kB and 1\,MB, and the ring at 16\,MB.}
+
+At 4\,kB the star is fastest by a wide margin. Each of its rounds is a plain send or receive, while every round of the other two starts a
+thread to send while it receives, and at this size the rounds are all there is. At 1\,MB the three are close, with the star a little ahead in
+each of four runs. At 16\,MB the ring wins, at 0.4 to 0.6 of the star's time. The counts of the previous section predicted the ring:
+rank 0 of the star must receive 3\,MB and then send 3\,MB, one after the other, while a rank of the ring sends and receives its 1.5\,MB at the
+same time, so that the critical paths carry 6\,MB and 1.5\,MB. The counts did not predict a factor of two rather than four, or the star's
+lead at a megabyte.
+
+The reason is that a loopback socket is not a link. Bytes between two processes on one machine are copied by the processor through memory,
+there is no wire with a fixed speed between each pair of ranks, and four processes copying at once share one memory system and the cores that
+other programs are using. A real cluster is different: every machine reaches the others through a network card of fixed speed, and that limit
+is what the counts of bytes are about. We can imitate one. \texttt{throttle} makes each rank's sending, and its receiving, wait until its
+bytes could have passed a link of the given speed. The limit is injected, and every number measured under it says so.
+
+\omcodes{code/distributed/02-collectives-from-scratch/steps/s16_throttle.py}{7-7,41-41,45-54}{Change the file of \cref{lst:dt:collectives-from-scratch:loopbackrun} at these lines: limit each rank to 100\,MB/s, and fit a cost of $a$ per round plus $b$ per byte to the nine times.}\label{lst:dt:collectives-from-scratch:throttle}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s16_throttle.txt}{On the laptop, with an injected limit of 100\,MB/s in and out of each rank.}
+
+Now the counts speak. At 16\,MB the star takes over a second, close to the 0.96\,s that 96\,MB through rank 0 need at 100\,MB/s; \omterm{def:dt:collectives-from-scratch:doubling}{recursive
+doubling} takes about 0.45\,s, and the ring about 0.3\,s, for 32 and 24\,MB on their critical paths. Two reruns gave the same order, and
+times within 10\,\% of these at 16\,MB. The fitted speed, near 82\,MB/s in this run and up to 86\,MB/s in the reruns, is below the injected 100 because the critical
+path also adds and copies. The fit is good at 1 and 16\,MB, within about 15\,\%. At 4\,kB it is poor: the model gives every round the same cost, but a round of the star took about 0.2\,ms here and a round of the other two,
+with its thread, about 0.7\,ms. \Cref{fig:dt:collectives-from-scratch:times} puts both runs side by side.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.6cm},width=7.2cm,height=6cm,xmode=log,ymode=log,
+  xmin=3000,xmax=2.2e7,ymin=0.1,ymax=2000,xtick={4000,1e6,1.6e7},xticklabels={4\,kB,1\,MB,16\,MB},
+  xlabel={bytes per rank},tick label style={font=\small},label style={font=\small},title style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,legend cell align=left,
+  legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west,fill=white,draw=none}]
+\nextgroupplot[title={loopback},ylabel={milliseconds, slowest rank}]
+\addplot[omThm,very thick,mark=*] table[x=bytes,y=star]{figdata/distributed/02-collectives-from-scratch/loopback.csv};
+\addplot[omMeth,very thick,mark=square*,densely dashed] table[x=bytes,y=doubling]{figdata/distributed/02-collectives-from-scratch/loopback.csv};
+\addplot[omDef,very thick,mark=triangle*,dotted] table[x=bytes,y=ring]{figdata/distributed/02-collectives-from-scratch/loopback.csv};
+\legend{star,doubling,ring}
+\nextgroupplot[title={injected 100\,MB/s, with the fitted model}]
+\addplot[omThm,only marks,mark=*] table[x=bytes,y=star]{figdata/distributed/02-collectives-from-scratch/throttle.csv};
+\addplot[omMeth,only marks,mark=square*] table[x=bytes,y=doubling]{figdata/distributed/02-collectives-from-scratch/throttle.csv};
+\addplot[omDef,only marks,mark=triangle*] table[x=bytes,y=ring]{figdata/distributed/02-collectives-from-scratch/throttle.csv};
+\addplot[omThm,thick,no marks] table[x=bytes,y=star]{figdata/distributed/02-collectives-from-scratch/throttle_model.csv};
+\addplot[omMeth,thick,no marks,densely dashed] table[x=bytes,y=doubling]{figdata/distributed/02-collectives-from-scratch/throttle_model.csv};
+\addplot[omDef,thick,no marks,dotted] table[x=bytes,y=ring]{figdata/distributed/02-collectives-from-scratch/throttle_model.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{\omterm{def:dt:collectives-from-scratch:allreduce}{All-reduce} at four ranks on the laptop, measured by \cref{lst:dt:collectives-from-scratch:loopback,lst:dt:collectives-from-scratch:throttle}; both axes logarithmic. Left, loopback sockets: the star wins small messages and the ring large ones. Right, the same under an injected limit of 100\,MB/s per rank: points measured, lines the fitted model, which is good at large sizes and poor at 4\,kB. Data: \texttt{fig\_all.py}.}\label{fig:dt:collectives-from-scratch:times}
+\end{omfigure}
+
+The links of a real cluster have their own names and their own costs. Within one machine, GPUs talk over links such as NVLink; between machines,
+over InfiniBand or RoCE, with RDMA letting a network card write into another machine's memory without its processor. One Artificial Intelligence
+Book~7, chapter~21 takes those apart, and chapter~22 of the same book the network topologies, such as the fat tree, that decide whether every
+pair of machines really gets a link of full speed. On all of them the two costs of our fit remain: something per message, and something per byte.
+
+\begin{dated}{2026-11}{Collectives in PyTorch on a CPU}\label{dat:dt:collectives-from-scratch:backends}
+In the documentation of PyTorch~2.14, the version this book pins, the table of backends shows that the Gloo backend supports
+\texttt{broadcast}, \texttt{all\_reduce}, \texttt{all\_gather}, \texttt{reduce\_scatter} and \texttt{barrier} on CPU tensors, but not
+\texttt{all\_to\_all}, and that NCCL supports none of them on CPU. The same page says to use Gloo for distributed training on CPUs. Which algorithm
+a backend picks for each call, and at which size it switches, is the backend's choice, and changes between versions.
+\end{dated}
+
+\section{A cost model}\label{sec:dt:collectives-from-scratch:model}
+
+\begin{definition}[Latency-bandwidth model]\label{def:dt:collectives-from-scratch:alphabeta}
+The \emph{latency-bandwidth model}\index{latency-bandwidth model} of communication charges $\alpha + n\beta$ for a message of $n$ bytes: a fixed
+cost $\alpha$ per message, the latency, and a cost $\beta$ per byte, the inverse of the bandwidth. An algorithm's time is the sum of these costs
+along its critical path, the longest chain of messages that must happen one after another.
+\end{definition}
+
+On its critical path the star costs $2(P - 1)(\alpha + n\beta)$, \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} $\log_2 P\,(\alpha + n\beta)$, and the ring
+\[
+T_{\mathrm{ring}} = 2(P - 1)\,\alpha + 2\,\frac{P - 1}{P}\, n\beta .
+\]
+Thakur and Gropp gave the same kind of costs for the \omterm{def:dt:collectives-from-scratch:collective}{collectives} of the MPICH library in 2003. Of the ring \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} they noted
+that its bandwidth term cannot be reduced further, while its latency term can. With $\alpha$ and $\beta$ rounded from the fit, we carry the model to large worlds,
+and solve for the size $n^\ast$ above which the ring beats \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling}.
+
+\omcode{code/distributed/02-collectives-from-scratch/steps/s17_model.py}{1}{25}{A new file: the \omterm{def:dt:collectives-from-scratch:alphabeta}{latency-bandwidth model}, with $\alpha = 250\,\mu$s and $1/\beta = 80$\,MB/s.}\label{lst:dt:collectives-from-scratch:model}
+\omoutput{code/distributed/02-collectives-from-scratch/outputs/s17_model.txt}{A model, not a measurement. The crossover size grows with the world.}
+
+At four ranks the model puts the crossover at 160\,kB. The measurements under the throttle agree as far as they go: at 1\,MB the ring was ahead of
+\omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} in all three runs, by 3 to 5\,ms, and at 16\,MB it was clearly ahead. At 1\,024 ranks the crossover is near 5\,MB, and for a
+megabyte the ring pays 2\,046 latencies and is four times slower than \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling}.
+
+A real network adds a cost that no count of bytes contains. MPICH's authors found that for an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather}, where \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} sends no more
+bytes than the ring, it nevertheless ran much slower than the ring on their clusters above 512\,KB. They traced this to the pattern of messages:
+the ring talks only to neighbours, \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} to processes far apart, and on both of their machines some patterns, nearest neighbours
+in particular, reached more than twice the bandwidth of others. MPICH therefore used \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} below 512\,KB and the ring above. A gradient of a large model is long, which is why deep-learning frameworks reach for the ring first; a small tensor such as a loss or a flag is
+short, which is why a star or a tree is right for it. The weekend problem derives the crossover, and \cref{exo:dt:collectives-from-scratch:8} an
+algorithm that has the best of both.
+
+\begin{omsources}
+\item R.~Thakur and W.~Gropp, ``Improving the performance of collective operations in MPICH'', \emph{Recent Advances in Parallel Virtual Machine and Message Passing Interface}, LNCS 2840, Springer, 2003.
+\item P.~Patarasuk and X.~Yuan, ``Bandwidth optimal all-reduce algorithms for clusters of workstations'', \emph{Journal of Parallel and Distributed Computing} 69(2), 2009.
+\item A.~Sergeev and M.~Del Balso, ``Horovod: fast and easy distributed deep learning in TensorFlow'', arXiv:1802.05799, 2018.
+\item Linux manual page tcp(7), on the \texttt{tcp\_wmem} and \texttt{tcp\_rmem} settings.
+\item PyTorch 2.14 documentation, ``Distributed communication package --- torch.distributed''.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:collectives-from-scratch:1}
+For a \omterm{def:dt:collectives-from-scratch:collective}{broadcast} of $n$ bytes at $P = 8$ and at $P = 1\,000$, give the number of messages, the number of rounds and the bytes sent by the busiest
+rank, for the star and for the \omterm{def:dt:collectives-from-scratch:tree}{binomial tree}. Which rank is the busiest in the tree?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:collectives-from-scratch:2}
+Run the ring \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of \cref{lst:dt:collectives-from-scratch:allgather} by hand at $P = 3$. For each of the two rounds, say which piece
+each rank sends and which it receives. Check that every rank ends with all three pieces.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:collectives-from-scratch:3}
+With $\alpha = 250\,\mu$s and $\beta = 1/(80$\,MB/s$)$, compute the time of the star, \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} and the ring at $P = 8$ for
+$n = 4$\,kB and $n = 64$\,MB. Which wins each size?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:collectives-from-scratch:4}
+Run \texttt{exercises/hang\_threshold.py}, which repeats the swap of \cref{lst:dt:collectives-from-scratch:large} at doubling sizes and then
+bisects between the last size that went through and the first that hung. Compare the threshold with the \texttt{tcp\_wmem} and \texttt{tcp\_rmem}
+of your machine. Why can the threshold not be a constant of the program?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:collectives-from-scratch:5}
+Rank 0 of the star could add the tensors in the order they arrive instead of in rank order. Run \texttt{exercises/arrival\_order.py}, which adds the
+same four seeded tensors of 250\,000 floats in all 24 orders. How many distinct sums are there, and how far apart are they? Why would that matter
+to a trainer that must give the same result when it is run again?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:collectives-from-scratch:6}
+Fix the swap of \cref{lst:dt:collectives-from-scratch:large} without a thread: the even rank sends then receives, the odd rank receives then sends.
+Explain why it cannot deadlock at any size. Now use the same rule on a ring of $P$ ranks, where everyone sends to $r + 1$ and receives from
+$r - 1$. Does it work for even $P$? For odd $P$? How many sends happen at the same time in each case?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:collectives-from-scratch:7}
+\Cref{lst:dt:collectives-from-scratch:throttle} fitted $\alpha$ and $\beta$ at 100\,MB/s. Predict the three algorithms' times at 4\,kB and 1\,MB
+under a limit of 10\,MB/s, assuming that $\alpha$ stays the same and that the bandwidth fitted is 82\,\% of the limit, as it was at 100. Then run
+\texttt{exercises/throttle\_ten.py} and compare. Which part of the prediction holds best?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:collectives-from-scratch:8}
+For $P$ a power of two, a \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} can run by recursive halving: in round $k$ each rank swaps half of the data it still owns with its
+partner $r \oplus 2^k$ and keeps the sum of the other half; an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} by \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} then reverses the steps. Count the rounds and the
+bytes the busiest rank sends, write the cost in the \omterm{def:dt:collectives-from-scratch:alphabeta}{latency-bandwidth model}, and compare it
+with the ring and with \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} at $P = 1\,024$ and $n = 1$\,MB, with the constants of
+\cref{lst:dt:collectives-from-scratch:model}. Why is it not always used?
+\end{exercise}
+
+\section{Problem: Which all-reduce}
+
+\begin{problem}[{Weekend problem --- Which all-reduce}]\label{pb:dt:collectives-from-scratch:1}
+A trainer must \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} a gradient of $n$ bytes across $P$ ranks at every step, and also a few small tensors: the loss, a flag that says whether
+any rank saw an overflow. Use the \omterm{def:dt:collectives-from-scratch:alphabeta}{latency-bandwidth model}, with
+$T_{\mathrm{star}} = 2(P - 1)(\alpha + n\beta)$, $T_{\mathrm{dbl}} = \log_2 P\,(\alpha + n\beta)$ and
+$T_{\mathrm{ring}} = 2(P - 1)\alpha + 2\frac{P - 1}{P} n\beta$.
+
+\medskip\noindent\textbf{Part I --- Two regimes.}
+\begin{enumerate}
+\item For $n \to 0$, rank the three algorithms at $P = 4$ and $P = 1\,024$.
+\item For $n \to \infty$, rank them again, and give the limit of $T_{\mathrm{ring}}/T_{\mathrm{dbl}}$ at fixed $P$.
+\item Show that at $P = 2$ the ring and \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} send the same bytes, and that the ring pays one more latency. Explain why from the
+algorithms themselves, and say what this means for $n^\ast$ at $P = 2$.
+\item Show that the star is never faster than \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} in this model for $P \ge 2$. Yet on the laptop's loopback it was the fastest at
+4\,kB. Name the term the model leaves out.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The crossover.}
+\begin{enumerate}[resume]
+\item Show that for $P \ge 4$ the ring beats \omterm{def:dt:collectives-from-scratch:doubling}{recursive doubling} exactly when $n > n^\ast$, with
+\[
+n^\ast = \frac{\alpha}{\beta}\cdot\frac{2(P - 1) - \log_2 P}{\log_2 P - 2(P - 1)/P} .
+\]
+\item Evaluate $n^\ast$ at $P = 4$ with $\alpha = 250\,\mu$s and $1/\beta = 80$\,MB/s, and check it against \cref{lst:dt:collectives-from-scratch:model}.
+\item Show that $n^\ast$ grows roughly like $2P\alpha/(\beta\log_2 P)$ for large $P$. By what factor does it grow from $P = 64$ to $P = 1\,024$?
+\item What does $\alpha/\beta$ measure? Give it in bytes for the laptop's fit, and for a link of 10\,$\mu$s and 25\,GB/s.
+\item With the second link, compute $n^\ast$ at $P = 1\,024$.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Checking against the laptop.}
+\begin{enumerate}[resume]
+\item From the output of \cref{lst:dt:collectives-from-scratch:throttle}, compute the ratio star/ring at 16\,MB, and compare with the model's ratio.
+\item The fit put $1/\beta$ near 82\,MB/s under a limit of 100\,MB/s. Name two costs on the critical path that the limit does not cover.
+\item The model predicts doubling and ring within a few milliseconds at 1\,MB, which is above $n^\ast$. Which did the measurement favour, and is the
+difference larger than the run-to-run spread reported in the text?
+\item The fit is poor at 4\,kB. Propose a model with a different $\alpha$ for each algorithm, and say how many sizes you would need to fit it.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The trainer's choice.}
+\begin{enumerate}[resume]
+\item A model of 100 million parameters in 32-bit floats has a gradient of how many bytes? With the second link of question~8, which \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} do
+you choose at $P = 64$ and at $P = 1\,024$?
+\item The loss and the overflow flag are 8 bytes in all. Which algorithm, and what does it cost at $P = 1\,024$ on the second link?
+\item The gradient could instead be all-reduced in 100 buckets of a million parameters, sent as soon as each is ready. Compare one large \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}
+with 100 small ones at $P = 1\,024$ on the second link. What does the bucketing cost, and what might it buy?
+\item By \cref{prop:dt:collectives-from-scratch:optimal}, the busiest rank sends at least $2(P - 1)n/P$ bytes. Compute the time that this alone takes
+for the gradient of question~14 on a 25\,GB/s link, and compare it with a forward and backward pass of 200\,ms.
+\item A colleague proposes to \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} in 16-bit floats. What happens to each term of $T_{\mathrm{ring}}$, and to $n^\ast$?
+\item Summarise as a rule of three lines which algorithm a library should pick, as a function of $n$ and $P$.
+\item Name one cost of a real cluster that none of these models contains, and say which chapter of this book measures it.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:dt:collectives-from-scratch:1}
+What is the difference between an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} and a \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter}, and where does each appear in training?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:dt:collectives-from-scratch:2}
+Two processes each call a blocking send to the other, then a blocking receive. It works in your tests and hangs in production. Explain.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:collectives-from-scratch:3}
+Write an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} on $P$ ranks given only a function that sends to one neighbour while receiving from another. How many rounds does it take,
+and how many bytes does each rank send?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:dt:collectives-from-scratch:4}
+Why do deep-learning frameworks use a ring for the gradient \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, when a tree needs far fewer rounds?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:collectives-from-scratch:5}
+Your recursive-doubling \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} works on 4, 8 and 16 ranks and crashes on 12. What is wrong, and how do you fix it without changing the
+algorithm for powers of two?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:dt:collectives-from-scratch:6}
+Estimate the time of an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of 1\,GB across 512 ranks on links of 25\,GB/s and 10\,$\mu$s of latency. Which term dominates, and what
+would you change first if it were too slow?
+\end{interviewq}

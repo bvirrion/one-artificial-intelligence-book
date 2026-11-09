@@ -1,0 +1,294 @@
+\chapter{Inference Kernels}\label{ch:inf:inference-kernels}
+
+One dot product of 4\,096 floats, one compiler and five sets of flags: four of them give the same time within a few percent, and the fifth is four to five times faster. The reason is one rule of floating-point arithmetic, that a sum's order is part of its result, and the fifth set of flags is the one that lets the compiler change it. The same speed can be had with no flag at all, by writing the instructions by hand, and then a binary built for instructions this processor lacks dies at its first one. A change in where the cache keeps its keys gains more than a factor of two, and a batch of eight vectors costs less than three times one. This chapter measures each of these on one core of the laptop, on the operations a token of a language model spends its time in, and ends with an activation that is cheaper only on paper and changes two continuations in 120.
+
+Chapter~3 saw the first rule in passing, with integer kernels, and chapter~8 saw its effect on the whole model: \texttt{-ffast-math} made the C++ model four to five times faster. Here the kernels are taken one at a time.
+
+\section{Where the time goes}\label{sec:inf:inference-kernels:where}
+
+\begin{definition}[Inference kernel]\label{def:inf:inference-kernels:kernel}
+An \emph{inference kernel}\index{inference kernel} is one of the few small, hot functions an inference engine spends nearly all of its time in, such as a matrix product, an attention over a cache, a normalisation or an activation, written and tuned for the shapes, data types and hardware it runs on.
+\end{definition}
+
+A kernel is worth tuning only if it has a share of the time. \Cref{lst:inf:inference-kernels:where1,lst:inf:inference-kernels:where2} time each part of a token of BASE on chapter~8's C++ path, compiled at the harness's \texttt{-O2}, with the shapes BASE uses and as often as a token runs it; what is left of a whole token at position 64 is attention and everything else:
+
+\omcode{code/inference/23-inference-kernels/steps/s01_where.cpp}{1}{10}{A new file: chapter 8's model from the engine's header, and the mean time of a function run many times on warm data.}\label{lst:inf:inference-kernels:where1}
+\omcode{code/inference/23-inference-kernels/steps/s01_where.cpp}{12}{42}{The rest of the file: a whole token at position 64, then each part with BASE's shapes, times the number of times a token runs it, and the share of each.}\label{lst:inf:inference-kernels:where2}
+\omoutput{code/inference/23-inference-kernels/outputs/s01_where.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the matrix products take about nine tenths of a token; the GELU under 2\,\%.}
+
+The matrix products take about nine tenths of the token, and the two of the feed-forward more than half. Their shares follow their multiply-adds: the feed-forward's matrices are four times the size of a query's, and the counts of \cref{exo:inf:inference-kernels:1} predict the shares within a few points. Attention, at position 64, is small, and grows with the context (chapter~2). The GELU, which calls \texttt{erf} 512 times a layer, takes under 2\,\%. \Cref{fig:inf:inference-kernels:share} draws the medians of five runs. Every matrix product in the model is made of the same inner loop, a dot product, so that loop is where to start.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xbar,bar width=0.32cm,xlabel={share of a token (\%)},xmin=0,xmax=40,
+  symbolic y coords={layer norms,query key value,output projection,feed-forward in,GELU,feed-forward out,head,attention and the rest},
+  ytick=data,y dir=reverse,enlarge y limits=0.08,tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  nodes near coords={\pgfmathprintnumber[fixed,precision=1,fixed zerofill]{\pgfplotspointmeta}},
+  every node near coord/.append style={font=\scriptsize,anchor=west}]
+\addplot[fill=ocBlue!50,draw=ocBlue] table[x=share,y=part]{figdata/inference/23-inference-kernels/measured_share.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the share of a token of BASE that each part takes in \cref{lst:inf:inference-kernels:where2}, the median of five runs, taken part by part; the last bar is what remains of the whole token, so the parts add to 100\,\% in each run but their medians only to about 100\,\%. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_kernels.py}).}\label{fig:inf:inference-kernels:share}
+\end{omfigure}
+
+\section{Letting the compiler vectorise}
+
+The processor can multiply and add eight floats at once with its AVX2 instructions, if the compiler emits them. Book~7, chapter~2 explains this kind of instruction, called SIMD, and the memory hierarchy it feeds on; here two sentences are enough. One instruction works on a register of 256 bits, eight floats, called lanes; a loop is vectorised when the compiler turns eight iterations into one such instruction. \Cref{lst:inf:inference-kernels:flags} compiles one dot product five ways and asks the compiler, through \texttt{-fopt-info-vec-optimized}, whether it vectorised the dot's loop:
+
+\omcode{code/inference/23-inference-kernels/steps/s02_flags.sh}{1}{34}{A new file: one dot product of 4,096 floats in a program that uses every result, built with five sets of flags; the time a call, the dot, and the compiler's report on its loop.}\label{lst:inf:inference-kernels:flags}
+\omoutput{code/inference/23-inference-kernels/outputs/s02_flags.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: vectorised at -O3, yet as slow as -O2 until the sum may be reordered; then four to five times faster, and the last digits of the dot change.}
+
+The report says the loop is vectorised from \texttt{-O3} on, and the time does not move. The compiler did vectorise the multiplications, four at a time, but kept the additions in source order, one after the other, so the loop is still a chain of dependent additions, each waiting for the last. The speed arrives with \texttt{-fassociative-math} alone, without the rest of \texttt{-ffast-math}, and the dot's printed value changes with it, from 17.0542316 to 17.0542526. Both facts have one cause.
+
+\begin{definition}[Reduction reordering]\label{def:inf:inference-kernels:reordering}
+\emph{Reduction reordering}\index{reduction reordering} computes a sum, or another reduction, in an order other than the source's, for instance as eight running sums, one for each lane, added together at the end. With floating-point numbers it changes the rounding and so, in general, the result.
+\end{definition}
+
+Floating-point addition rounds after each step, so $(a + b) + c$ and $a + (b + c)$ can differ, and C++ fixes the order of a sum as written. GCC's manual says that \texttt{-fassociative-math} allows re-association of operands in series of floating-point operations, and that it requires both \texttt{-fno-signed-zeros} and \texttt{-fno-trapping-math} to be in effect, which is why \cref{lst:inf:inference-kernels:flags} passes all three. \Cref{lst:inf:inference-kernels:order} adds the same 4\,096 products in four orders:
+
+\omcode{code/inference/23-inference-kernels/steps/s04_order.py}{1}{31}{A new file: the same float32 products added left to right, in 8 and in 16 lanes, and right to left, against their sum in float64.}\label{lst:inf:inference-kernels:order}
+\omoutput{code/inference/23-inference-kernels/outputs/s04_order.txt}{Exact: four orders, four sums; eight lanes give the digits the reordered build printed.}
+
+Left to right gives the digits of the \texttt{-O2} build, 17.0542316, and eight lanes give the digits of the reordered build, 17.0542526, to the last place: the compiler made eight running sums, one for each lane of a 256-bit register. Neither sum is the right one. The float64 sum is 17.0542475, and here the reordered sums happen to be closer to it than the source order, as sums in more pieces usually are, since each piece is shorter (\cref{exo:inf:inference-kernels:2} bounds the errors). So a reordered sum is not less accurate. It is different, and the difference reaches the tokens only where the model's top two logits are closer than it. Chapter~8 checked that they were not, for its prompt, at every set of flags, and \cref{sec:inf:inference-kernels:gelu} shows how such a check can pass and still mislead.
+
+\Cref{fig:inf:inference-kernels:flags} gathers the times, with the hand-written kernel of the next section beside them.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.2cm,ybar,bar width=0.5cm,ylabel={ns a dot of 4\,096},ymin=0,ymax=2200,
+  symbolic x coords={O2,O3,haswell,assoc,fastmath,avx2},xtick=data,
+  xticklabels={\texttt{-O2},\texttt{-O3},{\texttt{-march}},{reorder},{fast-math},{AVX2\\by hand}},
+  xticklabel style={align=center},
+  enlarge x limits=0.12,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,nodes near coords,every node near coord/.append style={font=\scriptsize}]
+\addplot[fill=ocBlue!50,draw=ocBlue] table[x=flags,y=ns]{figdata/inference/23-inference-kernels/measured_flags.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the nanoseconds a dot product of 4\,096 floats takes under the five sets of flags of \cref{lst:inf:inference-kernels:flags}, each adding to the last, and the intrinsics of \cref{lst:inf:inference-kernels:avx2} at \texttt{-O2}, the median of five runs. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_kernels.py}).}\label{fig:inf:inference-kernels:flags}
+\end{omfigure}
+
+\Cref{lst:inf:inference-kernels:flags} keeps every result: it adds each call's dot into a variable it reads at the end, and marks the function \texttt{noipa} so that the compiler cannot see through it. Without that, the measurement is of something else.
+
+\omcode{code/inference/23-inference-kernels/steps/s03_deleted.cpp}{1}{30}{A new file: the dot timed with its result thrown away, and again with the result passed to an empty assembly statement the compiler must assume reads it.}\label{lst:inf:inference-kernels:deleted}
+
+\begin{failure}{wrong}{A benchmark of a loop the compiler deleted}\label{brk:inf:inference-kernels:deleted}
+\omoutput{code/inference/23-inference-kernels/outputs/s03_deleted.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the unused dot costs nothing, because it is not there.}
+Zero nanoseconds for 4\,096 multiply-adds is not a fast kernel. At \texttt{-O2} the compiler sees that \texttt{dot} has no side effect and that its result is never used, and removes the call; the loop of 100\,000 calls is then empty and is removed too. Nothing warns, and a benchmark of a kernel written this way reports whatever is left, which on a larger function can be a plausible, wrong number rather than an obvious zero. The fix is to make the result observable without adding work: \texttt{keep} passes it to an empty \texttt{asm volatile} statement that the compiler must assume reads its operand and touches memory, so the call stays and nothing is added to the loop but the result's use. The same trap waits in Python for any computation whose result is discarded by a lazy library.
+\end{failure}
+
+\section{Writing it by hand}
+
+A flag reorders every sum in the program. A kernel can instead fix its own order, one that suits the processor, and keep it under any flags. \Cref{lst:inf:inference-kernels:intrinsics,lst:inf:inference-kernels:avx2} write the dot three ways and compile them at the harness's \texttt{-O2}: one sum, eight sums by hand, as in chapter~8's exercise~3, and AVX2 intrinsics, functions that each stand for one instruction:
+
+\omcode{code/inference/23-inference-kernels/steps/s05_intrinsics.cpp}{1}{22}{A new file: an empty assembly statement that keeps a value, the dot as one sum in source order, and as eight sums.}\label{lst:inf:inference-kernels:intrinsics}
+\omcode{code/inference/23-inference-kernels/steps/s05_intrinsics.cpp}{24}{45}{The rest of the file: the dot with eight lanes of AVX2 and a fused multiply-add for each eight products, compiled for AVX2 and FMA in this function only, and the three timed.}\label{lst:inf:inference-kernels:avx2}
+\omoutput{code/inference/23-inference-kernels/outputs/s05_intrinsics.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: AVX2 by hand at -O2 is as fast as the reordered build, with the reordered build's digits.}
+
+\texttt{\_mm256\_fmadd\_ps} multiplies eight pairs and adds them to eight running sums in one instruction, a fused multiply-add, and the attribute \texttt{target(\textquotedbl{}avx2,fma\textquotedbl{})} lets the compiler use these instructions in this one function, while the rest of the program stays at the baseline. The kernel is as fast as the reordered build, with no flag that touches arithmetic, and its result has the eight-lane digits again: the order is now written in the source, so every compiler that respects the source gives the same sum. The eight sums written in plain C++ are only a little faster than one sum at \texttt{-O2}, which does not vectorise; the compiler's output keeps the eight sums in memory, with a store and a load for every product. Chapter~8's exercise~3 compiled the same idea at \texttt{-O3} and got a factor of three. A hand-written order helps the compiler only as far as the compiler's flags let it.
+
+Writing intrinsics ties the code to an instruction set. Built for a wider one than the machine has, it does not degrade; it stops.
+
+\omcode{code/inference/23-inference-kernels/steps/s06_sigill.sh}{1}{19}{A new file: a dot of sixteen floats with AVX-512 intrinsics, built with -mavx512f and run on this processor.}\label{lst:inf:inference-kernels:sigill}
+
+\begin{failure}{crashes}{An instruction this processor does not have}\label{brk:inf:inference-kernels:sigill}
+\omoutput{code/inference/23-inference-kernels/outputs/s06_sigill.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: it has AVX2 but not AVX-512, and the program dies at its first AVX-512 instruction with signal 4, exit status 132.}
+The compiler builds the program without a complaint: \texttt{-mavx512f} tells it which instructions it may use, and it does not ask the machine it runs on. The processor decodes the first 512-bit instruction, does not know it, and raises an illegal-instruction fault; the kernel sends the process \texttt{SIGILL}, and the shell reports exit status $128 + 4 = 132$. On a machine with AVX-512 the same binary prints its dot. This is machine-dependent by nature, which is why the step is marked as measured: the same file is a crash here and a success elsewhere. It is also the failure an engine shipped as one binary must not have, and the fix is not a flag. \texttt{-march=native} only moves the problem to the build machine, and a lower \texttt{-march} gives up the speed everywhere.
+\end{failure}
+
+\begin{definition}[Runtime dispatch]\label{def:inf:inference-kernels:dispatch}
+\emph{Runtime dispatch}\index{runtime dispatch} chooses, when a program starts, which of several compiled versions of a kernel to call, from what the processor reports that it supports, so that one binary runs everywhere and uses the widest instructions each machine has.
+\end{definition}
+
+\omcodes{code/inference/23-inference-kernels/steps/s07_dispatch.cpp}{1-1,33-51}{In the file of \cref{lst:inf:inference-kernels:avx2}, change the header, add a function that picks the AVX2 kernel if the processor has AVX2 and FMA and the plain one otherwise, and replace the main to time the kernel it picked.}\label{lst:inf:inference-kernels:dispatch}
+\omoutput{code/inference/23-inference-kernels/outputs/s07_dispatch.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: AVX2 and FMA reported, AVX-512 not, and the AVX2 kernel picked.}
+
+GCC's manual says that \texttt{\_\_builtin\_cpu\_supports} returns a positive integer if the run-time processor supports the feature and 0 otherwise, and lists \texttt{avx2}, \texttt{fma} and \texttt{avx512f} among its features; its detection code runs in a constructor before \texttt{main}. Both kernels are in the binary, the plain one compiled for the baseline and the AVX2 one for AVX2 only, and the choice is made once, so a call costs one indirect jump. Public engines do the same at a larger grain (\cref{dat:inf:inference-kernels:gpu}). The cost is that each path must be tested: a machine without AVX2 runs a kernel that the developer's machine never runs, and only a test that forces each path, or a machine of each kind, checks it.
+
+\section{Layout of the KV cache}\label{sec:inf:inference-kernels:layout}
+
+\begin{definition}[Data layout]\label{def:inf:inference-kernels:layout}
+The \emph{data layout}\index{data layout} of a multi-dimensional array is the order in which its elements are stored in memory: which index varies fastest, and so which elements are neighbours.
+\end{definition}
+
+\begin{definition}[Array of structures]\label{def:inf:inference-kernels:aos}
+An \emph{array of structures}\index{array of structures} stores all the fields of one record together, then the next record: for a cache of keys, every head's key of one token, then the next token.
+\end{definition}
+
+\begin{definition}[Structure of arrays]\label{def:inf:inference-kernels:soa}
+A \emph{structure of arrays}\index{structure of arrays} stores one field of every record together, then the next field: for a cache of keys, one head's keys for every token, then the next head.
+\end{definition}
+
+A decode step computes, for each head, the dot of the new query with the key of every cached token. The cache can be stored token by token, all heads of a token together, which is the order it grows in, or head by head (\cref{fig:inf:inference-kernels:layout}). \Cref{lst:inf:inference-kernels:layout1,lst:inf:inference-kernels:layout2} time the scores of one step over a cache of 4\,096 tokens with 32 heads of width 128, 64\,MiB of keys, the shapes of chapter~10's 6.7-billion-parameter model, in both layouts:
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,cell/.style={draw=black!50,minimum width=0.62cm,minimum height=0.5cm,inner sep=0pt}]
+\node[anchor=west] at (-0.2,1.0) {token-major: key[t][h][i]};
+\foreach \t in {0,1,2} \foreach \h in {0,1,2,3} {
+  \pgfmathtruncatemacro{\x}{\t*4+\h}
+  \ifnum\h=0 \node[cell,fill=ocRed!35] at (\x*0.62,0.4) {\scriptsize t\t};
+  \else \node[cell,fill=black!6] at (\x*0.62,0.4) {}; \fi}
+\node at (12*0.62+0.25,0.4) {\dots};
+\draw[-{Stealth[length=1.6mm]},ocRed,thick] (0,-0.05) to[bend right=25] node[below,font=\scriptsize]{stride $H\cdot D$ floats, 16\,KiB} (4*0.62,-0.05);
+\node[anchor=west] at (-0.2,-1.3) {head-major: key[h][t][i]};
+\foreach \x in {0,...,11} {
+  \ifnum\x<4 \node[cell,fill=ocBlue!35] at (\x*0.62,-1.9) {\scriptsize t\x};
+  \else \node[cell,fill=black!6] at (\x*0.62,-1.9) {}; \fi}
+\node at (12*0.62+0.25,-1.9) {\dots};
+\draw[-{Stealth[length=1.6mm]},ocBlue,thick] (0,-2.35) to[bend right=25] (0.62,-2.35);
+\node[right,font=\scriptsize,text=ocBlue] at (0.75,-2.45) {stride $D$ floats, 512 bytes};
+\end{tikzpicture}
+
+\omcaption{Follow head 0 through the cache, drawn with four heads instead of 32: each cell is one head's key for one token, $D = 128$ floats; the coloured cells are what head 0's scores read. Token-major, they are 16\,KiB apart; head-major, they are neighbours. A schematic.}\label{fig:inf:inference-kernels:layout}
+\end{omfigure}
+
+\omcode{code/inference/23-inference-kernels/steps/s08_layout.cpp}{1}{27}{A new file: the shapes, a plain dot of one head's width, and one step's scores with the keys stored token-major and head-major.}\label{lst:inf:inference-kernels:layout1}
+\omcode{code/inference/23-inference-kernels/steps/s08_layout.cpp}{29}{44}{The rest of the file: a cache of 64 MiB of keys, each layout's scores timed over 20 steps, and the bandwidth of keys each reaches.}\label{lst:inf:inference-kernels:layout2}
+\omoutput{code/inference/23-inference-kernels/outputs/s08_layout.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: head-major is more than twice as fast, with the same arithmetic.}
+
+The arithmetic is the same, and so are the bytes read: each layout reads every key once, in runs of 512 contiguous bytes. Head-major is more than twice as fast. The difference is in what the hardware sees: head-major, one head's keys are 2\,MiB of consecutive memory, one stream; token-major, they are 4\,096 runs 16\,KiB apart, each on a different 4\,KiB page, so the step touches eight times as many pages (\cref{exo:inf:inference-kernels:3}) and the processor's prefetchers, which fetch ahead of a stream they detect, find shorter streams. Which of these costs the most is a question for Book~7, chapter~5, which measures memory bandwidth; this chapter measures only that the layout matters, and by how much. Token-major is the \omterm{def:inf:inference-kernels:aos}{array of structures}, one token's record of all its heads; head-major is the \omterm{def:inf:inference-kernels:soa}{structure of arrays}. A cache is written token by token, but nothing forces it to be stored that way: within each of chapter~10's blocks of 16 tokens, the order of heads and tokens is a choice of exactly this kind, and the step that reads the cache, not the one that writes it, should make it. A third layout, with each head's keys transposed so that the loop over tokens is innermost, turns the dot's reduction into independent sums the compiler may vectorise without reordering anything (\cref{exo:inf:inference-kernels:7}).
+
+\section{Batching in a kernel}\label{sec:inf:inference-kernels:batch}
+
+A token of a large model reads every weight once and does one multiply-add with each, so its speed is set by how fast memory delivers weights, not by the arithmetic. A batch of $B$ sequences can share each weight once it is loaded. \Cref{lst:inf:inference-kernels:batch1,lst:inf:inference-kernels:batch2} multiply a 4\,096 by 4\,096 matrix, 64\,MiB, by batches of 1 to 16 vectors in one pass, with the AVX2 multiply-add:
+
+\omcode{code/inference/23-inference-kernels/steps/s09_batch.cpp}{1}{29}{A new file: a weight matrix of 64 MiB, and one pass over it that multiplies each row by every vector of a batch, loading each weight once.}\label{lst:inf:inference-kernels:batch1}
+\omcode{code/inference/23-inference-kernels/steps/s09_batch.cpp}{31}{46}{The rest of the file: the pass timed for batches of 1, 2, 4, 8 and 16, by pass, by vector and in bandwidth of weights.}\label{lst:inf:inference-kernels:batch2}
+\omoutput{code/inference/23-inference-kernels/outputs/s09_batch.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: a batch of 8 costs about three times one vector, so each vector costs about a third as much.}
+
+At batch 1 the pass reads weights at about 18\,GB/s on one core, several times what chapter~22 measured for chapter~8's scalar model, which was limited by its arithmetic at \texttt{-O2}. At batch 2 the pass costs little more than at batch 1, and each vector half as much. From batch 4 the pass grows nearly in proportion to the batch: the weights are no longer what binds, the multiply-adds and the loads of the batch's own vectors are. A batch of 16 gains almost nothing over 8, since 16 running sums of eight lanes take all 16 of the vector registers that x86-64 has with AVX2 and leave none for the weights. \Cref{exo:inf:inference-kernels:5} predicts the batch at which arithmetic starts to bind from one core's rate and bandwidth: about 2. This is chapter~9's roofline seen from inside one kernel, and the reason for its \omterm{def:inf:continuous-batching:continuous}{continuous batching}: a server batches because a weight loaded once can serve many sequences, up to the point where the arithmetic is the limit again.
+
+The other way to use more of the memory's bandwidth is more cores. \Cref{lst:inf:inference-kernels:threads} splits the rows of the batch-1 pass over 1, 2 and 4 threads:
+
+\omcodes{code/inference/23-inference-kernels/steps/s10_threads.cpp}{1-1,6-6,32-51}{In the file of \cref{lst:inf:inference-kernels:batch2}, change the header, add the threads, and replace the bench and the main: the batch-1 pass split by rows over 1, 2 and 4 threads.}\label{lst:inf:inference-kernels:threads}
+\omoutput{code/inference/23-inference-kernels/outputs/s10_threads.txt}{Measured on the laptop's Core Ultra 7 155H, 1, 2 and 4 threads, other programs running: two threads nearly halve the pass, four do not halve it again.}
+
+Two threads nearly halve the time; four reach about 35\,GB/s and gain much less. One core alone cannot draw all of the memory's bandwidth, and a few cores reach the point where the memory, shared by every core and by whatever else the machine is running, is the limit. \Cref{fig:inf:inference-kernels:batch} puts the two curves together. This run is the one place in the book's inference steps where more than one thread runs, for a few seconds; the rest of the machine was not idle, and other programs' use of the same memory moves the four-thread figure most. Book~7, chapter~23 treats threads, pinning and the memory of several sockets properly.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xmode=log,log basis x=2,xtick={1,2,4,8,16},xticklabels={1,2,4,8,16},
+  xlabel={batch size, or threads},ylabel={ms of a 64\,MiB pass a vector},xmin=0.8,xmax=20,ymin=0,ymax=5,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=2,
+  /tikz/every even column/.append style={column sep=6pt}},legend cell align=left]
+\addplot[ocBlue,thick,mark=*,mark size=1.4pt] table[x=n,y=ms]{figdata/inference/23-inference-kernels/measured_batch.csv};
+\addlegendentry{batch, one thread}
+\addplot[ocRed,thick,mark=square*,mark size=1.4pt] table[x=n,y=ms]{figdata/inference/23-inference-kernels/measured_threads.csv};
+\addlegendentry{threads, batch 1}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the milliseconds a vector of one pass over a 4\,096 by 4\,096 float matrix, against the batch size on one thread (\cref{lst:inf:inference-kernels:batch2}) and against the number of threads at batch 1 (\cref{lst:inf:inference-kernels:threads}), the median of five runs. Measured on the laptop's Core Ultra 7 155H, one thread for the batch and 1 to 4 threads for the threads (\texttt{bench\_kernels.py}).}\label{fig:inf:inference-kernels:batch}
+\end{omfigure}
+
+\section{An approximate activation}\label{sec:inf:inference-kernels:gelu}
+
+BASE's feed-forward uses the exact GELU, $\tfrac12 u\,(1 + \operatorname{erf}(u/\sqrt2))$, as PyTorch computes it by default (Book~3, chapter~7). The GELU paper offers $\tfrac12 u\,(1 + \tanh[\sqrt{2/\pi}\,(u + 0.044715\,u^3)])$ as a fast approximation, and the paper's own experiments used it. Swapping it in is a kernel change like the others, and it changes the arithmetic of a model trained with the other form. \Cref{lst:inf:inference-kernels:gelu} adds it to chapter~8's model behind a switch and asks whether 15 greedy continuations change:
+
+\omcodes{code/inference/23-inference-kernels/steps/s11_gelu.cpp}{1-1,90-91,129-133,143-172}{In the file of \cref{lst:inf:fast-model:forward4}, chapter 8's model, change the header, add a switch for the GELU, use the tanh form when it is set, and replace the main: greedy continuations of 15 prompts taken from the model's own text, with each GELU.}\label{lst:inf:inference-kernels:gelu}
+
+\begin{failure}{wrong}{An approximation that passes a parity check}\label{brk:inf:inference-kernels:gelu}
+\omoutput{code/inference/23-inference-kernels/outputs/s11_gelu.txt}{Exact: none of the 15 continuations changes.}
+Fifteen continuations of 120 tokens, 1\,800 greedy tokens, and not one differs: the natural reading is that the approximation is safe for this model. It is not, and the check could not have shown it. \Cref{lst:inf:inference-kernels:margin} takes every one of the 120 windows of eight tokens instead of every eighth, and measures the largest change in a logit against the smallest gap between the top two:
+
+\omcodes{code/inference/23-inference-kernels/steps/s12_margin.cpp}{1-1,158-161,170-184}{In the file of \cref{lst:inf:inference-kernels:gelu}, change the header, take all 120 windows as prompts, and add both GELUs side by side along the model's text, with the largest change in a logit and the smallest gap between the top two.}\label{lst:inf:inference-kernels:margin}
+\omoutput{code/inference/23-inference-kernels/outputs/s12_margin.txt}{Exact: two of 120 continuations change, at tokens 71 and 26; along the model's text, the largest change in a logit is close to the smallest gap.}
+Two of 120 continuations change, and from the first changed token on they are different texts. The approximation moves a logit by up to 0.008 along the model's text, while the closest pair of top logits there is 0.010 apart: no token of that text changes, but the margin is thin, and other prompts have thinner ones. A parity check that compares tokens on a handful of prompts tests the prompts, not the change. The check to write compares logits, and sets the tolerance explicitly against the margins the model has (\cref{exo:inf:inference-kernels:8}); chapter~25 builds that test. And the approximation does not even pay here: with glibc's functions at \texttt{-O2}, \texttt{tanh} costs more than \texttt{erf} (\cref{exo:inf:inference-kernels:4}), and the GELU was under 2\,\% of the token anyway.
+\end{failure}
+
+\section{GPU paths}
+
+Everything in this chapter ran on one processor core. Engines that serve at scale run their kernels on graphics processors, where the same questions recur at a larger scale: which instructions the device has, how the cache is laid out, how large a batch the arithmetic can absorb. Book~7 writes such kernels: CUDA in chapter~9, Triton in chapter~10, and FlashAttention, an attention kernel shaped by the same concern for memory traffic as \cref{sec:inf:inference-kernels:layout}, in chapter~11, with the micro-kernels and blocking of tuned matrix libraries in chapter~12 and quantised kernels in chapter~13. \Cref{dat:inf:inference-kernels:gpu} records how two public engines describe choosing among their kernels.
+
+\begin{dated}{2026-11}{How two public engines choose their kernels}\label{dat:inf:inference-kernels:gpu}
+llama.cpp's build documentation (read) says that by default it is built for the hardware of the machine that builds it, that turning \texttt{GGML\_NATIVE} off builds for a wider range of hardware, and that its backends can be built as dynamic libraries loaded at run time (\texttt{GGML\_BACKEND\_DL}), so that one build can serve different hardware; it lists backends for CUDA, Metal, Vulkan, SYCL, HIP and others. vLLM's page on attention backends (read) lists FlashAttention, FlashInfer, Triton, FlexAttention and a CPU backend among others, and says that, when none is selected, vLLM chooses the first compatible backend from a priority list that differs by GPU generation; a backend chosen by hand that is incompatible raises an error rather than falling back.
+\end{dated}
+
+Both are \omterm{def:inf:inference-kernels:dispatch}{runtime dispatch}, at the grain of a library or a backend rather than one function: build several paths, ask the hardware which it can run, and pick one when the engine starts. The second point of vLLM's page is the one to copy. A requested path that cannot run fails loudly; it does not quietly run something else, slower or with other arithmetic, that the operator did not ask for.
+
+\section{What the chapter measured}
+
+\textbf{Exact.} The order of a float32 sum changes its last digits, and the reordered build's digits are those of eight lanes; the tanh GELU changes none of 15 continuations and 2 of 120, with a logit change close to the smallest margin along the model's text.
+
+\textbf{Measured on the laptop.} The share of a token by part; the dot under five sets of flags, deleted by the compiler when its result is unused, and written by hand; a crash on an instruction the processor lacks and its dispatch; two cache layouts; batches of 1 to 16 and 1 to 4 threads.
+
+\textbf{Not measured here.} Any graphics processor, any instruction set but this core's, and the hardware causes of the layout's gain, which belong to Book~7.
+
+\begin{omsources}
+\item GCC 11.4 manual, \emph{Options That Control Optimization} and \emph{x86 Built-in Functions}, read, accessed 2026-11-07.
+\item D.~Hendrycks and K.~Gimpel, \emph{Gaussian Error Linear Units (GELUs)}, arXiv 1606.08415, read, accessed 2026-11-07.
+\item llama.cpp, \emph{docs/build.md}, and vLLM, \emph{Attention backends}, read, accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:inference-kernels:1}
+\texttt{exercises/ex1\_counts.py} counts the multiply-adds of one token of BASE by part from its shapes alone. Run it. How well do the counts' shares predict \cref{lst:inf:inference-kernels:where2}'s measured shares, and where would you expect them to part?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:inference-kernels:2}
+\texttt{exercises/ex2\_bound.py} computes the classical bound on the error of a float32 sum for \cref{lst:inf:inference-kernels:order}'s orders and 64 lanes, beside the errors themselves. Run it. Why are the errors so far below the bounds, and why do more lanes lower both?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:inference-kernels:3}
+\texttt{exercises/ex3\_stride.py} counts, for one head of \cref{lst:inf:inference-kernels:layout1}, the stride between its tokens' keys, the cache lines it reads and the pages it touches in each layout. Run it. What is the same and what differs, and what does that rule out as the cause of the factor of two?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:inference-kernels:4}
+\texttt{exercises/ex4\_gelu\_cost.py} times both GELUs over BASE's 512 hidden values at \texttt{-O2} and with the fast flags. Run it. Which is cheaper, why does the paper's word fast not hold here, and what do the fast flags change?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:inference-kernels:5}
+\texttt{exercises/ex5\_intensity.py} reads one core's rate of multiply-adds and its bandwidth from \cref{lst:inf:inference-kernels:avx2,lst:inf:inference-kernels:batch2}'s outputs and prints the multiply-adds a byte of weights for each batch. Run it. At which batch should arithmetic start to bind, does \cref{lst:inf:inference-kernels:batch2} agree, and what would 8-bit weights change?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:inference-kernels:6}
+\texttt{exercises/ex6\_nan.sh} builds a check for a NaN in the logits three ways. Run it. Which flags break the check, why, and which flag would you ship for a kernel that needs its sums reordered?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:inference-kernels:7}
+\texttt{exercises/ex7\_transposed.py} times one step's scores with each head's keys head-major and transposed, both at \texttt{-O3 -march=haswell} without any reordering flag. Run it. Why can the compiler vectorise the transposed loop without reordering a sum, and why do the scores still differ in their last bits?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:inference-kernels:8}
+\texttt{exercises/ex8\_margins.py} runs both GELUs side by side along each of \cref{lst:inf:inference-kernels:margin}'s 120 exact continuations and counts the positions where the top two logits are closer than twice the largest change. Run it. How do those positions compare with the flips, and how would you set a parity test's tolerance from them?
+\end{exercise}
+
+\section{Problem: A kernel's report}
+
+\begin{problem}[{Weekend problem --- A kernel's report}]\label{pb:inf:inference-kernels:1}
+Write the report a reviewer would want on the chapter's kernels, every number from a captured output and every gain tied to the rule it owes. \texttt{exercises/pb\_report.py} gathers the numbers; reason through each part first.
+
+\textbf{Part I --- Where.} From \cref{lst:inf:inference-kernels:where2} and \cref{exo:inf:inference-kernels:1}, which kernels are worth tuning in BASE, and which would a model of 4\,096 tokens of context add?
+
+\textbf{Part II --- Flags and instructions.} From \cref{lst:inf:inference-kernels:flags,lst:inf:inference-kernels:avx2}, what does each of \texttt{-O3}, \texttt{-march=haswell}, reordering and intrinsics buy, and which would you ship in one binary for many machines?
+
+\textbf{Part III --- Layout.} From \cref{lst:inf:inference-kernels:layout2}, what does the layout buy, and what would you have to measure to say why?
+
+\textbf{Part IV --- Batch and threads.} From \cref{lst:inf:inference-kernels:batch2,lst:inf:inference-kernels:threads}, what does a batch of 8 buy against four threads, and what does each cost a server?
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:inference-kernels:1}
+Your dot product is vectorised at \texttt{-O3}, the compiler says so, and it is no faster. Why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:inference-kernels:2}
+How do you ship one binary that uses AVX-512 where it exists and still runs on machines without it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:inference-kernels:3}
+Should a \omterm{def:inf:the-kv-cache:cache}{KV cache} be stored as an \omterm{def:inf:inference-kernels:aos}{array of structures} or a \omterm{def:inf:inference-kernels:soa}{structure of arrays}? Why?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:inference-kernels:4}
+A benchmark of your kernel reports zero nanoseconds. What happened, and how do you fix the benchmark?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:inference-kernels:5}
+A colleague replaces the exact GELU with an approximation and shows that 15 test prompts give the same tokens. Do you merge it?
+\end{interviewq}

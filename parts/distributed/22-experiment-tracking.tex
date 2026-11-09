@@ -1,0 +1,370 @@
+\chapter{Experiment Tracking}\label{ch:dt:experiment-tracking}
+
+Last month's best run is called \texttt{final\_v2}. Which commit made it, which data, which seed, and why does it beat the run next to it?
+Book~6, chapter~17, gave each run a directory with a manifest and a log. Now there are four hundred of those directories and six people
+writing them, and the questions have stopped being answerable by opening folders. This chapter builds the layer that turns them into
+lookups, a small tracker over a directory of runs, and then breaks it three ways: a crash in the middle of a line, four ranks logging one
+run, and a restart that logs the same steps twice. Every run here is real: the series' small model, trained for a few hundred steps on the
+sample corpus, on one laptop.
+
+\section{What a result needs}\label{sec:dt:experiment-tracking:needs}
+
+A number such as ``validation loss 4.234'' is a result only together with what produced it: the code, the data, the configuration, the
+seed, the software and the machine, and the command that ran. Leave any of them out and two people can disagree about the number with no
+way to settle it. Start with a run that records nothing.
+
+\omcode{code/distributed/22-experiment-tracking/steps/tiny.py}{29}{50}{The chapter's helper: a short real training run of the series'
+TinyGPT, with a hook for evaluations and one for checkpoints.}\label{lst:dt:experiment-tracking:tiny}
+\omcode{code/distributed/22-experiment-tracking/steps/s01_print_only.py}{1}{11}{A new file: three runs that print, two of them with the same
+settings.}\label{lst:dt:experiment-tracking:print}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s01_print_only.txt}{The numbers are on the screen, and nowhere
+else.}
+
+The two runs at a learning rate of 0.003 agree to the last digit, because everything that could differ is fixed. The run at 0.01 ends at
+4.234 against 4.978. Tomorrow the terminal is closed, and ``the good one'' is a memory. The validation windows here are split in two halves,
+for a reason that the last section gives: the runs print the first half, and keep the second for reporting.
+
+\section{From one run directory to many}\label{sec:dt:experiment-tracking:many}
+
+Book~6's answer is a directory per run, holding its configuration and its log of metrics, one line of JSON per evaluation.
+
+\omcode{code/distributed/22-experiment-tracking/steps/s02_directory.py}{1}{20}{A new file: two run directories, each with a manifest and a
+run log written by \texttt{lab.runlog}.}\label{lst:dt:experiment-tracking:directory}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s02_directory.txt}{Two folders, each complete on its own.}
+
+Each directory is right, and nothing knows which directories exist, which runs are still going, or which ones are worth reading. The
+first piece of a tracker is a name for each run that nobody has to choose, and an index.
+
+\begin{definition}[Experiment tracker]\label{def:dt:experiment-tracking:tracker}
+An \emph{experiment tracker}\index{experiment tracker} records, for every run, what it was given (configuration, code, data, environment,
+command), what it produced (metrics and files) and how it ended, in one place, so that runs can be found, compared and traced without
+running them again.
+\end{definition}
+
+\begin{definition}[Run identifier]\label{def:dt:experiment-tracking:runid}
+A \emph{run identifier}\index{run identifier} is a name given to a run by the tracker, unique among all runs, that never changes and is
+never reused; everything recorded about the run is filed under it.
+\end{definition}
+
+\omcode{code/lab/tracker.py}{121}{150}{\texttt{lab/tracker.py}: \texttt{start\_run} draws a random identifier of 48 bits, writes the run's
+record by atomic replacement, and adds a line to the index; with \texttt{resume=True} it continues a run that
+exists.}\label{lst:dt:experiment-tracking:start}
+\omcode{code/distributed/22-experiment-tracking/steps/s03_index.py}{1}{18}{A new file: six runs of a small sweep, each started by
+\texttt{start\_run}, and the index read back.}\label{lst:dt:experiment-tracking:index}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s03_index.txt}{Twelve lines in the index: each run started and
+finished.}
+
+Every write to the index and to a run's metrics is one \texttt{write} call on a file opened with \texttt{O\_APPEND}, as in
+chapter~\ref{ch:dt:observability}: lines from several processes never interleave. The record itself, \texttt{run.json}, is replaced
+through a temporary file and a rename, chapter~\ref{ch:dt:project-a-fault-tolerant-trainer}'s atomic replacement, so a reader sees the old
+record or the new one and never half of each. A random identifier needs no coordination between people or machines: anyone can start a
+run anywhere. The price is the chance that two runs draw the same one, which the weekend problem computes.
+\Cref{fig:dt:experiment-tracking:layout} shows what lives where.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,node distance=0.45cm and 0.8cm,execute at begin node={\hyphenpenalty=10000},
+  file/.style={draw,fill=omDef!10,align=left,text width=4.4cm},
+  ext/.style={draw,rounded corners,fill=omDated!15,align=center,text width=2.8cm}]
+\node[file] (index) {\texttt{index.jsonl}\\ one line per event: run, name, started, resumed, finished};
+\node[file,below=0.9cm of index] (record) {\texttt{<id>/run.json}\\ name, config, code hash and files, data hash, environment, command,
+parent, attempts, status};
+\node[file,below=of record] (metrics) {\texttt{<id>/metrics.jsonl}\\ step, attempt, rank, metrics};
+\node[file,below=of metrics] (artifacts) {\texttt{<id>/artifacts.jsonl}\\ path, sha256, bytes, step};
+\node[ext,right=of record] (code) {the code files and data files, by hash};
+\node[ext,right=of artifacts] (ckpt) {checkpoints and other files, by path and hash};
+\node[ext,left=1.5cm of record] (parent) {the parent run's \texttt{run.json}};
+\draw[->] (index) -- node[right,font=\scriptsize]{identifier} (record);
+\draw[->] (record) -- (code);
+\draw[->] (record) -- (metrics);
+\draw[->] (metrics) -- (artifacts);
+\draw[->] (artifacts) -- (ckpt);
+\draw[->] (record.west) -- node[above,font=\scriptsize]{parent} (parent.east);
+\end{tikzpicture}
+
+\omcaption{One root of \texttt{lab.tracker}. The index finds runs; each run's record says what it was given; its metrics and artifacts say
+what it produced; hashes and the parent pointer say where it came from.}\label{fig:dt:experiment-tracking:layout}
+\end{omfigure}
+
+\section{Capturing the facts automatically}\label{sec:dt:experiment-tracking:capture}
+
+Facts that a person has to remember to write down are the ones missing when they are needed. So the tracker takes them itself: the hash
+of every source file of the repository the process has imported, the hash of the data files it is told about, the versions of Python,
+PyTorch and NumPy, the processor and the number of threads, and the command line. It records nothing about who ran the job or what the
+machine is called, which a result does not depend on.
+
+\omcode{code/distributed/22-experiment-tracking/steps/s04_capture.py}{1}{26}{A new file: what the tracker captures, then a code hash that
+sees only part of the code.}\label{lst:dt:experiment-tracking:capture}
+
+\begin{failure}{wrong}{A code hash that misses the change}\label{brk:dt:experiment-tracking:codehash}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s04_capture.txt}{Measured on a laptop: the captured facts, which depend on the machine;
+then a change in a module the script imports, which the hash of the script alone does not see.}
+
+The code that ran is not the file that was started: here it is that file, the chapter's helper and six files of the lab. A hash of the
+script alone stays the same when the learning rate changes in the module it imports, and two runs with different code look identical. The
+same failure in its usual form is a code version taken from \texttt{git rev-parse HEAD}: the commit names the code as it was committed,
+not as it is in the working tree, so every uncommitted change is invisible. Nothing in this book's repository is committed, which is why
+the tracker hashes the files it imported rather than asking git. A tracker that does use git must record the diff from the commit as well,
+as one of the tools in \cref{dat:dt:experiment-tracking:tools} does.
+\end{failure}
+
+\section{Queries and comparisons}\label{sec:dt:experiment-tracking:queries}
+
+With a record per run, ``which runs used a learning rate of 0.003?'' is a filter, and ``which run was best?'' is a sort.
+
+\omcode{code/distributed/22-experiment-tracking/steps/s05_query.py}{1}{35}{A new file: a sweep of six runs, two queries, and a table of
+every run, best first.}\label{lst:dt:experiment-tracking:query}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s05_query.txt}{The runs a query finds, and the table.}
+
+The table says what the sweep found: the learning rate decides, and the seed moves the result by up to 0.08. Now the question
+from the opening: two runs end apart; why?
+
+\omcode{code/distributed/22-experiment-tracking/steps/s06_diff.py}{1}{21}{A new file: two runs, and every field in which their records
+differ.}\label{lst:dt:experiment-tracking:diff}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s06_diff.txt}{Three differences: two in the configuration, one in the
+environment.}
+
+The answer is three lines, read from the records: \texttt{final\_v2} had a higher learning rate, another seed and two threads. The
+code, the data and the command are the same, so they are not listed. The diff does not say which difference made the 0.6 between 5.246 and
+4.645; the sweep of \cref{lst:dt:experiment-tracking:query} does, since it varied one thing at a time. Exercise~3 checks whether the
+threads mattered.
+
+\section{Crashes and half-written lines}\label{sec:dt:experiment-tracking:crashes}
+
+A run killed while it writes its metrics leaves the last line unfinished. An append of one line in one \texttt{write} call does not tear on
+a local disk, but a buffered writer that flushes a full buffer in the middle of a line makes two calls, and a kill can fall between them.
+
+\begin{failure}{crashes}{A half-written last line}\label{brk:dt:experiment-tracking:torn}
+\omcode{code/distributed/22-experiment-tracking/steps/s07_torn.py}{1}{40}{A new file: the run's process writes half a line and is killed;
+then two readers.}\label{lst:dt:experiment-tracking:torn}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s07_torn.txt}{The reader that trusts every line crashes on the run it was meant
+to show.}
+
+The obvious reader parses every line and dies on the last one, so a crash of the run becomes a crash of every dashboard that reads it,
+exactly when someone wants to know what happened. The tracker's reader parses what it can, counts what it cannot, and returns the twelve
+steps the run completed. One more detail is in \cref{lst:dt:experiment-tracking:start}: when the run resumes, the tracker first ends the
+torn line, or the first line of the new attempt would be appended to the fragment and lost with it (exercise~1).
+\end{failure}
+
+\section{Ranks and restarts}\label{sec:dt:experiment-tracking:ranks}
+
+A data-parallel run is several processes, and each of them runs the logging code unless told otherwise.
+
+\omcode{code/distributed/22-experiment-tracking/steps/s08_ranks.py}{1}{34}{A new file: four ranks on chapter~2's mesh, each logging its
+loss to the same run.}\label{lst:dt:experiment-tracking:ranks}
+\omcode{code/distributed/22-experiment-tracking/steps/s08_ranks.py}{37}{61}{The same file, continued: the launch, twice, without and with a
+rank column.}\label{lst:dt:experiment-tracking:rankslaunch}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s08_ranks.txt}{Four rows per step, with four different losses; with the rank
+recorded, the reader can keep rank~0's.}
+
+Each rank's loss is the loss of its own quarter of the batch, so the four rows of a step disagree, and a reader that keeps ``the row of
+step 50'' keeps whichever rank wrote last, which changes from run to run. There are two fixes. Log on rank~0 only, which is simplest and
+loses the other ranks' numbers, among them the ones chapter~\ref{ch:dt:keeping-a-large-run-healthy} needed to find a bad rank; or record
+the rank in every row, as here, and let the reader choose. The mean over ranks, the loss of the whole batch, needs one more \omterm{def:dt:collectives-from-scratch:collective}{collective},
+and exercise~4 of chapter~\ref{ch:dt:keeping-a-large-run-healthy} showed why the per-rank numbers are worth keeping as well.
+
+A restart is the other way to log a step twice. The run of the next listing saves a checkpoint every 100 steps, is killed at step 250, and
+resumes from step 200 under the same identifier: steps 200 to 240 are logged once by each attempt.
+
+\begin{failure}{wrong}{A restarted run that logs its steps twice}\label{brk:dt:experiment-tracking:restart}
+\omcode{code/distributed/22-experiment-tracking/steps/s09_restart.py}{1}{34}{A new file: a run that saves at the top of every hundredth
+step, killed at 250 and resumed from 200.}\label{lst:dt:experiment-tracking:restart}
+\omcode{code/distributed/22-experiment-tracking/steps/s09_restart.py}{37}{54}{The same file, continued: the log read in the order it was
+written, and by step.}\label{lst:dt:experiment-tracking:restartread}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s09_restart.txt}{Thirty-six lines for thirty-one steps; read in file order the
+curve runs back from 240 to 200.}
+
+A chart drawn from the lines in file order runs forward to step 240 and then jumps back to 200, the zigzag of
+\cref{fig:dt:experiment-tracking:zigzag}. A mean over the lines counts steps 200 to 240 twice, and since those are late steps with low
+losses it reports 5.0976 against 5.1293 over the steps: the run looks better than it was. Read by step, keeping the line of the newest
+attempt, the log is the run that happened. Here the repeated steps are identical in both attempts, because the checkpoint holds the
+weights, the optimiser and the data generator, saved at the top of a step, before its batch is drawn; chapter~14 explains why each is
+needed. When the resume is not exact, the two attempts disagree about those steps, and only the newest describes the model that went on
+(exercise~4).
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xmin=0,xmax=300,ymin=4.6,ymax=6.4,xlabel={step},ylabel={training loss},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.97,0.97)},anchor=north east},table/col sep=comma]
+\addplot[omThm,thick,mark=*,mark size=1pt] table[x=step,y=train]{figdata/distributed/22-experiment-tracking/file_order.csv};
+\addplot[omDef,very thick,dashed] table[x=step,y=train]{figdata/distributed/22-experiment-tracking/by_step.csv};
+\legend{lines in the order written,by step (newest attempt)}
+\draw[->,omThm] (axis cs:252,5.4) -- node[above,font=\scriptsize]{back to 200} (axis cs:205,5.4);
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The training loss of the run of \cref{lst:dt:experiment-tracking:restart}, every ten steps. Joined in the order the lines were
+written, the curve reaches step 240, jumps back to 200 and runs over itself; read by step, it is one curve. Data: \texttt{fig\_all.py}.}\label{fig:dt:experiment-tracking:zigzag}
+\end{omfigure}
+
+\section{Where a run came from}\label{sec:dt:experiment-tracking:lineage}
+
+A run that starts from another run's checkpoint inherits everything that run was given. To answer ``what data is in this model?'' the
+tracker must follow the chain.
+
+\begin{definition}[Lineage]\label{def:dt:experiment-tracking:lineage}
+The \emph{lineage}\index{lineage} of a run is the chain of runs and data it descends from: its parent run, whose checkpoint it started
+from, that run's parent, and so on, each with the data it read.
+\end{definition}
+
+\omcode{code/distributed/22-experiment-tracking/steps/s10_artifacts.py}{1}{39}{A new file: a run saves a checkpoint and records it; a second
+run continues from it; the \omterm{def:dt:experiment-tracking:lineage}{lineage}, and a checkpoint changed after the fact.}\label{lst:dt:experiment-tracking:artifacts}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s10_artifacts.txt}{The \omterm{def:dt:experiment-tracking:lineage}{lineage}, the recorded checkpoint, and the hash that
+catches one appended byte.}
+
+The checkpoint is recorded by path and by hash. The path says where to find it; the hash says whether what is there now is what the run
+wrote, and one appended byte is enough for it to say no. A tracker that records only paths cannot tell a checkpoint from a file that has
+since been overwritten with the same name. The \omterm{def:dt:experiment-tracking:lineage}{lineage} is two runs long here, both on the same corpus; in Book~9, where models are
+fine-tuned from fine-tuned models on mixtures of data, it is the only way to answer which data a model has seen.
+
+\section{Picking the best is an experiment too}\label{sec:dt:experiment-tracking:best}
+
+A tracker makes it easy to run twenty seeds of one configuration and keep the best. The best is then chosen by a number, and that number
+is no longer an honest estimate of how good the chosen run is.
+
+\begin{failure}{wrong}{The winner reported by the number that chose it}\label{brk:dt:experiment-tracking:curse}
+\omcode{code/distributed/22-experiment-tracking/steps/s11_best_of.py}{1}{36}{A new file: twenty seeds, each scored on 32 windows of the
+selection half and on 256 windows of the report half.}\label{lst:dt:experiment-tracking:best}
+\omoutput{code/distributed/22-experiment-tracking/outputs/s11_best_of.txt}{The winner by the selection number, and how optimistic that
+number is about it.}
+
+Every run's report number is lower than its selection number, by 0.077 on average: the two halves of the validation text differ, for every
+run alike. Against that common gap, seed~7's selection number is optimistic by 0.0361: it was chosen partly for being lucky on those 32
+windows. Here seed~7 is also the best run on the report windows, so the choice was right; only the number that chose it overstates its
+lead. That is the winner's curse, and it grows with the number of runs compared, as \cref{fig:dt:experiment-tracking:curse} shows.
+Report the winner on data that took no part in choosing it. When many configurations are compared, the question of which differences are
+real becomes one of multiple comparisons, which Book~11, chapter~2, treats.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.2cm,xmin=0,xmax=21,ymin=-0.005,ymax=0.045,xlabel={seeds tried, $k$},
+  ylabel={optimism of the winner},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  scaled y ticks=false,ytick={0,0.01,0.02,0.03,0.04},yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2},table/col sep=comma]
+\addplot[omThm,thick,mark=*,mark size=1.3pt] table[x=k,y=optimism]{figdata/distributed/22-experiment-tracking/curse.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{How much lower the winner's selection number is than its report number, beyond the gap common to all runs, when the best of $k$
+seeds is chosen on 32 windows; averaged over subsets of the twenty real runs of \cref{lst:dt:experiment-tracking:best}. Data:
+\texttt{fig\_all.py}.}\label{fig:dt:experiment-tracking:curse}
+\end{omfigure}
+
+\section{Off the shelf}\label{sec:dt:experiment-tracking:tools}
+
+Nobody needs to write a tracker for a team; the point of writing one is to know what to ask of the one you adopt. The questions of this
+chapter make a checklist: does it record the code as it ran, uncommitted changes included; the data, by content; the environment; the
+rank of every row and the attempt of every restart; does its reader survive a torn line; can it trace a run to its parents; and where do
+the records live, and under what licence or terms.
+
+\begin{dated}{2026-11}{Four trackers}\label{dat:dt:experiment-tracking:tools}
+\textbf{MLflow} (Apache License 2.0) records each run's parameters, metrics, start and end times and output files, and sets system tags
+such as the source file and, when run from a git repository, the commit; without a server it writes to a local \texttt{mlruns} directory,
+and it can use a database and a remote artifact store. \textbf{Weights \& Biases} has an MIT-licensed client and a hosted service that
+needs an account, with a self-hosted server as an option; it logs system metrics and the console automatically, and with its code saving
+turned on, the latest git commit, a \texttt{diff.patch} of uncommitted changes and \texttt{requirements.txt}. \textbf{TensorBoard} (Apache
+License 2.0) is ``a suite of web applications for inspecting and understanding'' runs, reading the summaries a program writes; it records
+what it is given. \textbf{Aim} (Apache License 2.0) describes itself as an open-source, self-hosted \omterm{def:dt:experiment-tracking:tracker}{experiment tracker}. Licences, features
+and terms change; check each against its own pages.
+\end{dated}
+
+\begin{omsources}
+\item MLflow documentation, ``MLflow Tracking'' and ``Tracking API'' (system tags), and the \texttt{mlflow/mlflow} repository.
+\item Weights \& Biases documentation, ``Log objects and media'' (what is logged automatically), and the \texttt{wandb/wandb} repository.
+\item The \texttt{tensorflow/tensorboard} and \texttt{aimhubio/aim} repositories.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:experiment-tracking:1}
+Run \texttt{exercises/newline\_repair.py}. A run leaves a torn last line, then resumes and logs one more step, with and without the
+tracker's repair. How many lines does the file hold, and which steps does the reader keep?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:experiment-tracking:2}
+Run \texttt{exercises/lost\_index.py}. The index is deleted. Which questions can the run directories still answer, and what is lost with
+the index?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:experiment-tracking:3}
+Run \texttt{exercises/same\_config.py}: a run, the same run again, and the same run with two threads. What does \texttt{diff\_runs} report
+for each pair, and do the validation losses differ? Is a difference in the record always a difference in the result?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:experiment-tracking:4}
+Run \texttt{exercises/inexact\_resume.py}: the restart of \cref{lst:dt:experiment-tracking:restart}, resumed without the data generator's
+state. Compare the repeated steps in the two attempts, and the final validation loss with that of the exact resume. Which reading of the
+log describes the model that came out?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:experiment-tracking:5}
+Run \texttt{exercises/winners\_curse.py}. How does the optimism of the winner grow with the number of seeds tried, and why is it zero for
+one seed?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:experiment-tracking:6}
+Run \texttt{exercises/select\_windows.py}: the same twenty runs, the winner chosen on 8, 32, 128 or 512 selection windows. Does the
+winner change? How does its optimism change, and why is it not a smooth curve?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:experiment-tracking:7}
+Run \texttt{exercises/cycle.py}. A hand edit makes two runs each other's parent. What would a \omterm{def:dt:experiment-tracking:lineage}{lineage} function without a check do, what
+does \texttt{lab.tracker.lineage} do, and how could a tracker prevent the edit in the first place?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:experiment-tracking:8}
+Run \texttt{exercises/zombie.py}. The first attempt of a run was not dead and goes on logging after the second has started. Compare
+keeping the last line written for each step with keeping the newest attempt's. How could the tracker stop the old process from writing at
+all?
+\end{exercise}
+
+\section{Problem: Which run was it}\label{sec:dt:experiment-tracking:problem}
+
+\begin{problem}[{Weekend problem --- Which run was it}]\label{pb:dt:experiment-tracking:1}
+A team gives each run a random identifier of $b$ bits and starts $k$ runs over the life of its tracker. The script
+\texttt{exercises/weekend.py} evaluates what follows.
+
+\textbf{Part I: the chance of a shared identifier.}
+\begin{enumerate}
+\item Show that the chance that some two of $k$ identifiers agree is close to $1 - e^{-k(k-1)/2^{b+1}}$, and evaluate it for $b$ of 16,
+24, 28, 32 and 48, at 1\,000 runs and at 365\,000.
+\item Seven hex digits, the length git shows for a commit by default, are 28 bits. How safe are they as \omterm{def:dt:experiment-tracking:runid}{run identifiers}?
+\end{enumerate}
+
+\textbf{Part II: the birthday budget.}
+\begin{enumerate}[resume]
+\item Invert the formula: how many bits does a team need for a chance of one in a million, or one in a hundred, over a year of 100,
+1\,000 or 10\,000 runs a day?
+\item The tracker of this chapter uses 48 bits. For which teams is that enough?
+\end{enumerate}
+
+\textbf{Part III: what a collision does.}
+\begin{enumerate}[resume]
+\item Draw 16-bit identifiers until two agree, many times. Compare the mean with $\sqrt{\pi 2^{16}/2} + 1$.
+\item What does \texttt{lab.tracker} do when a second run draws an identifier that exists? What would a tracker that resumed any existing
+identifier do, and which failure of this chapter would that resemble?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:experiment-tracking:1}
+What do you record for every training run, and why each item?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:experiment-tracking:2}
+Two runs that should be the same end with different losses. How do you find out why?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:experiment-tracking:3}
+Your team needs experiment tracking. Do you build it or buy it, and what do you check before adopting a tool?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:experiment-tracking:4}
+A data-parallel job is restarted twice during a run. What goes wrong in its logs, and how do you design the logging so it does not?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:experiment-tracking:5}
+You ran fifty configurations and want to report the best. What number do you report, and why?
+\end{interviewq}

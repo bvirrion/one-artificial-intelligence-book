@@ -1,0 +1,156 @@
+\section*{Chapter \ref{ch:dt:data-parallelism} --- Data Parallelism}
+
+\begin{solution}{exo:dt:data-parallelism:1}
+Write $\ell_t$ for the loss of token $t$. The batch's loss is $\frac{1}{NT}\sum_t \ell_t$ and slice $i$'s is $\frac{P}{NT}\sum_{t \in i} \ell_t$. The mean of the
+slice losses is $\frac{1}{P}\sum_i \frac{P}{NT}\sum_{t \in i}\ell_t = \frac{1}{NT}\sum_t \ell_t$, and the gradient is linear, so the same holds for the
+gradients. The proof uses that every slice holds the same number of tokens, $NT/P$. With padding, each slice divides by its own count of real tokens,
+and the counts differ: the slices are then unequal, as in \cref{brk:dt:data-parallelism:unequal}, and the fix is to \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} the sums of losses and
+the counts of tokens separately.
+\end{solution}
+
+\begin{solution}{exo:dt:data-parallelism:2}
+It repairs the module's parameters and buffers only. It does not repair the random streams: if each rank seeds its generator by its rank, the dropout
+masks and the data order differ by rank, which is right for the data only if it was meant. Nor does it repair anything outside the module, such as an
+optimiser state or a step counter restored from different files on different ranks: the \omterm{def:dt:data-parallelism:dp}{replicas} would then take different steps from the first
+update and drift apart, with no error.
+\end{solution}
+
+\begin{solution}{exo:dt:data-parallelism:3}
+$37\,376 \times 4 = 149\,504$ bytes per step, far below 25\,MiB ($26\,214\,400$ bytes), so one bucket. A cap of 0.01\,MiB is $10\,485.76$ bytes, about
+2\,621 floats. Parameters enter buckets whole, in the order their gradients complete, and a bucket closes once it reaches the cap. The head's bias (512)
+then its weight (16\,384) make 16\,896; the value, key and query matrices of 1\,024 each make 3\,072; the position (1\,024) and token (16\,384)
+embeddings make 17\,408.
+\end{solution}
+
+\begin{solution}{exo:dt:data-parallelism:4}
+The script prints a ratio of norms of 4.0000 when the loss is not scaled, and 1.0000 with a difference of $2.79 \times 10^{-9}$ once each micro-batch's
+loss is divided by 4. Each backward pass adds the gradient of a mean over 8 windows, so four of them add to four times the mean over 32; dividing each loss
+by the number of micro-batches fixes it. With DDP and \texttt{no\_sync}, each rank accumulates the scaled gradients of its four micro-batches, and the
+final \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} averages these over the ranks: the gradient of a global batch of $4 \times 32$ windows when each rank's slice holds 32.
+\end{solution}
+
+\begin{solution}{exo:dt:data-parallelism:5}
+Without the sync each rank's running mean comes from its own data only, and the data is shifted by the rank, so the four values differ. The linear layer
+before the normalisation maps the shift to a lower first feature, which is why the values fall with the rank here. With the sync, each forward pass
+starts from rank 0's buffers: rank 0's value is unchanged, the others are rank 0's buffers after two steps updated once with their own third batch. Two
+fixes: compute the batch statistics over all ranks in every forward pass, which is what PyTorch's \texttt{SyncBatchNorm} module is for, at the price of
+small \omterm{def:dt:collectives-from-scratch:collective}{collectives} inside every forward pass of every normalisation layer; or average the buffers across ranks with one \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} before each evaluation
+and each checkpoint, which costs almost nothing but leaves each rank normalising with its own statistics during training.
+\end{solution}
+
+\begin{solution}{exo:dt:data-parallelism:6}
+With $\bar g_1, \bar g_2, \bar g_3$ the gradients of ranks 1 to 3, the third step's gradient is $(0 + \bar g_1 + \bar g_2 + \bar g_3)/4 = \frac{3}{4}\cdot\frac{1}{3}\sum_i \bar g_i$:
+a step in the direction of the three slices, three quarters as long. The documentation says that dividing by the initial \omterm{def:dt:collectives-from-scratch:rank}{world size} ensures that every
+input sample, including the uneven ones, has equal weight in the global gradient. With \texttt{divide\_by\_initial\_world\_size=False} DDP divides by the
+number of ranks still active, 3, which gives the mean over the remaining slices, like training that step on a smaller world.
+\end{solution}
+
+\begin{solution}{exo:dt:data-parallelism:7}
+For $g > 0$, $u(g) = \eta\, g/(g + \epsilon)$ and $u'(g) = \eta\,\epsilon/(g + \epsilon)^2$, so $\delta$ moves the update by about $\eta\,\epsilon\,\delta/(g + \epsilon)^2$.
+It is largest as $g \to 0$, where it is $\eta\,\delta/\epsilon$: with $\eta = 3 \times 10^{-3}$ and $\epsilon = 10^{-8}$, a rounding difference is multiplied by
+$3 \times 10^5$. The script finds the largest gradient difference, $2.79 \times 10^{-9}$, at a large entry where it does nothing; the largest update difference,
+$2.77 \times 10^{-6}$, is at an entry whose gradient is only $-3.43 \times 10^{-8}$, with a difference of $1.82 \times 10^{-10}$, and the formula gives
+$2.78 \times 10^{-6}$. Of the 37\,376 entries, 8\,951 have $|g| < 10^{-6}$. This is the first row of \cref{lst:dt:data-parallelism:againstone}: after one step, four ranks
+are $1.88 \times 10^{-6}$ from one process, a difference made by Adam out of a rounding in a tiny gradient.
+\end{solution}
+
+\begin{solution}{exo:dt:data-parallelism:8}
+Bucket $j$ is complete at $jB/k$ and takes $c = \alpha + S\beta/k$ to reduce. The \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} keep up when each finishes before the next bucket is ready,
+$c \le B/k$, that is $k\alpha + S\beta \le B$; then the step ends with the last bucket, at $B + \alpha + S\beta/k$, and more buckets help. When they do not keep
+up, the first starts at $B/k$ and the $k$ run back to back: the step ends at $B/k + k\alpha + S\beta$, smallest at $k = \sqrt{B/\alpha}$, where it is
+$2\sqrt{B\alpha} + S\beta$. Small buckets pay many latencies, large ones overlap little; the best size depends on $B$, $\alpha$ and $\beta$, which differ for
+every model and network. The design paper calls the bucket size the key trade-off and tells users to measure; 25\,MB is its default for when they do not.
+\end{solution}
+
+\begin{solution}{pb:dt:data-parallelism:1}
+The measured numbers come from \texttt{exercises/imbalance.py}.
+
+\textbf{1.} The batch's loss is the mean over its $N$ windows, $\frac{1}{N}\sum_i n_i \bar\ell_i$, whose gradient is $\sum_i (n_i/N)\,\bar g_i$.
+
+\textbf{2.} Each window's gradient has mean $\mu$, so each $\bar g_i$ does, and so does any average of them with weights adding to 1.
+
+\textbf{3.} \omterm{def:dt:collectives-from-scratch:allreduce}{All-reduce}, in one tensor, the sum $n_i\bar g_i$ and the count $n_i$ appended as one extra entry; divide the summed gradient by the summed count.
+
+\textbf{4.} A window of the slice of 20 weighs $\frac{1}{4} \cdot \frac{1}{20} = \frac{1}{80}$; a window of a slice of 4 weighs $\frac{1}{16}$, five times as much.
+
+\textbf{5.} The $N$ window gradients are independent with total variance $\sigma^2$, so their mean has expected squared error $\sigma^2/N$.
+
+\textbf{6.} $\bar g_i$ has expected squared error $\sigma^2/n_i$, the slices are independent, and $\frac{1}{P}\sum_i \bar g_i$ has $\frac{1}{P^2}\sum_i \sigma^2/n_i$.
+
+\textbf{7.} The harmonic mean is at most the arithmetic mean: $P/\sum_i (1/n_i) \le N/P$, which rearranges to $F \ge 1$, with equality exactly when all $n_i$ are equal.
+
+\textbf{8.} $F = \frac{32}{16}\left(\frac{1}{20} + \frac{3}{4}\right) = 2 \times 0.8 = 1.60$. The plain mean of these 32 windows is as noisy as a weighted mean of $32/1.6 = 20$.
+
+\textbf{9.} With $N = n(P + r)$ and $\sum_i 1/n_i = \big((P - 1) + 1/(1 + r)\big)/n$, $F = \frac{(P + r)\,(P - 1 + 1/(1 + r))}{P^2}$, which tends to 1 as $P \to \infty$:
+one large slice among many hardly matters. Many small slices among large ones do.
+
+\textbf{10.} The script measured a ratio of mean squared errors of 1.59 over 200 batches, against $F = 1.60$.
+
+\textbf{11.} Write the error against the reference as the error against $\mu$ plus the reference's own error. The two are independent, so the cross term
+vanishes on average and both mean squared errors gain the reference's squared error, about $\sigma^2/4\,096$. Adding the same amount to both moves the ratio
+towards 1: here from 1.600 to about 1.595.
+
+\textbf{12.} Independence: two windows that overlap share tokens, and their gradients are correlated. With random starts among 237\,130 training tokens,
+two windows of 32 overlap with probability about $63/237\,130$, so a batch of 32 rarely holds such a pair, and the variances of Part~II hold nearly exactly.
+
+\textbf{13.} When slice sizes depend on content: a rank that holds long documents gets fewer windows per document, or a rank fed from another source gets
+fewer examples. The plain mean then over-weights the small slices' data at every step, and the model is trained on a different mixture than the one sampled.
+
+\textbf{14.} At most $Pb - 1$ windows, one fewer than a global batch.
+
+\textbf{15.} $Pb = 2\,048$ and $10^6 = 488 \times 2\,048 + 576$: 576 windows, 0.058\,\% of the epoch.
+
+\textbf{16.} Weighted correctly, the last step's gradient has expected squared error $\sigma^2/576$, $2\,048/576 = 3.6$ times that of a full step; $F$ does not
+enter, since the weights are right. A plain mean of uneven slices would multiply this by its $F$ again.
+
+\textbf{17.} The active ranks' slices are summed and divided by $P$ rather than by $P - k$: the step is $(P - k)/P$ of a correctly weighted step on the remaining data.
+
+\textbf{18.} Pretraining: drop the incomplete batch; 0.06\,\% of an epoch is nothing against a million steps, and every step keeps the same size and weights.
+Fine-tuning for two hundred steps on a small set: keep every example, with even shards where possible, or the last batch weighted correctly, since a dropped
+batch can be a noticeable share of the data and of its rare cases.
+\end{solution}
+
+\begin{solution}{iq:dt:data-parallelism:1}
+At construction: it \omterm{def:dt:collectives-from-scratch:collective}{broadcasts} rank 0's parameters and buffers to every rank, groups the parameters into buckets, and registers a hook on each parameter.
+At each step: optionally copies rank 0's buffers at the start of the forward pass; in the backward pass, as each gradient completes its hook copies it into
+its bucket, and a full bucket is all-reduced while the pass continues; when backward returns, every gradient is the mean over ranks. The optimiser then runs
+locally on every rank, the same step on the same weights.
+\iqlookfor{the construction \omterm{def:dt:collectives-from-scratch:collective}{broadcast}, buckets and hooks with overlap, and a local optimiser step.}
+\end{solution}
+
+\begin{solution}{iq:dt:data-parallelism:2}
+Averaging gradients before the step makes each step exactly a step of the large batch, so the \omterm{def:dt:data-parallelism:dp}{replicas} never diverge and the optimiser's state, built from those
+gradients, is identical everywhere. Averaging weights after local steps is a different algorithm: each optimiser, Adam especially, works on its own gradients and
+its own state, and the average of the updated weights is not the update of the averaged gradient. It also moves the same number of bytes per exchange. Weight
+averaging after several local steps does exist, to communicate less often, and chapter~9 prices it.
+\iqlookfor{equivalence with large-batch training, optimiser state, and awareness of local-SGD methods.}
+\end{solution}
+
+\begin{solution}{iq:dt:data-parallelism:3}
+Some parameter did not take part in the loss, so its gradient never arrived and its bucket's reduction never finished; DDP noticed at the next step. Options: make
+every parameter take part, for instance by removing the unused one or freezing it; pass \texttt{find\_unused\_parameters=True}, which costs
+a graph walk and a small \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} per step; or, if the set of used parameters is the same every step, declare the graph static.
+\iqlookfor{the mechanism, why it fails at the second step, and the cost of the flag.}
+\end{solution}
+
+\begin{solution}{iq:dt:data-parallelism:4}
+Uneven inputs: one rank's shard has fewer batches, it leaves the loop, and the others wait in an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} it never joins, until the timeout. Confirm by logging the
+number of batches per rank, or the step at which each rank leaves the loop; a stack dump of the waiting ranks shows them inside the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}. Fix by making the shards
+even, dropping the last incomplete batch, or training inside \texttt{Join}.
+\iqlookfor{the one rank that does not hang as the clue, and a way to prove it before fixing.}
+\end{solution}
+
+\begin{solution}{iq:dt:data-parallelism:5}
+Batch normalisation computes its statistics per GPU, over the local batch of one eighth of the size, so training normalises with noisier statistics than on one GPU. And
+the running statistics saved for evaluation are one rank's, from one shard, not the whole data's, if buffers are synced from rank 0. Synchronised batch
+normalisation, or averaging the buffers before evaluation, addresses each.
+\iqlookfor{the local batch size of the statistics, and whose buffers end up in the checkpoint.}
+\end{solution}
+
+\begin{solution}{iq:dt:data-parallelism:6}
+Gradients complete in reverse order during backward. DDP puts parameters into buckets in about that order and \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} each bucket as soon as it is full, while backward
+computes the earlier layers. The overlap ends with the last bucket, which can only start when backward ends, and it needs the buckets to be reduced in the same order on every
+rank, so a late bucket delays all after it. Small buckets overlap more but pay a latency each; large ones the opposite. Choose by measuring the step time over a few bucket
+sizes on the real model and network, starting from the default.
+\iqlookfor{the reverse order, the last bucket as the limit, the latency-overlap trade-off, and measuring.}
+\end{solution}

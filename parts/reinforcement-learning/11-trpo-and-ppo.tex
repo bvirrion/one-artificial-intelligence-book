@@ -1,0 +1,343 @@
+\chapter{TRPO and PPO}\label{ch:rl:trpo-and-ppo}
+
+Take a policy that balances the pole for 142 to 271 moves, collect one more batch, and step its parameters a distance of 1 along that batch's gradient. The policy now lasts 13 to 66 moves. The step looked small: 4\,610 parameters, each moved by 0.015 on average (root mean square). But the distance that mattered is between the two policies, and that was a KL divergence of 0.3 to 2.1. In supervised learning a bad step is forgiven, because the next batch comes from the same data. Here the policy collects its own data, so a bad step also makes the next batch worse. This chapter's two algorithms measure a step by how much it changes the policy, not the parameters.
+
+\section{A step that ruins the data}
+
+The setup is \cref{ch:rl:actor-critic-and-gae}'s, larger: 8 carts, batches of 128 moves each, so 1\,024 moves per batch, GAE with $\lambda = 0.95$, and actor and critic networks with two hidden layers of 64. We judge a policy by the mean length of 20 episodes it plays as it acts in training, sampling its actions.
+
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s01_big_step.py}{1}{32}{A new file: the networks, and one batch of 1\,024 moves with its advantages.}\label{lst:rl:trpo-and-ppo:batch}
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s01_big_step.py}{35}{67}{Add the \omterm{def:rl:policy-gradients:pg}{policy gradient} step of \cref{ch:rl:actor-critic-and-gae}, the score of a policy, and the KL divergence between two policies on a batch's states.}\label{lst:rl:trpo-and-ppo:train}
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s01_big_step.py}{69}{85}{Add the experiment: 150 batches of training, one step of length 1 uphill, then 25 more batches.}\label{lst:rl:trpo-and-ppo:bigstep}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s01_big_step.txt}{One step, and every seed falls to between 13 and 66 moves. 25 batches later they are back between 85 and 256.}
+
+CartPole forgives: even a policy that falls in 13 moves collects data from which the gradient can climb again, and 25 batches later the five seeds are back between 85 and 256. The step cost those 25 batches. On a task where a bad policy sees nothing useful, it could cost the run.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5cm,xlabel={seed},ylabel={mean episode length},xmin=-0.5,xmax=4.5,xtick={0,1,2,3,4},ymin=0,ymax=300,legend pos=outer north east,legend style={font=\small}]
+\addplot[omThm,only marks,mark=square*] table[x=seed,y=before,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/bigstep.csv};
+\addplot[omDef,only marks,mark=triangle*,mark size=3pt] table[x=seed,y=after,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/bigstep.csv};
+\addplot[black!60,only marks,mark=o] table[x=seed,y=later,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/bigstep.csv};
+\legend{before, after the step, 25 batches later}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The five seeds of \cref{lst:rl:trpo-and-ppo:bigstep}: one step of length 1 in parameter space, along the gradient, takes each policy down to 13--66 moves.}\label{fig:rl:trpo-and-ppo:bigstep}
+\end{omfigure}
+
+A slower way to take too large a step is to use each batch more than once. Collecting 1\,024 moves costs far more than a gradient step on them, so it is tempting to take many steps per batch: 10 passes, or epochs, each in 4 minibatches of 256.
+
+\begin{failure}{nolearn}{Ten epochs of plain policy gradient}\label{brk:rl:trpo-and-ppo:reuse}
+\omcodes{code/reinforcement-learning/11-trpo-and-ppo/steps/s02_reuse.py}{40-53,75-81}{In \cref{lst:rl:trpo-and-ppo:train}, replace \texttt{train}: 40 steps per batch, and the KL each batch's steps moved the policy. Replace the experiment by 60 batches of training.}\label{lst:rl:trpo-and-ppo:reuse}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s02_reuse.txt}{Three seeds of five learn to fall: 9.3 to 9.5 moves. Some batch moved them by a KL of 16 to 76.}
+The \omterm{def:rl:policy-gradients:pg}{policy gradient} is the gradient at the policy that collected the batch. After the first step it is the gradient of something else: the loss still weights each action's log-probability by an advantage measured under the old policy, and nothing stops it from pushing a probability to 0 or 1. Three seeds took a step that moved the policy by a KL of 16 or more, landed on a policy that pushes the cart over in 9 moves, and stayed there: such a policy has nothing left to explore. The other two survived to 500, after steps of KL 2.0 and 3.3. \Cref{exo:rl:trpo-and-ppo:6} shows that one bug in \omterm{def:rl:trpo-and-ppo:ppo}{PPO} brings this failure back exactly.
+\end{failure}
+
+\section{How far a policy may move}
+
+What we want to maximise is the change in return, $J(\pi') - J(\pi)$, before we have any data from $\pi'$. One identity says what it is.
+
+\begin{definition}[Performance difference lemma]\label{def:rl:trpo-and-ppo:pdl}
+For any two policies, $J(\pi') - J(\pi) = \frac{1}{1 - \gamma}\,\mathbb{E}_{s \sim d^{\pi'}}\,\mathbb{E}_{a \sim \pi'(\cdot \mid s)}\bigl[A^\pi(s, a)\bigr]$, where $d^{\pi'}$ is the normalised discounted distribution of the states $\pi'$ visits. This is the \emph{performance difference lemma}\index{performance difference lemma}: the new policy's gain is the old policy's advantage, averaged over the new policy's actions and states.
+\end{definition}
+
+The actions of $\pi'$ we can reweight; its states we can't, since we have none. Replace them by the old states.
+
+\begin{definition}[Surrogate objective, importance ratio]\label{def:rl:trpo-and-ppo:surrogate}
+The \emph{surrogate objective}\index{surrogate objective} of $\pi_\theta$ around $\pi_{\text{old}}$ is
+\[
+L(\theta) = \mathbb{E}_{(s, a) \sim \pi_{\text{old}}}\bigl[\rho_\theta(s, a)\,A^{\pi_{\text{old}}}(s, a)\bigr], \qquad \rho_\theta(s, a) = \frac{\pi_\theta(a \mid s)}{\pi_{\text{old}}(a \mid s)},
+\]
+computed from samples of the old policy. $\rho_\theta$ is the \emph{importance ratio}\index{importance ratio}, the importance-sampling weight of Book~1, chapter~20, for one action. At $\theta = \theta_{\text{old}}$ every ratio is 1, and the gradient of $L$ is the \omterm{def:rl:policy-gradients:pg}{policy gradient}.
+\end{definition}
+
+The surrogate differs from the lemma only in which states it averages over, so the two agree to first order, and drift apart as the policy changes. In a five-state MDP both can be computed exactly, along the \omterm{def:rl:policy-gradients:pg}{policy gradient} direction.
+
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s03_lemma.py}{1}{27}{A new file: a random MDP with a tabular softmax policy, solved exactly, and two distances between policies.}\label{lst:rl:trpo-and-ppo:mdp}
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s03_lemma.py}{29}{45}{Add the experiment: along the \omterm{def:rl:policy-gradients:pg}{policy gradient}, the true gain, the surrogate and \omterm{def:rl:trpo-and-ppo:trpo}{TRPO}'s bound.}\label{lst:rl:trpo-and-ppo:lemma}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s03_lemma.txt}{The gap grows with the KL: 0.002 at a KL of 0.002, 1.29 at a KL of 4.9. The bound holds, and is 270 times too large at the first step.}
+
+The lemma, with the new policy's visits, matches the true gain to $4 \times 10^{-15}$. The surrogate is 0.2291 against a true 0.2312 at the first step, and 4.61 against 5.90 at the last. The paper that introduced \omterm{def:rl:trpo-and-ppo:trpo}{TRPO} bounds the gap by $\frac{4\varepsilon\gamma}{(1 - \gamma)^2}\alpha^2$, where $\varepsilon$ is the largest $|A|$ and $\alpha$ the largest total variation distance between the two policies at any state. The bound holds on every row, and it is far too loose to choose a step: 0.589 for a gap of 0.0022. The weekend problem computes it by hand.
+
+\begin{definition}[Trust region]\label{def:rl:trpo-and-ppo:trustregion}
+A \emph{trust region}\index{trust region} is a neighbourhood of the current point in which a local model of the objective is trusted, so the step maximises the model inside it. For policies, the model is the surrogate and the neighbourhood is measured by the KL divergence of Book~1, chapter~24, between the old and the new policy.
+\end{definition}
+
+\section{The natural gradient}
+
+A KL constraint changes which direction is steepest. The plain gradient is the steepest ascent when distance is measured in parameters, and parameters are arbitrary: rescale one, and the gradient changes. Measured in KL, the distance does not depend on how the policy is written down.
+
+\begin{definition}[Fisher information matrix]\label{def:rl:trpo-and-ppo:fisher}
+The \emph{Fisher information matrix}\index{Fisher information matrix} of a policy is $F(\theta) = \mathbb{E}_{s}\,\mathbb{E}_{a \sim \pi_\theta}\bigl[\nabla_\theta\log\pi_\theta(a \mid s)\,\nabla_\theta\log\pi_\theta(a \mid s)^\top\bigr]$. It is the Hessian of $\mathrm{KL}(\pi_\theta \,\|\, \pi_{\theta + h})$ at $h = 0$, so for a small step, $\mathrm{KL} \approx \tfrac{1}{2}h^\top F h$.
+\end{definition}
+
+\begin{definition}[Natural gradient]\label{def:rl:trpo-and-ppo:natural}
+The \emph{natural gradient}\index{natural gradient} is $F^{-1}\nabla J$: the direction of steepest ascent when the length of a step is its KL divergence. A step of KL $\delta$ along a direction $d$ has length $\sqrt{2\delta/d^\top F d}$.
+\end{definition}
+
+A three-armed bandit shows the difference. The logits are $(\theta_0, c\,\theta_1, 0)$, so $c$ only rescales one coordinate, and every step moves the policy by the same KL, 0.01, along either direction.
+
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s04_natural.py}{1}{35}{A new file: a softmax with one rescaled coordinate, its exact Fisher matrix, and steps of equal KL along the plain and the \omterm{def:rl:trpo-and-ppo:natural}{natural gradient}.}\label{lst:rl:trpo-and-ppo:natural}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s04_natural.txt}{The plain gradient needs 14, 19 and 22 steps as $c$ shrinks; the \omterm{def:rl:trpo-and-ppo:natural}{natural gradient} needs 14 every time.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=8.5cm,height=6cm,xlabel={probability of arm 0},ylabel={probability of the best arm, 1},xmin=0,xmax=0.85,ymin=0,ymax=0.95,legend pos=outer north east,legend style={font=\small}]
+\addplot[omThm,thick,mark=*,mark size=1.2pt] table[x=p0,y=p1,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/path_plain_s1.csv};
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=p0,y=p1,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/path_plain_s001.csv};
+\addplot[black,thick,dashed,mark=o,mark size=1.6pt] table[x=p0,y=p1,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/path_natural_s1.csv};
+\addplot[black!50,thick,densely dotted,mark=x,mark size=2pt] table[x=p0,y=p1,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/path_natural_s001.csv};
+\legend{plain $c = 1$, plain $c = 0.01$, natural $c = 1$, natural $c = 0.01$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The paths of \cref{lst:rl:trpo-and-ppo:natural} in policy space, one mark per step of KL 0.01. The two natural paths lie on top of each other; the plain path depends on the coordinates.}\label{fig:rl:trpo-and-ppo:natural}
+\end{omfigure}
+
+For a network, $F$ has as many rows as parameters, 4\,610 here, and \omterm{def:rl:trpo-and-ppo:trpo}{TRPO} never forms it. It needs only products $Fv$, which double backward gives, through the gradient of the KL (the Hessian-vector product of Book~1, chapter~14). And it solves $Fs = g$ with a method that needs nothing else.
+
+\begin{definition}[Conjugate gradient]\label{def:rl:trpo-and-ppo:cg}
+\emph{Conjugate gradient}\index{conjugate gradient} solves $Fs = g$ for a symmetric positive definite $F$ using only products $Fv$. Each iteration moves along a new direction conjugate to the previous ones, $d_i^\top F d_j = 0$, and in exact arithmetic it is exact after as many iterations as $F$ has distinct eigenvalues.
+\end{definition}
+
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s05_cg.py}{75}{97}{In \cref{lst:rl:trpo-and-ppo:reuse}, replace the experiment: add the Fisher-vector product by double backward, with a small damping, and \omterm{def:rl:trpo-and-ppo:cg}{conjugate gradient}.}\label{lst:rl:trpo-and-ppo:cg}
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s05_cg.py}{100}{124}{Add the check: $F$ the long way, from 2\,048 score vectors, against the product and against \omterm{def:rl:trpo-and-ppo:cg}{conjugate gradient}.}\label{lst:rl:trpo-and-ppo:cgcheck}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s05_cg.txt}{The product matches $F$ to $4 \times 10^{-7}$. Only 4 of 4\,610 eigenvalues lie above the damping, and 10 iterations bring the error to $5 \times 10^{-4}$.}
+
+$F$ is nearly singular: with two actions, each state adds at most one direction of weight $\pi(1 - \pi)$, and most states here are nearly alike. The damping $0.01\,I$ makes it invertible, and \omterm{def:rl:trpo-and-ppo:cg}{conjugate gradient} converges in about as many iterations as there are large eigenvalues, plus a few.
+
+\section{TRPO}
+
+\begin{definition}[TRPO]\label{def:rl:trpo-and-ppo:trpo}
+\emph{TRPO}\index{TRPO} (\omterm{def:rl:trpo-and-ppo:trustregion}{trust region} policy optimisation) takes one step per batch: it maximises the surrogate subject to a mean KL of at most $\delta$ over the batch's states. The direction is the \omterm{def:rl:trpo-and-ppo:natural}{natural gradient}, from \omterm{def:rl:trpo-and-ppo:cg}{conjugate gradient}; the length makes $\tfrac{1}{2}s^\top F s = \delta$; and a line search (Book~1, chapter~25) halves the step until the true KL is at most $\delta$ and the surrogate has improved.
+\end{definition}
+
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s06_trpo.py}{41}{54}{In \cref{lst:rl:trpo-and-ppo:cg}, replace \texttt{train}: one \omterm{def:rl:trpo-and-ppo:trpo}{TRPO} step per batch for the actor; the critic keeps its 40 Adam steps.}\label{lst:rl:trpo-and-ppo:trpotrain}
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s06_trpo.py}{101}{132}{Replace the check by \texttt{trpo\_step}, and by 60 batches of training on 5 seeds.}\label{lst:rl:trpo-and-ppo:trpo}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s06_trpo.txt}{218 to 500 moves. No batch moved the policy by more than 0.0100. The full step was taken 62 to 77\% of the time.}
+
+The constraint holds exactly: the largest KL is 0.0096 to 0.0100. That is the line search at work, since the quadratic model of the KL is only a model; a third of the full steps went too far or failed to improve the surrogate, and were halved.
+
+\begin{paperfile}{Schulman, Levine, Moritz, Jordan and Abbeel 2015, ``Trust Region Policy Optimization''}\label{pap:rl:trpo-and-ppo:trpo}
+\sfield{The problem} \omterm{def:rl:policy-gradients:pg}{Policy gradient} steps need a step size, and a step that is too large can wreck the policy that collects the next data.
+\sfield{The key idea} Bound the error of the surrogate by the change of the policy, and take the largest step the bound allows. In practice, replace the penalty by a constraint on the mean KL, $\delta = 0.01$ in all their experiments.
+\sfield{The derivation} Theorem 1 bounds $|J(\pi') - L(\pi')|$ by $\frac{4\varepsilon\gamma}{(1 - \gamma)^2}\alpha^2$, with $\alpha$ the largest total variation distance, building on Kakade and Langford's identity of 2002; since $\alpha^2 \le \mathrm{KL}$, a KL penalty gives a \omterm{def:rl:dynamic-programming:pi}{policy iteration} with ``guaranteed monotonic improvement''. The practical algorithm drops the guarantee: \omterm{def:rl:trpo-and-ppo:cg}{conjugate gradient} on the Fisher matrix, the step length $\sqrt{2\delta/s^\top F s}$, and a line search, without which ``the algorithm occasionally computes large steps that cause a catastrophic degradation of performance''.
+\sfield{What actually mattered} The constraint, measured as a KL between policies rather than a distance between parameters. The \omterm{def:rl:trpo-and-ppo:natural}{natural gradient} it follows was Kakade's, 2001.
+\sfield{What superseded it} \omterm{def:rl:trpo-and-ppo:ppo}{PPO}, below, which keeps the idea and drops the second-order machinery.
+\sfield{A small reproduction} \Cref{lst:rl:trpo-and-ppo:trpo} on CartPole, and the bound in \cref{lst:rl:trpo-and-ppo:lemma}. The robotic locomotion and Atari results are not reproduced.
+\end{paperfile}
+
+\section{PPO: the clipped objective}
+
+\omterm{def:rl:trpo-and-ppo:trpo}{TRPO}'s constraint costs \omterm{def:rl:trpo-and-ppo:cg}{conjugate gradient}, a line search, and second derivatives. \omterm{def:rl:trpo-and-ppo:ppo}{PPO} gets most of the effect from the loss alone.
+
+\begin{definition}[Clipped objective]\label{def:rl:trpo-and-ppo:clipped}
+The \emph{clipped objective}\index{clipped objective} is $L^{\text{CLIP}}(\theta) = \mathbb{E}\bigl[\min\bigl(\rho_\theta A,\ \mathrm{clip}(\rho_\theta, 1 - \epsilon, 1 + \epsilon)A\bigr)\bigr]$, with $\epsilon$ usually 0.2. Once the ratio has moved past $1 + \epsilon$ in the direction the advantage favours, or past $1 - \epsilon$ for a negative advantage, the term is flat and its gradient is 0; in the other direction the term is never clipped.
+\end{definition}
+
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s07_clip.py}{1}{12}{A new file: one term of the \omterm{def:rl:trpo-and-ppo:clipped}{clipped objective} and its slope in the ratio, for $A = 1$ and $A = -1$.}\label{lst:rl:trpo-and-ppo:clip}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s07_clip.txt}{The slope is 0 above 1.2 for $A = 1$ and below 0.8 for $A = -1$. Everywhere else it is $A$.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.6cm},width=6cm,height=4.8cm,xlabel={ratio $\rho$},xmin=0.5,xmax=1.5]
+\nextgroupplot[title={$A = +1$},ymin=0.45,ymax=1.55]
+\addplot[black!40,dashed] table[x=ratio,y=pos_raw,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/clip.csv};
+\addplot[omThm,very thick] table[x=ratio,y=pos,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/clip.csv};
+\nextgroupplot[title={$A = -1$},ymin=-1.55,ymax=-0.45]
+\addplot[black!40,dashed] table[x=ratio,y=neg_raw,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/clip.csv};
+\addplot[omDef,very thick] table[x=ratio,y=neg,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/clip.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{One term of the \omterm{def:rl:trpo-and-ppo:clipped}{clipped objective} (solid) and of the surrogate $\rho A$ (dashed), $\epsilon = 0.2$. The clip removes the reward for moving further in the favoured direction, never the penalty for moving in the other.}\label{fig:rl:trpo-and-ppo:clip}
+\end{omfigure}
+
+The function goes in the lab. Its mask is for Book~9, where a batch holds replies of unequal length.
+
+\omcode{code/lab/rl_ppo.py}{23}{40}{Add \texttt{clipped\_policy\_loss} to the lab: the loss, and two numbers to watch.}\label{lst:rl:trpo-and-ppo:lab}
+
+\begin{definition}[PPO]\label{def:rl:trpo-and-ppo:ppo}
+\emph{PPO}\index{PPO} (proximal policy optimisation) collects a batch with the current policy, records its log-probabilities, then takes several epochs of minibatch gradient steps on the \omterm{def:rl:trpo-and-ppo:clipped}{clipped objective}, with a value loss for the critic and sometimes an \omterm{def:rl:policy-gradients:entropy}{entropy bonus}. The log-probabilities of the old policy are fixed for the whole batch.
+\end{definition}
+
+We check the function on four samples, the last one masked out, against a computation by hand.
+
+\omcode{code/reinforcement-learning/11-trpo-and-ppo/steps/s08_hand.py}{1}{15}{A new file: \texttt{clipped\_policy\_loss} on four samples, and the same by hand.}\label{lst:rl:trpo-and-ppo:hand}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s08_hand.txt}{Loss 0.1, approximate KL 0.033, clip fraction 2/3, by both routes; the padded sample with the largest advantage counts for nothing.}
+
+The clip fraction counts the ratios outside $[0.8, 1.2]$, whether or not the min chose the clipped term: the ratio of 0.7 has a positive advantage, so the min keeps $0.7A$, but it still counts. The approximate KL is the mean of $\rho - 1 - \log\rho$, which estimates $\mathrm{KL}(\pi_{\text{old}} \,\|\, \pi_\theta)$ from the old policy's samples and is never negative (\cref{exo:rl:trpo-and-ppo:2}).
+
+Now the same 10 epochs of 4 minibatches that wrecked \cref{brk:rl:trpo-and-ppo:reuse}, with the \omterm{def:rl:trpo-and-ppo:clipped}{clipped objective} instead of the plain one.
+
+\omcodes{code/reinforcement-learning/11-trpo-and-ppo/steps/s09_ppo.py}{4-4,35-38,44-57,79-86}{In \cref{lst:rl:trpo-and-ppo:reuse}, import \texttt{clipped\_policy\_loss}, replace the plain loss by \omterm{def:rl:trpo-and-ppo:ppo}{PPO}'s, record the old log-probabilities once per batch, and replace the report.}\label{lst:rl:trpo-and-ppo:ppo}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s09_ppo.txt}{All five seeds stand: 364 to 500 moves. No batch moved the policy by more than 0.035, and the clip acted on 2 to 5\% of the last minibatch.}
+
+The same 2\,400 steps that brought three seeds down in \cref{brk:rl:trpo-and-ppo:reuse} now leave all five standing, three of them at the limit. No batch moved the policy by more than a KL of 0.035, against 16 to 76 without the clip. Against \omterm{def:rl:trpo-and-ppo:trpo}{TRPO}'s 218 to 500, the returns show no measured difference on five seeds. The KL differs in shape: \omterm{def:rl:trpo-and-ppo:ppo}{PPO}'s median batch moves the policy less, 0.0016 to 0.0045 against \omterm{def:rl:trpo-and-ppo:trpo}{TRPO}'s 0.0058 to 0.0073, and its worst batch further, 0.028 to 0.035 against at most 0.0100. The clip is not a KL constraint; it only stops the loss from asking for more.
+
+\begin{failure}{nolearn}{The ratio that is always 1}\label{brk:rl:trpo-and-ppo:ratioone}
+Move one line: compute the old log-probabilities inside the minibatch loop, from the current parameters. It reads like a refresh.
+\omcodes{code/reinforcement-learning/11-trpo-and-ppo/steps/s10_ratio_one.py}{47-50,79-79}{In \cref{lst:rl:trpo-and-ppo:ppo}, delete the line that records \texttt{logp\_old} once per batch, and add it inside the minibatch loop. Replace the title.}\label{lst:rl:trpo-and-ppo:ratioone}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s10_ratio_one.txt}{The clip fraction is 0.000 on every seed, and the three seeds that fell in \cref{brk:rl:trpo-and-ppo:reuse} fall again.}
+Every ratio is now exactly 1, so the clip never acts, and the gradient of $\rho A$ at $\rho = 1$ is the plain \omterm{def:rl:policy-gradients:pg}{policy gradient}. The run is \cref{brk:rl:trpo-and-ppo:reuse} again, down to the KL of each seed's worst batch: 15.802 and 20.653 on seeds 0 and 2 in both. The loss prints as $-\overline{A}$, a healthy-looking number. A clip fraction of exactly 0 for a whole run is the sign to look for.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=2.0cm},width=6cm,height=5cm,xlabel={batch},xmin=0,xmax=61]
+\nextgroupplot[ylabel={largest KL over 5 seeds},ymode=log,ymin=1e-4,ymax=200,legend columns=3,legend style={font=\small,at={(1.17,-0.3)},anchor=north}]
+\addplot[black!60,thick] table[x=batch,y=plain_max,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/kl.csv};
+\addplot[omThm,thick] table[x=batch,y=trpo_max,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/kl.csv};
+\addplot[omDef,thick] table[x=batch,y=ppo_max,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/kl.csv};
+\legend{{plain, 10 epochs}, TRPO, {PPO, 10 epochs}}
+\nextgroupplot[ylabel={episode length},ymin=0,ymax=520]
+\addplot[black!60,thick] table[x=batch,y=plain,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/curve.csv};
+\addplot[omThm,thick] table[x=batch,y=trpo,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/curve.csv};
+\addplot[omDef,thick] table[x=batch,y=ppo,col sep=comma]{figdata/reinforcement-learning/11-trpo-and-ppo/curve.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{A cached run of the code of \cref{lst:rl:trpo-and-ppo:reuse,lst:rl:trpo-and-ppo:trpo,lst:rl:trpo-and-ppo:ppo}, 5 seeds each. Left: the largest KL any seed's batch moved the policy, on a log scale. Right: the median over seeds of the mean length of the episodes that ended in each batch, or in the last batch in which one did. Each run took 4.6 to 7.2 seconds of one core, measured once on a shared machine, with no measured difference between the three methods.}\label{fig:rl:trpo-and-ppo:runs}
+\end{omfigure}
+
+\begin{paperfile}{Schulman, Wolski, Dhariwal, Radford and Klimov 2017, ``Proximal Policy Optimization Algorithms''}\label{pap:rl:trpo-and-ppo:ppo}
+\sfield{The problem} \omterm{def:rl:trpo-and-ppo:trpo}{TRPO} is complicated, and doesn't fit architectures that share parameters between the policy and the value, or that use noise such as dropout.
+\sfield{The key idea} Optimise a surrogate that removes the incentive to move the ratio outside $[1 - \epsilon, 1 + \epsilon]$, then take several epochs of minibatch steps per batch. The authors were at OpenAI.
+\sfield{The derivation} $L^{\text{CLIP}}$ is the minimum of the clipped and the unclipped term, so it is ``a lower bound (i.e., a pessimistic bound) on the unclipped objective'', and equal to it to first order around the old policy. A second variant adapts a KL penalty: halve $\beta$ when the KL falls below $d_{\text{targ}}/1.5$, double it above $1.5\,d_{\text{targ}}$.
+\sfield{What actually mattered} On 7 simulated robotics tasks with 3 seeds each, the normalised score was $-0.39$ with no clipping or penalty, 0.76, 0.82 and 0.70 with $\epsilon$ of 0.1, 0.2 and 0.3, and 0.68 to 0.74 with the adaptive KL. Their robotics settings: 2\,048 steps per batch, 10 epochs, minibatches of 64, Adam at $3 \times 10^{-4}$, $\gamma = 0.99$, $\lambda = 0.95$.
+\sfield{What superseded it} Nothing has, for \omterm{def:rl:q-learning-and-sarsa:policies}{on-policy} learning: it is the default in many libraries, and Book~9 uses it to train language models. Later studies found that much of its edge over \omterm{def:rl:trpo-and-ppo:trpo}{TRPO} comes from implementation details, below.
+\sfield{A small reproduction} \Cref{lst:rl:trpo-and-ppo:ppo} on CartPole, and the clip in \cref{lst:rl:trpo-and-ppo:clip}. The robotics and Atari benchmarks are not reproduced.
+\end{paperfile}
+
+\section{The details that matter}
+
+Engstrom and colleagues listed the code-level choices of a widely used \omterm{def:rl:trpo-and-ppo:ppo}{PPO} implementation and found that they ``are responsible for most of \omterm{def:rl:trpo-and-ppo:ppo}{PPO}'s gain in cumulative reward over \omterm{def:rl:trpo-and-ppo:trpo}{TRPO}'' on their robotics tasks; Andrychowicz and colleagues trained over 250\,000 agents to rank such choices. Three of them, with the names they go by:
+
+\begin{definition}[Orthogonal initialisation]\label{def:rl:trpo-and-ppo:orthogonal}
+\emph{Orthogonal initialisation}\index{orthogonal initialisation} sets each weight matrix to a random orthogonal matrix times a gain, so that a layer preserves the norm of its input at the start. \omterm{def:rl:trpo-and-ppo:ppo}{PPO} implementations use a gain of $\sqrt 2$ in the hidden layers, 0.01 in the policy's last layer, so the first policy is close to uniform, and 1 in the value's.
+\end{definition}
+
+\begin{definition}[KL early stopping]\label{def:rl:trpo-and-ppo:earlystop}
+\emph{KL early stopping}\index{KL early stopping} ends a batch's epochs once the estimated KL between the old and the current policy passes a target, so that no batch moves the policy further than that.
+\end{definition}
+
+The third is advantage normalisation: subtract the mean of each minibatch's advantages and divide by their standard deviation.
+
+\omcodes{code/reinforcement-learning/11-trpo-and-ppo/steps/s11_details.py}{14-18,42-44,47-67,89-96}{In \cref{lst:rl:trpo-and-ppo:ppo}, add orthogonal weights, normalised advantages and \omterm{def:rl:trpo-and-ppo:earlystop}{KL early stopping} at 0.01, and replace the report.}\label{lst:rl:trpo-and-ppo:details}
+\omoutput{code/reinforcement-learning/11-trpo-and-ppo/outputs/s11_details.txt}{348 to 500 moves; the largest KL falls to 0.014--0.018, and a batch uses 7.9 to 8.9 of its 10 epochs.}
+
+The return shows no measured difference from \cref{lst:rl:trpo-and-ppo:ppo}'s 364 to 500, on five seeds. Early stopping did what it says: the worst batch now moves the policy by 0.014 to 0.018 instead of 0.028 to 0.035. It overshoots the target of 0.01 because the check comes after each epoch's four minibatches, and estimates the KL on the last minibatch only. On CartPole, then, these details neither help nor hurt; the robotics results quoted above say they can matter a great deal elsewhere. \Cref{ch:rl:project-ppo-from-scratch} removes them one at a time, with more seeds and a second task.
+
+\begin{omsources}
+\item J.~Schulman, S.~Levine, P.~Moritz, M.~Jordan and P.~Abbeel, ``Trust Region Policy Optimization'', ICML 2015, arXiv 1502.05477.
+\item J.~Schulman, F.~Wolski, P.~Dhariwal, A.~Radford and O.~Klimov, ``Proximal Policy Optimization Algorithms'', arXiv 1707.06347, 2017.
+\item S.~Kakade, ``A Natural Policy Gradient'', NIPS 14, 2001; S.~Amari, ``Natural gradient works efficiently in learning'', Neural Computation 10(2), 1998.
+\item S.~Kakade and J.~Langford, ``Approximately optimal approximate reinforcement learning'', ICML 2002, cited through the TRPO paper.
+\item L.~Engstrom et al., ``Implementation Matters in Deep Policy Gradients: A Case Study on PPO and TRPO'', ICLR 2020, arXiv 2005.12729.
+\item M.~Andrychowicz et al., ``What Matters In On-Policy Reinforcement Learning? A Large-Scale Empirical Study'', arXiv 2006.05990.
+\item A.~Saxe, J.~McClelland and S.~Ganguli, ``Exact solutions to the nonlinear dynamics of learning in deep linear neural networks'', ICLR 2014, arXiv 1312.6120.
+\item OpenAI, Spinning Up documentation, ``Proximal Policy Optimization'', at\\ \url{https://spinningup.openai.com/en/latest/algorithms/ppo.html}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:rl:trpo-and-ppo:1}
+Give one term of the \omterm{def:rl:trpo-and-ppo:clipped}{clipped objective} and its slope in the ratio, with $\epsilon = 0.2$, for ratio 1.35 and $A = \pm 2$, and for ratio 0.6 and $A = \pm 2$. In which cases does the clip act?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:rl:trpo-and-ppo:2}
+Two estimates of $\mathrm{KL}(\pi_{\text{old}} \,\|\, \pi)$ from actions sampled by $\pi_{\text{old}}$ are $-\log\rho$ and $\rho - 1 - \log\rho$. Show that both have the right mean, that the second is never negative, and compare their spreads on a three-action example.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:rl:trpo-and-ppo:3}
+How many gradient steps does the policy take in a run of \cref{lst:rl:trpo-and-ppo:ppo}, and on how many moves each? How many Fisher-vector products does a run of \cref{lst:rl:trpo-and-ppo:trpo} need?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:rl:trpo-and-ppo:4}
+Introduce a sign error in \omterm{def:rl:trpo-and-ppo:cg}{conjugate gradient}, $s \leftarrow s - \alpha d$, and run \omterm{def:rl:trpo-and-ppo:trpo}{TRPO} for 10 batches. What does the line search do, and what does the printed KL tell you?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:rl:trpo-and-ppo:5}
+On the bandit of \cref{lst:rl:trpo-and-ppo:natural} with $c = 0.1$, compare $\mathrm{KL}(\pi_\theta \,\|\, \pi_{\theta + h})$ with $\tfrac{1}{2}h^\top F h$ for $|h|$ of 1, 0.1 and 0.01.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:rl:trpo-and-ppo:6}
+Show that when \texttt{logp\_old} equals the current log-probabilities, detached, the gradient of \texttt{clipped\_policy\_loss} is the plain \omterm{def:rl:policy-gradients:pg}{policy gradient}, and check it on a random batch. Why does the loss then print as $-\overline{A}$?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:rl:trpo-and-ppo:7}
+For a softmax over the logits $z$ of a single state, show that $F = \mathrm{diag}(\pi) - \pi\pi^\top$ and that $F A = \nabla_z J$, where $A_a = Q_a - \pi^\top Q$. Deduce that the \omterm{def:rl:trpo-and-ppo:natural}{natural gradient}, with the pseudo-inverse, is the advantage up to a constant. What does a step along it do?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:rl:trpo-and-ppo:8}
+Does the clip keep the ratios inside $[0.8, 1.2]$? After each batch's 40 steps in \cref{lst:rl:trpo-and-ppo:ppo}, measure the largest and smallest ratio over the batch, and the share outside, for 20 batches of one seed. Explain what you find.
+\end{exercise}
+
+\section{Problem: the bound as a calculator}
+
+\begin{problem}[{Weekend problem --- The performance-difference bound}]\label{pb:rl:trpo-and-ppo:1}
+Two states, 0 and 1, and two actions: stay, or switch to the other state. Every move made from state 1 earns 1; moves from state 0 earn nothing. The episode starts in state 0 and $\gamma = 0.9$. The old policy switches with probability 0.5 in both states. The new policy switches with probability 0.8 in state 0 and still 0.5 in state 1.
+
+\medskip\noindent\textbf{Part I --- The old policy.}
+\begin{enumerate}
+\item Write the Bellman equations for $V(0)$ and $V(1)$ under the old policy and solve them.
+\item Compute the four values $Q(s, a)$ and the four advantages.
+\item Compute the unnormalised discounted visits $\rho(s) = \sum_t \gamma^t P(s_t = s)$ of both states. Why do they sum to 10?
+\item What is $J$ of the old policy?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The new policy, exactly and by the surrogate.}
+\begin{enumerate}[resume]
+\item Compute $\sum_a \pi'(a \mid s)A(s, a)$ in each state.
+\item Compute $J$ of the new policy and the true gain.
+\item Compute the new policy's visits, and check the \omterm{def:rl:trpo-and-ppo:pdl}{performance difference lemma} with them.
+\item Compute the surrogate gain with the old visits. Is it too high or too low, and why?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The bound.}
+\begin{enumerate}[resume]
+\item Compute $\varepsilon = \max|A|$ and $C = 4\varepsilon\gamma/(1 - \gamma)^2$.
+\item Compute $\alpha$, the largest total variation distance between the two policies, and the bound $C\alpha^2$. Does it hold?
+\item Compute the largest $\mathrm{KL}(\pi \,\|\, \pi')$ over states and the bound $C\,\mathrm{KL}$.
+\item What gain does the bound guarantee for the new policy?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The largest safe step.}
+\begin{enumerate}[resume]
+\item Let the new policy switch with probability $0.5 + d$ in state 0. Show that the surrogate gain is $4.95\,d$ and the bound $162\,d^2$.
+\item For which $d$ is the guaranteed gain positive?
+\item Which $d$ maximises the guaranteed gain, and what is it?
+\item What is the true gain at that $d$, and what KL does that step have?
+\item How many such steps would it take to reach the switch probability of 0.8?
+\item Compare the guaranteed step with \omterm{def:rl:trpo-and-ppo:trpo}{TRPO}'s $\delta = 0.01$ and with what the step of Part II gained.
+\item Why can't a practical algorithm use the bound to choose its steps?
+\item State the result.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, post-training}]\label{iq:rl:trpo-and-ppo:1}
+Why can't you take many gradient steps on the same batch with a plain \omterm{def:rl:policy-gradients:pg}{policy gradient}? What does \omterm{def:rl:trpo-and-ppo:ppo}{PPO} change?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, post-training}]\label{iq:rl:trpo-and-ppo:2}
+Write \omterm{def:rl:trpo-and-ppo:ppo}{PPO}'s \omterm{def:rl:trpo-and-ppo:clipped}{clipped objective} and explain the min. What happens to the gradient of a sample whose ratio is 1.5, with a positive advantage? With a negative one?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:rl:trpo-and-ppo:3}
+What problem does \omterm{def:rl:trpo-and-ppo:trpo}{TRPO} solve at each step, and how does it solve it without forming a matrix the size of the parameters squared?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, applied}]\label{iq:rl:trpo-and-ppo:4}
+Which numbers do you watch in a \omterm{def:rl:trpo-and-ppo:ppo}{PPO} run, and what does each tell you? What would make you stop the run?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:rl:trpo-and-ppo:5}
+What is the \omterm{def:rl:trpo-and-ppo:natural}{natural gradient}, and why is it the right direction for a policy?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{post-training, research}]\label{iq:rl:trpo-and-ppo:6}
+A \omterm{def:rl:trpo-and-ppo:ppo}{PPO} run reports a clip fraction of exactly 0 and an approximate KL of exactly 0 on every update, and the policy collapses. What do you suspect?
+\end{interviewq}

@@ -1,0 +1,484 @@
+\chapter{Scheduling a Shared Cluster}\label{ch:dt:scheduling-a-shared-cluster}
+
+A cluster of 64 accelerators reports that 96~per cent of them are allocated. Over the same weeks, 42~per cent of what was allocated did no
+useful work; a job asking for half the machine was still waiting after 28 days, behind work of higher priority; and 40 free accelerators
+could not start a job that needed 32. Every number in this chapter comes from a simulator and a generated workload, not from a real
+cluster. What carries over to a real one is the method: each policy against each mechanism, on the same seeded jobs, with the numbers that
+say what was done and not only what was held.
+
+\section{A simulator of a queue}\label{sec:dt:scheduling-a-shared-cluster:simulator}
+
+A scheduler's decisions are made at a few moments: when a job arrives and when one ends. Between two such moments nothing changes, so a
+simulator need not step through time; it can jump from one moment to the next.
+
+\begin{definition}[Discrete-event simulation]\label{def:dt:scheduling-a-shared-cluster:des}
+A \emph{discrete-event simulation}\index{discrete-event simulation} models a system whose state changes only at events: it keeps the events
+in a queue ordered by time, and repeatedly takes the earliest, moves its clock to that event's time, applies the event's change to the
+state, and adds the events that the change causes.
+\end{definition}
+
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s01_events.py}{1}{21}{A new file: a clock, a queue of events and three jobs on
+four slots, first come first served.}\label{lst:dt:scheduling-a-shared-cluster:events}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s01_events.txt}{Chapter~15's three jobs again: \texttt{c} could fit at
+time~2, and waits behind \texttt{b} until time~90.}
+
+At time~2 one slot is free and \texttt{c} needs one, but \texttt{b} is ahead of it and needs four. First come, first served means that the
+head of the queue blocks everything behind it; that is what makes it fair and what makes it slow. The order of the tuple also matters: an end
+at time~$t$ is taken before an arrival at the same time, so a job that ends frees its slots for one that arrives at that instant.
+
+\texttt{lab.schedsim} is this loop grown to about 400 lines. Its jobs carry a size in slots, a runtime, the time limit they asked for, a team,
+a priority, and three numbers used later in the chapter: the share of their time they do useful work, how often they save, and how long a
+save takes. A policy is a function that, given the queue, the free slots, the time and the running jobs, returns the jobs to start now;
+\texttt{simulate} calls it after every batch of events at the same time. Nothing runs: a job is a number of slots held for a number of
+hours.
+
+The workload is generated, since no public trace is downloaded here. Its shape follows the published description of one: Microsoft's Philly
+trace of 96\,260 deep-learning jobs over 75 days, whose jobs ran from minutes to weeks, a few for more than a week. Our numbers are ours, and
+one simplification is deliberate: in Philly, larger jobs ran longer, while here size and runtime are drawn independently.
+
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s02_workload.py}{1}{16}{A new file: the seeded jobs that the next steps share.}\label{lst:dt:scheduling-a-shared-cluster:workload}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s02_workload.txt}{Half the jobs use one slot and hold an eighth of the
+work; the jobs of 32 slots are a twentieth of the jobs and nearly a third of the work.}
+
+Arrivals are a Poisson process, scaled so that the jobs ask for exactly 90~per cent of the machine between the first arrival and the last.
+The runtimes are lognormal, with a median of 2.1 hours, a mean of 5.0 and a longest of 164: the mean is pulled up by a few long jobs, as in
+every trace of this kind.
+
+\section{What FIFO does to a large job}\label{sec:dt:scheduling-a-shared-cluster:fifo}
+
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s03_fifo.py}{1}{21}{A new file: the shared workload, first come first served;
+the waits by size.}\label{lst:dt:scheduling-a-shared-cluster:fifo}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s03_fifo.txt}{Everyone waits close to three days, whatever their size,
+and 82~per cent of the machine is allocated where 90 was asked for.}
+
+First come, first served is perfectly fair to a large job: it waits 69.2 hours, a single-slot job 65.7. It is unfair to everybody. Each time
+a job of 32 slots reaches the head of the queue, the slots that come free wait for it, idle, until there are 32; the jobs behind it cannot
+use them. The lost slots make the machine smaller than the work, so the queue grows over the run: exercise~2 shows the wait tripling from
+the first third of the jobs to the last.
+
+The obvious repair is to start any job that fits. \texttt{greedy} does that, and it is the second policy in \cref{lst:dt:scheduling-a-shared-cluster:backfill}.
+The mean wait falls from 66.7 hours to 3.4, and the large jobs pay for it: whenever 32 slots are about to be free, a small job takes one of
+them, and the large job waits for the next chance.
+
+\section{Backfill}\label{sec:dt:scheduling-a-shared-cluster:backfill}
+
+\begin{definition}[Backfill scheduling]\label{def:dt:scheduling-a-shared-cluster:backfill}
+\emph{Backfill scheduling}\index{backfill scheduling} starts jobs in queue order and, when the head of the queue does not fit, computes the
+earliest time at which it will, from the time limits of the running jobs; a later job may then start out of order if doing so does not
+delay that reservation. In EASY backfilling only the head holds a reservation; in conservative backfilling every waiting job does.
+\end{definition}
+
+EASY, the Extensible Argonne Scheduling sYstem, introduced backfilling on the IBM SP1 at Argonne. The algorithm, as Mu'alem and Feitelson
+state it, sorts the running jobs by their expected end, adds up their slots until the head fits, and calls that moment the shadow time; a
+later job may start if it fits now and ends by the shadow time, or if it uses only the slots that the head will not need. With nodes, the
+second test has to know which slots: \texttt{lab.schedsim} keeps the free slots that the reservation will see and checks that the head still
+fits around the candidate.
+
+\omcode{code/lab/schedsim.py}{165}{195}{\texttt{lab.schedsim.backfill}: the head's reservation from the limits, then each later job that does
+not move it.}\label{lst:dt:scheduling-a-shared-cluster:labbackfill}
+
+The limits matter, not the true runtimes, since nobody knows the true ones before the job has run. A job that ends before its limit leaves
+its slots free early, and the next decision uses them.
+
+\omcodes{code/distributed/17-scheduling-a-shared-cluster/steps/s04_backfill.py}{1-1,4-4,22-23}{Change \cref{lst:dt:scheduling-a-shared-cluster:fifo}:
+the same jobs under the greedy policy and under backfill.}\label{lst:dt:scheduling-a-shared-cluster:backfill}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s04_backfill.txt}{Backfill keeps most of the greedy policy's gain and
+halves the wait of the large jobs.}
+
+Backfill's mean wait, 4.2 hours, is close to the greedy 3.4; its large jobs wait 13.3 hours instead of 23.6, and the longest wait of a large
+job falls from 5.0 days to 2.7. The \omterm{def:dt:scheduling-a-shared-cluster:allocation}{allocation rate} is the same 87~per cent for both, since both keep slots busy; what differs is who waits.
+\Cref{fig:dt:scheduling-a-shared-cluster:waits} shows the whole distribution.
+
+Slurm's backfill is closer to the conservative kind: it starts a lower-priority job only if that delays the expected start of no
+higher-priority job, and it looks at a limited number of jobs per pass (100 by default). The documentation's advice is the lesson of the next
+section: backfill works well only with reasonably accurate time limits.
+
+\section{When estimates are wrong}\label{sec:dt:scheduling-a-shared-cluster:estimates}
+
+Users ask for more time than they need, because a job that reaches its limit is killed. The simulator's jobs never exceed their limits;
+the question is what over-asking does to backfill.
+
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s05_bad_estimates.py}{1}{27}{A new file: the limits off by a factor, from
+exact to everyone asking for the seven-day cap.}\label{lst:dt:scheduling-a-shared-cluster:estimates}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s05_bad_estimates.txt}{Moderate over-asking lowers the mean wait and
+raises the large jobs' wait; asking for the cap ruins backfill.}
+
+Two effects pull in opposite directions. A long limit makes a job a worse candidate for backfill, since it seems to end after the
+reservation; but it also pushes the head's reservation later, which opens a longer hole that more small jobs can fill. With limits four
+times too long, the mean wait falls from 4.2 to 3.4 hours, and the large jobs, whose reservations are now further away, wait 15.6 hours
+instead of 13.3. Mu'alem and Feitelson found the same surprise on real workloads: backfilling worked better when users over-estimated by a
+substantial factor. The limit of everyone asking for the maximum is different: every reservation is a week away, a candidate must fit around
+it for a week, and the mean wait goes to 33.2 hours. \Cref{fig:dt:scheduling-a-shared-cluster:waits}, right, averages the sweep over five
+seeds.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.7cm},width=6.6cm,height=5cm,tick label style={font=\small},
+  label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none,fill=white},legend cell align=left,legend columns=3]
+\nextgroupplot[xmode=log,xmin=0.1,xmax=1000,xlabel={wait in hours, simulated},ylabel={share of jobs waiting at most this},ymin=0,ymax=1.02]
+\addplot[thick,omThm,dashed] table[x=hours,y=fifo]{figdata/distributed/17-scheduling-a-shared-cluster/cdf.csv};
+\addplot[thick,omProp,dotted] table[x=hours,y=greedy]{figdata/distributed/17-scheduling-a-shared-cluster/cdf.csv};
+\addplot[thick,omDef] table[x=hours,y=backfill]{figdata/distributed/17-scheduling-a-shared-cluster/cdf.csv};
+\legend{fifo,greedy,backfill}
+\nextgroupplot[xmode=log,log basis x=2,xtick={1,2,4,8,16},xticklabels={1,2,4,8,16},xlabel={limit asked / true runtime},
+  ylabel={mean wait in hours, simulated},ymin=0,ymax=30,legend columns=2]
+\addplot[thick,omDef,mark=*,mark size=1.2pt] table[x=factor,y=mean]{figdata/distributed/17-scheduling-a-shared-cluster/estimates.csv};
+\addplot[thick,omThm,mark=square*,mark size=1.2pt] table[x=factor,y=large]{figdata/distributed/17-scheduling-a-shared-cluster/estimates.csv};
+\legend{all jobs,jobs of 16--32 slots}
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Left: the distribution of waits under the three policies, from the jobs of \cref{lst:dt:scheduling-a-shared-cluster:backfill}:
+fifo makes nearly everyone wait days; greedy starts most jobs at once and leaves a long tail. Right: backfill against the error of the
+limits, the mean over five seeds of 2\,000 jobs; fifo, not drawn, averages 51 hours on the same seeds. Data:
+\texttt{fig\_all.py}.}\label{fig:dt:scheduling-a-shared-cluster:waits}
+\end{omfigure}
+
+\section{Priorities and fair share}\label{sec:dt:scheduling-a-shared-cluster:priorities}
+
+A shared cluster has work that matters more: a production run, a deadline, a team that pays for most of the machine. The simplest rule
+puts all of it first.
+
+\begin{failure}{hangs}{A large job below a stream of higher priority}\label{brk:dt:scheduling-a-shared-cluster:starve}
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s06_priorities.py}{1}{35}{A new file: production jobs asking for 98~per cent
+of the machine at priority~1, and one job of 32 slots at priority~0; strict priority, then with backfill, then with an age
+factor.}\label{lst:dt:scheduling-a-shared-cluster:priorities}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s06_priorities.txt}{Under strict priority the job has not started 28
+days after it arrived; backfill starts it by luck on day 15.7, age on day 5.9.}
+
+The job arrives on day~2. A higher-priority job is almost always waiting, and whenever none is, fewer than 32 slots are free; the job is
+never refused and never started. The simulation stops at day~30 because it must; a real queue does not. Backfill helps only by chance, on a
+day when the production queue happens to empty while half the machine is free. The repair that does not depend on chance is an age factor:
+Slurm's multifactor priority adds one that grows with the time a job has waited, up to its \texttt{PriorityMaxAge}, a week by default. Here
+it is weighted so that 3.5 days of waiting count as much as being a production job; the job then reaches the head of the queue, gets a
+reservation, and starts on day 5.9, at a cost of 1.2 hours more mean wait for the production jobs than under strict priority with backfill.
+\end{failure}
+
+Priority says whose work comes first. A shared cluster also needs to say how much of the machine each team should get over time.
+
+\begin{definition}[Fair share]\label{def:dt:scheduling-a-shared-cluster:fairshare}
+\emph{Fair share}\index{fair share} orders the queue by how each owner's recent usage of the cluster compares with the share it is entitled
+to: usage decays with a half-life, so that old usage counts less, and an owner who has used less than its share goes first.
+\end{definition}
+
+Slurm's classic fair-share factor is $F = 2^{-U/S}$, with $U$ the owner's share of the decayed usage and $S$ its normalised share:
+$F = 0.5$ when an owner has used exactly its share, more when less. The usage decays with \texttt{PriorityDecayHalfLife}, seven days by
+default. Slurm's default algorithm is now Fair Tree, which applies the same idea down a tree of accounts; \texttt{lab.schedsim} has the
+classic flat form, with backfill on the order it gives.
+
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s07_fair_share.py}{1}{26}{A new file: three teams with shares of 50, 30 and 20
+per cent, the third submitting two thirds of the work, at full load.}\label{lst:dt:scheduling-a-shared-cluster:fairshare}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s07_fair_share.txt}{The teams get about what they ask for either way;
+\omterm{def:dt:scheduling-a-shared-cluster:fairshare}{fair share} changes who waits.}
+
+The output corrects a common reading of \omterm{def:dt:scheduling-a-shared-cluster:fairshare}{fair share}. It is not a quota. Teams \texttt{a} and \texttt{b} ask for less than their shares, so
+they get what they ask for under any policy; \texttt{c} gets the rest, which is more than its 20~per cent, because nobody else wants it.
+What \omterm{def:dt:scheduling-a-shared-cluster:fairshare}{fair share} changes is the order: \texttt{a} waits 1.0 hour instead of 13.6, and \texttt{c}, which has used far more than its share,
+waits 15.1 instead of 14.0. The half-life barely matters here, since every team's demand is steady; exercise~3 varies it.
+
+Accelerators are not the only resource. A job needs memory, CPU cores for its data loaders, and network, in ratios that differ by job; a
+share of slots says nothing about them.
+
+\begin{definition}[Dominant resource fairness]\label{def:dt:scheduling-a-shared-cluster:drf}
+\emph{Dominant resource fairness}\index{dominant resource fairness} allocates several resources by giving each user's \emph{dominant
+share}, the largest of its shares of each resource, max-min fairness: it raises the smallest dominant share first, task by task, until no
+further task fits.
+\end{definition}
+
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s12_drf.py}{1}{36}{A new file: the example of the paper that defined DRF,
+9 CPUs and 18~GB for two users, and a check of four properties it claims.}\label{lst:dt:scheduling-a-shared-cluster:drf}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s12_drf.txt}{The paper's \omterm{def:dt:slurm:allocation}{allocation}, three tasks and two; three of the
+properties hold, and strategy-proofness holds only for divisible tasks.}
+
+Ghodsi and his colleagues give this example: A's tasks need 1 CPU and 4~GB, so memory is A's dominant resource; B's need 3 CPUs and 1~GB,
+so CPU is B's. DRF gives A three tasks and B two, and both have a dominant share of two thirds. The checks of the step confirm that each user
+does better than with half of everything, that neither envies the other's \omterm{def:dt:slurm:allocation}{allocation}, and that no task fits in what is left. The fourth
+property, that no user gains by lying about its demands, fails in our version: A, claiming that one task needs the whole machine, gets it,
+and runs four real tasks in it. The lie wins only because tasks are whole and because \texttt{drf} breaks a tie between equal shares in A's
+favour; in the paper's model, where tasks are divisible, the best of 162 lies gives A exactly what honesty gives, and exercise~5 shows
+the tie going the other way. A property proved for a model holds for the model.
+
+\section{Preemption and what it costs}\label{sec:dt:scheduling-a-shared-cluster:preemption}
+
+\begin{definition}[Preemption]\label{def:dt:scheduling-a-shared-cluster:preemption}
+\emph{Preemption}\index{preemption} is stopping a running job before it ends, so that its resources go to a job that the scheduler ranks
+higher; the stopped job is cancelled, suspended or put back in the queue, and loses whatever work it has not saved.
+\end{definition}
+
+In \texttt{lab.schedsim}, the first waiting job in priority order may stop the newest lower-priority jobs, as many as it needs and no more;
+if stopping all of them would not make room, it stops none. A stopped job goes back to the queue and keeps the work of its last save; if
+the grace period is long enough for a save, it saves first and gives up its slots when the save is done.
+
+\omcode{code/lab/schedsim.py}{277}{292}{\texttt{lab.schedsim}, inside \texttt{simulate}: a stop, with the work it keeps and the slots it
+holds while it saves.}\label{lst:dt:scheduling-a-shared-cluster:labstop}
+
+\begin{failure}{wrong}{Preemption raises the allocation rate and lowers what is done}\label{brk:dt:scheduling-a-shared-cluster:preempt}
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s08_preempt.py}{1}{22}{A new file: a quarter of the jobs at priority~1,
+which may stop the others; the stopped jobs never save.}\label{lst:dt:scheduling-a-shared-cluster:preempt}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s08_preempt.txt}{With \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption}, 94~per cent allocated and 67 useful;
+without, 88 and 88.}
+
+The production jobs now wait 0.1 hour instead of 1.6, which is what \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption} is for. Everything else gets worse, and the \omterm{def:dt:scheduling-a-shared-cluster:allocation}{allocation rate}
+is the number that hides it: it rises from 88 to 94~per cent. 1\,223 stops threw away 23\,172 slot-hours of work, which the stopped jobs then
+did again, holding slots the whole time; the useful share fell from 88 to 67~per cent, and the other jobs' mean wait went from 7.6 hours to
+48.0. \omterm{def:dt:scheduling-a-shared-cluster:preemption}{Preemption} of jobs that cannot resume is a way of turning one team's waiting into the whole cluster's waste.
+\end{failure}
+
+The remedy is the one of chapters~12 to~14: save, and resume from the save. A stop is a failure that the scheduler causes, so chapter~14's
+Young interval applies, with the time between stops in place of the time between failures.
+
+\omcodes{code/distributed/17-scheduling-a-shared-cluster/steps/s09_save_window.py}{1-1,4-4,22-29}{Change
+\cref{lst:dt:scheduling-a-shared-cluster:preempt}: the stoppable jobs save every Young interval, and then also when told to stop, within a
+grace period of six minutes.}\label{lst:dt:scheduling-a-shared-cluster:save}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s09_save_window.txt}{Saves every 1.08 hours bring the useful share from
+67 to 84~per cent; a save on notice removes nearly all the rest of the loss.}
+
+The jobs that can be stopped run 11.7 hours between stops; with a save of three minutes, $\sqrt{2 \cdot 0.05 \cdot 11.7} = 1.08$ hours. The
+lost work falls from 23\,172 slot-hours to 2\,558, and with a grace period long enough to save on notice it falls to 254, the slot-hours held
+while saving. The production jobs keep their 0.1 hour. The useful share, 85~per cent, is not quite the 88 of no \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption}: the periodic
+saves themselves take a twentieth of the stoppable jobs' time. Exercise~4 sweeps the interval and finds the slot-hours lost plus spent
+saving smallest near the formula's value.
+
+\begin{dated}{2026-11}{Preemption in practice}\label{dat:dt:scheduling-a-shared-cluster:preempt}
+Slurm can cancel, \omterm{def:dt:slurm:requeue}{requeue} or suspend a preempted job. A job chosen for \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption} receives SIGCONT and SIGTERM at once and is killed at its
+new end time, which is now plus \texttt{GraceTime}; the default grace time is zero. Slurm's \texttt{GANG} mode, despite its name, is time slicing of suspended jobs, not chapter~16's all-or-nothing placement. Google's Borg, as described in 2015, has priority bands (monitoring, production, batch,
+best effort), forbids production tasks to preempt one another so that \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemptions} do not cascade down the bands, and sends SIGTERM before
+SIGKILL, a notice that arrives about 80~per cent of the time. Microsoft's Singularity scheduler, described in 2022, makes every training
+job preemptable and migratable by default, and resumes it from the point where it stopped without changes to the user's code.
+\end{dated}
+
+\section{Fragmentation}\label{sec:dt:scheduling-a-shared-cluster:fragment}
+
+Real accelerators come eight to a machine, joined by a fast link inside the machine and slower ones between machines. A training job of
+more than eight usually takes whole machines, so that each of its groups talks over the fast link; a smaller job stays on one. From now on
+the 64 slots are 8 nodes of 8, and a job of 16 or 32 slots needs 2 or 4 empty nodes.
+
+\begin{definition}[External fragmentation]\label{def:dt:scheduling-a-shared-cluster:fragmentation}
+\emph{External fragmentation}\index{external fragmentation} is free capacity that is enough in total for a waiting job but is split into
+pieces that the job cannot use, such as free slots spread across nodes when the job needs whole nodes.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=0.42cm,y=0.42cm]
+\foreach \n in {0,...,7} {
+  \foreach \s in {0,...,7} {
+    \pgfmathsetmacro{\busy}{\s<3 ? 1 : 0}
+    \ifdim\busy pt=1pt
+      \fill[omThm!45] (\n*2.2,\s) rectangle ++(1.6,0.85);
+    \else
+      \draw[omDef,thick] (\n*2.2,\s) rectangle ++(1.6,0.85);
+    \fi
+  }
+  \node[below] at (\n*2.2+0.8,-0.1) {\n};
+}
+\node[anchor=east] at (-0.3,-0.55) {node};
+\node[anchor=west,align=left] at (17.9,6.2) {\tikz\draw[omDef,thick] (0,0) rectangle (0.3,0.2); free: 5 per node, 40 in all};
+\node[anchor=west,align=left] at (17.9,4.7) {\tikz\fill[omThm!45] (0,0) rectangle (0.3,0.2); busy: 3 per node};
+\node[anchor=west,align=left] at (17.9,2.6) {a job of 32 needs 4 empty nodes:\\ none is empty, so it waits};
+\end{tikzpicture}
+
+\omcaption{Forty free slots and no room for a job of 32: the state that the first line of \cref{lst:dt:scheduling-a-shared-cluster:fragment}
+builds. A placement that had put the same 24 busy slots on three nodes would have left five nodes empty.}\label{fig:dt:scheduling-a-shared-cluster:frag}
+\end{omfigure}
+
+\begin{failure}{wrong}{Enough free slots in total, none in one place}\label{brk:dt:scheduling-a-shared-cluster:fragment}
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s10_fragment.py}{1}{16}{A new file: the state of
+\cref{fig:dt:scheduling-a-shared-cluster:frag}, then the shared workload on nodes of 8 under three placements.}\label{lst:dt:scheduling-a-shared-cluster:fragment}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s10_fragment.txt}{Nodes raise the large jobs' wait from 13.3 hours to
+20--23; spreading small jobs is the worst placement.}
+
+A dashboard that shows free slots shows 40, and a user who asked for 32 sees a cluster with room and a job that does not start. The
+simulator counts the hours in which the oldest waiting job had enough free slots in total but not in whole nodes: none on one pool, 94 of
+1\,135 when each small job goes to the emptiest node, and 59 or 66 when it goes to the first or the fullest node with room. Spreading is a
+reasonable rule for services, which want their copies apart, and it is Kubernetes' default scoring, \texttt{LeastAllocated}; for training
+jobs, which need empty nodes, the rule is to pack. On this seed best fit is no better than first fit; over 20 seeds (exercise~6) it saves
+1.2 hours of the large jobs' wait, with a standard error of 0.5.
+\end{failure}
+
+The Philly study found the same thing on a real cluster: of the queueing delays of its jobs of more than eight GPUs, 97.9~per cent were
+fragmentation delays, jobs within their team's quota that could not find enough GPUs close together; and when two thirds of the GPUs were in
+use, fewer than 4.5~per cent of the servers were completely empty.
+
+\section{Utilisation numbers that mislead}\label{sec:dt:scheduling-a-shared-cluster:utilisation}
+
+\begin{definition}[Allocation rate]\label{def:dt:scheduling-a-shared-cluster:allocation}
+The \emph{allocation rate}\index{allocation rate} of a cluster over a period is the share of its slot-hours that were held by some job,
+whatever the job did with them.
+\end{definition}
+
+\begin{definition}[Useful utilisation]\label{def:dt:scheduling-a-shared-cluster:useful}
+\emph{Useful utilisation}\index{useful utilisation} is the share of a cluster's slot-hours in which a job did work that it kept: it leaves
+out time lost to stalls, idle \omterm{def:dt:slurm:allocation}{allocations}, work redone after a stop or a failure, and time spent saving.
+\end{definition}
+
+\begin{failure}{wrong}{``We are at 95 per cent''}\label{brk:dt:scheduling-a-shared-cluster:utilisation}
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s11_utilisation.py}{1}{22}{A new file: a busy week, with chapter~10's \omterm{def:dt:data-loading-at-scale:stall}{data
+stalls}, notebooks that hold slots and mostly wait, and \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption} without saves.}\label{lst:dt:scheduling-a-shared-cluster:utilisation}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s11_utilisation.txt}{96~per cent allocated, 56~per cent useful.}
+
+The cluster is full by the number that most dashboards show. Of what was allocated, 10~per cent waited for data, 4~per cent sat in
+notebooks that nobody was typing into, and 28~per cent was work thrown away by \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption} and done again. Each loss raises the \omterm{def:dt:scheduling-a-shared-cluster:allocation}{allocation
+rate} or leaves it alone; none lowers it. A cluster can reach a high \omterm{def:dt:scheduling-a-shared-cluster:allocation}{allocation rate} by doing work twice.
+\end{failure}
+
+The two numbers measure different things, and a team needs both. The \omterm{def:dt:scheduling-a-shared-cluster:allocation}{allocation rate} says whether the queue is the bottleneck; \omterm{def:dt:scheduling-a-shared-cluster:useful}{useful
+utilisation} says whether the slots are. Measuring the second needs the jobs' help: their step times, their stalls, and their saves, which is
+chapter~19's subject. \Cref{fig:dt:scheduling-a-shared-cluster:alloc} puts the runs of this chapter side by side.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[ybar,bar width=9pt,width=11cm,height=5.2cm,ymin=0,ymax=1.08,ylabel={share of slot-hours, simulated},
+  xtick=data,xticklabels={{no stops},{stops,\\no saves},{saves\\every $\tau$},{and saves\\on stop},{busy\\week}},
+  x tick label style={font=\small,align=center},tick label style={font=\small},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none,fill=white},legend columns=2,
+  table/col sep=comma,grid=major,grid style={gray!25},enlarge x limits=0.12]
+\addplot[fill=omThm!55,draw=omThm] table[x=x,y=allocated]{figdata/distributed/17-scheduling-a-shared-cluster/allocation.csv};
+\addplot[fill=omDef!55,draw=omDef] table[x=x,y=useful]{figdata/distributed/17-scheduling-a-shared-cluster/allocation.csv};
+\legend{allocation rate,useful utilisation}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The \omterm{def:dt:scheduling-a-shared-cluster:allocation}{allocation rate} against \omterm{def:dt:scheduling-a-shared-cluster:useful}{useful utilisation}: the four runs of \cref{lst:dt:scheduling-a-shared-cluster:preempt,lst:dt:scheduling-a-shared-cluster:save}
+and the busy week of \cref{lst:dt:scheduling-a-shared-cluster:utilisation}. The highest bar of \omterm{def:dt:slurm:allocation}{allocation} stands over one of the two
+lowest of useful work. Data: \texttt{fig\_all.py}.}\label{fig:dt:scheduling-a-shared-cluster:alloc}
+\end{omfigure}
+
+\begin{dated}{2026-11}{What real clusters reported}\label{dat:dt:scheduling-a-shared-cluster:reported}
+Microsoft's 2019 study of its Philly cluster, over the end of 2017, found most GPUs allocated and the GPUs in use busy about 52~per cent of
+the time on average, and around 30~per cent of jobs killed or ending unsuccessfully. Google, comparing scheduling policies for Borg, found
+average utilisation an inadequate measure and used cell compaction instead: the smallest cell into which a given workload still fits, over
+11 seeds, taking the 90th percentile. A better policy needs fewer machines for the same work, which is a number a budget can use.
+\end{dated}
+
+Single runs on one seed have shown each effect. To compare policies, the honest procedure is the one of every other comparison in this book:
+the same random inputs for every policy, several seeds, and paired differences with their standard errors. Here the same 20 workloads go to
+the full policy (priority order, backfill, packing, \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption} with saves every hour and on stop) and to the full policy with one mechanism
+taken away.
+
+\omcode{code/distributed/17-scheduling-a-shared-cluster/steps/s13_compare.py}{1}{40}{A new file: 20 seeds, nodes of 8, the full policy and
+its four ablations, on common random numbers.}\label{lst:dt:scheduling-a-shared-cluster:compare}
+\omoutput{code/distributed/17-scheduling-a-shared-cluster/outputs/s13_compare.txt}{Backfill matters most, then packing, then the save
+on stop; turning \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption} off costs the production jobs and gives back a little useful work.}
+
+Without backfill, \omterm{def:dt:scheduling-a-shared-cluster:useful}{useful utilisation} falls by 12.1 points, with a standard error of 0.7, and the large jobs wait 70.3 hours longer; spreading
+instead of packing costs 2.4 points and 17.0 hours; the save on stop, 1.2 points and 6.7 hours. Removing \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption} gains 0.4 points and costs
+the production jobs 1.4 hours of mean wait; whether that is a good trade is a decision about whose time matters, not a property of the
+simulator. Each difference is many times its standard error because the seeds are paired: with independent workloads per policy, the
+variation between seeds, which is larger than most of these effects, would hide them.
+
+\begin{omsources}
+\item A.~W. Mu'alem and D.~G. Feitelson, ``Utilization, predictability, workloads, and user runtime estimates in scheduling the IBM SP2
+with backfilling'', \emph{IEEE Transactions on Parallel and Distributed Systems} 12(6):529--543, 2001.
+\item D.~A. Lifka, ``The ANL/IBM SP scheduling system'', \emph{Job Scheduling Strategies for Parallel Processing}, LNCS 949, 1995 (not read;
+cited through Mu'alem and Feitelson).
+\item A.~Ghodsi, M.~Zaharia, B.~Hindman, A.~Konwinski, S.~Shenker and I.~Stoica, ``Dominant Resource Fairness: Fair Allocation of Multiple
+Resource Types'', NSDI 2011.
+\item M.~Jeon, S.~Venkataraman, A.~Phanishayee, J.~Qian, W.~Xiao and F.~Yang, ``Analysis of Large-Scale Multi-Tenant GPU Clusters for DNN
+Training Workloads'', USENIX ATC 2019.
+\item A.~Verma, L.~Pedrosa, M.~Korupolu, D.~Oppenheimer, E.~Tune and J.~Wilkes, ``Large-scale cluster management at Google with Borg'',
+EuroSys 2015.
+\item D.~Shukla et al., ``Singularity: Planet-Scale, Preemptive and Elastic Scheduling of AI Workloads'', arXiv:2202.07848, 2022 (abstract).
+\item Slurm documentation: ``Scheduling Configuration Guide'', ``Multifactor Priority Plugin'', ``Classic Fairshare Algorithm'',
+``Preemption''; Kubernetes documentation: kube-scheduler configuration reference, ``Resource Bin Packing''.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:scheduling-a-shared-cluster:1}
+In \cref{lst:dt:scheduling-a-shared-cluster:events}, mark ends with 1 and arrivals with 0, so that arrivals come first at equal times.
+Can a start time change? Give three jobs for which the printed lines change, and say whether either order is wrong for this loop, and for a
+loop that schedules only once per time.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:scheduling-a-shared-cluster:2}
+Run \texttt{exercises/backlog.py}. The jobs ask for 90~per cent of the machine; fifo allocates 82. Where did the other 8 go, and what does
+the growth of the wait from one third of the run to the next say about a queue under fifo at this load?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:scheduling-a-shared-cluster:3}
+Run \texttt{exercises/halflife.py}, the fair-share step with half-lives from one hour to a month. Explain why the waits barely move, and
+describe a workload for which the half-life would matter a great deal.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:scheduling-a-shared-cluster:4}
+Run \texttt{exercises/young.py}, which saves every 15 minutes to 4 hours. Which interval loses the fewest slot-hours to stops and saves
+together, and how does it compare with the 1.08 hours of \cref{lst:dt:scheduling-a-shared-cluster:save}? Why is \omterm{def:dt:scheduling-a-shared-cluster:useful}{useful utilisation} not the
+right number to choose the interval by?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:scheduling-a-shared-cluster:5}
+Run \texttt{exercises/drf\_lie.py}. Explain why A's lie wins when ties go to A and loses when they go to B, and why neither can happen
+when tasks are divisible.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:scheduling-a-shared-cluster:6}
+Run \texttt{exercises/placement.py}: first fit, best fit and spread on 20 seeds. How sure are you that best fit beats first fit, and that
+spread is worse than both? How many seeds would you need for the difference between first and best fit to stand at three standard errors, if it is
+what the script finds?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:scheduling-a-shared-cluster:7}
+\texttt{exercises/conservative.py} implements conservative backfill, in which every waiting job holds a reservation. Run it against EASY
+and explain the two waits that move in opposite directions. What does a user gain from conservative backfill that the mean wait does not
+show?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:scheduling-a-shared-cluster:8}
+A lab of 40 people shares 512 accelerators in nodes of eight. It runs one pretraining job of 256 for weeks at a time, a few dozen
+fine-tuning jobs of 8 to 32 a day, hundreds of single-accelerator evaluations, and notebooks. Design its queue: priorities, \omterm{def:dt:scheduling-a-shared-cluster:fairshare}{fair share} or
+quotas, backfill, \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption} and what it requires of the jobs, placement, and the two numbers you would report every week.
+\end{exercise}
+
+\section{Problem: Tetris in a training cluster}\label{sec:dt:scheduling-a-shared-cluster:problem}
+
+\begin{problem}[{Weekend problem --- Tetris in a training cluster}]\label{pb:dt:scheduling-a-shared-cluster:1}
+A cluster has $m$ nodes of $N$ slots. Small jobs need one slot each; the next job in the queue needs a whole node. Call the \emph{fragmentation
+loss} the share of the free slots that the next job cannot use, that is, the free slots outside completely empty nodes. The script
+\texttt{exercises/fragloss.py} computes what follows, for $m = N = 8$.
+
+\textbf{Part I: random placement.}
+\begin{enumerate}
+\item $k$ single-slot jobs are placed, each on a node drawn uniformly at random, ignoring capacity. Show that the expected number of empty
+nodes is $m (1 - 1/m)^k$, and derive the expected fragmentation loss.
+\item Compute it for $k = 2, 4, 8, 16, 32$, and compare with the script's simulation, which draws only among nodes with room. When does the
+difference between the two models matter?
+\end{enumerate}
+
+\textbf{Part II: two placement rules.}
+\begin{enumerate}[resume]
+\item Find the loss when each job goes to the emptiest node (spread), and when it goes to the fullest node with room (packed). Show that
+spread loses everything from $k = m$ on, and that packed loses less than $N / (mN - k)$ for every $k$.
+\item Packing is not free: name one thing that spreading buys, for training jobs or for anything else on the cluster.
+\end{enumerate}
+
+\textbf{Part III: a realistic mix.}
+\begin{enumerate}[resume]
+\item The script also measures, over 20 seeded workloads of the chapter's mix on nodes of 8, the share of the time in which the oldest
+waiting job had enough free slots in all but not in whole nodes. Compare the three placements, and explain why the realistic numbers are far
+smaller than Part~II's.
+\item Ends free slots as well as arrivals take them. Describe a sequence of ends that fragments a cluster that packed every arrival.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:scheduling-a-shared-cluster:1}
+Your cluster dashboard says 95~per cent utilisation and the researchers say they cannot get any work done. What do you look at?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:scheduling-a-shared-cluster:2}
+Explain \omterm{def:dt:scheduling-a-shared-cluster:backfill}{backfill scheduling}. Why do accurate time limits matter, and why can moderately inflated ones help?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:scheduling-a-shared-cluster:3}
+Your scheduler preempts low-priority training jobs. What does that cost, and what must the jobs do for it to be worth it?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:scheduling-a-shared-cluster:4}
+How does fair-share scheduling work, and is it the same as giving each team a quota?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:scheduling-a-shared-cluster:5}
+Design a queue for a team that runs one large pretraining job, many small experiments and interactive notebooks on the same accelerators.
+\end{interviewq}

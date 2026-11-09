@@ -1,0 +1,388 @@
+\chapter{Project: A Fault-Tolerant Trainer}\label{ch:dt:project-a-fault-tolerant-trainer}
+
+Four processes train a small model for 600 steps. We kill one of them at step 250, another at step 450 and a third at step 510.
+Then, while the first process is halfway through writing a checkpoint, we kill it too. The run restarts four times with no help
+from anyone. When it finishes, its weights match those of a run nobody touched. They are not merely close: every bit is the same.
+
+That is the whole project. We state the test first, build towards it in stages, and let each stage fail in the way real trainers
+fail. We meet a crash, a run that finishes with the wrong weights, and a run that never finishes at all. At the end we ask how often
+a trainer should save, and compare the answer on paper with a measurement.
+
+\section{The goal and the acceptance test}
+
+Chapters~12 and~13 described checkpoints and restart policies. A description cannot show you that the pieces work together, so
+this project ends in a single test that either passes or does not.
+
+\begin{enumerate}
+\item Train with four worker processes for 600 steps without interruption, and record a fingerprint of the final weights.
+\item Train again from scratch, killing workers on a fixed schedule, including one kill during a write.
+\item A supervisor restarts the workers after each kill. Nobody intervenes by hand.
+\item The final fingerprint must equal the one from the first run.
+\item Every attempt must resume from the step the schedule predicts.
+\end{enumerate}
+
+The last line looks like bureaucracy, and it is not. Our trainer is deterministic, so a broken one that ignores its checkpoints and starts each attempt from step 0 also ends on the right bits, only later. Without the fifth condition, it passes.
+
+\Cref{fig:dt:project-a-fault-tolerant-trainer:parts} shows the parts. Everything runs on one laptop: each worker is one process with
+one thread, and the whole test takes under a minute. Set \texttt{OMP\_NUM\_THREADS=1} before you run anything in this chapter.
+\Cref{sec:dt:project-a-fault-tolerant-trainer:limits} says what such a small setup does not prove.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,
+  box/.style={draw=omDef,fill=omDef!8,rounded corners=2pt,minimum height=7mm,minimum width=15mm,align=center},
+  sup/.style={draw=omMeth,fill=omMeth!10,rounded corners=2pt,minimum height=7mm,minimum width=30mm,align=center},
+  disk/.style={draw=omThm,fill=omThm!10,rounded corners=2pt,minimum height=7mm,minimum width=26mm,align=center}]
+\node[sup] (s) at (3.3,2.1) {supervisor\\[-1pt]\texttt{run\_world}};
+\node[box] (r0) at (0,0) {rank 0};
+\node[box] (r1) at (2.2,0) {rank 1};
+\node[box] (r2) at (4.4,0) {rank 2};
+\node[box] (r3) at (6.6,0) {rank 3};
+\node[disk] (d) at (0,-1.9) {\texttt{checkpoint.pt}};
+\draw[->] (s) -- (r0.north); \draw[->] (s) -- (r1.north); \draw[->] (s) -- (r2.north); \draw[->] (s) -- (r3.north);
+\node[anchor=west,align=left] at (5.3,1.55) {starts them, watches\\[-1pt]exit codes, restarts};
+\draw[<->] (r0.east) -- (r1.west);
+\draw[<->,rounded corners=3pt] (r0.south) ++(0.3,0) -- ++(0,-0.35) -| (r2.south);
+\draw[<->,rounded corners=3pt] (r0.south) ++(0.5,0) -- ++(0,-0.55) -| (r3.south);
+\node[anchor=west] at (2.0,-1.3) {sockets: gradients go through rank 0};
+\draw[->] ([xshift=-3mm]r0.south) -- node[left,align=right] {saves every\\[-1pt]100 steps} ([xshift=-3mm]d.north);
+\end{tikzpicture}
+
+\omcaption{The parts of the project. All four ranks read the checkpoint on a restart, and only rank 0 writes it.}\label{fig:dt:project-a-fault-tolerant-trainer:parts}
+\end{omfigure}
+
+\section{Stage 1: a fingerprint}
+
+We need a way to say that two models are the same. Comparing losses is too weak, as this chapter will show. So we hash the bytes of every
+weight. The function \texttt{digest} is in the running project, in \texttt{code/lab/ddp.py}.
+
+\omcode{code/lab/ddp.py}{106}{112}{A fingerprint of a model: the hash of its exact bits.}\label{lst:dt:project-a-fault-tolerant-trainer:digest}
+
+Recall from One Artificial Intelligence Book~6, chapter~13 that such a hash is the model's fingerprint: a hash of the names and
+exact bytes of all its weights. Two runs are bit-identical if their final models have the same fingerprint.
+
+A test built on fingerprints only means something if an ordinary run repeats itself, so we check that first. The model is the small \texttt{TinyGPT} of One
+Artificial Intelligence Book~5, chapter~7, on its corpus, with a width of only 32 to keep things quick.
+
+\omcode{code/distributed/14-project-a-fault-tolerant-trainer/steps/s01_single.py}{1}{28}{A new file: one process, trained twice from the same seeds.}\label{lst:dt:project-a-fault-tolerant-trainer:single}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s01_single.txt}{Two runs, the same value and the same bits. The value 4.149 is high because 600 steps is a short run: we are testing the trainer, not the model.}
+
+\section{Stage 2: four workers}
+
+Next come the workers. The \omterm{def:dt:collectives-from-scratch:collective}{collectives} are those of chapters~2 and~7, so we recall them only in part. Two details matter here. First,
+rank 0 adds up the gradients in rank order, not in the order they arrive, so the scheduling of the processes cannot change the sum.
+
+\omcode{code/lab/ddp.py}{77}{94}{The \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, summing in rank order at rank 0.}\label{lst:dt:project-a-fault-tolerant-trainer:reduce}
+
+Second, every rank holds the same random generator, draws the same global batch, and keeps its own slice. This will make our checkpoint simpler, because one generator state stands for all four.
+
+\omcode{code/lab/ddp.py}{97}{103}{One global batch, sliced by rank.}\label{lst:dt:project-a-fault-tolerant-trainer:batch}
+
+Here is the trainer. It runs twice, because an unrepeatable baseline would be useless.
+
+\omcode{code/distributed/14-project-a-fault-tolerant-trainer/steps/s02_workers.py}{1}{12}{A new file: the imports and the corpus.}\label{lst:dt:project-a-fault-tolerant-trainer:workershead}
+\omcode{code/distributed/14-project-a-fault-tolerant-trainer/steps/s02_workers.py}{15}{43}{The rest of the file: four workers, run twice.}\label{lst:dt:project-a-fault-tolerant-trainer:workers}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s02_workers.txt}{The two runs agree. The call to \texttt{agree} has also checked that all four ranks hold the same weights.}
+
+Compare this with the previous output. The value is again 4.149, but the fingerprint is different. One process averages 32 windows
+at once, whereas four processes average four means of 8 windows. In exact arithmetic these are equal. In floating point the additions come
+in a different order, so the last bits differ. Fingerprints are that strict, which is why the rest of this chapter compares only runs with
+four workers. The fingerprint \texttt{402d4466b1f9} is our target.
+
+\section{Stage 3: a checkpoint}
+
+Rank 0 now saves every 100 steps, and any process that finds a checkpoint when it starts resumes from it. The checkpoint holds four things: the weights,
+the optimiser's state, the generator's state and the step number.
+
+\omcodes{code/distributed/14-project-a-fault-tolerant-trainer/steps/s03_checkpoint.py}{2-3,12-13,16-19,27-37,44-46,61-61}{Saving and resuming. Change the previous file at these lines, and delete its last line, so that the world runs only once.}\label{lst:dt:project-a-fault-tolerant-trainer:checkpoint}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s03_checkpoint.txt}{Saving does not change the training. The target is unchanged.}
+
+\section{Stage 4: the first kill}
+
+To survive a kill we need something that outlives the workers. The supervisor starts them, waits until one exits, gathers the others and tries again. A worker that loses a peer exits with code~3. And to test one bad moment on purpose, \texttt{save} now writes the file in two halves, with an optional kill in between. \texttt{SIGKILL} cannot be caught, so the process gets no chance to tidy up. The line \texttt{reconfigure} makes each printed line leave at once, as otherwise a killed process loses what it printed whenever its output goes to a file or a pipe.
+
+\omcodes{code/distributed/14-project-a-fault-tolerant-trainer/steps/s04_torn.py}{1-7,12-12,18-18,23-32}{Replace the save by one that can be killed halfway, and add the imports it needs.}\label{lst:dt:project-a-fault-tolerant-trainer:tornsave}
+\omcodes{code/distributed/14-project-a-fault-tolerant-trainer/steps/s04_torn.py}{35-46,70-71}{Replace the line \texttt{def worker} by lines 35--46, so that the old body becomes \texttt{train}, and change the save call. Workers report how they ended through their exit code, and rank 0 dies during the save at step 300.}\label{lst:dt:project-a-fault-tolerant-trainer:tornworker}
+\omcode{code/distributed/14-project-a-fault-tolerant-trainer/steps/s04_torn.py}{77}{98}{The supervisor. Replace everything from \texttt{def run\_world} to the end of the file. It waits until all workers finish or one fails, and it stops after one retry for now.}\label{lst:dt:project-a-fault-tolerant-trainer:supervisor}
+
+\begin{failure}{crashes}{A checkpoint torn by a kill}\label{brk:dt:project-a-fault-tolerant-trainer:torn}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s04_torn.txt}{The file meant to save the run is what stops it.}
+The zip format that \texttt{torch.save} uses keeps its directory at the end of the file, and the end was never written. Worse, the good
+checkpoint from step 200 is gone too, because opening the file for writing emptied it before the first byte went in. All 300 steps are lost.
+A run that had never saved would at least have started again from zero. This one cannot start at all until someone deletes the file.
+\end{failure}
+
+\section{Stage 5: the atomic save}
+
+The fix is an old one. Write to another file, make sure the bytes have reached the disk, and only then rename it over the real one.
+
+\omcode{code/distributed/14-project-a-fault-tolerant-trainer/steps/s05_atomic.py}{23}{36}{Replace the save by this one, through a temporary file and a rename.}\label{lst:dt:project-a-fault-tolerant-trainer:atomic}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s05_atomic.txt}{The same kill. The torn file is now a temporary one that nobody reads, so the run resumes from step 200 and reaches the target.}
+
+The save is now what One Artificial Intelligence Book~6, chapter~13 calls an atomic replacement: every reader sees either the complete old file or the complete new one, whenever the writer stops.
+
+\Cref{fig:dt:project-a-fault-tolerant-trainer:atomic} compares the two saves. On a local POSIX file system, \texttt{os.replace} gives this guarantee.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=1cm,y=0.62cm,
+  good/.style={draw=omDef,fill=omDef!12,minimum width=24mm,minimum height=5mm},
+  bad/.style={draw=omThm,fill=omThm!14,minimum width=24mm,minimum height=5mm},
+  tmp/.style={draw=gray,fill=gray!12,minimum width=24mm,minimum height=5mm}]
+\node[font=\footnotesize\bfseries] at (2.0,1.3) {writing in place};
+\node[font=\footnotesize\bfseries] at (8.6,1.3) {temporary file and rename};
+\node[anchor=east] at (0.65,0) {before}; \node[good] at (2.0,0) {step 200};
+\node[anchor=east] at (0.65,-1.3) {killed}; \node[bad] at (2.0,-1.3) {half of step 300};
+\node[anchor=east] at (0.65,-2.6) {resume}; \node[text=omThm] at (2.0,-2.6) {cannot be read};
+\node[anchor=east] at (6.0,0) {before}; \node[good] at (7.3,0) {step 200};
+\node[anchor=east] at (6.0,-1.3) {killed}; \node[good] at (7.3,-1.3) {step 200}; \node[tmp] at (10.0,-1.3) {half of step 300};
+\node[anchor=east] at (6.0,-2.6) {resume}; \node[text=omDef] at (7.3,-2.6) {step 200 is read};
+\node[text=gray] at (10.0,-2.6) {ignored};
+\end{tikzpicture}
+
+\omcaption{What is on disk at each moment. Red marks a file that cannot be read. On the right, \texttt{checkpoint.pt} holds a complete checkpoint at every instant.}\label{fig:dt:project-a-fault-tolerant-trainer:atomic}
+\end{omfigure}
+
+Be careful about what this run has and has not tested. Delete the \texttt{fsync} line and it still passes: a killed process leaves its written bytes with the operating system, which goes on to store them.
+The \texttt{fsync} protects against losing the machine, and a full guarantee against that also needs a sync of the directory, to make the rename itself durable. Our test kills processes, so it cannot tell.
+We keep the line because it belongs there, but we do not claim to have tested it. \omterm{def:dt:storage:objectstore}{Object stores} are different again: they have no rename at all, and chapter~12 builds the equivalent there, a marker written last.
+
+\section{Stage 6: the kill schedule}
+
+Now we add the acceptance test. The schedule lists one kill per attempt, and a fourth kill lands inside the last save. We write the target into the file, with the steps each attempt must resume from. If your machine printed another fingerprint at stage~2, paste your own: another processor can differ in the last bits, which proves nothing about your trainer.
+
+\omcodes{code/distributed/14-project-a-fault-tolerant-trainer/steps/s06_kills.py}{16-20,67-71,78-85,107-110}{Change these lines: the kill schedule, the resume points, the target, and the supervisor allowed to keep trying. The two assertions are the fifth condition.}\label{lst:dt:project-a-fault-tolerant-trainer:kills}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s06_kills.txt}{The acceptance test passes: four kills, five attempts and the same bits.}
+
+\Cref{fig:dt:project-a-fault-tolerant-trainer:timeline} draws what happened. The fourth kill is the interesting one. Rank 0 had finished all 600 steps and died writing the very last checkpoint. The checkpoint from step 500 survived, so the run did those 100 steps a second time. Replace the load by \texttt{if False:} and you get the broken trainer of the fifth condition: the first assertion stops it at attempt 1.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=0.0175cm,y=0.56cm]
+\foreach \x in {0,100,...,600} { \draw[gray!30] (\x,0.6) -- (\x,-4.6); \node[gray] at (\x,0.95) {\x}; }
+\node[anchor=east] at (-12,0) {attempt 0}; \fill[omDef!55] (0,-0.2) rectangle (250,0.2); \node[omThm] at (250,0) {$\times$}; \node[anchor=west,fill=white,inner sep=1pt] at (262,0) {rank 2};
+\node[anchor=east] at (-12,-1) {attempt 1}; \fill[omDef!55] (200,-1.2) rectangle (450,-0.8); \node[omThm] at (450,-1) {$\times$}; \node[anchor=west,fill=white,inner sep=1pt] at (462,-1) {rank 0};
+\node[anchor=east] at (-12,-2) {attempt 2}; \fill[omDef!55] (400,-2.2) rectangle (510,-1.8); \node[omThm] at (510,-2) {$\times$}; \node[anchor=west,fill=white,inner sep=1pt] at (522,-2) {rank 3};
+\node[anchor=east] at (-12,-3) {attempt 3}; \fill[omDef!55] (500,-3.2) rectangle (600,-2.8); \node[omThm] at (600,-3) {$\times$}; \node[anchor=east,fill=white,inner sep=1pt] at (492,-3) {rank 0, during the save};
+\node[anchor=east] at (-12,-4) {attempt 4}; \fill[omDef!55] (500,-4.2) rectangle (600,-3.8); \node[anchor=east,fill=white,inner sep=1pt] at (492,-4) {finishes, same bits};
+\end{tikzpicture}
+
+\omcaption{The steps each attempt ran, on the same axis of training steps. A cross is a kill. Each attempt starts from the last complete checkpoint, a multiple of 100.}\label{fig:dt:project-a-fault-tolerant-trainer:timeline}
+\end{omfigure}
+
+Why does this work at all? A kill leaves nothing behind except the last checkpoint, so the answer has to lie in what the checkpoint contains.
+
+Book~6, chapter~13 gave the answer a name: the complete training state of a run, everything that any later step reads and an earlier step may have changed.
+
+\begin{proposition}[Exact resumption]\label{prop:dt:project-a-fault-tolerant-trainer:exact}
+Suppose each step is a deterministic function of the complete training state and of fixed data. A run resumed from an intact checkpoint of that state, loaded by every worker, is then bit-identical to one that was never interrupted.
+\end{proposition}
+
+\begin{proof}
+Let $s_k$ be the state after $k$ steps of the unbroken run, and let the resumed run load $s_k$. By induction, if the resumed run holds $s_j$ for some $j \ge k$, its next step applies the same function to the same state and data, and so holds $s_{j+1}$. Hence it ends in the same state, and in particular with the same weights.
+\end{proof}
+
+The proof is short because the hypothesis does all the work. In our trainer the state is the weights, the optimiser, the shared generator and the step number. Threads are pinned to one, and the sum at rank 0 runs in rank order, which is what makes each step deterministic. The next failure breaks the other half of the hypothesis: it leaves part of the state out.
+
+\begin{failure}{wrong}{Weights only: it trains, it finishes, it is wrong}\label{brk:dt:project-a-fault-tolerant-trainer:weights}
+Save and restore only the weights and the step. Many first checkpoints look like this.
+\omcodes{code/distributed/14-project-a-fault-tolerant-trainer/steps/s07_weights_only.py}{59-64,76-78}{In the file of \cref{lst:dt:project-a-fault-tolerant-trainer:kills}, delete two lines of the load and change the save: a checkpoint without the optimiser and without the generator.}\label{lst:dt:project-a-fault-tolerant-trainer:weightsonly}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s07_weights_only.txt}{The same kills, and the same restarts. The value is 4.216 where it should be 4.149, and the bits differ.}
+Nothing crashed, and a loss of 4.216 looks like a slightly unlucky run. After each restart, the optimiser forgets its running averages, and the generator starts again from its seed, so the model sees batches it saw at the start. No alarm would ever fire on this run. Only the comparison with the target catches it.
+\end{failure}
+
+\section{Stage 7: a worker that never dies}
+
+So far every failure closed a socket, which the other ranks notice at once. Not every failure is so polite. A machine can hang, a device can wedge, and a network file system can stall a process indefinitely. We imitate this with \texttt{SIGSTOP}, which freezes a process and leaves its sockets open. The file gains a limit of 15 seconds, so that we can see the result.
+
+\omcodes{code/distributed/14-project-a-fault-tolerant-trainer/steps/s08_hang.py}{17-17,64-68,80-82,89-95,109-110}{In the file of \cref{lst:dt:project-a-fault-tolerant-trainer:kills}, replace the schedule by a freeze, delete the resume points, both assertions and the comparison with the target, and change these lines. Rank 1 freezes at step 250, and the supervisor reports after 15 seconds.}\label{lst:dt:project-a-fault-tolerant-trainer:hang}
+
+\begin{failure}{hangs}{Nobody crashes, and nobody finishes}\label{brk:dt:project-a-fault-tolerant-trainer:hang}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s08_hang.txt}{All four processes are alive, and the run has stopped.}
+Rank 1 is frozen, rank 0 is waiting for rank 1's gradient, and ranks 2 and 3 are waiting for rank 0. No exit code will ever arrive, so a supervisor that watches exit codes will wait for the rest of the month. This is the worst failure in the chapter, because a dashboard still shows the processes as healthy until someone looks at the step counter.
+\end{failure}
+
+During training the waiting happens in one place, the socket read in \texttt{code/lab/ddp.py}. It treats a timeout just like a closed connection.
+
+\omcode{code/lab/ddp.py}{52}{63}{A read that gives up. A timeout becomes \texttt{PeerLost}.}\label{lst:dt:project-a-fault-tolerant-trainer:read}
+
+So all the trainer needs is a timeout. The supervisor reports the new way of ending, and the target and the resume point come back into the file.
+
+\omcodes{code/distributed/14-project-a-fault-tolerant-trainer/steps/s09_timeout.py}{17-19,67-68,85-85,107-111,114-117}{Change these lines of the previous file: a timeout of 2 seconds.}\label{lst:dt:project-a-fault-tolerant-trainer:timeout}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s09_timeout.txt}{The three live ranks stop hearing from their peers and give up after 2 seconds. The supervisor kills the frozen process, since \texttt{SIGKILL} works on a stopped process. The target is reached again.}
+
+The choice of 2 seconds deserves some thought. The other ranks wait on rank 0 during its save, so the timeout must be longer than the slowest honest step \emph{plus} the slowest honest save. Set it too low and a healthy run will restart itself, and \cref{exo:dt:project-a-fault-tolerant-trainer:8} shows how badly. Set it too high and each hang wastes the whole timeout on every machine. In a large run the same logic usually moves out of the sockets, into a \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} that a \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} reads, as chapter~13 describes.
+
+\texttt{SIGSTOP} is a kind imitation, because \texttt{SIGKILL} still works on a stopped process. A process stuck in the kernel, on a wedged device or a stalled file system, may ignore even \texttt{SIGKILL}. Then our supervisor's last \texttt{join} would hang as well, and the only cure is to give up on that machine and restart elsewhere.
+
+\section{How often to save}\label{sec:dt:project-a-fault-tolerant-trainer:interval}
+
+Every save costs time, and every failure costs the work since the last save. So there is a best interval between them. Let $T$ be the work between saves, $C$ the cost of a save, and $M$ the mean time between failures, all in the same unit.
+
+Per unit of work there are two costs. We pay $C$ every $T$, which is $C/T$. And failures arrive at a rate of $1/M$, each losing on average half a segment, which is $T/(2M)$.
+
+\begin{proposition}[Young's interval]\label{prop:dt:project-a-fault-tolerant-trainer:young}
+To first order, the overhead per unit of work is $\frac{C}{T} + \frac{T}{2M}$, and it is smallest at \emph{Young's interval}\index{Young's interval} $T^\ast = \sqrt{2CM}$, where it equals $\sqrt{2C/M}$.
+\end{proposition}
+
+\begin{proof}
+The derivative $-C/T^2 + 1/(2M)$ vanishes at $T^2 = 2CM$, and the function is convex for $T > 0$. Substituting, each term equals $\sqrt{C/(2M)}$, so the sum is $2\sqrt{C/(2M)} = \sqrt{2C/M}$.
+\end{proof}
+
+Six hundred steps are far too few to measure this on the real trainer, so we measure it on a simulation with seeded random failures instead. It keeps only what the formula talks about: a clock, a save cost, and failures spaced at random with mean $M$.
+
+\omcode{code/distributed/14-project-a-fault-tolerant-trainer/steps/s10_interval.py}{1}{26}{A simulation of saving and failing. A new file: no processes are harmed.}\label{lst:dt:project-a-fault-tolerant-trainer:interval}
+\omoutput{code/distributed/14-project-a-fault-tolerant-trainer/outputs/s10_interval.txt}{Measured overhead over 20 runs against the first-order formula, for a save of 10 steps and failures every 500 steps on average.}
+
+The formula finds the right place, and the curve is flat around it. It is too low, however: 0.200 against a measured 0.227 at the best interval, and 1.010 against 2.209 at the longest. It drops the higher powers of $(T+C)/M$. The weekend problem derives the exact expression,
+\[
+\text{overhead}(T) = \frac{M\left(e^{(T+C)/M} - 1\right)}{T} - 1 ,
+\]
+and \Cref{fig:dt:project-a-fault-tolerant-trainer:chart} shows how closely the simulation follows it.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.6cm,xmode=log,ymode=log,xlabel={interval between saves $T$ (steps)},ylabel={overhead (log scale)},tick label style={font=\small},
+  label style={font=\small},xmin=10,xmax=1000,ymin=0.15,ymax=6,grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.5,0.97)},anchor=north,draw=none,fill=white},table/col sep=comma,
+  xtick={10,100,1000},xticklabels={10,100,1\,000},ytick={0.2,0.5,1,2},yticklabels={0.2,0.5,1,2}]
+\addplot[omThm,very thick] table[x=interval,y=exact]{figdata/distributed/14-project-a-fault-tolerant-trainer/overhead.csv};
+\addplot[gray,dashed,thick] table[x=interval,y=first_order]{figdata/distributed/14-project-a-fault-tolerant-trainer/overhead.csv};
+\addplot[only marks,mark=*,mark size=1.6pt,omDef] table[x=interval,y=measured]{figdata/distributed/14-project-a-fault-tolerant-trainer/overhead.csv};
+\legend{exact,first order,measured (20 runs)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Overhead against the interval between saves, for $C = 10$ and $M = 500$. Both formulas have their minimum close to $T = 100$, where the curve is flat. The first-order formula fails on the long-interval side. Data: \texttt{fig\_interval.py}.}\label{fig:dt:project-a-fault-tolerant-trainer:chart}
+\end{omfigure}
+
+Look at the flatness. At $T = 70$ the exact overhead is 0.239, at 100 it is 0.230 and at 150 it is 0.257. Being wrong by a factor of two, at $T = 50$ or $T = 200$, costs between 4 and 8 points of overhead, which is lucky, since nobody knows $M$ well in advance. Being wrong by a factor of ten costs far more: at $T = 1\,000$ the run takes 3.3 times as long as the work alone, against 1.2 at the best interval.
+
+The real trainer gives one more data point. In our kill schedule the attempts ran 250, 250, 110, 100 and 100 steps, which is 810 steps for 600 of progress, so 210 steps were redone. The rule of half a segment per failure predicts $4 \times 50 = 200$. That is pleasant, but the kills were placed by hand, so it is an illustration and not a measurement. Chapter~21 compares checkpoint policies across a simulated cluster, with failures that are not so tidy.
+
+\begin{dated}{2026-11}{A public record of hardware failures (not reproduced)}\label{dat:dt:project-a-fault-tolerant-trainer:opt}
+Zhang et al.\ at Meta AI published a paper and a logbook for OPT-175B, a large language model. The paper reports that hardware failures contributed to at least 35 manual restarts and the cycling of over 100 hosts over 2 months, and estimates 70+ automatic restarts on top of those. During a manual restart the run was paused, diagnostics found the bad nodes, and training resumed from the last saved checkpoint. We have not reproduced any of this. \Cref{exo:dt:project-a-fault-tolerant-trainer:6} turns those numbers into a rough $M$.
+\end{dated}
+
+\section{What this does not prove}\label{sec:dt:project-a-fault-tolerant-trainer:limits}
+
+Our test is strict but narrow, so let us be plain about its limits.
+
+\begin{itemize}
+\item \textbf{Same machine, same world.} The bits match because one thread, one library build and four workers stayed fixed. Across machines or library versions, expect differences in the last bits. On a GPU, many operations are not bit-reproducible by default, and forcing them to be has a cost.
+\item \textbf{A shared disk that survives.} All the kills are process kills. Losing the disk or the machine is not tested.
+\item \textbf{Kills at chosen places.} Each worker kills itself at the top of the loop or between two writes. An outside kill could land anywhere. \texttt{exercises/random\_kills.py} tries this, with up to three kills at random moments from outside and a save every 20 steps, and on each of its four seeds the fingerprint still matches.
+\item \textbf{One writer.} Only rank 0 saves, because one generator stands for all ranks and the model is not sharded. \Cref{exo:dt:project-a-fault-tolerant-trainer:7} shows how private random state breaks this, and chapter~12 owns sharded saving.
+\item \textbf{Failures we thought of.} Silent data corruption passes straight through \texttt{agree}: a bad machine computes a wrong gradient, every rank applies the same wrong mean, and they all hold the same wrong fingerprint. Our target would catch it only because we happen to have an unbroken twin, and a real run has none. Chapter~18 treats it.
+\end{itemize}
+
+Where bit-identical is out of reach, keep the idea and weaken the comparison: resume from a checkpoint, and compare the next few losses with those of the original run within a tolerance you have measured between two unbroken runs. Do not settle for comparing a final loss: the off-by-one bug of \cref{exo:dt:project-a-fault-tolerant-trainer:3} ends with a slightly better loss than the correct run.
+
+\begin{omsources}
+\item S.~Zhang et al., ``OPT: open pre-trained transformer language models'', arXiv:2205.01068, 2022, and its logbook in the \texttt{metaseq} repository.
+\item J.~W.~Young, ``A first order approximation to the optimum checkpoint interval'', \emph{Communications of the ACM} 17(9), 1974.
+\item J.~T.~Daly, ``A higher order estimate of the optimum checkpoint interval for restart dumps'', \emph{Future Generation Computer Systems} 22(3), 2006.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-a-fault-tolerant-trainer:1}
+Using \Cref{fig:dt:project-a-fault-tolerant-trainer:timeline}, count the steps each attempt ran and how many were redone in total. If the interval had been 50, with the same kills, which step would each attempt resume from, and how many steps would be redone? Ignore the cost of saving.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-a-fault-tolerant-trainer:2}
+After the fourth kill in the atomic trainer, which files are in the checkpoint directory, and what does each hold? What happens to the partial file at the next save? What could go wrong if each save used a new random temporary name?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-a-fault-tolerant-trainer:3}
+A trainer saves everything correctly, but records \texttt{step} instead of \texttt{step + 1}. Say what happens on a resume. Then run \texttt{exercises/resume\_variants.py} and compare the final loss with the unbroken one. Would a loss comparison have caught the bug?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-a-fault-tolerant-trainer:4}
+The script of \cref{exo:dt:project-a-fault-tolerant-trainer:3} also resumes without the optimiser, without the generator, and without both. Predict what each one does to the model before you run it. Then report the losses. What can you conclude from them, and what can you not?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-a-fault-tolerant-trainer:5}
+Run \texttt{exercises/elastic.py}, where four workers train to step 300 and two workers finish, with 16 windows each. Why is the global batch unchanged? Compare the loss and the fingerprint with those of the unbroken run, and explain both. What acceptance test would you use for a trainer that can change its \omterm{def:dt:collectives-from-scratch:rank}{world size}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-a-fault-tolerant-trainer:6}
+Take the numbers in \Cref{dat:dt:project-a-fault-tolerant-trainer:opt} as 105 restarts in 60 days, and suppose a save costs 10 minutes. Estimate $M$, \omterm{prop:dt:project-a-fault-tolerant-trainer:young}{Young's interval} and the overhead. Repeat for a save of 1 minute. Name two reasons these estimates are rough.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:project-a-fault-tolerant-trainer:7}
+Give every rank private random state: seed the global generator with \texttt{100 + rank} and add noise to each gradient. Show that rank 0's checkpoint is no longer complete, and that saving each rank's state restores bit-identical resumption (\texttt{exercises/per\_rank.py} is one solution). Several files now make up one checkpoint, so what new kind of tearing has appeared, and how do you prevent it?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:project-a-fault-tolerant-trainer:8}
+Run the timeout trainer with no faults at all and a timeout of half a millisecond (\texttt{exercises/short\_timeout.py}). Describe what happens, and why more attempts would not help. Propose a rule that a supervisor can apply to tell a run that keeps failing from a run that keeps making progress, and say what it should do in each case.
+\end{exercise}
+
+\section{Problem: The square-root tax}
+
+\begin{problem}[{Weekend problem --- The square-root tax}]\label{pb:dt:project-a-fault-tolerant-trainer:1}
+A saved run pays for its saves and for the work its failures destroy. We derive that cost exactly, then watch what it does as a cluster grows. Times are in any one unit; $C$, $M$ and $T$ are as in \Cref{sec:dt:project-a-fault-tolerant-trainer:interval}.
+
+\medskip\noindent\textbf{Part I --- First order.}
+\begin{enumerate}
+\item Explain the term $C/T$ in \Cref{prop:dt:project-a-fault-tolerant-trainer:young}.
+\item Explain the term $T/(2M)$. Where does the $2$ come from?
+\item Show that at $T^\ast$ the two terms are equal.
+\item Evaluate $T^\ast$ and the overhead for $C = 10$, $M = 500$, and compare with the measured 0.227.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The exact cost.} Let failures be a Poisson process with rate $1/M$, and let $L = T + C$ be the time one segment needs with no failure in it.
+\begin{enumerate}[resume]
+\item What is the probability that a segment survives? Why does a failure simply start the segment over, with no memory of the attempt before?
+\item Let $E$ be the expected time to finish a segment. Write an equation for $E$ by conditioning on the first failure, and solve it to get $E = M\left(e^{L/M} - 1\right)$.
+\item Deduce the overhead formula of \Cref{sec:dt:project-a-fault-tolerant-trainer:interval}, and evaluate it at $T = 100$ and $T = 1\,000$.
+\item Expand $e^{L/M}$ to second order. Which terms does the first-order formula drop? Add the third-order term, and evaluate each at $T = 100$.
+\item Find the best integer $T$ for the exact formula, by computing it. How much overhead do you lose by using $T^\ast$ instead?
+\item The simulation of 20 runs measured 2.209 at $T = 1\,000$. Is this a disagreement with your answer in question~7? Rerun it with 400 runs, and estimate the standard error.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The cost of a restart.} Now every failure also costs a restart time $R$, during which no failure can occur.
+\begin{enumerate}[resume]
+\item What is the expected number of failures per finished segment?
+\item Show that $E = (M + R)\left(e^{L/M} - 1\right)$.
+\item Show that the best interval does not depend on $R$. Why is this surprising at first, and why is it true?
+\item Evaluate the overhead at $T = 93$ for $R = 20$. What does the restart cost change, then?
+\item Which assumption makes $R$ vanish from the optimum? Give a real failure pattern that breaks it.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Scale.} Now $N$ machines each fail independently with mean time $m$, and any one failure stops the run.
+\begin{enumerate}[resume]
+\item Show that $M = m/N$.
+\item Take $m = 5$ years and $C = 10$ minutes. For $N = 100$, $1\,000$ and $10\,000$, compute $M$, $T^\ast$, the first-order overhead, and the exact overhead at $T^\ast$.
+\item How does the first-order overhead change when $N$ grows a hundredfold? State this as the \emph{square-root tax}: a formula for the overhead in terms of $C$, $N$ and $m$.
+\item For $N = 100\,000$, compare the first-order overhead with the exact one at $T^\ast$ and at the best $T$. What has gone wrong with the formula?
+\item In the tax, $C$ and $N/m$ play the same part. What does this say about halving the save time against doubling the reliability of each machine? And what happens to the tax if $C$ itself grows in proportion to $N$?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, pretraining}]\label{iq:dt:project-a-fault-tolerant-trainer:1}
+What does a training checkpoint need to contain, apart from the weights? What goes wrong if each piece is missing?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:dt:project-a-fault-tolerant-trainer:2}
+How do you make sure that a process killed during a save does not destroy your last good checkpoint? What does your method not protect against?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:dt:project-a-fault-tolerant-trainer:3}
+Derive the best checkpoint interval from the cost of a save and the mean time between failures. A run has $M = 4$ hours and $C = 5$ minutes. What interval do you choose?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining, research}]\label{iq:dt:project-a-fault-tolerant-trainer:4}
+Your resumed run no longer matches the unbroken one. How do you find the cause, step by step?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:project-a-fault-tolerant-trainer:5}
+A thousand-worker job has stopped making progress, and all the processes are alive. What could cause this, how would you find the machine responsible, and how would you detect this automatically next time?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:dt:project-a-fault-tolerant-trainer:6}
+How would you test that a trainer tolerates faults when its runs are not bit-reproducible, for example on GPUs?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:dt:project-a-fault-tolerant-trainer:7}
+Design a checkpoint for a model sharded over a thousand workers, on an \omterm{def:dt:storage:objectstore}{object store} that has no rename. How does a restart know which checkpoint is complete?
+\end{interviewq}

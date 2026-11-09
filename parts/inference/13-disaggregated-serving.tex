@@ -1,0 +1,323 @@
+\chapter{Disaggregated Serving}\label{ch:inf:disaggregated-serving}
+
+One long prompt arrives, and every running request waits while it is prefilled: chapter~11 measured the stall and cut it into chunks. This chapter takes the other way out. Prefill runs on one worker and decode on another, so a prompt never stops a stream; the price is a new step, moving the prompt's keys and values from the first worker to the second. On this laptop that step is two processes and a loopback socket, and it costs almost nothing, which is exactly why the laptop cannot answer the chapter's question. Whether the split pays on real hardware depends on a link's bandwidth and on what the service promises, and that answer has to come from public numbers, put into the simulator of chapter~9.
+
+\section{Two phases, two appetites}
+
+Prefill pushes every prompt token through the model in one pass; decode pushes one token per sequence. Both read every weight once per pass, so what differs is the work done per byte read. The formulas of \texttt{lab.accounting} give it for BASE and for a model of LLaMA's 6.7-billion-parameter shape at 16 bits:
+
+\omcode{code/inference/13-disaggregated-serving/steps/s01_appetites.py}{1}{29}{A new file: the FLOPs and the bytes touched by one pass of prefill and of decode, from the parameter count and the keys and values each sequence reads, and the A100's ratio of arithmetic to memory bandwidth.}\label{lst:inf:disaggregated-serving:appetites}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s01_appetites.txt}{Exact: a prefill does hundreds of FLOPs per byte it reads, a decode step of one row does one, and 64 rows at 1\,024 tokens of context reach only 18.}
+
+A prefill of 1\,024 tokens does about 1\,000 FLOPs per byte, far above the 153 at which the A100 turns from waiting on memory to waiting on arithmetic; it is compute-bound. A decode step of one row does one FLOP per byte, and batching helps less than it seems: 64 rows at 1\,024 tokens read 34\,GB of keys and values against 13.1\,GB of weights, and reach 18. The two phases want different things from a machine, arithmetic for one and memory bandwidth and capacity for the other, and a co-located server gives them the same machine and makes them take turns.
+
+\section{The interference we measured}
+
+Chapter~11 measured one stall in isolation. On the engine of chapter~9, with chats that decode for 64 to 96 tokens and documents of 112 prompt tokens that answer in a few, the chats' gaps between tokens alone and with the documents mixed in:
+
+\omcode{code/inference/13-disaggregated-serving/steps/s02_interference.py}{1}{31}{A new file: 20 seconds of generated chats on the engine of 8 slots, alone and with 16 documents a second, and the chats' gaps between tokens and both classes' time to the first token.}\label{lst:inf:disaggregated-serving:interference}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s02_interference.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the median gap does not move, the 99th percentile and the longest gap grow by half or more.}
+
+\begin{definition}[Prefill-decode interference]\label{def:inf:disaggregated-serving:interference}
+\emph{Prefill-decode interference}\index{prefill-decode interference} is the delay that prefill work adds to the decode steps of the requests already running when both share a worker: each prefill scheduled between two decode steps lengthens the gap between two tokens of every running request by the prefill's duration.
+\end{definition}
+
+The median gap stays near 1.1\,ms because most decode steps have no prefill in front of them. The tail is where the documents land: the 99th percentile grows from 3.03 to 4.91\,ms and the longest gap from 6.7 to 10.6\,ms. Over time it looks like this:
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=5cm,xlabel={time (s)},ylabel={longest gap (ms)},xmin=0,xmax=20,ymin=0,ymax=24,
+  unbounded coords=jump,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.5,1.03)},anchor=south},legend cell align=left,legend columns=2]
+\addplot[omDef,thick,const plot mark mid] table[x=t,y=alone_ms]{figdata/inference/13-disaggregated-serving/measured_itl.csv};
+\addlegendentry{chats alone}
+\addplot[ocRed,thick,const plot mark mid] table[x=t,y=mixed_ms]{figdata/inference/13-disaggregated-serving/measured_itl.csv};
+\addlegendentry{chats and documents}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot, for each quarter of a second, the longest gap between two tokens of any chat request, on the trace of \cref{lst:inf:disaggregated-serving:interference}: with the documents mixed in, the line sits higher in almost every window. Measured on the laptop's Core Ultra 7 155H, one thread. Data: \texttt{bench\_disagg.py}.}\label{fig:inf:disaggregated-serving:itl}
+\end{omfigure}
+
+\section{Splitting the workers}
+
+\begin{definition}[Disaggregated serving]\label{def:inf:disaggregated-serving:disaggregated}
+\emph{Disaggregated serving}\index{disaggregated serving} runs the prefill and the decode of a request on different workers: a \emph{prefill worker}\index{prefill worker} computes the prompt's keys and values and its first token, and a \emph{decode worker}\index{decode worker} receives them and writes the remaining tokens by \omterm{def:inf:continuous-batching:continuous}{continuous batching}, never running a prefill.
+\end{definition}
+
+\begin{definition}[KV transfer]\label{def:inf:disaggregated-serving:transfer}
+A \emph{KV transfer}\index{KV transfer} moves a prefilled request from a \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} to a \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}: the keys and values of every layer at every prompt position, the position at which decoding resumes, and the first token, which the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} has already sent to the client.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small,box/.style={draw,rounded corners=2pt,minimum height=0.8cm,align=center}]
+\node[font=\small\bfseries] at (2.4,2.6) {co-located};
+\node[box,fill=omDef!15,minimum width=4.6cm] (w1) at (2.4,1.6) {worker: prefill and decode\\[-1pt]\scriptsize take turns};
+\node[box,fill=omDef!15,minimum width=4.6cm] (w2) at (2.4,0.4) {worker: prefill and decode\\[-1pt]\scriptsize take turns};
+\node[font=\small\bfseries] at (9.7,2.6) {split};
+\node[box,fill=ocBlue!15,minimum width=2.8cm] (p) at (7.0,1.0) {prefill worker\\[-1pt]\scriptsize compute-bound};
+\node[box,fill=ocRed!12,minimum width=2.8cm] (d) at (12.4,1.0) {decode worker\\[-1pt]\scriptsize memory-bound};
+\draw[->,very thick] (p) -- node[above,font=\scriptsize] {keys and values,} node[below,font=\scriptsize] {position, token 1} (d);
+\node[box,minimum width=1.4cm] (c) at (9.7,-0.7) {client};
+\draw[->] (p.south) |- node[pos=0.3,left,font=\scriptsize] {token 1} (c.west);
+\draw[->] (d.south) |- node[pos=0.3,right,font=\scriptsize] {tokens 2, 3, \ldots} (c.east);
+\end{tikzpicture}
+
+\omcaption{Compare the two designs on the same two workers: co-located, each worker interleaves prefills with the decode steps of its running requests; split, one worker only prefills, sends the first token to the client and the keys and values to the other, which only decodes. A schematic.}\label{fig:inf:disaggregated-serving:designs}
+\end{omfigure}
+
+The smallest split is two processes of the C++ model of chapter~8, joined by a TCP socket. A shell step writes the program, builds it against \texttt{lab/engine/forward.hpp}, and runs one request through both. First the helpers, which move exactly the bytes asked for or throw:
+
+\omcode{code/inference/13-disaggregated-serving/steps/s03_two_procs.sh}{1}{34}{A new file: export BASE, then the start of a C++ program, sending and receiving a whole buffer over a socket, a loopback address, and the greedy pick that never writes a chat token.}\label{lst:inf:disaggregated-serving:helpers}
+\omcode{code/inference/13-disaggregated-serving/steps/s03_two_procs.sh}{35}{62}{The file continues: the keys and values of positions 0 to $n - 1$, layer by layer, written to or read from the socket into a cache of \texttt{forward.hpp}, and the two ends of a connection.}\label{lst:inf:disaggregated-serving:movekv}
+
+Then the two workers. The \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} runs the prompt through \texttt{step}, one position at a time, picks the first token, and sends a head of two integers, where decoding resumes and that token, followed by the keys and values. The \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} fills an empty cache with them, sets its position, and decodes:
+
+\omcode{code/inference/13-disaggregated-serving/steps/s03_two_procs.sh}{64}{96}{The file continues: the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker}, which computes the prompt and sends its keys and values with the first token, and the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}, which receives them and writes the rest.}\label{lst:inf:disaggregated-serving:workers}
+\omcode{code/inference/13-disaggregated-serving/steps/s03_two_procs.sh}{98}{132}{The rest of the file: the program's entry point, then the build, the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} in the background on port 30130, the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker}, and the client's stream against one process's greedy tokens.}\label{lst:inf:disaggregated-serving:run}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s03_two_procs.txt}{Exact: 8 prompt tokens cross as 32\,776 bytes, and the client's 16 tokens are those of one process.}
+
+The 8 prompt tokens cross as 32\,776 bytes, the same count on both sides, and the 16 tokens the client receives, one from each worker's side of the split, equal what one process writes. The parity line is the test that matters, because the two ways to get the protocol wrong both produce fluent text.
+
+\begin{failure}{wrong}{The \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} starts one position early}\label{brk:inf:disaggregated-serving:offbyone}
+A plausible misreading: the first token belongs at the last position, so the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} sends one position fewer.
+\omcode{code/inference/13-disaggregated-serving/steps/s06_off_by_one.sh}{66}{68}{Replace one line of the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} of \cref{lst:inf:disaggregated-serving:workers}: the head says decoding resumes at the prompt's last position.}\label{lst:inf:disaggregated-serving:offbyone}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s06_off_by_one.txt}{Exact: 7 positions cross, the first token overwrites the last prompt token's keys and values, and the client gets other text.}
+The \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} writes the first token's keys and values over the last prompt token's, so it decodes as if the prompt had lost its last token and gained the reply's first. The text is still English of the corpus's kind; only the comparison with one process shows that it is the answer to another prompt. Nothing raises: 28\,680 bytes are sent and received, the protocol is consistent with itself.
+\end{failure}
+
+\begin{failure}{wrong}{The first token from both workers}\label{brk:inf:disaggregated-serving:twice}
+The \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} streams the first token to the client; the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} holds it too, as the token to feed its first step. If the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} streams everything it holds:
+\omcode{code/inference/13-disaggregated-serving/steps/s07_first_token.sh}{92}{95}{Replace one line of the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} of \cref{lst:inf:disaggregated-serving:workers}: stream every token decoding holds, from the first.}\label{lst:inf:disaggregated-serving:twice}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s07_first_token.txt}{Exact: the client receives 17 tokens, the first one twice.}
+The client sees the first token twice, here a short fragment that a reader might take for a stammer of the model. The opposite mistake, each side assuming the other sends it, loses the token instead. The rule is that exactly one side streams the first token, and a parity test of the whole stream, not of the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}'s tokens, checks it.
+\end{failure}
+
+\section{Moving the KV cache}
+
+What crosses is the keys and values of every layer at every prompt position: $2 L d$ numbers per token for $L$ layers of width $d$, times the bytes of a number, plus the 8-byte head. The formula, for BASE, the 6.7B model at 16 bits, and OPT-66B:
+
+\omcode{code/inference/13-disaggregated-serving/steps/s04_transfer_bytes.py}{1}{22}{A new file: the bytes a split moves per request, by formula, and the time to move them over a link of 25\,Gb/s, one of 200\,Gb/s and NVLink's 600\,GB/s.}\label{lst:inf:disaggregated-serving:bytes}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s04_transfer_bytes.txt}{Exact: BASE's 4\,096 bytes per token give the 32\,776 counted on the socket; the 6.7B model moves half a megabyte per token, OPT-66B 1.125\,GiB for 512 tokens.}
+
+BASE's 8 tokens give 32\,776 bytes, the count the socket reported. The 6.7B model moves 524\,288 bytes per token, half a gigabyte for a prompt of 1\,024 tokens, which a link of 25\,Gb/s carries in 172\,ms. For OPT-66B, 512 tokens make 1.125\,GiB, the ``approximately 1.13\,GB'' of DistServe's paper: a published number recomputed from a model's shape. On the laptop the same bytes cross a loopback socket:
+
+\omcode{code/inference/13-disaggregated-serving/steps/s05_transfer_time.sh}{64}{102}{Replace the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} of \cref{lst:inf:disaggregated-serving:workers} and the start of the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}: time the prompt's computation, then send the keys and values 21 times, each until the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} acknowledges it, and take the median.}\label{lst:inf:disaggregated-serving:time}
+\omcode{code/inference/13-disaggregated-serving/steps/s05_transfer_time.sh}{127}{134}{Replace the end of the file of \cref{lst:inf:disaggregated-serving:run}: prompts of 8 to 127 tokens through the pair.}\label{lst:inf:disaggregated-serving:time2}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s05_transfer_time.txt}{Measured on the laptop's Core Ultra 7 155H, one thread per process: the transfer takes about a tenth of a millisecond at every length, under 2\,\% of the time to the first token.}
+
+\begin{failure}{wrong}{A split that looks free on loopback}\label{brk:inf:disaggregated-serving:loopback}
+On loopback the transfer is a copy between two buffers of the same memory, about 5\,GB/s here, and the prefill it follows is the slow one-token-at-a-time loop of chapter~8, so the transfer is under 2\,\% of the time to the first token at every length. Carried to a real deployment this says the split is free, and both of its numbers are wrong there. For the 6.7B model at 16 bits, a prompt of 1\,024 tokens moves 537\,MB; at half of the A100's 312 TFLOP/s its prefill takes about 95\,ms, while the transfer takes 172\,ms over 25\,Gb/s, 21\,ms over 200\,Gb/s and 0.9\,ms over NVLink. The share is not a property of the design: it depends on the link, which loopback does not have, and on the speed of the prefill, which a GPU multiplies. A measurement on one machine bounds the software's overhead and nothing else; the transfer's cost comes from the bytes of \cref{lst:inf:disaggregated-serving:bytes} and a bandwidth that someone has published.
+\end{failure}
+
+\begin{dated}{2026-11}{The links a \omterm{def:inf:disaggregated-serving:transfer}{KV transfer} can use}\label{dat:inf:disaggregated-serving:links}
+Accessed 2026-11-07. NVIDIA's ConnectX-7 adapters run a single port at 400\,Gb/s, InfiniBand NDR or Ethernet, or at 200\,Gb/s. NVLink between two GPUs of one server is listed at 600\,GB/s for the A100 (datasheet; DistServe quotes the same peak) and 900\,GB/s for the H100 SXM, whose memory bandwidth is 3.35\,TB/s. Splitwise's paper (2024) gives 25 to 50\,GB/s of InfiniBand per GPU pair in the cloud, and setups of 200\,Gb/s for its A100 machines and 400\,Gb/s for its H100 machines; DistServe's testbed had 25\,Gb/s between nodes, which is why it placed the two phases of a model on one node.
+\end{dated}
+
+Two more things can go wrong between the workers, one at each end. A \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} serves many requests, and its memory holds a fixed number of them; the second failure appears when the workers return state to each other.
+
+\begin{failure}{hangs}{Both workers send, neither reads}\label{brk:inf:disaggregated-serving:hang}
+A \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} with a prompt cache wants each finished request's keys and values back, prompt and reply, as the next turn's prefix (chapter~12). Two requests on one connection, each sent as soon as it is prefilled, the returns read after both are sent, and socket buffers of 64\,KiB, as a server with thousands of connections keeps them:
+\omcode{code/inference/13-disaggregated-serving/steps/s08_both_wait.sh}{64}{91}{Replace the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} of \cref{lst:inf:disaggregated-serving:workers}: small socket buffers, two requests sent one after the other, and only then the two returns read.}\label{lst:inf:disaggregated-serving:hang}
+\omcode{code/inference/13-disaggregated-serving/steps/s08_both_wait.sh}{93}{112}{Replace the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}: decode each request in turn and send its keys and values back before reading the next one.}\label{lst:inf:disaggregated-serving:hang2}
+\omcode{code/inference/13-disaggregated-serving/steps/s08_both_wait.sh}{124}{130}{Replace the end of the file: a prompt of 100 tokens, and both workers under a timeout of 10 seconds.}\label{lst:inf:disaggregated-serving:hang3}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s08_both_wait.txt}{Exact: the first request goes out, then nothing for 10 seconds, and the timeout ends both workers with exit code 124.}
+The \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} sends the second request's 409\,608 bytes while the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}, done with the first request, sends 471\,040 bytes back. Neither reads, both kernels' buffers fill, and each process waits in \texttt{send} for the other to read: a deadlock with both processes idle, no error and no log line. It needs no bug in either worker taken alone, only a protocol in which each side may send more than the connection holds before it reads. With the kernel's default buffers the same program finishes, because a few megabytes absorb BASE's keys and values; it hangs once a model's keys and values outgrow them (\cref{exo:inf:disaggregated-serving:8}). The test that catches it is the one that runs both workers under a timeout.
+\end{failure}
+
+The fix is to read and write at once: the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} reads the returns on a thread of its own while it sends.
+
+\omcode{code/inference/13-disaggregated-serving/steps/s09_reader_thread.sh}{10}{11}{Add to the includes of \cref{lst:inf:disaggregated-serving:helpers}: the standard library's threads.}\label{lst:inf:disaggregated-serving:thread}
+\omcode{code/inference/13-disaggregated-serving/steps/s09_reader_thread.sh}{74}{95}{Replace the start and the end of the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} of \cref{lst:inf:disaggregated-serving:hang}: a reader thread takes the returns as they come, and the worker joins it after sending.}\label{lst:inf:disaggregated-serving:reader}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s09_reader_thread.txt}{Exact: both requests go out and come back, 409\,608 bytes each way out and 471\,040 back.}
+
+Real transfer engines do the same with completion queues and non-blocking calls; the rule they follow is that no side waits to send while it refuses to receive.
+
+\section{The bill for the split}
+
+Two processes on two cores can serve a trace either way: two co-located engines with 4 slots each, or a \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} and a \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} with 8 slots. The split's \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} first takes whatever keys and values arrive:
+
+\omcode{code/inference/13-disaggregated-serving/steps/s10_trace_split.py}{1}{33}{A new file: the trace of \cref{lst:inf:disaggregated-serving:interference} at twice the rates, and the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker}, a process that prefills each prompt at its arrival time and sends a head and the keys and values over TCP.}\label{lst:inf:disaggregated-serving:trace}
+\omcode{code/inference/13-disaggregated-serving/steps/s10_trace_split.py}{35}{49}{The file continues: the complete messages in what the socket holds, each a request's head and its keys and values.}\label{lst:inf:disaggregated-serving:arrivals}
+\omcode{code/inference/13-disaggregated-serving/steps/s10_trace_split.py}{51}{90}{The rest of the file: the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}, \omterm{def:inf:continuous-batching:continuous}{continuous batching} in this process over slots that arriving keys and values fill, and the split run with the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} started in a second process.}\label{lst:inf:disaggregated-serving:decodeworker}
+
+\begin{failure}{crashes}{The \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}'s pool is full when a KV arrives}\label{brk:inf:disaggregated-serving:full}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s10_trace_split.txt}{Measured on the laptop's Core Ultra 7 155H, one thread per process: a few seconds in, a request's keys and values arrive while all 8 slots are held.}
+A co-located engine never meets this, because it admits a request before prefilling it: a prompt waits in the queue until a slot is free. The split moves the prefill ahead of admission, and the \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} does not know the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}'s memory. When the documents bunch up, keys and values arrive faster than requests finish, and the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} has nowhere to put them. The fix is admission at the decode side: what arrives waits in host memory until a slot frees. DistServe goes further and lets the decode instances pull keys and values when they have room, keeping the waiting ones in the prefill GPU's memory; SGLang's default reserves the decode slots before the prefill finishes (\cref{dat:inf:disaggregated-serving:engines}).
+\end{failure}
+
+\omcode{code/inference/13-disaggregated-serving/steps/s11_two_designs.py}{56}{61}{Replace the start of the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}'s loop of \cref{lst:inf:disaggregated-serving:decodeworker}: arrivals wait in a list, and each takes a slot when one is free.}\label{lst:inf:disaggregated-serving:admit}
+\omcode{code/inference/13-disaggregated-serving/steps/s11_two_designs.py}{87}{105}{Replace the end of the file: two co-located engines of 4 slots, one per process, each serving every other request, and the same trace through both designs.}\label{lst:inf:disaggregated-serving:designs}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s11_two_designs.txt}{Measured on the laptop's Core Ultra 7 155H, one thread per process, 40 seconds each: the split takes the chats' 99th-percentile gap from 7.39 to 5.03\,ms and raises both classes' time to the first token.}
+
+The split does what it promises and charges for it. The chats' 99th-percentile gap falls from 7.39 to 5.03\,ms, because no prefill stands between two decode steps. Their median gap rises, from 1.65 to 2.45\,ms, because one \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} now runs the batch that two engines shared. The time to the first token rises for both classes, by about 4\,ms, because one \omterm{def:inf:disaggregated-serving:disaggregated}{prefill worker} serves the prompts that two engines took in turns. Neither design is better in general; the split trades the tail of the stream for the start of it and for capacity in the middle.
+
+\section{When it pays}
+
+The laptop has one more limit: its link is free and its prefill slow. A real comparison needs a model, a GPU, a link and a promise to the user, and the simulator of chapter~9 can take all four from public numbers. The model is the 6.7B one at 16 bits on A100s: a decode step reads 13.4\,GB of weights at 2\,039\,GB/s, each row adds its keys and values, and a prefill runs at half of the 312\,TFLOP/s peak, which is an assumption. The promise is MLPerf's interactive limits of chapter~1, 450\,ms to the first token and 40\,ms per output token, with one more of ours: no pause in the stream longer than 200\,ms. \omterm{def:inf:continuous-batching:goodput}{Goodput} is the highest rate at which 90\,\% of the requests meet all three:
+
+\omcodes{code/inference/13-disaggregated-serving/steps/s12_sim_public.py}{1-2,4-6,8-15,18-20,23-26,29-43}{A new file: the public constants, labelled; co-located GPUs through the simulator; and a split, prompts first come first served on the prefill GPUs, the transfer over a link, then the decode GPUs, whose admission costs nothing.}\label{lst:inf:disaggregated-serving:sim}
+\omcode{code/inference/13-disaggregated-serving/steps/s12_sim_public.py}{46}{74}{The rest of the file: a request's three limits, \omterm{def:inf:continuous-batching:goodput}{goodput} by bisection over the rate, the best of the three ways to split four GPUs, and the two designs against the prompt's length with 256 output tokens.}\label{lst:inf:disaggregated-serving:goodput}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s12_sim_public.txt}{Exact: up to 2\,048-token prompts the two designs stay within 12\,\% of each other; at 4\,096 the split over 200\,Gb/s serves ten times more, and over 25\,Gb/s nothing.}
+
+From 256 to 2\,048 tokens the two designs stay within 12\,\% of each other, co-located ahead at three of the four lengths; the split wins at 512 tokens, where two prefill GPUs and two decode GPUs happen to match the two phases' work (\cref{exo:inf:disaggregated-serving:6}). At 4\,096 tokens a co-located prefill takes 358\,ms, more than the pause limit, so a running stream fails whenever a prompt lands on its GPU, and co-located \omterm{def:inf:continuous-batching:goodput}{goodput} falls to 0.2 requests a second; three prefill GPUs and one decode GPU serve 2.5. Over 25\,Gb/s the split fails first: a 2\,048-token prompt's keys and values take 344\,ms to move, the second token waits for them, and the pause limit fails on every request. The answer turns on the pause limit, the one promise MLPerf does not make: at 100\,ms the split wins at every length, without it co-located wins from 1\,024 tokens on (\cref{exo:inf:disaggregated-serving:7}).
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[name=left,width=6.8cm,height=5.4cm,xlabel={prompt tokens},ylabel={time (ms)},xmode=log,ymode=log,
+  log ticks with fixed point,xtick={128,512,2048,8192},xticklabels={128,512,2\,048,8\,192},xmin=128,xmax=8192,ymin=0.1,ymax=3000,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.5,-0.3)},anchor=north},legend columns=2,legend cell align=left]
+\addplot[ocRed,thick,mark=*,mark size=1pt] table[x=tokens,y=link25]{figdata/inference/13-disaggregated-serving/transfer.csv};
+\addlegendentry{transfer, 25 Gb/s}
+\addplot[ocBlue,thick,mark=*,mark size=1pt] table[x=tokens,y=link200]{figdata/inference/13-disaggregated-serving/transfer.csv};
+\addlegendentry{transfer, 200 Gb/s}
+\addplot[omProp,thick,mark=*,mark size=1pt] table[x=tokens,y=nvlink]{figdata/inference/13-disaggregated-serving/transfer.csv};
+\addlegendentry{transfer, NVLink}
+\addplot[black,thick,dashed] table[x=tokens,y=prefill]{figdata/inference/13-disaggregated-serving/transfer.csv};
+\addlegendentry{prefill}
+\end{axis}
+\begin{axis}[at={(left.east)},anchor=west,xshift=2.0cm,width=6.8cm,height=5.4cm,xlabel={prompt tokens},
+  ylabel={goodput (requests/s)},xmode=log,ymode=log,log ticks with fixed point,xtick={256,1024,4096},xticklabels={256,1\,024,4\,096},
+  xmin=200,xmax=5000,ymin=0.1,ymax=100,unbounded coords=jump,tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.5,-0.3)},anchor=north},legend columns=2,legend cell align=left]
+\addplot[black,thick,mark=square*,mark size=1.2pt] table[x=prompt,y=colocated]{figdata/inference/13-disaggregated-serving/crossover.csv};
+\addlegendentry{co-located}
+\addplot[ocBlue,thick,mark=*,mark size=1.2pt] table[x=prompt,y=split200]{figdata/inference/13-disaggregated-serving/crossover.csv};
+\addlegendentry{split, 200 Gb/s}
+\addplot[ocRed,thick,mark=*,mark size=1.2pt] table[x=prompt,y=split25]{figdata/inference/13-disaggregated-serving/crossover.csv};
+\addlegendentry{split, 25 Gb/s}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot, left, the time to move a prompt's keys and values for the 6.7B model at 16 bits over three links against the time to prefill it at half the A100's peak; right, the \omterm{def:inf:continuous-batching:goodput}{goodput} of four GPUs, co-located or split the best of three ways, against the prompt's length with 256 output tokens. A split over 25\,Gb/s serves nothing from 1\,536 tokens on, so its line stops. Exact, from the simulator's public constants. Data: \texttt{fig\_disagg.py}.}\label{fig:inf:disaggregated-serving:crossover}
+\end{omfigure}
+
+Chapter~11's \omterm{def:inf:scheduling:chunked}{chunked prefill} attacks the same stall on the same GPUs, without a link. In the same simulator, at the same limits:
+
+\omcode{code/inference/13-disaggregated-serving/steps/s13_chunked_vs_split.py}{23}{27}{Replace the co-located design of \cref{lst:inf:disaggregated-serving:sim}: with \texttt{chunk} set, a prompt rides along with the decode steps in pieces.}\label{lst:inf:disaggregated-serving:chunked}
+\omcode{code/inference/13-disaggregated-serving/steps/s13_chunked_vs_split.py}{70}{75}{Replace the table at the end of the file: co-located whole, in chunks of 256 and of 512, and the best split over 200\,Gb/s.}\label{lst:inf:disaggregated-serving:chunked2}
+\omoutput{code/inference/13-disaggregated-serving/outputs/s13_chunked_vs_split.txt}{Exact: chunks of 512 match or beat the split at every length; chunks of 256 fail the time to the first token at 4\,096 tokens.}
+
+Chunks of 512 tokens match the split's 2.5 requests a second at 4\,096 tokens and beat it below. Chunks of 256 fail at 4\,096, because a prompt in 16 pieces, each riding with a decode step, takes longer than 450\,ms to its first token. On these numbers chunking wins, and the split has nothing left to sell except a shorter tail. Three facts would change it, and the simulator holds none of them. It charges a chunk only its own tokens' FLOPs, while each chunk also rereads the keys and values of the chunks before it, and DistServe reports \omterm{def:inf:scheduling:chunked}{chunked prefill} slower than a whole one. It gives both designs the same GPU, while Splitwise's point is that decode can run on cheaper or power-capped machines. And it holds the parallelism fixed, while a split lets each phase choose its own.
+
+\begin{dated}{2026-11}{Engines that split prefill from decode}\label{dat:inf:disaggregated-serving:engines}
+Accessed 2026-11-07. vLLM documents disaggregated prefilling as experimental, for two reasons, tuning TTFT and ITL separately and controlling the tail ITL; it says \omterm{def:inf:scheduling:chunked}{chunked prefill} can reach the same goal with the right chunk size, which is hard to find, and that disaggregated prefill does not improve throughput; it moves keys and values through connectors, among them NIXL, LMCache and Mooncake. SGLang documents prefill-decode disaggregation with Mooncake or NIXL as transfer engine, and by default reserves each request's destination slots on the decode side before the prefill finishes. Mooncake, the serving platform of Moonshot AI's Kimi, separates prefill and decoding clusters (paper abstract).
+\end{dated}
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here.} One request through two C++ processes gives one process's tokens, with 32\,776 bytes on the socket for 8 tokens, as the formula says; resuming one position early, or streaming the first token from both sides, gives fluent wrong text; two workers that both send before they read deadlock with buffers of 64\,KiB, and a reader thread fixes it. The bytes a split moves per token: 4\,096 for BASE, 524\,288 for the 6.7B model at 16 bits; OPT-66B's 1.125\,GiB for 512 tokens matches DistServe's figure. In the simulator with public constants, co-located \omterm{def:inf:continuous-batching:goodput}{goodput} and the best split of four GPUs stay within 12\,\% of each other up to 2\,048-token prompts, and the split serves ten times more at 4\,096 over 200\,Gb/s; over 25\,Gb/s the split wins only at 512; chunks of 512 match or beat the split.
+\item \textbf{Measured, and only on this laptop.} A document's prefill on the chats' engine raises their 99th-percentile gap by about 60\,\%; loopback moves BASE's keys and values in about a tenth of a millisecond; on two cores, splitting cuts the chats' tail gap by about a third and raises the time to the first token; a \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker} without admission crashes a few seconds into the trace.
+\item \textbf{A model, not a measurement.} Every GPU and network number: the A100's prefill at half its peak, the links' bandwidths at their listed rates, the transfer serial and not overlapped with the prefill.
+\item \textbf{Not measured here.} Any GPU, any RDMA link, layer-wise transfer on real hardware, and the published gains of Splitwise and DistServe.
+\end{itemize}
+
+\begin{paperfile}{Patel, Choukse, Zhang, Shah, Goiri, Maleki and Bianchini, 2024, Splitwise: Efficient Generative LLM Inference Using Phase Splitting}\label{pap:inf:disaggregated-serving:splitwise}
+\sfield{The problem} Clusters of the newest GPUs served both phases of every request on the same machines, though the token generation phase leaves most of a GPU's arithmetic idle, and needs neither its peak compute nor its power.
+\sfield{The key idea} Characterise the two phases on production traces of two services, then run them on separate pools of machines, possibly of different kinds, with the request's state moved between the pools over the cluster's InfiniBand; a mixed pool takes overflow from either side.
+\sfield{The derivation} The paper is empirical: per-phase measurements of latency, throughput, memory and power under batching and power caps, an event-driven cluster simulator fed with them, and a search over the number of prompt and token machines that meets nine latency targets at the lowest cost or power. The transfer is overlapped with the prompt computation layer by layer for large prompts, which leaves a constant visible time of about 8\,ms on A100 and 5\,ms on H100 in its measurements.
+\sfield{What actually mattered} Treating the phases as two workloads that can be provisioned apart; the paper reports up to 1.4 times the throughput at 20\,\% lower cost, or 2.35 times the throughput at the same cost and power, and a visible transfer cost of 0.8\,\% of \omterm{def:inf:anatomy-of-a-request:numbers}{end-to-end latency}, the second token 16.5\,\% later.
+\sfield{What superseded it} DistServe (2024) optimised the placement and parallelism of each phase for \omterm{def:inf:continuous-batching:goodput}{goodput} under latency targets; production engines now ship the split behind connectors and transfer libraries (\cref{dat:inf:disaggregated-serving:engines}).
+\sfield{A small reproduction} This chapter: the two workers and the transfer on the laptop, the bytes by formula, the split against co-located serving on two cores, and the crossover in the simulator; \cref{exo:inf:disaggregated-serving:4} adds the layer-wise overlap.
+\end{paperfile}
+
+\begin{omsources}
+\item P.~Patel, E.~Choukse, C.~Zhang, A.~Shah, \'I.~Goiri, S.~Maleki and R.~Bianchini, ``Splitwise: efficient generative LLM inference using phase splitting'', arXiv 2311.18677 v2, 2024, abstract and sections II to IV and VI-A read.
+\item Y.~Zhong, S.~Liu, J.~Chen, J.~Hu, Y.~Zhu, X.~Liu, X.~Jin and H.~Zhang, ``DistServe: disaggregating prefill and decoding for goodput-optimized large language model serving'', arXiv 2401.09670 v3, 2024, abstract and parts of sections 2, 4 and 6 read.
+\item R.~Qin, Z.~Li, W.~He and others, ``Mooncake: a KVCache-centric disaggregated architecture for LLM serving'', arXiv 2407.00079, abstract only.
+\item S.~Zhang and others, ``OPT: open pre-trained transformer language models'', arXiv 2205.01068, table 1.
+\item vLLM documentation, disaggregated prefilling; SGLang documentation, PD disaggregation; NVIDIA ConnectX-7 manual; NVIDIA A100 datasheet and H100 specifications; MLPerf Inference rules; all accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:disaggregated-serving:1}
+With the formula of \cref{lst:inf:disaggregated-serving:appetites}, compute the FLOPs per byte of a decode step of the 6.7B model at 16 bits for 1, 16, 64, 256 and 1\,024 rows, with no context and with 1\,024 tokens of context. At what batch does the step reach the A100's 153 FLOPs per byte in each case? What limit does the intensity approach as the batch grows, and why?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:disaggregated-serving:2}
+A model of the 6.7B shape keeps 8 key-value heads shared by its 32 query heads (chapter~2). How many bytes per token does a split move at 16 bits, and how long does a prompt of 4\,096 tokens take over 25 and over 200\,Gb/s? At which link speed does the transfer take as long as the prompt's prefill at half the A100's peak, and at which for the model with all 32 key-value heads?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:disaggregated-serving:3}
+Delete the line that sets \texttt{TCP\_NODELAY} in \cref{lst:inf:disaggregated-serving:time} and run the step again (\texttt{ex3\_nagle.sh}). Which row changes, by how much, and why only that one? Name the two mechanisms of TCP that combine here.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:disaggregated-serving:4}
+Splitwise sends layer $l$'s keys and values as soon as layer $l$ is computed. With a compute time $c$ and a transfer time $x$ per layer over $L$ layers on one link, derive the time that remains visible after the prefill ends. Add the overlap to the split of \cref{lst:inf:disaggregated-serving:sim} and compare its \omterm{def:inf:continuous-batching:goodput}{goodput}, serial and layer-wise, at 25 and 200\,Gb/s for prompts of 1\,024, 2\,048 and 4\,096 tokens.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:disaggregated-serving:5}
+In the two designs of \cref{lst:inf:disaggregated-serving:designs}, compare each chat request's gap between its first and second tokens with its later gaps. What does the split add to the second token, from which two causes, and how does it compare with the second-token cost Splitwise reports?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:disaggregated-serving:6}
+For prompts of 512 to 4\,096 tokens, give the split's \omterm{def:inf:continuous-batching:goodput}{goodput} at 200\,Gb/s with one, two and three of the four GPUs prefilling, and each request's prefill and decode work in GPU seconds. Explain the best choice at each length from the two works, and what a deployment with only whole GPUs to share loses.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:disaggregated-serving:7}
+Run the comparison of \cref{lst:inf:disaggregated-serving:goodput} with the pause limit at 100, 200 and 400\,ms and with none. Where does co-located serving lose, and where does it win at every length? What does this say about a claim that disaggregation does or does not pay, made without its latency targets?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:disaggregated-serving:8}
+Measure how many bytes one side of a loopback connection accepts while the other reads nothing, with buffers of 64\,KiB asked for and with the defaults (\texttt{ex8\_threshold.py}). From it, for which prompt lengths does \cref{lst:inf:disaggregated-serving:hang} hang, and why does the same program with default buffers never hang on BASE? For the 6.7B model at 16 bits, from how many tokens would it hang with the defaults?
+\end{exercise}
+
+\section{Problem: Should you split?}
+
+\begin{problem}[{Weekend problem --- Should you split?}]\label{pb:inf:disaggregated-serving:1}
+We go from published and measured constants to a named result: the crossover in prompt-to-output ratio from which four GPUs split into prefill and decode serve more requests within the limits than four co-located GPUs, and how it moves with the link's bandwidth. \texttt{pb\_split.py} does each step.
+
+\medskip\noindent\textbf{Part I --- The two phases.}
+\begin{enumerate}
+\item With the constants of \cref{lst:inf:disaggregated-serving:sim}, how long does one GPU take to prefill 512, 2\,048 and 4\,096 tokens, and to run a decode step of 64 rows at that context? Which of the three limits can a co-located GPU break with a single prefill, and from what length?
+\item Why does the same comparison on the laptop, \cref{lst:inf:disaggregated-serving:time}, say nothing about it?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- What moves.}
+\begin{enumerate}[resume]
+\item Give the bytes per request and the transfer time at 25, 100, 200 and 400\,Gb/s and over NVLink for the three lengths. Which links keep the second token within the pause limit at each length, with a serial transfer?
+\item What does a layer-wise transfer change in that answer (\cref{exo:inf:disaggregated-serving:4})?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The \omterm{def:inf:continuous-batching:goodput}{goodput} of the two designs.}
+\begin{enumerate}[resume]
+\item With 256 output tokens, compute the \omterm{def:inf:continuous-batching:goodput}{goodput} of four co-located GPUs and of the best split at each link speed for prompts of 512 to 4\,096 tokens.
+\item Explain the shape of the co-located curve from Part I, and the order of the split curves from Part II.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item State the crossover ratio for each link speed, with what it assumes: the pause limit, prefill at half the peak, whole GPUs, a serial transfer, no \omterm{def:inf:scheduling:chunked}{chunked prefill}.
+\item Which one of these assumptions, changed, moves the crossover most? Argue from the chapter's numbers, and say what you would measure on real hardware first.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:disaggregated-serving:1}
+Why do prefill and decode want different hardware?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:disaggregated-serving:2}
+In a disaggregated deployment, what moves between the prefill and the \omterm{def:inf:disaggregated-serving:disaggregated}{decode worker}, and how much of it is there for a 7B model and a 2\,000-token prompt?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:disaggregated-serving:3}
+Disaggregation, \omterm{def:inf:scheduling:chunked}{chunked prefill}, or neither: how would you decide for a given service?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:disaggregated-serving:4}
+The decode pool runs out of memory while prefills keep finishing. What should happen to the finished prefills?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:disaggregated-serving:5}
+After splitting prefill from decode, users report that the first token sometimes appears twice. Where would you look?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:disaggregated-serving:6}
+A benchmark on one machine shows the \omterm{def:inf:disaggregated-serving:transfer}{KV transfer} takes 0.1\,ms. What would you need to know before believing the split is free in production?
+\end{interviewq}

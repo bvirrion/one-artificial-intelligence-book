@@ -1,0 +1,296 @@
+\chapter{Checkpoints and Determinism}\label{ch:pre:checkpoints-and-determinism}
+
+A run is stopped and resumed. Its loss curve continues without a kink, every test passes, and the final loss is within a few thousandths of what it would have been. But since the resume it has read a different data order: the first windows of the run a second time, and some of the corpus not at all. If it is stopped every hundred updates, it trains on under 3\,\% of its corpus over and over, and its held-out loss is 0.24 worse. Nothing in the loss curve says why.
+
+A large run is stopped many times: machines fail, jobs are preempted, a bug is fixed and the run continues. Every stop goes through a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint}, and every resume is a chance to change the run without noticing. This chapter finds what a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} must hold by leaving out one piece at a time, and builds the test that proves a resume exact: the resumed run must end with the same bits as the run that never stopped.
+
+\begin{remark}[What these runs are]\label{rem:pre:checkpoints-and-determinism:scale}
+The training runs of this chapter are G2, with \cref{ch:pre:clipping-accumulation-and-batch-size}'s peak and clip, for 400 updates of 16 windows, stopped after update 200; a run takes about twelve seconds. The data first comes from Book~5's sampler, then from \cref{ch:pre:mixing-shards-and-streams}'s stream over the base corpus written as 117 \omterm{def:pre:mixing-shards-and-streams:shard}{shards}. Some listings only count windows, with no model at all.
+\end{remark}
+
+\section{What must be saved}\label{sec:pre:checkpoints-and-determinism:saved}
+
+The obvious \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} holds the weights. The first listing trains G2 for 400 updates without stopping, then trains it again, stops after update 200, saves the weights and the step number, and finishes the run in what stands for a new process: a function that builds the model, its optimiser and its batch generator from scratch, as a fresh job would. It records each update's training loss and the size of its step, the norm of the change it made to the weights, and it prints the final held-out loss and a short hash of the weights.
+
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s01_naive.py}{1}{29}{A new file: G2, the held-out tokens, the run's length and its stop, and what a new process builds.}\label{lst:pre:checkpoints-and-determinism:setup}
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s01_naive.py}{32}{65}{Add the training loop, the run without a stop, and the run stopped after update 200 with its weights and step saved.}\label{lst:pre:checkpoints-and-determinism:naive}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s01_naive.txt}{The resumed run ends 0.004 behind. The loss hardly moves at the resume, but the first step after it is 1.52 long against 0.32, and the weights end with another hash.}
+
+\begin{definition}[Checkpoint]\label{def:pre:checkpoints-and-determinism:checkpoint}
+A \emph{checkpoint}\index{checkpoint} is a file, or a set of files, written during a run, from which a new process can continue the run. What it must hold is the subject of this chapter; holding the weights is not enough.
+\end{definition}
+
+The loss barely notices the resume: 4.08 at update 201 against 4.03, a gap smaller than the loss moves from one batch to the next. The step size does notice. The resumed AdamW starts with its moments at zero, so its first update divides each gradient by its own size and moves every weight that has a gradient by the full learning rate, a step of 1.52 where the straight run took 0.32. Four updates later the steps are still more than twice as long, while the moments fill again. At this learning rate and size the run absorbs it; on a larger model, at a higher rate, the same jump is a loss spike, and \cref{ch:pre:when-a-run-goes-wrong} stages one. The optimiser's state is part of the run.
+
+\omcodes{code/pretraining/13-checkpoints-and-determinism/steps/s02_optimiser.py}{56-60}{Change \cref{lst:pre:checkpoints-and-determinism:naive}: save the optimiser's state with the weights, and load it in the new process.}\label{lst:pre:checkpoints-and-determinism:optimiser}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s02_optimiser.txt}{With the optimiser's state, the step sizes after the resume are those of a run that never stopped. The final hash still differs, and so do the losses from update 201 on.}
+
+The kink is gone, and the run ends 0.002 from the straight one. By the loss, this is a correct resume, and most training code stops here. The losses after the resume tell a different story, read closely: 4.08, 4.04, 3.99 against 4.03, 4.05, 4.11. They are the losses of other batches. The new process seeded its batch generator as the first one did, so from update 201 on the run reads the windows of updates 1, 2, 3 again, and the windows the straight run would have read in its second half it never reads.
+
+\section{The restart test}\label{sec:pre:checkpoints-and-determinism:test}
+
+A resumed run that ends within the noise of the straight run proves little: the noise of one run is larger than most of what a bad resume does. What does prove something is exactness. On one machine, with one thread and the same kernels, a run is a deterministic function of its inputs, so a correct resume must give the same weights to the last bit.
+
+\begin{definition}[Fingerprint]\label{def:pre:checkpoints-and-determinism:fingerprint}
+The \emph{fingerprint}\index{fingerprint} of a model is a hash of the names and exact bytes of all its weights, shortened to a few hex digits. The lab's \texttt{lab.ddp.digest} computes it with SHA-256 over the state dict in key order, and keeps twelve digits.
+\end{definition}
+
+\begin{definition}[Bit-identical]\label{def:pre:checkpoints-and-determinism:bitidentical}
+Two runs are \emph{bit-identical}\index{bit-identical} if their final models have the same \omterm{def:pre:checkpoints-and-determinism:fingerprint}{fingerprint}: every weight equal in every bit.
+\end{definition}
+
+\begin{definition}[Restart test]\label{def:pre:checkpoints-and-determinism:restart}
+The \emph{restart test}\index{restart test} of a training loop runs $N$ updates without stopping, then runs the same configuration for $k$ updates, saves a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint}, loads it in a fresh process, and runs the remaining $N - k$. It passes if the two runs are \omterm{def:pre:checkpoints-and-determinism:bitidentical}{bit-identical}.
+\end{definition}
+
+The next listing turns the experiment into a function that saves whichever parts of the state it is told to keep, and the test into another.
+
+\omcodes{code/pretraining/13-checkpoints-and-determinism/steps/s03_test.py}{4-5,47-76}{Change \cref{lst:pre:checkpoints-and-determinism:naive}, dropping its import of \texttt{full\_loss}: a run that saves the parts of its state named in \texttt{keep} and resumes from them, and the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test}.}\label{lst:pre:checkpoints-and-determinism:test}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s03_test.txt}{Weights, optimiser and step are not enough: the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} fails.}
+
+The missing piece is the generator. Its state is a few bytes, and PyTorch reads and writes it with \texttt{get\_state} and \texttt{set\_state}.
+
+\omcodes{code/pretraining/13-checkpoints-and-determinism/steps/s04_generator.py}{75-77}{Change \cref{lst:pre:checkpoints-and-determinism:test}: keep the generator's state too, and run the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} with a stop after the first update, the 200th and the last but one.}\label{lst:pre:checkpoints-and-determinism:generator}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s04_generator.txt}{With the generator's state in the \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint}, the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} passes wherever the run stops.}
+
+\begin{definition}[Complete training state]\label{def:pre:checkpoints-and-determinism:complete}
+The \emph{complete training state}\index{complete training state} of a run is everything its next update depends on: the weights, the optimiser's state, the update count that drives the schedule, the state of whatever chooses the data, and the configuration the code builds everything else from. A \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} that holds it passes the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test}.
+\end{definition}
+
+The test is strict on purpose. A test that compared losses within a tolerance would have passed \cref{lst:pre:checkpoints-and-determinism:optimiser}'s resume; this one fails it, and it fails at the first wrong bit, whatever the bit's effect on the loss. That strictness is also its limit: it needs the two runs on the same machine, the same thread count and the same kernels, which \cref{sec:pre:checkpoints-and-determinism:nondeterminism} measures.
+
+\section{One missing piece at a time}\label{sec:pre:checkpoints-and-determinism:mutants}
+
+A test is only worth what it catches. Book~1's mutant tests break the code on purpose and check that a test fails; here the mutants are \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoints} with one piece left out. For each, the listing prints the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test}, the loss and the largest step just after the resume, the number of updates the run made, and the held-out loss against the straight run.
+
+\omcodes{code/pretraining/13-checkpoints-and-determinism/steps/s05_mutants.py}{4-5,76-86}{Change \cref{lst:pre:checkpoints-and-determinism:test}: leave out each part of the complete state in turn, and print what each check sees.}\label{lst:pre:checkpoints-and-determinism:mutants}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s05_mutants.txt}{The \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} fails for every missing piece. The loss sees only the lost weights. Without the step the run makes 600 updates and ends 0.097 better than the straight run.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  part/.style={draw=omThm,thick,rounded corners=2pt,align=center,fill=omThm!8,text width=2.6cm,minimum height=0.75cm},
+  lost/.style={align=left,text width=8.2cm,anchor=west}]
+\node[draw=black!60,rounded corners=3pt,minimum width=3.3cm,minimum height=5.6cm] (box) at (0,-2.05) {};
+\node[anchor=south] at (box.north) {a checkpoint};
+\foreach \p/\l [count=\i] in {weights/{the loss returns to that of an untrained model: 6.28},
+  optimiser state/{the first steps after the resume are five times too long},
+  update count/{warmup runs again, and the run trains past its budget},
+  data state: generator or cursor/{the first data is read again, the rest never; only the fingerprint sees it},
+  configuration/{the next process builds another model, and the weights do not load}} {
+  \node[part] (p\i) at (0,{-1.05*(\i-1)}) {\p};
+  \node[lost] (l\i) at (2.4,{-1.05*(\i-1)}) {if left out: \l};
+  \draw[-{Stealth},black!50] (p\i.east) -- (l\i.west);
+}
+\end{tikzpicture}
+
+\omcaption{The \omterm{def:pre:checkpoints-and-determinism:complete}{complete training state}, as five parts, and what goes wrong when each is left out of a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint}, as measured in \cref{lst:pre:checkpoints-and-determinism:mutants,lst:pre:checkpoints-and-determinism:lab}. The \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} fails for each of the first four, and only it sees the fourth; without the configuration, the resume itself stops.}\label{fig:pre:checkpoints-and-determinism:schematic}
+\end{omfigure}
+
+The \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} catches all four; each of the other checks catches one at most. A lost model is obvious: the loss returns to 6.28, the loss of an untrained model, and the run ends 0.45 behind. A lost optimiser shows only in the step size. A lost generator shows in nothing but the \omterm{def:pre:checkpoints-and-determinism:fingerprint}{fingerprint}: the loss is fine, the step sizes are fine, and the held-out loss is 0.002 from the straight run. A lost step is the strangest.
+
+\begin{failure}{wrong}{The schedule's step not restored}\label{brk:pre:checkpoints-and-determinism:step}
+Without the step, the new process starts counting at 0. The schedule runs its warmup again in the middle of the run, so the first updates after the resume are tiny, 0.122 at most against 0.316, and then the run trains a full 400 updates more: 600 in all, half as many again as planned. Its held-out loss is 0.097 better than the straight run's, and a dashboard would show a short dip in the step size and a run that did well. The run has spent 50\,\% more compute than its budget and its schedule is not the one in its configuration, and the improvement is the extra compute. Every comparison with another run of 400 updates is now unfair. The \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} fails, and so does a check that the run's last update has the number the configuration says.
+\end{failure}
+
+\section{Resuming a stream}\label{sec:pre:checkpoints-and-determinism:stream}
+
+A \omterm{def:pre:anatomy-of-a-pretraining-run:pretraining}{pretraining run} does not draw random windows from one array; it reads \omterm{def:pre:mixing-shards-and-streams:shard}{shards} through a stream, as \cref{ch:pre:mixing-shards-and-streams} built it. There the stream's position is a small dictionary, and the generator of the sampler becomes part of it.
+
+\begin{definition}[Data cursor]\label{def:pre:checkpoints-and-determinism:cursor}
+The \emph{data cursor}\index{data cursor} of a run is the state of its data stream: for each domain, the epoch, the \omterm{def:pre:mixing-shards-and-streams:shard}{shard} and the offset it has reached, the windows waiting in the \omterm{def:pre:mixing-shards-and-streams:buffer}{shuffle buffer}, and the state of the generator that mixes and shuffles them. \texttt{ShardStream.state()} returns it, and \texttt{load\_state()} restores it.
+\end{definition}
+
+The next listing writes the base corpus's training text as \omterm{def:pre:mixing-shards-and-streams:shard}{shards} of 32\,768 tokens, one domain per file, and moves the run onto a stream over them, each domain weighted by its size. The \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} keeps the stream's state where it kept the generator's.
+
+\omcodes{code/pretraining/13-checkpoints-and-determinism/steps/s06_stream.py}{5-5,11-11,22-26,30-30,34-34,37-37,43-43,57-64,70-72,81-85}{Change \cref{lst:pre:checkpoints-and-determinism:generator}: \omterm{def:pre:mixing-shards-and-streams:shard}{shards} of the base corpus, a stream over them in place of the generator, and the stream's state in the \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint}.}\label{lst:pre:checkpoints-and-determinism:stream}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s06_stream.txt}{117 \omterm{def:pre:mixing-shards-and-streams:shard}{shards} and 3.7 million tokens, of which the run reads 0.41 million. With the stream's state the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} passes; without it, it fails.}
+
+The \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} fails without the cursor, as it failed without the generator, and the loss would again have said nothing. What does a lost cursor do to the data? Counting needs no model. The next listing reads 3\,000 batches from the stream, 83\,\% of the corpus, and counts how often each window of each \omterm{def:pre:mixing-shards-and-streams:shard}{shard} reaches a batch: straight through, restarted at batch 1\,500 with the cursor restored, and restarted with the cursor lost, the new process building its stream from the seed as the first one did.
+
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s07_cursor_lost.py}{1}{18}{A new file: the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} of \cref{lst:pre:checkpoints-and-determinism:stream}, and a stream that counts the windows it reads.}\label{lst:pre:checkpoints-and-determinism:counting}
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s07_cursor_lost.py}{20}{43}{Add a job of 3\,000 batches restarted before chosen batches, with the cursor kept or lost, and run three jobs.}\label{lst:pre:checkpoints-and-determinism:lost}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s07_cursor_lost.txt}{With the cursor lost, 24\,000 windows are trained on twice, half the job, and 63 of 117 \omterm{def:pre:mixing-shards-and-streams:shard}{shards} never reach a batch, against 14 straight through.}
+
+\begin{failure}{wrong}{A resume that loses the cursor}\label{brk:pre:checkpoints-and-determinism:cursor}
+The job that lost its cursor at batch 1\,500 trains on the same number of windows as the others, and every batch is a correct batch from the corpus. But the second half of the job is the first half again: 24\,000 windows are trained on twice, the job sees half as many distinct windows, and 63 \omterm{def:pre:mixing-shards-and-streams:shard}{shards} never reach a batch where 14 did not. The lost \omterm{def:pre:mixing-shards-and-streams:shard}{shards} are spread over every domain, about half of each, since each domain's order of \omterm{def:pre:mixing-shards-and-streams:shard}{shards} is the same permutation in both halves. Nothing in a loss curve marks the resume, and every check of a single batch passes.
+\end{failure}
+
+\begin{definition}[Resume drift]\label{def:pre:checkpoints-and-determinism:drift}
+\emph{Resume drift}\index{resume drift} is the difference between the data a resumed run reads and the data the same run would have read without stopping. A resume with the complete state has none; a lost generator or cursor makes it as large as the rest of the run.
+\end{definition}
+
+\section{Restarting often}\label{sec:pre:checkpoints-and-determinism:often}
+
+One lost cursor reads half a job twice. A job on a shared cluster can be preempted many times, and if every restart loses the cursor, every restart sends the stream back to its first windows. The next listing restarts the same 3\,000-batch job 0 to 63 times, evenly spaced, and counts the distinct windows it trains on, with the cursor kept and lost.
+
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s08_preempt.py}{34}{40}{Change \cref{lst:pre:checkpoints-and-determinism:lost}: the job restarted 0 to 63 times, with the cursor kept and lost, and the distinct windows each reads.}\label{lst:pre:checkpoints-and-determinism:preempt}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s08_preempt.txt}{With the cursor kept, every job trains on 48\,000 distinct windows. With it lost, the count halves with each doubling of the pieces, down to 752 windows, 1.3\,\% of the corpus, at 63 restarts.}
+
+\begin{omfigure}\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.2cm,xmode=log,log basis x=2,ymode=log,xmin=0.8,xmax=80,ymin=500,ymax=80000,
+  xtick={1,2,4,8,16,32,64},xticklabels={0,1,3,7,15,31,63},ytick={1000,3000,10000,30000},
+  yticklabels={1\,000,3\,000,10\,000,30\,000},
+  xlabel={restarts in a job of 3\,000 batches},ylabel={distinct windows trained on},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},
+  legend style={font=\footnotesize,at={(0.97,0.97)},anchor=north east,draw=none},legend cell align=left,
+  ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=pieces,y=kept]{figdata/pretraining/13-checkpoints-and-determinism/preempt.csv};
+\addplot[omProp,thick,dashed,mark=square*,mark size=1.4pt] table[x=pieces,y=lost]{figdata/pretraining/13-checkpoints-and-determinism/preempt.csv};
+\legend{cursor kept,cursor lost}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Distinct windows a job of 48\,000 windows trains on, against the number of times it is restarted, on log scales. With the cursor kept, 48\,000 whatever the restarts; with it lost, $48\,000/(r + 1)$, down to 752. Data: \texttt{fig\_ckpt.py}, from the output of \cref{lst:pre:checkpoints-and-determinism:preempt}.}\label{fig:pre:checkpoints-and-determinism:preempt}
+\end{omfigure}
+
+With $r$ restarts and the cursor lost, the job trains $r + 1$ times on the first $48\,000/(r + 1)$ windows of the stream, exactly as the counts say. At 63 restarts each piece of the job is 47 batches long, and what it trains on is the same 752 windows, from the first of each domain's first \omterm{def:pre:mixing-shards-and-streams:shard}{shards}, 64 times each. The job has the size of a \omterm{def:pre:anatomy-of-a-pretraining-run:pretraining}{pretraining run} and the data of a small fine-tuning set.
+
+What does that do to a model? The next listing trains G2 for 1\,000 updates, stopped every 100 by a new process, with the stream's state kept and lost, and evaluates the held-out loss on the whole validation text and on each domain's.
+
+\omcodes{code/pretraining/13-checkpoints-and-determinism/steps/s09_effect.py}{4-6,19-19,76-103}{Change \cref{lst:pre:checkpoints-and-determinism:stream}, dropping its import of \texttt{digest}: a run of 1\,000 updates stopped every 100, the stream's state kept or lost, and the held-out loss of each domain.}\label{lst:pre:checkpoints-and-determinism:effect}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s09_effect.txt}{Losing the cursor at every restart costs 0.24 nats on the held-out text, from 0.13 on quantitative finance to 0.46 on mathematics.}
+
+Every domain pays, because every domain's stream restarts at the same first \omterm{def:pre:mixing-shards-and-streams:shard}{shards}. Each of the ten pieces of the run trains on the same 1\,600 windows, so the run trains on 2.8\,\% of the corpus, ten times each. The cost differs by domain, from 0.13 to 0.46 nats: it is not a property of the domain's size, since every domain loses the same share of its windows, and this listing does not say what it is a property of. That a lost cursor is expensive does not depend on the explanation.
+
+\section{An atomic save}\label{sec:pre:checkpoints-and-determinism:atomic}
+
+A \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} is written by a job that may be killed at any moment, including while it writes. The next listing saves a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} of update 100, then starts saving one of update 200 in a child process that is killed halfway through the file: \texttt{os.\_exit} ends it as a kill would, with no exception and no cleanup. It does it twice, once writing over the \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} and once writing to a temporary file that is renamed over the \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} when complete.
+
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s10_atomic.py}{1}{37}{A new file: the bytes of a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint}, a save that writes them over the file 64 KB at a time and can be killed at a given byte, and a save through a temporary file and a rename.}\label{lst:pre:checkpoints-and-determinism:atomicsave}
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s10_atomic.py}{40}{52}{Add a job killed halfway through saving update 200, with each save, and try to load what it leaves.}\label{lst:pre:checkpoints-and-determinism:killed}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s10_atomic.txt}{Written in place, the \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} is torn: half a file, which PyTorch cannot read, and update 100's \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} is gone. Written through a rename, the \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} of update 100 is still there and loads.}
+
+\begin{definition}[Atomic replacement]\label{def:pre:checkpoints-and-determinism:atomic}
+\emph{Atomic replacement}\index{atomic replacement} writes a new version of a file under a temporary name and renames it over the old one when it is complete. A reader sees the old file or the new one, never part of either, because the rename is one operation of the file system.
+\end{definition}
+
+Python's \texttt{os.replace} documents the guarantee: on a POSIX system the rename, when it succeeds, is atomic. The lab has had the pattern since Book~5, in \texttt{lab.runcache}, for its cached runs.
+
+\omcode{code/lab/runcache.py}{40}{48}{\texttt{lab.runcache}: write to a temporary file named after the process, then rename it over the target.}\label{lst:pre:checkpoints-and-determinism:runcache}
+
+Two limits remain. The killed job leaves its temporary file behind, which a job should delete when it starts; and a rename protects against a killed process, not against a machine that loses power, for which the file and its directory must also be flushed to the disk with \texttt{fsync}, which \texttt{lab.runcache} does not do. Book~8 writes \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoints} from many workers at once, where neither a single file nor a single rename is enough.
+
+\section{Sources of non-determinism}\label{sec:pre:checkpoints-and-determinism:nondeterminism}
+
+The \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} assumes that a run repeats itself bit for bit. That holds only while everything that decides the order of the floating-point operations stays the same: the code, the library versions, the kernels the libraries choose for the processor, and how the work is split between threads. The next listing runs the same 100 updates of G2 in five child processes that differ only in their environment, and prints each one's \omterm{def:pre:checkpoints-and-determinism:fingerprint}{fingerprint} and its held-out loss to eight decimals.
+
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s11_threads.py}{1}{32}{A new file: 100 updates of G2 in a child process, which prints the \omterm{def:pre:checkpoints-and-determinism:fingerprint}{fingerprint} and the held-out loss to eight decimals.}\label{lst:pre:checkpoints-and-determinism:child}
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s11_threads.py}{35}{45}{Add five children, with different thread counts and kernels.}\label{lst:pre:checkpoints-and-determinism:threads}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s11_threads.txt}{The same setup twice gives the same bits. Two threads, for PyTorch and for the matrix library, give the same bits here too. Kernels without vector instructions give other bits, and a held-out loss 3 in the eighth decimal away.}
+
+At this size the thread count did not change a bit: the kernels in use split their work between threads without changing the order of any sum that reaches the weights. The kernels did. Without vector instructions, the processor adds the terms of each dot product in another order, the roundings differ, and after 100 updates the weights differ in their last bits; the loss moves by $3 \times 10^{-8}$. Neither result is a promise. PyTorch's notes on reproducibility say that completely reproducible results are not guaranteed across releases, individual commits or platforms, nor between CPU and GPU executions with identical seeds. On accelerators, some kernels add in an order that changes from one run to the next, and PyTorch has a switch, \texttt{torch.use\_deterministic\_algorithms}, that selects deterministic kernels where they exist and raises an error where they do not; Book~7 measures what it costs.
+
+\begin{definition}[Reproducible run]\label{def:pre:checkpoints-and-determinism:reproducible}
+A \emph{reproducible run}\index{reproducible run} is one whose configuration, code version, \omterm{def:pre:project-from-raw-crawl-to-training-data:manifest}{data manifest} and environment, pinned as its configuration records them, give a \omterm{def:pre:checkpoints-and-determinism:bitidentical}{bit-identical} model when it is run again. What it promises is exactly what was pinned: on another machine, thread count or kernel library, a rerun is only close.
+\end{definition}
+
+For that reason the book's tools pin the environment. The module \texttt{lab.runcache} and the script \texttt{tools/capture\_output.py} both run every step with one thread and with the same vector kernels named, which is why the outputs printed in this book are reproduced byte for byte by \texttt{tools/check\_outputs.py}. The \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} inherits the same condition: run both halves of it in one environment, and record the environment with the \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint}.
+
+\section{How long a save takes}\label{sec:pre:checkpoints-and-determinism:cost}
+
+A \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} that is never written protects nothing, and one written after every update costs a save per update. The last measurement of the chapter is the size of a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} and the time to write it, against the time of an update, for G2, G3 and two larger models.
+
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s12_cost.py}{1}{31}{A new file: four models, five updates each, then a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} of weights and optimiser written and timed.}\label{lst:pre:checkpoints-and-determinism:cost}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s12_cost.txt}{A \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} takes 12 bytes per parameter, and on this laptop writing it takes a tenth to a fifth of the time of one update.}
+
+The size is the arithmetic of AdamW: 4 bytes for each weight in 32-bit floats, and 8 for its two moments, so the optimiser's state is twice the model. The time is small next to an update here, because the file goes to the operating system's cache and a laptop's update is slow; a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} every 100 updates costs about 0.2\,\% of the run. On a large run the ratio is not this one. The state of a model of billions of parameters is tens or hundreds of gigabytes, written by many workers to shared storage, and how often to write it, balancing the cost of each save against the work lost at each failure, is Young's interval, which Book~8 derives.
+
+\section{The lab's checkpoint}\label{sec:pre:checkpoints-and-determinism:lab}
+
+The lab gets the chapter's \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} as a module. \texttt{lab.checkpoint.TrainState} holds the model, the optimiser, the data source, which is a stream or a generator, the update count and the configuration. \texttt{save} writes all of it with \texttt{atomic\_save}, together with a hash of the configuration; \texttt{load} restores it into objects a new process has built from its configuration, and refuses a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} whose configuration differs; \texttt{restart\_test} compares the \omterm{def:pre:checkpoints-and-determinism:fingerprint}{fingerprints} of a run with a stop and without one. Its tests in \texttt{code/lab/tests/test\_checkpoint.py} are the mutants of \cref{lst:pre:checkpoints-and-determinism:mutants}: each spoils one part of a loaded state and checks that the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} fails.
+
+\omcode{code/lab/checkpoint.py}{44}{61}{\texttt{lab.checkpoint.load}: compare the configuration's hash, name the settings that differ, then restore every part of the state.}\label{lst:pre:checkpoints-and-determinism:labload}
+
+The next listing rebuilds the run of \cref{lst:pre:checkpoints-and-determinism:stream} on the lab's module, runs its \omterm{def:pre:checkpoints-and-determinism:restart}{restart test}, and then does what happens when a configuration changes between a save and a resume: it loads the \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} of a model of width 48 into one of width 64.
+
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s13_lab.py}{1}{38}{A new file: a configuration, and the state a process builds from it, trained through \texttt{lab.checkpoint.TrainState}.}\label{lst:pre:checkpoints-and-determinism:labsetup}
+\omcode{code/pretraining/13-checkpoints-and-determinism/steps/s13_lab.py}{41}{64}{Add the run with an optional stop, its \omterm{def:pre:checkpoints-and-determinism:restart}{restart test}, and a resume after the width changed, by PyTorch's \texttt{load\_state\_dict} and by the lab's \texttt{load}.}\label{lst:pre:checkpoints-and-determinism:lab}
+\omoutput{code/pretraining/13-checkpoints-and-determinism/outputs/s13_lab.txt}{The lab's \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} passes the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test}. After the change of width, PyTorch reports 29 size mismatches, one per tensor; the lab names the setting.}
+
+\begin{failure}{crashes}{A checkpoint from before a configuration change}\label{brk:pre:checkpoints-and-determinism:config}
+A configuration is edited, a width or a vocabulary or a number of heads, and the job resumes from its last \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint}. PyTorch refuses, which is the right outcome, with a message about tensors: 29 of them, starting with the token table, whose shape is \texttt{[528, 48]} in the file and \texttt{[528, 64]} in the model. The message says what does not fit, not why, and on a large model it runs to hundreds of lines. Worse, a change that keeps every shape, a learning rate, a weight decay or a mix of domains, loads without complaint, and the run continues under a configuration it was not started with. The lab stores the configuration and its hash in the \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint}, and \texttt{load} compares them first: it names \texttt{d: 48 -> 64} here, and it would name a changed learning rate just the same. A deliberate change is then a new run that starts from the old one's weights, recorded as such.
+\end{failure}
+
+\begin{method}[Making a run resumable]\label{met:pre:checkpoints-and-determinism:resumable}
+Save the \omterm{def:pre:checkpoints-and-determinism:complete}{complete training state}: weights, optimiser state, update count, the data stream's state with its generators, and the configuration with its hash. Write it through a temporary file and a rename, and delete stale temporary files when a job starts. Build everything else in the new process from the configuration, then load the state into it, and refuse a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} whose configuration differs. Test the loop with the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test}, in one pinned environment, and test the test with mutants that each leave one part out. Record the environment, and expect \omterm{def:pre:checkpoints-and-determinism:bitidentical}{bit-identical} reruns only within it.
+\end{method}
+
+\begin{omsources}
+\item PyTorch, ``Reproducibility'', notes in the documentation of version 2.15; the installed version is 2.14.0.
+\item Python, \texttt{os.replace}, in the documentation of the \texttt{os} module.
+\item NumPy, \texttt{numpy.random.Generator} and its \texttt{bit\_generator.state}, installed version.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pre:checkpoints-and-determinism:1}
+A \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} of AdamW with weights and both moments in 32-bit floats takes 12 bytes per parameter. How large is it for models of 1, 7 and 70 billion parameters? A run that trains in 16-bit floats often keeps a 32-bit copy of the weights as well: how many bytes per parameter then, if it saves both? At 2 GB a second to storage, how long does the 70-billion \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} take to write from one writer?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:checkpoints-and-determinism:2}
+From the output of \cref{lst:pre:checkpoints-and-determinism:mutants}, make a table with one row per missing part and one column per check: the \omterm{def:pre:checkpoints-and-determinism:restart}{restart test}, the loss at update 201, the largest step after the resume, the number of updates, the held-out loss. Which checks see which parts? Why is the run that lost its step the best of the table?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:checkpoints-and-determinism:3}
+A job of 48\,000 windows, restarted $r$ times evenly with its cursor lost, trains on $48\,000/(r+1)$ distinct windows (\cref{lst:pre:checkpoints-and-determinism:preempt}). The corpus holds 57\,885. How many restarts bring the job under a tenth of the corpus? A run is preempted on average every four hours and lasts thirty days: what share of its corpus does it see if every restart loses the cursor?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:checkpoints-and-determinism:4}
+Run \texttt{exercises/buffer\_lost.py}: a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} that keeps the stream's cursors and generator but empties its \omterm{def:pre:mixing-shards-and-streams:buffer}{shuffle buffer}. Does the job train on any window twice? What did it lose, and which test would see it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:checkpoints-and-determinism:5}
+A colleague proposes a fix that needs no cursor: at each resume, build the stream with the seed plus the batch number, so that it does not repeat the start of the run. Run \texttt{exercises/seed\_offset.py}. How much of the damage does it repair? Why does it not repair all of it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:checkpoints-and-determinism:6}
+The \omterm{def:pre:checkpoints-and-determinism:restart}{restart test} of this chapter runs both halves in one Python process, with a function standing for the new process. Name three things a real new process would start without that this test cannot see, and say how to change the test so that it would.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:checkpoints-and-determinism:7}
+Run \texttt{exercises/kernel\_drift.py}, which trains G2 for 1\,000 updates with and without vector kernels and prints the held-out loss after 100, 400 and 1\,000. How does the gap grow? Compare it with the spread between seeds in \cref{ch:pre:clipping-accumulation-and-batch-size}. What does that say about comparing runs made on two machines?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:checkpoints-and-determinism:8}
+Run \texttt{exercises/interval.py}: \cref{lst:pre:checkpoints-and-determinism:effect}'s run restarted every 50, 200 and 500 updates with the cursor lost. How does the cost grow with the frequency of restarts? Fit it against the number of distinct windows, and say where the restarts every 100 of \cref{lst:pre:checkpoints-and-determinism:effect} fall on the fit.
+\end{exercise}
+
+\section{Problem: The preemption audit}
+
+\begin{problem}[{Weekend problem --- The preemption audit}]\label{pb:pre:checkpoints-and-determinism:1}
+A run reads a corpus of 400 \omterm{def:pre:mixing-shards-and-streams:shard}{shards} of equal size, in one fixed order per epoch, at 2.5 \omterm{def:pre:mixing-shards-and-streams:shard}{shards} an hour. It ran for 240 hours, and its log shows preemptions at hours 30, 55, 61, 140 and 200. Its \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoints} held the weights, the optimiser, the step and the configuration, but not the stream's state: each resume built the stream from the seed.
+\begin{enumerate}
+\item How many \omterm{def:pre:mixing-shards-and-streams:shard}{shards} did the run read, and how many would it have read distinct with the cursor kept?
+\item Split the run into its pieces. How many \omterm{def:pre:mixing-shards-and-streams:shard}{shards} did each read, and how many distinct \omterm{def:pre:mixing-shards-and-streams:shard}{shards} did the run read in all?
+\item The \emph{coverage deficit} is the share of the planned distinct \omterm{def:pre:mixing-shards-and-streams:shard}{shards} that were never read. Compute it.
+\item Had each resume drawn a new random order of the \omterm{def:pre:mixing-shards-and-streams:shard}{shards} instead, each piece would read a random subset of its size. What is the expected number of distinct \omterm{def:pre:mixing-shards-and-streams:shard}{shards}, and the deficit?
+\item The run's held-out loss is fine, and its owner asks whether this matters. Write the reply in four sentences.
+\end{enumerate}
+The named result is \emph{the coverage deficit}: $1 - D_{\text{lost}}/D_{\text{kept}}$, where $D$ counts the distinct \omterm{def:pre:mixing-shards-and-streams:shard}{shards} read; with the cursor lost and one fixed order, $D_{\text{lost}}$ is the longest piece's count. \texttt{exercises/audit.py} checks your numbers.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, infra}]\label{iq:pre:checkpoints-and-determinism:1}
+What must a training \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} hold for the run to continue exactly?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, infra}]\label{iq:pre:checkpoints-and-determinism:2}
+How do you prove that resuming from a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} is correct?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:pre:checkpoints-and-determinism:3}
+What can make two runs of the same code with the same seed give different weights?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining}]\label{iq:pre:checkpoints-and-determinism:4}
+A job is preempted every two hours, and its loss curve looks fine. How could it still be training on the wrong data, and how would you find out?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:pre:checkpoints-and-determinism:5}
+Why write a \omterm{def:pre:checkpoints-and-determinism:checkpoint}{checkpoint} to a temporary file and rename it? What does that not protect against?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{pretraining, infra}]\label{iq:pre:checkpoints-and-determinism:6}
+Halfway through a run you want to lower the learning rate and resume. How do you do it without losing track of what the run is?
+\end{interviewq}

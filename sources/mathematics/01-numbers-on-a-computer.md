@@ -1,0 +1,49 @@
+# 1. Numbers on a Computer --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson (15 pp)
+- **Hook.** The same ten million numbers 1/k in float32 sum to 15.40 going up and to 16.69 going down; the true sum is 16.695. Same numbers, same machine, no error message.
+- **Sections.** Arrays and dtypes; Integers have a fixed width; Floats: a few digits and a scale; The gaps between floats; When the order of a sum matters; Infinity and NaN; Which width to use.
+- **Defines.** floating-point number; significand; machine epsilon; rounding error; overflow; underflow; NaN.
+- **Uses (defined elsewhere).** float16, bfloat16, mixed precision (Book 7 ch. 6: a one-sentence pointer in the last section, with no definition); GPU (Book 7 ch. 3: named once as the reason float32 is common).
+- **Listing arc.** s01 NumPy from nothing: np.array, shape, dtype, elementwise arithmetic. This is the only NumPy primer of the series, and Book 3 ch. 1 builds on it, so it stays short and leaves views and memory layout to Book 3; s02 np.iinfo for int8 to int64; 127 + 1 in int8 gives -128, 3 - 5 in uint8 gives 254; s03 np.int8(1) + 300 raises OverflowError under the current promotion rules (trial): the good kind of failure, set beside s02; s04 np.prod(np.arange(1, 26)) wraps silently at 21!; a Python integer is exact; s05 what 0.1 is: print it to 20 digits, np.frexp shows significand and exponent; 0.1 + 0.2 == 0.3 is False; s06 np.spacing at 1, 1e8, 1e16 for float32 and float64; np.finfo; machine epsilon; s07 absorption: 1e16 + 1 - 1e16 is 0.0 and 1e16 - 1e16 + 1 is 1.0 (trial); s08 a float32 counter stops at 16 777 216 (2 to the 24th): a while loop near that value never ends, so the step carries an iteration budget and reports the stall; s09 the hook: cumsum of 1/k up and down in float32 (trial 15.403683, 16.686031, true 16.695311). np.cumsum is the plain left-to-right sum; s10 np.sum differs from a running sum: 10 million copies of float32 0.1 give 999989.44 by np.sum and 1087937.0 by cumsum (trial). Say why (pairwise summation, documented), then math.fsum and float64 as the fixes; s11 never test floats with ==: while x != 1.0 stepping by 0.1 misses 1.0; budgeted again; np.isclose; s12 infinity and NaN: exp(710), exp(-746), log(0), 0 * inf, nan != nan (trial values inf, 0.0, -inf, nan); s13 min([nan, 1, 2]) is nan and min([1, nan, 2]) is 1.0 (trial): a best-so-far tracker depends on where the NaN lands; np.nanmin; s14 a product of 100 probabilities of 1e-4 underflows to 0.0, and the sum of logs is fine; ch. 22 returns to this; Laptop: everything runs in under 5 s; the 10-million sums need 40 MB. No timing is needed
+- **Staged failures.** wrong: integer wrap-around in int8 and in np.prod; crashes: a Python integer that does not fit the dtype; wrong: a sum that depends on its order; hangs: a float32 counter that stops counting (budgeted loop); hangs: a loop on float equality (budgeted); wrong: min with a NaN in the list
+- **Figures.** chart: spacing of floats against magnitude, float32 and float64, log-log, from np.spacing; schematic: the number line with gaps doubling at each power of two; chart: error of the running sum against k, up and down, log axes
+- **Data.** None downloaded. Synthetic and arithmetic only.
+- **Weekend problem.** The drifting timer: a clock adds 0.1 s in float32. Parts: the representation of 0.1, the error per tick, when increments start to be absorbed, the fix by counting integer ticks. Named result: the drift after 100 hours, computed exactly and against a one-line estimate.
+- **Facts to verify.** IEEE 754 binary32 and binary64 field widths (standard, or a reputable reproduction of its tables); NumPy integer overflow behaviour and NEP 50 promotion rules (docs; dated box, since promotion rules changed in NumPy 2); NumPy documents pairwise summation in np.sum; math.fsum documentation; optional remark, only with primary sources: Ariane 501 inquiry board report, GAO report IMTEC-92-26 on the Patriot clock. Use the GAO numbers for the weekend problem's story only if they are verified; otherwise leave it as an invented timer
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | IEEE 754: name of the standard, latest revision 2019; binary32 has 32 bits, 24 significand bits including the implicit one, 8 exponent bits; binary64 has 64, 53, 11 | Wikipedia, IEEE 754, reproducing the standard's tables (the standard is paywalled); the widths are also printed by `np.finfo` in s06 | https://en.wikipedia.org/wiki/IEEE_754 | 2026-11-05 | "The current version, IEEE 754-2019, was published in July 2019"; table rows binary32 and binary64 | section Floats, omsources |
+| F2 | Default rounding is to nearest, ties to even | same | https://en.wikipedia.org/wiki/IEEE_754 | 2026-11-05 | "rounds to the nearest value; if the number falls midway, it is rounded to the nearest value with an even least significant digit"; also the default of s07's output | gaps section, s07 |
+| F3 | NEP 50: Python scalars weakly typed; `uint8(1) + 300` was `int64(301)` and now raises; array example names TypeError | NEP 50, status Final | https://numpy.org/neps/nep-0050-scalar-promotion.html | 2026-11-05 | "`uint8(1) + 300`, `int64(301)`, Exception"; "`300` cannot be converted to `uint8`"; "Python scalars will be considered ""weakly"" typed"; "np.arange(10, dtype=np.int8) + 256  # raises a TypeError" | dat:mth:numbers-on-a-computer:promotion |
+| F4 | NumPy 2.0 adopted NEP 50 | NumPy 2.0 migration guide | https://numpy.org/doc/stable/numpy_2_0_migration_guide.html | 2026-11-05 | "NumPy 2.0 changes promotion (the result of combining dissimilar data types) as per NEP 50" | dat:mth:numbers-on-a-computer:promotion |
+| F5 | Integer sums are modular with no error | numpy.sum, version 2.2 | https://numpy.org/doc/2.2/reference/generated/numpy.sum.html | 2026-11-05 | "Arithmetic is modular when using integer types, and no error is raised on overflow." | brk:wrap |
+| F6 | np.sum often uses partial pairwise summation; dtype float64 advised for low-precision sums | same | https://numpy.org/doc/2.2/reference/generated/numpy.sum.html | 2026-11-05 | "a numerically better approach (partial pairwise summation)"; "it can be advisable to use dtype=\"float64\"" | order section, method |
+| F7 | math.fsum returns an accurate sum, tracking partial sums | Python docs, math | https://docs.python.org/3/library/math.html | 2026-11-05 | "Return an accurate floating-point sum of values in the iterable. Avoids loss of precision by tracking multiple intermediate partial sums." | method |
+| F8 | Python displays the shortest decimal that maps to the float | Python tutorial, floating point | https://docs.python.org/3/tutorial/floatingpoint.html | 2026-11-05 | "Python (on most systems) is now able to choose the shortest of these and simply display 0.1" | output of s05 |
+| F9 | PyTorch's default float dtype is float32 | torch.set_default_dtype, version 2.15 (the pin is 2.14; the wording is the current doc's) | https://docs.pytorch.org/docs/2.15/generated/torch.set_default_dtype.html | 2026-11-05 | "When PyTorch is initialized its default floating point dtype is torch.float32" | hook, dat:mth:numbers-on-a-computer:defaults |
+| F10 | The Patriot failure at Dhahran on 25 Feb 1991; 28 killed; over 100 hours; clock in tenths of seconds as an integer; 24-bit registers limit the conversion; software reached Dhahran 26 Feb | GAO/IMTEC-92-26 (saved PDF, `pdftotext`) | https://www.gao.gov/assets/imtec-92-26.pdf | 2026-11-05 | "failed to track and intercept an incoming Scud"; "killed 28 American soldiers"; "the system's internal clock in tenths of seconds but is expressed as an integer"; "registers are only 24 bits long"; "did not reach Dhahran until February 26" | dat:mth:numbers-on-a-computer:patriot |
+| F11 | Table of inaccuracy: 1 h .0034, 8 h .0275, 20 h .0687, 48 h .1648, 72 h .2472, 100 h .3433 s; 100 h shift 687 m | same, Appendix II. The scan's OCR garbles the calculated-time column at 100 h (`355999.6667`); only the inaccuracy column is used | https://www.gao.gov/assets/imtec-92-26.pdf | 2026-11-05 | table rows as listed | exercise 8 |
+
+## Not from a source
+
+Measured here, by the steps: NumPy 2.2.6 raises `OverflowError` for `a + 300` (the NEP names `TypeError` in its array example); `np.sum` on the ten million copies equals a running sum over pieces of 8 192, each by `np.sum` (s12); everything about the gaps follows from section 4's proposition.
+
+## What the experiments changed
+
+- Brief: "np.sum differs from a running sum. Say why (pairwise summation, documented)". The run says more: on this array the result equals pieces of 8 192 summed plainly. Printed as measured, version named.
+- Brief expected the up-sum error to be the lost terms. Instrumented: the lost terms add 1.56, but the error is 1.29, because the sum overshoots by 0.27 before stalling (terms round up to a whole gap). Text follows.
+- The down sum's error (0.0093) is about 80 times what random signs would give (`exercises/down_bias.py`): the rounding repeats. Text follows.
+- Added steps s10, s11 (the bound, proved and measured): the proposition is the chapter's reason for "order matters". Numbering therefore differs from the brief's arc.
+- Timer: drift at 100 h is -12 975 s, and it changes sign (+1.16 at 1 h, +17 937 at 200 h), so "the clock runs slow" is false as a rule. The problem asks for this.
+- Exercise 7: hand pairwise looks perfect on identical copies because x + x is exact, and is only ordinary on 1/k. A second input was needed.
+- The GAO table is reproduced in all six rows by chopping 0.1 to 23 fractional bits. The report's scan was read by `pdftotext`; a search of it finds no such constant, hence the caution in the exercise.
+
+## EXCLUDED
+
+- Ariane 501: not used. The chapter needs one public case; its brief marked this optional.

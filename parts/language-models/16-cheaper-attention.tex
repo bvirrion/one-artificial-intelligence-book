@@ -1,0 +1,313 @@
+\chapter{Cheaper Attention}\label{ch:lm:cheaper-attention}
+
+A model that generates text one \omterm{def:lm:tokenisers:token}{token} at a time keeps, for every earlier \omterm{def:lm:tokenisers:token}{token} and every layer, the keys and values its attention will read again: the KV cache, which Book~10 builds and measures. Keys and values are what a served model holds most of, after its weights. This chapter makes them smaller in two ways: share them across heads, so that a cache holds fewer of them per \omterm{def:lm:tokenisers:token}{token}, or keep only the last few \omterm{def:lm:tokenisers:token}{tokens}' worth. Each is a change to the attention of chapter~8, and each has a price; we measure both prices on our model, one in nats and one in what the model can no longer do.
+
+\section{What a key costs}
+
+Each layer computes, for each \omterm{def:lm:tokenisers:token}{token}, a key and a value of width $d_h$ per head. A cache that keeps them holds $2 N h\, d_h$ numbers per \omterm{def:lm:tokenisers:token}{token}, $2 N d$ in the lab's \omterm{def:lm:block:gpt}{GPT}, and a context of $T$ \omterm{def:lm:tokenisers:token}{tokens} multiplies that by $T$.
+
+\omcode{code/language-models/16-cheaper-attention/steps/s01_cost.py}{1}{18}{A new file: the bytes one \omterm{def:lm:tokenisers:token}{token} adds to the cache, for the \omterm{def:lm:gpt:base}{base model} and for a published 7-billion-parameter shape.}\label{lst:lm:cheap:cost}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s01_cost.txt}{4\,096 bytes per \omterm{def:lm:tokenisers:token}{token} for the \omterm{def:lm:gpt:base}{base model} in 32-bit floats. A 7-billion shape with 32 key-value heads of 128 needs 512~KiB per \omterm{def:lm:tokenisers:token}{token} in 16 bits, 4~GiB for one context of 8\,192 \omterm{def:lm:tokenisers:token}{tokens}; with 8 key-value heads, a quarter.}
+
+Half a megabyte for one context of our \omterm{def:lm:gpt:base}{base model} is nothing. The published shape is another matter: 4~GiB for one user's context of 8\,192 \omterm{def:lm:tokenisers:token}{tokens}, on top of 14~GiB or so of weights in 16 bits, and a server wants many users at once. Chapter~12 counted parameters, \omterm{def:lm:acct:flop}{FLOPs} and the activations of training; at generation time the cache is the memory that grows with every user and every \omterm{def:lm:tokenisers:token}{token}. The 7-billion shape here is Mistral 7B's: 32 layers, 32 query heads of 128, and, as its paper prints, 8 key-value heads, which is the second line. Halving the numbers' width halves the bytes too, a question for Book~10; here we change what is stored.
+
+\section{One key for every head}
+
+\begin{definition}[Multi-query attention]\label{def:lm:cheap:mqa}
+\emph{Multi-query attention}\index{multi-query attention} gives each layer $h$ query heads and a single key head and value head, which every query head reads. The cache per \omterm{def:lm:tokenisers:token}{token} falls from $2 N h\, d_h$ numbers to $2 N d_h$, by a factor of $h$.
+\end{definition}
+
+\begin{definition}[Grouped-query attention]\label{def:lm:cheap:gqa}
+\emph{Grouped-query attention}\index{grouped-query attention} splits the $h$ query heads into $g$ groups of $h/g$ heads, each group sharing one key head and one value head. $g = h$ is multi-head attention and $g = 1$ \omterm{def:lm:cheap:mqa}{multi-query attention}; the cache per \omterm{def:lm:tokenisers:token}{token} is $2 N g\, d_h$ numbers.
+\end{definition}
+
+\Cref{fig:lm:cheap:groups} draws the three for four query heads.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,x=1cm,y=1cm,
+  q/.style={draw=omDef,thick,fill=omDef!15,minimum width=0.62cm,minimum height=0.5cm},
+  kv/.style={draw=black,thick,fill=gray!20,minimum width=0.62cm,minimum height=0.5cm}]
+\foreach \title/\x/\g in {multi-head/0/4,{grouped, $g = 2$}/5/2,multi-query/10/1} {
+  \node[font=\small\bfseries] at (\x+1.35,2.3) {\title};
+  \foreach \i in {0,...,3} \node[q] (q\x\i) at (\x+0.9*\i,1.3) {$q_{\i}$};
+}
+\foreach \i in {0,...,3} {\node[kv] (k0\i) at (0.9*\i,0) {$kv$}; \draw[->,thick] (k0\i) -- (q0\i);}
+\foreach \j in {0,1} {\node[kv] (k5\j) at (5.45+1.8*\j-0.45,0) {$kv$};
+  \draw[->,thick] (k5\j) -- (q5\the\numexpr2*\j\relax); \draw[->,thick] (k5\j) -- (q5\the\numexpr2*\j+1\relax);}
+\node[kv] (k10) at (11.35,0) {$kv$};
+\foreach \i in {0,...,3} \draw[->,thick] (k10) -- (q10\i);
+\node[anchor=north,font=\footnotesize] at (1.35,-0.45) {cache: 4 per token per layer};
+\node[anchor=north,font=\footnotesize] at (6.35,-0.45) {cache: 2};
+\node[anchor=north,font=\footnotesize] at (11.35,-0.45) {cache: 1};
+\end{tikzpicture}
+
+\omcaption{Four query heads and the key-value heads they read. Each $kv$ box is a key head and a value head, and it is what the cache keeps for every \omterm{def:lm:tokenisers:token}{token}. A schematic of \cref{lst:lm:cheap:class}.}\label{fig:lm:cheap:groups}
+\end{omfigure}
+
+\omcode{code/lab/modern.py}{59}{86}{\texttt{lab/modern.py}: grouped attention. The keys and values are computed for $g$ heads, then each is repeated for the $h/g$ query heads of its group.}\label{lst:lm:cheap:class}
+\omcode{code/language-models/16-cheaper-attention/steps/s02_share.py}{1}{21}{A new file: the lab's \omterm{def:lm:block:gpt}{GPT} with one key and value head per layer; its shapes, its parameters, and the causality check of chapter~10.}\label{lst:lm:cheap:share}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s02_share.txt}{The key and value maps shrink from $64 \times 64$ to $16 \times 64$: 12\,288 fewer parameters in two layers. The model is still causal.}
+
+\section{Groups}
+
+\omcode{code/language-models/16-cheaper-attention/steps/s03_group_count.py}{1}{10}{A new file: eight heads at $d = 64$ in one, two, four and eight groups, with the attention's parameters and the cache per \omterm{def:lm:tokenisers:token}{token} of one block.}\label{lst:lm:cheap:groups}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s03_group_count.txt}{Each halving of the groups halves the cache; the parameters fall more slowly, since the queries and the output map don't change.}
+
+The number of groups must divide the number of heads.
+
+\omcode{code/language-models/16-cheaper-attention/steps/s04_group_crash.py}{1}{17}{A new file: eight heads in three groups, then what the repetition would do without the check.}\label{lst:lm:cheap:crash}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s04_group_crash.txt}{\texttt{GroupedAttention} refuses three groups. Without the check, 8 // 3 gives two copies of each key head, six in all, and the product with eight query heads fails with a message about tensor sizes.}
+
+\begin{failure}{crashes}{Groups that do not divide the heads}\label{brk:lm:cheap:groups}
+Grouped attention computes $g$ key heads and repeats each one $h/g$ times so that every query head has one to read. If $g$ does not divide $h$, the integer division silently gives too few copies: with 8 heads in 3 groups, $8 \mathbin{/\!/} 3 = 2$ copies of 3 key heads make 6. Here the shapes then disagree, and the product fails, but with a message about tensor sizes at dimension 1 that says nothing about groups; a version that sliced or padded the heads to make the shapes agree would run and pair queries with the wrong keys. The constructor checks the division and names the cause. Published grouped models choose $g$ among the divisors of $h$: 8 of 32 in Mistral 7B.
+\end{failure}
+
+\omcode{code/language-models/16-cheaper-attention/exercises/attn.py}{17}{27}{\texttt{exercises/attn.py}: the chapter's model, $d = 64$ with four heads of 16, and the recipe of chapter~15's grid. \texttt{build} puts grouped attention in every block.}\label{lst:lm:cheap:kit}
+\omcode{code/language-models/16-cheaper-attention/steps/s05_groups.py}{1}{16}{A new file: four, two and one key-value heads, three seeds each.}\label{lst:lm:cheap:runs}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s05_groups.txt}{On the laptop: two groups cost 0.014 and one group 0.023, against seed ranges of 0.003 to 0.016. The time per step does not fall: at this size the key and value maps are a small part of a step.}
+
+Sharing costs something, and not much. One key-value head per layer instead of four raises the loss by 0.023, the same order as the 0.015 in \omterm{def:lm:from-n-grams-to-language-models:perplexity}{log-perplexity} that Shazeer's translation model lost; his kept the \omterm{def:lm:acct:params}{parameter count} by widening the feed-forward network, and ours simply lost the 12\,288 parameters of the narrower maps, 7\,\% of the model. Two groups sit between, at 0.014. The differences are a few times the seeds' ranges, and \cref{exo:lm:cheap:4} pairs them seed by seed. What was bought is not visible here: training computes every position at once and keeps no cache, so the time per step stays where it was. The saving is at generation, and it is proportional to the heads: a factor of 4 for our model, of 32 for a model with 32 heads.
+
+\omcode{code/language-models/16-cheaper-attention/steps/s06_memory.py}{1}{14}{A new file: the cache each choice keeps against the loss it costs.}\label{lst:lm:cheap:memory}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s06_memory.txt}{Halving the groups halves the cache: 1\,024 bytes per \omterm{def:lm:tokenisers:token}{token} for four heads, 256 for one, in 32-bit floats. The loss rises by 0.014 and 0.023.}
+
+The two columns move at different rates: the cache falls by a factor of 2 per halving, the loss rises by about a hundredth. That is the trade the grouped-query paper made adjustable. At 8 groups of 32 heads, a 7-billion model keeps a quarter of its cache, 1~GiB per context of 8\,192 \omterm{def:lm:tokenisers:token}{tokens} rather than 4, and the paper's uptrained models of that kind came within 0.1 points of multi-head attention on their tasks, at about a fifth of its inference time.
+
+\section{Sliding windows}
+
+\begin{definition}[Sliding-window attention]\label{def:lm:cheap:window}
+\emph{Sliding-window attention}\index{sliding-window attention} with window $w$ lets each position attend to itself and the $w - 1$ positions before it, and to nothing earlier. A cache then needs only the last $w$ \omterm{def:lm:tokenisers:token}{tokens} of each layer, whatever the length of the text.
+\end{definition}
+
+\omcode{code/lab/modern.py}{50}{56}{\texttt{lab/modern.py}: the mask of blocked positions, the future and, with a window, everything $w$ or more steps back.}\label{lst:lm:cheap:mask}
+\omcode{code/language-models/16-cheaper-attention/steps/s07_window_mask.py}{1}{6}{A new file: the \omterm{def:lm:causal-self-attention:mask}{causal mask} and the band mask with $w = 3$, for six positions.}\label{lst:lm:cheap:band}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s07_window_mask.txt}{Each row is a position, each column a position it might read. With $w = 3$, every row from the third on reads exactly three positions: itself and the two before.}
+
+\section{Receptive field by depth}
+
+One layer with a window of $w$ reads $w - 1$ \omterm{def:lm:tokenisers:token}{tokens} back. The next layer reads $w - 1$ positions back too, but each of those has already read $w - 1$ further: two layers reach $2(w - 1)$, and $N$ layers $N(w - 1)$, as \cref{fig:lm:cheap:receptive} draws.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,x=0.62cm,y=1.05cm]
+\foreach \layer in {0,1,2} {
+  \foreach \p in {0,...,13} {
+    \pgfmathsetmacro{\inside}{(\p >= 13 - 3*(2 - \layer)) ? 1 : 0}
+    \ifdim\inside pt>0.5pt \node[circle,draw=omDef,fill=omDef!35,inner sep=2.4pt] (n\layer-\p) at (\p,\layer) {};
+    \else \node[circle,draw=gray,fill=white,inner sep=2.4pt] (n\layer-\p) at (\p,\layer) {}; \fi
+  }
+}
+\foreach \p in {10,11,12,13} \draw[->,omDef] (n0-\p) -- (n1-13);
+\foreach \p in {7,8,9,10} \draw[->,omDef!60] (n0-\p) -- (n1-10);
+\foreach \p in {10,11,12,13} \draw[->,omDef] (n1-\p) -- (n2-13);
+\node[anchor=east] at (-0.6,0) {input};
+\node[anchor=east] at (-0.6,1) {after block 1};
+\node[anchor=east] at (-0.6,2) {after block 2};
+\draw[decorate,decoration={brace,mirror,amplitude=4pt}] (6.8,-0.35) -- (13.2,-0.35) node[midway,below=4pt,font=\footnotesize] {$2(w - 1) = 6$ positions back, and the position itself};
+\end{tikzpicture}
+
+\omcaption{Two blocks with a window of $w = 4$. The last position of block 2 reads four positions of block 1; the earliest of them read four of the input, so the last output depends on the shaded inputs, $2(w-1)$ back. A schematic of \cref{lst:lm:cheap:reach}.}\label{fig:lm:cheap:receptive}
+\end{omfigure}
+
+\omcode{code/language-models/16-cheaper-attention/steps/s08_receptive.py}{1}{29}{A new file: change one input \omterm{def:lm:tokenisers:token}{token} at a time in an untrained windowed model, and find the farthest one that moves the last position's output.}\label{lst:lm:cheap:reach}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s08_receptive.txt}{The measured reach equals $N(w - 1)$ in all six models.}
+
+Changing a \omterm{def:lm:tokenisers:token}{token} farther back than $N(w - 1)$ leaves the last output exactly unchanged, not just nearly: the masked scores are $-\infty$, their weights exactly zero, and no path through the blocks reaches back further. Mistral 7B's paper counts differently, a window of $W$ reading the $W$ positions before the current one, so $k$ layers reach $k W$; with $W = 4\,096$ and 32 layers it gives a theoretical span of about 131\,000 \omterm{def:lm:tokenisers:token}{tokens}. ``Theoretical'' is the right word: a path exists, and whether the model uses it is a separate question, which the copy task below asks of ours.
+
+\omcode{code/language-models/16-cheaper-attention/steps/s09_window_loss.py}{1}{13}{A new file: windows of 4, 8 and 16 against full attention, three seeds each.}\label{lst:lm:cheap:wloss}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s09_window_loss.txt}{On the laptop: a window of 4 is better than full attention by 0.13, with every seed within 0.003 of the others; windows of 8 and 16 are within their seed ranges of full attention.}
+
+The window of 4 does not cost loss; it lowers it, by 0.13, twenty times the seeds' ranges. Windows of 8 and 16 are within the seeds' noise of full attention. Much of the gap has an explanation that makes the window no better a model. The lab's \omterm{def:lm:block:gpt}{GPT} learns its positions (chapter~9): to read the previous \omterm{def:lm:tokenisers:token}{token}, it must learn queries and keys that match one step apart at each of 64 positions, while a window of 4 gives that locality from the first step. The lead shrinks as training goes on, from 0.22 after 500 steps to 0.13 at 1\,500 and 0.08 at 6\,000; with rotary positions, which encode the distance itself, it halves to 0.07 (\cref{exo:lm:cheap:6}). What is left is that a model this small, trained this briefly, gets most of what it can from the last few \omterm{def:lm:tokenisers:token}{tokens}. Published windows are far wider than ours and cost about as little: Shazeer's local attention to the 31 previous positions cost his translation model 0.003 in \omterm{def:lm:from-n-grams-to-language-models:perplexity}{log-perplexity}, and Mistral 7B reports no loss of quality from its window of 4\,096. A window that costs nothing on the average is the usual case. What it costs is elsewhere.
+
+\omcode{code/language-models/16-cheaper-attention/exercises/copy_task.py}{16}{19}{\texttt{exercises/copy\_task.py}: sequences of period $k$. From position $k$ on, each \omterm{def:lm:tokenisers:token}{token} equals the one $k$ places back; predicting the next \omterm{def:lm:tokenisers:token}{token} means copying from $k - 1$ places back.}\label{lst:lm:cheap:copydata}
+\omcode{code/language-models/16-cheaper-attention/steps/s10_copy_task.py}{1}{10}{A new file: tiny models, $N = 2$, trained for 600 steps on each period, with a window of 4 and with full attention.}\label{lst:lm:cheap:copy}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s10_copy_task.txt}{With a window of 4, the copy is perfect up to 6 places back and at chance from 7 on. Full attention copies at every distance.}
+
+\begin{failure}{wrong}{A window narrower than the task}\label{brk:lm:cheap:window}
+A window of 4 gives our model a lower loss on prose than full attention, by 0.13: chosen on validation loss, it would win. It cannot see more than six \omterm{def:lm:tokenisers:token}{tokens} back, and the copy task shows what that costs: a \omterm{def:lm:tokenisers:token}{token} to be copied from 7 or more places back is predicted at chance, 0.06, and no amount of training changes it, since no path reaches it. The prose loss could not show this: it averages over every \omterm{def:lm:tokenisers:token}{token}, and most \omterm{def:lm:tokenisers:token}{tokens} of text are predicted from the last few; the \omterm{def:lm:tokenisers:token}{tokens} that need something far back are few, and their losses are lost in the mean. A model that can only see a few \omterm{def:lm:tokenisers:token}{tokens} back fails exactly on names introduced paragraphs ago, on an instruction at the start of a long prompt, on code that calls a function defined above. The check is a task that needs the distance, at every distance the product will see, before the window is chosen.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xmin=0.5,xmax=15.5,ymin=-0.05,ymax=1.08,xtick={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},
+  xlabel={places back the token is copied from},ylabel={copy accuracy},
+  grid=major,grid style={gray!25},tick label style={font=\footnotesize},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.03,0.45)},anchor=west},legend cell align=left,table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=back,y=window4]{figdata/language-models/16-cheaper-attention/copy.csv};
+\addplot[omDef!55,thick,mark=square*,mark size=1.6pt] table[x=back,y=window8]{figdata/language-models/16-cheaper-attention/copy.csv};
+\addplot[black,thick,dashed,mark=triangle*,mark size=1.8pt] table[x=back,y=full]{figdata/language-models/16-cheaper-attention/copy.csv};
+\addplot[gray,thin] coordinates {(0.5,0.0625) (15.5,0.0625)};
+\draw[gray,densely dotted] (axis cs:6.5,-0.05) -- (axis cs:6.5,1.08);
+\draw[gray,densely dotted] (axis cs:14.5,-0.05) -- (axis cs:14.5,1.08);
+\legend{window 4, window 8, full attention}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Copy accuracy against distance for two blocks, each point one tiny model trained for 600 steps. Dotted lines: the reach $N(w - 1)$, 6 and 14; the thin line is chance, 1 in 16. The window of 4 copies up to its reach; the window of 8 falls to chance at 13, short of its 14. Data: \texttt{fig\_copy.py}.}\label{fig:lm:cheap:copy}
+\end{omfigure}
+
+\section{Trade-off table}
+
+\omcode{code/language-models/16-cheaper-attention/steps/s11_table.py}{1}{22}{A new file: every variant's change in loss, its cache for a sequence of 64 \omterm{def:lm:tokenisers:token}{tokens}, its copy accuracy at 7 and 11 places back, and its time per step.}\label{lst:lm:cheap:table}
+\omoutput{code/language-models/16-cheaper-attention/outputs/s11_table.txt}{On the laptop: only the window of 4 loses the copies, and only it lowers the loss. The groups cost a hundredth or two and copy at every distance; the window of 8 copies from 11 back at 0.92. The times per step differ by less than a shared laptop's noise.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xmode=log,log basis x=2,xmin=2800,xmax=95000,ymin=3.17,ymax=3.41,
+  xtick={4096,8192,16384,32768,65536},xticklabels={4\,096,8\,192,16\,384,32\,768,65\,536},
+  xlabel={cache for a sequence of 64 tokens, bytes},ylabel={nats per token},
+  grid=major,grid style={gray!25},tick label style={font=\footnotesize},label style={font=\small},table/col sep=comma]
+\addplot[omDef,thick,only marks,mark=*,mark size=1.8pt,nodes near coords,point meta=explicit symbolic,
+  visualization depends on={value \thisrow{anchor}\as\labelanchor},
+  nodes near coords style={font=\scriptsize,black,anchor=\labelanchor,inner sep=3pt},
+  error bars/.cd,y dir=both,y explicit,error bar style={omDef,thick}]
+  table[x=bytes,y=mean,y error plus=high,y error minus=low,meta=label,restrict expr to domain={\thisrow{kind}}{0:0}]{figdata/language-models/16-cheaper-attention/tradeoff.csv};
+\addplot[black,thick,only marks,mark=square*,mark size=1.8pt,nodes near coords,point meta=explicit symbolic,
+  visualization depends on={value \thisrow{anchor}\as\labelanchor},
+  nodes near coords style={font=\scriptsize,black,anchor=\labelanchor,inner sep=3pt},
+  error bars/.cd,y dir=both,y explicit,error bar style={black,thick}]
+  table[x=bytes,y=mean,y error plus=high,y error minus=low,meta=label,restrict expr to domain={\thisrow{kind}}{1:1}]{figdata/language-models/16-cheaper-attention/tradeoff.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Each variant's loss against its cache: circles for four, two and one key-value heads, squares for windows of 4, 8 and 16 with four heads. Bars span three seeds. Data: \texttt{fig\_tradeoff.py}, from the runs of \cref{lst:lm:cheap:runs,lst:lm:cheap:wloss}.}\label{fig:lm:cheap:tradeoff}
+\end{omfigure}
+
+The table holds the chapter's two kinds of price, and \cref{fig:lm:cheap:tradeoff} draws the first. Fewer key-value heads cost a measured amount on the average and nothing on the copy task: every query head still reads every earlier position, through fewer distinct keys. A window costs nothing measurable on the average, here less than nothing, and everything on a task whose source lies beyond its reach, which the average does not see; \cref{fig:lm:cheap:copy} shows where. The two combine: Mistral 7B keeps 8 key-value heads and a rolling window, a quarter of the cache from the first and, past 4\,096 \omterm{def:lm:tokenisers:token}{tokens}, a bound on it from the second. Neither changed the time of a training step, since training keeps no cache; their savings are in generation, which Book~10 measures. And all of it was measured at 64 \omterm{def:lm:tokenisers:token}{tokens} and four heads, where the cache is a few kilobytes: our runs show the shape of the trade, not its size at 32 heads and 32\,000 \omterm{def:lm:tokenisers:token}{tokens}.
+
+\begin{paperfile}{Shazeer, 2019, Fast Transformer Decoding: One Write-Head is All You Need}\label{pap:lm:cheap:mqa}
+\sfield{The problem} Generating one \omterm{def:lm:tokenisers:token}{token} at a time, a transformer reloads every layer's keys and values for every step, and on accelerators whose arithmetic outruns their memory bandwidth by two orders of magnitude, the reloading sets the speed.
+\sfield{The key idea} Keep the $h$ query heads, but give each layer one key head and one value head that all queries share. The tensors to reload shrink by a factor of $h$.
+\sfield{The derivation} A count of memory traffic against arithmetic for incremental decoding: with multi-head attention the ratio has a term of order $n/d$ that batching cannot remove; sharing the keys and values divides that term by $h$. Then experiments: on WMT14 English-German, an encoder-decoder with $h = 8$ and 211 million parameters, the multi-query model, its feed-forward width raised from 4\,096 to 5\,440 to keep the \omterm{def:lm:acct:params}{parameter count}, gives a dev \omterm{def:lm:from-n-grams-to-language-models:perplexity}{log-perplexity} of 1.439 against 1.424, and decodes at 3.8 microseconds per \omterm{def:lm:tokenisers:token}{token} against 46 for the decoder. Fewer heads or narrower ones, at equal parameters, did worse than sharing.
+\sfield{What actually mattered} The trade itself: a small loss in quality for a large saving in what inference must hold and move. PaLM adopted \omterm{def:lm:cheap:mqa}{multi-query attention}, and \omterm{def:lm:cheap:gqa}{grouped-query attention} made the trade adjustable.
+\sfield{What superseded it} \omterm{def:lm:cheap:gqa}{Grouped-query attention}, below, which keeps more key-value heads when one is too few.
+\sfield{A small reproduction} \Cref{lst:lm:cheap:runs} shares the keys and values in our model, without the paper's compensation in parameters: the loss rises by 0.023, and the cache falls fourfold. The decoding speed-up needs a cache and a memory-bound accelerator, and is Book~10's to measure.
+\end{paperfile}
+
+\begin{paperfile}{Ainslie, Lee-Thorp, de Jong, Zemlyanskiy, Lebrón and Sanghai, 2023, GQA}\label{pap:lm:cheap:gqa}
+\sfield{The problem} \omterm{def:lm:cheap:mqa}{Multi-query attention} is fast but can lose quality, and training a separate multi-query model costs a full pre-training run.
+\sfield{The key idea} Groups of query heads, each sharing one key-value head: any number between one and $h$. And a way to get there from an existing multi-head checkpoint: mean-pool each group's key and value heads, then continue pre-training for a small fraction of the original steps, which the paper calls uptraining.
+\sfield{The derivation} Experiments on T5.1.1 Large and XXL, applying the change to the decoder's self-attention and cross-attention. With 5\,\% of the pre-training steps of uptraining, the XXL model with 8 groups averages 47.1 on their summarisation, translation and question-answering tasks, against 47.2 for multi-head XXL and 46.6 for multi-query, at an inference time of 0.28~s per sample against 1.51 and 0.24.
+\sfield{What actually mattered} The middle setting, close to multi-head quality at close to multi-query speed, and the knob that lets a model's cache grow with its size more slowly than its heads do. Mistral 7B uses 8 groups of 4 query heads.
+\sfield{What superseded it} Nothing in this chapter; Book~10 measures caches and Book~6 the choices at larger scale.
+\sfield{A small reproduction} \Cref{lst:lm:cheap:runs} trains our model from scratch with 4, 2 and 1 key-value heads; uptraining from a checkpoint is \cref{exo:lm:cheap:7}.
+\end{paperfile}
+
+\begin{dated}{2026-11}{Published groups and windows}\label{dat:lm:cheap:published}
+Mistral 7B's paper of 2023 prints 32 query heads and 8 key-value heads per layer, a window of 4\,096, a context of 8\,192, and a rolling cache that keeps $W$ positions and overwrites the oldest; it reports that on sequences of 32\,000 \omterm{def:lm:tokenisers:token}{tokens} this cuts the cache memory by a factor of 8 ``without impacting the model quality''. PaLM's paper of 2022 lists \omterm{def:lm:cheap:mqa}{multi-query attention} among its choices, and Gemma's of 2024 gives its 2B model one key-value head and its 7B model 16, as many as its query heads. As of November 2026 these are the papers' statements; which recent models share or window their keys changes from release to release, and Book~10 measures what a cache costs in serving.
+\end{dated}
+
+\begin{omsources}
+\item N.~Shazeer, ``Fast transformer decoding: one write-head is all you need'', arXiv:1911.02150, 2019.
+\item J.~Ainslie and colleagues, ``GQA: training generalized multi-query transformer models from multi-head checkpoints'', arXiv:2305.13245, 2023.
+\item A.~Q.~Jiang and colleagues, ``Mistral 7B'', arXiv:2310.06825, 2023.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:lm:cheap:1}
+Gemma 2B has 18 layers and one key-value head of 256; Gemma 7B has 28 layers and 16 of 256. Compute each model's cache per \omterm{def:lm:tokenisers:token}{token} in 16 bits, and for a context of 8\,192 \omterm{def:lm:tokenisers:token}{tokens}. Compare them with Mistral 7B's.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:cheap:2}
+What is the smallest window with which our two-block model reaches every position of its 64-token block? How many blocks would a window of 4 need for the same reach?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:cheap:3}
+Write the \omterm{def:lm:acct:params}{parameter count} of one \texttt{GroupedAttention} as a function of $d$, $h$ and $g$, check it against \cref{lst:lm:cheap:groups}, and give it for $d = 512$ with 8 heads in 8, 2 and 1 groups.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:cheap:4}
+For every variant of this chapter, give the change in loss from four-head attention seed by seed, and its standard error unpaired and paired, as chapter~14 did. Which changes are larger than twice their paired error? Script: \texttt{exercises/paired.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:cheap:5}
+Write one head of windowed attention that runs \omterm{def:lm:tokenisers:token}{token} by \omterm{def:lm:tokenisers:token}{token} from a buffer of $w$ keys and $w$ values, \omterm{def:lm:tokenisers:token}{token} $t$ in slot $t \bmod w$, and check it against the same head computed at once with \texttt{band\_mask}. Why may the slots be out of order? Script: \texttt{exercises/rolling.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:cheap:6}
+Train full attention and a window of 4 for 6\,000 steps instead of 1\,500, one seed each; then for 1\,500 steps with chapter~9's rotary positions in place of learned ones, three seeds each. Does the window still win, and by how much? Scripts: \texttt{exercises/window\_long.py}, about seven minutes cold, and \texttt{exercises/rope\_window.py}, about four.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:cheap:7}
+Uptrain: train four-head attention, mean-pool its four key heads into one and its four value heads into one, and measure the loss before and after 75 and 300 more steps. Continue a copy of the four-head model for the same steps as a control, and compare both with one group trained from scratch. Script: \texttt{exercises/uptrain.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:cheap:8}
+Predict the copy accuracy of a model with a window of 4 and three blocks for periods 7 to 12, then train it. Does the model reach as far as its receptive field allows? Script: \texttt{exercises/deeper\_copy.py}.
+\end{exercise}
+
+\section{Problem: Sizing a KV Cache}
+
+\begin{problem}[{Weekend problem --- Sizing a KV Cache}]\label{pb:lm:cheap:1}
+How many users fit on one accelerator? A cache plan for a 7-billion-parameter model, from the count of \cref{lst:lm:cheap:cost} to the choice of groups and window, with what each choice costs in quality on our model. Take an accelerator of 80~GiB, weights of 14~GiB in 16 bits, and Mistral 7B's shape: 32 layers, 32 query heads of 128.
+
+\medskip\noindent\textbf{Part I --- The count}
+\begin{enumerate}[resume]
+\item Write the cache per \omterm{def:lm:tokenisers:token}{token} as a function of the layers, the key-value heads, the \omterm{def:lm:hyp:ratios}{head width} and the bytes per number.
+\item Check it on the \omterm{def:lm:gpt:base}{base model}, which \cref{lst:lm:cheap:cost} gives as 4\,096 bytes.
+\item Give the cache of one context of 8\,192 \omterm{def:lm:tokenisers:token}{tokens} with 32, 8 and 1 key-value heads.
+\item Which of these numbers grow with the context, and which with the number of users?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Fitting a server}
+\begin{enumerate}[resume]
+\item How many contexts of 8\,192 \omterm{def:lm:tokenisers:token}{tokens} fit beside the weights, with 32, 8 and 1 key-value heads?
+\item The same for contexts of 32\,768 \omterm{def:lm:tokenisers:token}{tokens}.
+\item Name two other things the accelerator must hold that this count leaves out.
+\item Why does a smaller cache speed up generation as well as fit more users?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Windows}
+\begin{enumerate}[resume]
+\item With 8 key-value heads and a rolling cache of $W = 4\,096$ positions, what does one context cost, whatever its length?
+\item Check Mistral 7B's factor of 8 at 32\,768 \omterm{def:lm:tokenisers:token}{tokens}.
+\item What is the receptive field of 32 layers with this window, in our convention and in the paper's?
+\item What did \cref{lst:lm:cheap:copy} show that the validation loss of \cref{lst:lm:cheap:wloss} does not?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- What it costs}
+\begin{enumerate}[resume]
+\item Give our model's loss for two groups and one, against four heads, with the seed ranges.
+\item Which of these differences survive the paired errors of \cref{exo:lm:cheap:4}?
+\item Our windows lowered the loss. Give two reasons a validation loss can favour a short window.
+\item What did uptraining recover (\cref{exo:lm:cheap:7}), and what would it cost at Mistral's scale?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part V --- The named result}
+\begin{enumerate}[resume]
+\item Write \texttt{contexts(memory, weights, layers, kv\_heads, head\_d, tokens, window=None)}, the number of contexts that fit.
+\item Use it for the three choices of Part~II with and without the window, at 8\,192 and 32\,768 \omterm{def:lm:tokenisers:token}{tokens}.
+\item What would you measure before choosing a window for a product whose users paste long documents?
+\item State a cache plan for this server in a few lines: the groups, the window, the contexts, and the check that it still answers questions about the start of a long text.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:lm:cheap:1}
+What is the KV cache, and how large is it for a given model and context?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, inference}]\label{iq:lm:cheap:2}
+What is the difference between multi-head, grouped-query and \omterm{def:lm:cheap:mqa}{multi-query attention}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:lm:cheap:3}
+Why does \omterm{def:lm:cheap:mqa}{multi-query attention} speed up generation much more than training?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:lm:cheap:4}
+A model uses a sliding window of 4\,096 in each of 32 layers. Can it use a fact 100\,000 \omterm{def:lm:tokenisers:token}{tokens} back?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:lm:cheap:5}
+You have a trained multi-head checkpoint and want \omterm{def:lm:cheap:gqa}{grouped-query attention}. What do you do?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, evals}]\label{iq:lm:cheap:6}
+A sliding-window variant has a lower validation loss than full attention. Do you ship it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{inference, infra}]\label{iq:lm:cheap:7}
+Your server runs out of memory at 40 users. List what you could change, and what each costs.
+\end{interviewq}

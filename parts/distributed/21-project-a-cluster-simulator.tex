@@ -1,0 +1,551 @@
+\chapter{Project: A Cluster Simulator}\label{ch:dt:project-a-cluster-simulator}
+
+A thousand machines, one long job, one sequence of failures. One policy saves the job to remote storage every two hours of work; another
+saves to each machine's local disk every quarter of an hour and to remote storage every sixth time. The first spends 1.659 hours for every
+hour of work on top of the work itself, the second 0.691: about two and a half times less. That ratio comes from a simulator, and this
+chapter builds it in eight stages, each a small file. Everything in it is simulated: no machine fails and no job runs. Before any of its
+comparisons is believed, the simulator must reproduce, within its own statistical error, the exact formula of
+chapter~\ref{ch:dt:project-a-fault-tolerant-trainer}'s weekend problem, in the one case where that formula holds. Then the failures stop
+being tidy: whole racks fail at once, new machines fail early, one machine fails again and again, and repairs take a day.
+
+\section{The acceptance test}\label{sec:dt:project-a-cluster-simulator:acceptance}
+
+A simulator of failures produces numbers that look right whatever it does. So we write down first what must hold, and check it at the end
+in \cref{lst:dt:project-a-cluster-simulator:acceptance}:
+
+\begin{enumerate}
+\item With exponential lifetimes, independent machines and failures that cannot stop a restart, the mean overhead is chapter~14's
+$(M + R)\left(e^{(T + C)/M} - 1\right)/T - 1$ within three standard errors, where $T$ is the work between saves, $C$ a save, $R$ a restart and
+$M = m/n$ the mean time between failures of $n$ machines of mean lifetime $m$.
+\item With no failures and saves that cost nothing, nothing is lost; with no failures, the overhead is $C/T$.
+\item With twice the machines, the job is stopped twice as often.
+\item A simulator with a known bug fails the first test.
+\end{enumerate}
+
+The last one matters as much as the others. A test that every simulator passes says nothing about this one.
+
+\section{Stage 1: an event loop}\label{sec:dt:project-a-cluster-simulator:events}
+
+The simulator is a \omterm{def:dt:scheduling-a-shared-cluster:des}{discrete-event simulation}, as in chapter~\ref{ch:dt:scheduling-a-shared-cluster}: a clock that jumps from one event to the
+next, and a heap of the events still to come. One detail needs care here. A failure and the end of a save can fall at the same instant, and
+the order then decides whether the save counts. We decide it once, in the heap's key: time first, then an order number, failures before
+everything else, then the order in which events were added.
+
+\begin{failure}{hangs}{Two events that wait for each other}\label{brk:dt:project-a-cluster-simulator:hang}
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s01_events.py}{1}{40}{A new file: the clock, the order of three events, and
+two events that reschedule each other at the same instant.}\label{lst:dt:project-a-cluster-simulator:events}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s01_events.txt}{The failure at 2.0 hours goes before the end of the
+segment, though it was added later; then the clock stops moving.}
+
+Two jobs at 5 hours each wait for the other to go first, and each answer schedules another event at the same time. The heap never empties
+and the clock never moves: in a simulator this is a hang that uses a whole core. The limit on events turns it into an error that names the
+time it was stuck at. Every loop of this chapter runs under such a limit.
+\end{failure}
+
+\section{Stage 2: machines that fail}\label{sec:dt:project-a-cluster-simulator:machines}
+
+Each machine draws its lifetime from an exponential distribution, which is memoryless: a machine that has run for a month is as likely to
+fail in the next hour as a new one (Book~1, chapter~17). A failed machine is replaced at once by a new one. Each machine has its own random
+stream, seeded by the run's seed and its number, for a reason that stage~4 explains.
+
+The base case is assumed. Chapter~14's ledger gives OPT's record: at least 35 manual and an estimated 70 automatic restarts in about two
+months on 124 hosts of eight GPUs, about 105 stops in 60 days, one every 13.7 hours. We take a machine lifetime of $m = 1\,700$ hours,
+which gives that rate on 124 machines, and keep it for every cluster size.
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s02_machines.py}{1}{28}{A new file: $n$ machines, each with its own lifetime,
+counted over a year.}\label{lst:dt:project-a-cluster-simulator:machines}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s02_machines.txt}{Simulated: the failures of a cluster are $n$ times those
+of a machine.}
+
+On 124 machines the simulator counts 640.8 failures a year against the 639.0 expected, a mean time between failures of 13.670 hours
+against $m/n = 13.710$. On 4\,000 machines a failure comes every 0.423 hours, about every 25 minutes. Nothing about one machine changed: the
+cluster fails more often because there is more of it.
+
+\begin{failure}{wrong}{The cluster as one machine}\label{brk:dt:project-a-cluster-simulator:rate}
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s03_rate_bug.py}{1}{23}{A new file, done wrong: one lifetime at a time, at
+the mean of one machine.}\label{lst:dt:project-a-cluster-simulator:ratebug}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s03_rate_bug.txt}{Simulated: the same 5.2 failures a year, whatever the
+size of the cluster.}
+
+The program runs, the numbers are plausible, and a failure every 1\,684.6 hours looks like a reliable cluster. It is wrong by a factor of
+$n$: 124 at 124 machines, 4\,000 at 4\,000. The giveaway is in the output, if one looks: the cluster's size changes nothing. A test that
+doubles $n$ and checks that the failures double catches it, and the acceptance test has one.
+\end{failure}
+
+\section{Stage 3: a job that saves}\label{sec:dt:project-a-cluster-simulator:job}
+
+The job is a gang: it needs all $n$ machines, and a failure of any of them stops it, as in chapter~\ref{ch:dt:elastic-and-fault-tolerant-training}'s
+\omterm{def:dt:elastic-and-fault-tolerant-training:gang}{gang restart}. It works in segments of $T$ hours of work, each followed by a save of $C$ hours. A failure loses the segment in progress; a
+restart takes $R$ hours; the job goes on from its last save. A failure during a restart is absorbed: the machine is replaced, and the
+restart goes on, which is the assumption under which chapter~14 derived its formula.
+
+\begin{definition}[Lost compute]\label{def:dt:project-a-cluster-simulator:lost}
+The \emph{lost compute}\index{lost compute} of a job on $n$ machines is $n(W - w)$ machine-hours, where $W$ is its wall time and $w$ the
+hours of work it needed: the saves, the work redone after failures, the restarts and the waits for machines. Divided by $nw$, it is the
+overhead $W/w - 1$.
+\end{definition}
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s04_job.py}{1}{24}{A new file: the job, its segments and its failures, on
+the clock of stage~1.}\label{lst:dt:project-a-cluster-simulator:job}
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s04_job.py}{25}{42}{The same file, continued: a restart begins a new segment,
+and a finished segment moves the save forward. The run compares the job with a mutant that keeps its progress through a
+failure.}\label{lst:dt:project-a-cluster-simulator:jobrun}
+
+The variable \texttt{epoch} is how a failure cancels events already in the heap: each segment and each restart carries the epoch it belongs
+to, a failure starts a new epoch, and an event of an old epoch is skipped when it comes up. Removing events from the middle of a heap is
+slow; skipping stale ones is cheap.
+
+\begin{failure}{wrong}{Progress that survives a failure}\label{brk:dt:project-a-cluster-simulator:progress}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s04_job.txt}{Simulated, 1\,000 machines, $T = 1$ hour, $C = 10$ minutes,
+$R = 20$ minutes: the mutant loses a third of the time.}
+
+The correct job has an overhead of 1.007, close to the formula's 1.005 for these values. The mutant, one changed line, keeps the work done
+since the last save when a failure strikes, and reports 0.332. Nothing crashes, and 0.332 is a perfectly believable overhead. It is a
+third of the truth, because every failure costs the mutant only its restart. Of the conditions of
+\cref{sec:dt:project-a-cluster-simulator:acceptance}, only the formula catches it: with no failures the mutant is exact.
+\end{failure}
+
+\section{Stage 4: matching the formula}\label{sec:dt:project-a-cluster-simulator:formula}
+
+The simulator of stages 1 to 3 becomes the module \texttt{lab/clustersim.py}, with the mechanisms of the stages to come already in it, each
+off by default. The machines first.
+
+\omcode{code/lab/clustersim.py}{43}{58}{\texttt{lab/clustersim.py}: the machines. The defaults are stage~2's: exponential, independent,
+identical, replaced at once.}\label{lst:dt:project-a-cluster-simulator:machinesclass}
+\omcode{code/lab/clustersim.py}{103}{125}{The simulation's state: a random stream per machine, the first failures, the racks' own failures,
+and how a segment begins. The policy chooses its length and whether its save is local or remote.}\label{lst:dt:project-a-cluster-simulator:setup}
+\omcode{code/lab/clustersim.py}{126}{147}{What happens to a failed machine: it may be cordoned, and a new machine or a spare takes its place,
+or the job waits for one.}\label{lst:dt:project-a-cluster-simulator:replace}
+\omcode{code/lab/clustersim.py}{149}{186}{The loop: a failure, of a machine or of a rack, stops a running job; a finished segment moves the
+saves forward.}\label{lst:dt:project-a-cluster-simulator:loop}
+
+A save is local or remote. A remote save survives anything; a local one survives a failure that leaves the machine's storage alive, and
+the job keeps two positions, the newest save of each kind. With the defaults every save is remote and the loop is stage~3's. \Cref{fig:dt:project-a-cluster-simulator:parts} shows how the parts fit.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,node distance=0.5cm and 1.7cm,execute at begin node={\hyphenpenalty=10000},
+  part/.style={draw,rounded corners,fill=omDef!10,align=center,text width=3.1cm},
+  core/.style={draw,rounded corners,fill=omDated!15,align=center,text width=3.2cm}]
+\node[core] (heap) {event heap\\ ordered by time, then failures first, then as added};
+\node[part,left=of heap,yshift=0.9cm] (machines) {machines\\ a random stream each; exponential or Weibull lifetimes; bad machines};
+\node[part,left=of heap,yshift=-0.9cm] (racks) {racks\\ one failure takes all their machines};
+\node[part,right=of heap,yshift=0.9cm] (policy) {policy\\ the next segment's length and level};
+\node[part,right=of heap,yshift=-0.9cm] (job) {job\\ segments, local and remote saves, restarts};
+\node[core,below=1.1cm of heap] (loop) {the loop\\ next event: stop the job, replace the machines, restart};
+\node[part,left=of loop] (spares) {spares and repairs\\ or a wait for the first machine back};
+\node[part,right=of loop] (result) {result\\ wall = work + saves + redone + restarts + waits};
+\draw[->] (machines.east) -- node[above,font=\scriptsize,sloped]{fails at $t$} (heap.west);
+\draw[->] (racks.east) -- node[below,font=\scriptsize,sloped]{fails at $t$} (heap.west);
+\draw[->] (policy) -- (job);
+\draw[->] (job.west) -- node[below,font=\scriptsize,sloped]{segment ends} (heap.east);
+\draw[->] (heap) -- (loop);
+\draw[->] (spares) -- (loop);
+\draw[->] (loop) -- (result);
+\end{tikzpicture}
+
+\omcaption{The parts of \texttt{lab/clustersim.py}. Machines, racks and the job put events on one heap; the loop takes them in order,
+stops the job when a failure finds it running, finds a machine for each failed one, and keeps the books.}\label{fig:dt:project-a-cluster-simulator:parts}
+\end{omfigure}
+ Now the first
+acceptance test: eight settings, 200 runs each, against the formula.
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s05_formula.py}{1}{21}{A new file: the simulator against chapter~14's exact
+overhead, at eight settings.}\label{lst:dt:project-a-cluster-simulator:formula}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s05_formula.txt}{Simulated: the mean overhead of 200 runs, its standard
+error, the formula, and $z$, the difference in standard errors.}
+
+Every $z$ but one is within two standard errors, and all eight are positive, from $+0.56$ to $+2.89$. Eight independent estimates would
+not all fall on one side. These are not independent: every row uses seeds 0 to 199, and because each machine has its own stream, seed 17
+gives every row the same failures at the same times. The rows share their luck. Exercise~4 reruns the row with $z = +2.89$ on other seeds
+and measures what sharing does.
+
+Sharing has a purpose. Two policies compared on the same seeds meet the same failures, so the difference between them is not drowned by
+the difference between two samples of failures: this is \emph{common random numbers}, the reason for one stream per machine.
+\Cref{fig:dt:project-a-cluster-simulator:acceptance} draws the formula as a curve and the simulator as points.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.8cm,xmode=log,ymode=log,xmin=0.6,xmax=10,ymin=0.15,ymax=1.2,xlabel={work between saves $T$ (hours)},
+  ylabel={overhead},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  xtick={1,2,4,8},xticklabels={1,2,4,8},ytick={0.2,0.3,0.5,1},yticklabels={0.2,0.3,0.5,1},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west},table/col sep=comma]
+\addplot[omThm,very thick] table[x=T,y=formula]{figdata/distributed/21-project-a-cluster-simulator/formula.csv};
+\addplot[only marks,mark=*,mark size=1.5pt,omDef,error bars/.cd,y dir=both,y explicit]
+  table[x=T,y=exp,y error=exp_se]{figdata/distributed/21-project-a-cluster-simulator/simulated.csv};
+\addplot[only marks,mark=square*,mark size=1.5pt,omProp,error bars/.cd,y dir=both,y explicit]
+  table[x=T,y=weib,y error=weib_se]{figdata/distributed/21-project-a-cluster-simulator/simulated.csv};
+\legend{formula (exponential),simulated: exponential,simulated: Weibull 0.7}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Overhead against the work between saves on 124 machines, $m = 1\,700$ hours, $C = 10$ minutes, $R = 20$ minutes: chapter~14's
+formula, and the mean of 100 simulated runs per point with one standard error. The exponential points sit on the curve; the Weibull points
+of stage~6 do not. Data: \texttt{fig\_all.py}.}\label{fig:dt:project-a-cluster-simulator:acceptance}
+\end{omfigure}
+
+With a simulator we can trust in this one case, we can ask the formula's question by search instead of by calculus: what is the best
+interval, and how much does \omterm{prop:dt:project-a-fault-tolerant-trainer:young}{Young's interval} lose against it?
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s06_young.py}{1}{26}{A new file: \omterm{prop:dt:project-a-fault-tolerant-trainer:young}{Young's interval}, the minimum of the exact
+formula, and the best of a sweep of the simulator, at three sizes.}\label{lst:dt:project-a-cluster-simulator:young}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s06_young.txt}{Simulated: \omterm{prop:dt:project-a-fault-tolerant-trainer:young}{Young's interval} is close to the best up to a
+thousand machines, and costs something at four thousand.}
+
+On 124 machines Young's 2.138 hours and the formula's best, 2.028, give the same overhead to three decimals, and the simulator's best
+point, 1.817, is within its noise of both: the curve is flat. On 1\,000 machines Young costs 0.938 against the best 0.929. On 4\,000, where a
+failure comes every 25 minutes and a save takes 10, Young's 0.376 hours gives 4.216 against 4.038 at the best: the first-order formula is
+out of its range, as chapter~14's weekend problem found. Daly's higher-order estimate is the published refinement; its full text was not
+obtained for this book, and the search stands in for it.
+
+\section{Stage 5: racks}\label{sec:dt:project-a-cluster-simulator:racks}
+
+Machines do not fail independently. They share power supplies, switches and cooling, and when one of those fails, every machine on it fails
+at once.
+
+\begin{definition}[Correlated failure]\label{def:dt:project-a-cluster-simulator:correlated}
+A \emph{correlated failure}\index{correlated failure} is the failure of several machines at the same moment from one cause, such as the
+power or the switch of a rack, or a software update pushed to all of them.
+\end{definition}
+
+A year of failures in Google's storage clusters gave the size of the effect: 37~per cent of failures were part of a burst of at least two
+nodes, and racks proved an important failure domain. Our model keeps each machine's failure rate and moves half of it to its rack: a rack
+of 16 fails as a whole at half the machine rate, taking all 16 at once.
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s07_racks.py}{1}{21}{A new file: half of every failure is its rack's;
+\omterm{prop:dt:project-a-fault-tolerant-trainer:young}{Young's interval} with two values of $M$, and a sweep.}\label{lst:dt:project-a-cluster-simulator:racks}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s07_racks.txt}{Simulated, 1\,000 machines: as many machine failures,
+half as many stops.}
+
+The machines fail as often, 59.4 and 58.8 failures per 100 hours, but the job is stopped every 3.19 hours instead of every 1.69: sixteen
+machines failing at once stop it once. \omterm{def:dt:project-a-cluster-simulator:correlated}{Correlated failures} are good news for a gang job, which stops at the first failure anyway, and bad
+news for storage that keeps copies on several machines, which is why Ford and his colleagues studied them. The $M$ that Young's formula
+needs is now the job's mean time between stops, $m/n$ divided by the share of failures that each stop represents, $0.5 + 0.5/16$: 3.2
+hours. Using it moves $T$ from 0.753 to 1.033 hours and the overhead from 0.566 to 0.558; the best of the sweep is 0.555. Getting $M$ right
+mattered less than getting the failure model right, because the curve is flat near its minimum.
+
+\section{Stage 6: failures that are not memoryless}\label{sec:dt:project-a-cluster-simulator:weibull}
+
+The failure records of 22 high-performance systems at Los Alamos, studied by Schroeder and Gibson, are fitted well by a Weibull distribution
+of shape 0.7 to 0.8 for the time between failures, a failure rate that falls with age: a machine that has just started is more likely to
+fail than one that has run for months. We keep the mean lifetime at 1\,700 hours and take shape 0.7. The job starts on new machines, and
+every failed machine is replaced by a new one, which is when the danger is highest.
+
+\begin{failure}{wrong}{Young's interval under infant mortality}\label{brk:dt:project-a-cluster-simulator:weibull}
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s08_weibull.py}{1}{15}{A new file: the same mean, Weibull lifetimes of
+shape 0.7, at two cluster sizes.}\label{lst:dt:project-a-cluster-simulator:weibull}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s08_weibull.txt}{Simulated: the overhead rises by half, and the best
+interval falls.}
+
+On 124 machines the overhead at \omterm{prop:dt:project-a-fault-tolerant-trainer:young}{Young's interval} rises from 0.206 to 0.315, though the mean lifetime has not changed: in a job of 400
+hours on machines that last 1\,700 on average, the machines are young the whole time and fail more often than their mean says. The best
+interval moves from 1.817 to 1.496 hours, and on 1\,000 machines from 0.640 to 0.527, both about 0.7 of Young's. Young's formula is not
+wrong here; it is fed the wrong $M$. The mean lifetime of a machine is not the mean time between failures of a young fleet, and it was two
+cluster sizes, not one, that showed the shift is a rule and not an accident.
+\end{failure}
+
+\Cref{fig:dt:project-a-cluster-simulator:best} shows the best interval against the number of machines. The formula's best follows Young's
+square root, $T \propto n^{-1/2}$, a little below it; the Weibull fleet's best sits lower again at every size.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.6cm,xmode=log,ymode=log,xmin=100,xmax=2500,ymin=0.1,ymax=2.6,xlabel={machines $n$},
+  ylabel={best $T$ (hours)},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  xtick={124,250,500,1000,2000},xticklabels={124,250,500,1\,000,2\,000},ytick={0.2,0.5,1,2},yticklabels={0.2,0.5,1,2},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.03,0.03)},anchor=south west},table/col sep=comma]
+\addplot[gray,dashed,thick] table[x=n,y=young]{figdata/distributed/21-project-a-cluster-simulator/best_t.csv};
+\addplot[omThm,thick,mark=*,mark size=1.5pt] table[x=n,y=formula]{figdata/distributed/21-project-a-cluster-simulator/best_t.csv};
+\addplot[omProp,thick,mark=square*,mark size=1.5pt] table[x=n,y=weibull]{figdata/distributed/21-project-a-cluster-simulator/best_t.csv};
+\legend{Young's $\sqrt{2Cm/n}$,best: formula (exponential),best: simulated (Weibull 0.7)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The best work between saves against the number of machines, $m = 1\,700$ hours, $C = 10$ minutes, $R = 20$ minutes. The
+simulated Weibull points are the best of six multiples of \omterm{prop:dt:project-a-fault-tolerant-trainer:young}{Young's interval}, 40 runs each of a job of 200 hours, whose fleet is younger
+still than stage~6's, so they sit a little lower and move in steps. Data:
+\texttt{fig\_all.py}.}\label{fig:dt:project-a-cluster-simulator:best}
+\end{omfigure}
+
+\section{Stage 7: a machine that keeps failing}\label{sec:dt:project-a-cluster-simulator:bad}
+
+Some machines are bad: a marginal memory module, a loose cable, a hot spot in the rack. Replacing a part at the first failure is
+expensive and often useless; the usual answer is to count.
+
+\begin{definition}[Cordon]\label{def:dt:project-a-cluster-simulator:cordon}
+To \emph{cordon}\index{cordon} a machine is to take it out of service, so that no more work is placed on it, until it has been repaired or
+retired. A cordon policy decides when: here, at a machine's $k$-th failure.
+\end{definition}
+
+Machine~0 of 124 fails a hundred times as often as the others, about every 17 hours.
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s09_bad_machine.py}{1}{20}{A new file: one bad machine or none; never
+\omterm{def:dt:project-a-cluster-simulator:cordon}{cordon}, or \omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} at the second or third failure.}\label{lst:dt:project-a-cluster-simulator:bad}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s09_bad_machine.txt}{Simulated, 124 machines, 100 runs each: one bad
+machine nearly doubles the stops, and a \omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} at the second failure removes almost all of the damage.}
+
+One bad machine in 124 takes the job from 35.0 to 68.0 stops a run and the overhead from 0.205 to 0.315: it alone fails nearly as often as
+the 123 others together. A \omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} at the second failure brings it back to 0.213. On the healthy cluster the \omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} changes nothing in the
+overhead, because a cordoned machine is replaced by a new one at no cost in this model; but it retires 4.22 good machines a run, each
+guilty of two failures by chance. In a real fleet each of those is a repair ticket and a machine out of service, and that is the price a
+\omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} policy is chosen against: at three failures it retires 0.40 good machines a run and still catches the bad one, at 0.216.
+
+\section{Stage 8: two levels of checkpoint}\label{sec:dt:project-a-cluster-simulator:twolevel}
+
+A save to remote storage is slow because every machine writes through the same network to the same store. A save to each machine's own
+memory or disk is fast, but it dies with the machine when the failure is hard: a burnt-out board, not a crash or a reset.
+
+\begin{definition}[Multi-level checkpointing]\label{def:dt:project-a-cluster-simulator:multilevel}
+\emph{Multi-level checkpointing}\index{multi-level checkpointing} saves often to fast storage that survives the common failures, such as a
+machine's memory, its disk or a partner machine's, and rarely to slow storage that survives all of them. A restart uses the newest save
+that survived.
+\end{definition}
+
+The scalable checkpoint library of Lawrence Livermore, SCR, was built on this idea; its report describes saves 100 to 1\,000 times faster
+than the \omterm{def:dt:storage:pfs}{parallel file system} that handled 85~per cent of the system's failures. Here a local save takes one minute, a remote save ten,
+and one failure in five is hard.
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s10_two_levels.py}{1}{22}{A new file: one level at two intervals, and two
+levels with both intervals searched.}\label{lst:dt:project-a-cluster-simulator:twolevel}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s10_two_levels.txt}{Simulated, 1\,000 machines, 100 runs a point: the
+opening's comparison.}
+
+These are the opening's numbers: 1.659 for a remote save every two hours, 0.938 at the best one-level interval, 0.691 with local saves every
+quarter of an hour and a remote one every sixth save. Most of the gap between the first two is a better $T$; the rest is the second level.
+The two levels win because four failures in five spare the local copy: such a failure loses on average half of a quarter-hour segment,
+instead of half of the 0.646 hours between remote saves.
+
+Repairs are the last mechanism. So far a failed machine has been replaced at once. In practice it goes to repair, and the job either waits
+or takes a machine kept free for this.
+
+\begin{definition}[Hot spare]\label{def:dt:project-a-cluster-simulator:spare}
+A \emph{hot spare}\index{hot spare} is a machine kept running and idle, ready to take the place of a failed one at once, so that a job need
+not wait for the repair.
+\end{definition}
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s11_spare.py}{1}{14}{A new file: a repair takes 24 hours; spares from none
+to 32.}\label{lst:dt:project-a-cluster-simulator:spare}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s11_spare.txt}{Simulated, 1\,000 machines, 20 runs a point: without
+spares the job spends most of its life waiting.}
+
+With no spare, every failure costs a day of waiting, and the overhead is 23.410: the job runs for one hour in 24. Eight spares bring it to
+7.537 and 24 to 0.943, against 0.938 with instant replacement. The 24 spares cost 18\,650 machine-hours a run, 2.4~per cent more
+machines, against the 9.4 million machine-hours a run lost with none. Exercise~8 derives the 24 from the number of failures in one repair time.
+
+\section{The comparison}\label{sec:dt:project-a-cluster-simulator:compare}
+
+Now each policy under each failure model, at four sizes, 40 runs a point with common random numbers. One failure in five is hard
+everywhere, so that the two-level policy has something to lose; the rack failures are always hard.
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s12_compare.py}{1}{27}{A new file: four failure models and three
+policies.}\label{lst:dt:project-a-cluster-simulator:compare}
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s12_compare.py}{28}{43}{The same file, continued: every combination at four
+sizes.}\label{lst:dt:project-a-cluster-simulator:comparerun}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s12_compare.txt}{Simulated: the overhead of each policy under each
+failure model, with its standard error.}
+
+Read it by columns. Two levels beat Young's single level under every model at every size, by a fifth to over a quarter: at 1\,000
+machines, 0.697 against 0.947 under exponential failures, 1.284 against 1.713 under Weibull. Racks lower everything, because they stop
+the job less often. Weibull lifetimes raise everything by 70 to 85~per cent, the largest effect in the table and the one a formula fed with
+a mean lifetime does not see. The
+\omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} changes nothing except where there is a bad machine, and there it recovers most of the damage at 124 machines, 0.225 against 0.322,
+and less at 2\,000, 1.853 against 1.961, where one bad machine is a smaller share of the failures. At 124 machines with a bad machine,
+the \omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} alone, 0.225, even beats two levels without one, 0.232: the cheapest fix is to remove the cause.
+\Cref{fig:dt:project-a-cluster-simulator:policies} draws the column for 1\,000 machines.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=5.4cm,ybar,bar width=9pt,ymin=0,ymax=2,xtick={0,1,2,3},
+  xticklabels={exponential,racks of 16,Weibull 0.7,one bad machine},xlabel={failure model},ylabel={overhead},
+  tick label style={font=\small},label style={font=\small},enlarge x limits=0.15,
+  legend cell align=left,legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west},table/col sep=comma]
+\addplot[fill=omThm!40,draw=omThm,error bars/.cd,y dir=both,y explicit]
+  table[x=model,y=young,y error=young_se]{figdata/distributed/21-project-a-cluster-simulator/policies.csv};
+\addplot[fill=omProp!40,draw=omProp,error bars/.cd,y dir=both,y explicit]
+  table[x=model,y=cordon,y error=cordon_se]{figdata/distributed/21-project-a-cluster-simulator/policies.csv};
+\addplot[fill=omDef!40,draw=omDef,error bars/.cd,y dir=both,y explicit]
+  table[x=model,y=two,y error=two_se]{figdata/distributed/21-project-a-cluster-simulator/policies.csv};
+\legend{Young,Young and a cordon at 2,two levels}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{\omterm{def:dt:project-a-cluster-simulator:lost}{Lost compute} per machine-hour of work on 1\,000 machines, by failure model and policy, 40 runs each with one standard error;
+one failure in five destroys local storage. Data: \texttt{fig\_all.py}, from
+\cref{lst:dt:project-a-cluster-simulator:compare}.}\label{fig:dt:project-a-cluster-simulator:policies}
+\end{omfigure}
+
+Every sentence of the last paragraphs credits a mechanism with an effect. The ablation removes each one and checks the number moves the
+way the sentence says; a sentence whose number does not move is changed, or deleted.
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s13_ablate.py}{1}{32}{A new file: six claims of this chapter, each tested by
+removing the mechanism it credits.}\label{lst:dt:project-a-cluster-simulator:ablate}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s13_ablate.txt}{Simulated, 1\,000 machines, 40 runs a point: every claim
+holds.}
+
+The third line is the one a reader might not expect: when every failure is hard, two levels lose, 1.357 against 0.932, because the local
+saves cost time and never help. The policy is only as good as the share of failures it was built for. Last, the acceptance test of
+\cref{sec:dt:project-a-cluster-simulator:acceptance}, run on the module.
+
+\omcode{code/distributed/21-project-a-cluster-simulator/steps/s14_acceptance.py}{1}{33}{A new file: the acceptance test, PASS or FAIL,
+with a mutant that must fail.}\label{lst:dt:project-a-cluster-simulator:acceptance}
+\omoutput{code/distributed/21-project-a-cluster-simulator/outputs/s14_acceptance.txt}{Simulated: every condition passes, and the mutant
+fails by 432 standard errors.}
+
+With 400 runs the formula's limit holds at $z = +0.26$. Doubling the machines halves the time between stops within five per cent. The
+mutant of stage~3 is 432 standard errors from the formula: a test that would catch it many times over. The tests of this chapter add
+three more mutants, the rate bug of stage~2, a \omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} that retires every machine at its first failure, and the stale events of a rack, and
+one invariant: wall time is work plus saves plus redone work plus restarts plus waits, to the last rounding error.
+
+\section{What this does not prove}\label{sec:dt:project-a-cluster-simulator:limits}
+
+\begin{itemize}
+\item \textbf{Assumed numbers.} The machine lifetime of 1\,700 hours, the rack share of one half, the hard share of one in five, the
+repair time of a day: each is of the order of a published record and none is measured on a cluster we have. The comparisons hold for these
+values. Where the text says that one policy wins, it is a statement about this model.
+\item \textbf{Only stops.} A slow machine, a \omterm{def:dt:failure-modes-at-scale:flaky}{flaky link}, a wrong gradient: chapter~\ref{ch:dt:failure-modes-at-scale}'s faults that do not
+stop the job are not here, and they cost a real run as much as the ones that do.
+\item \textbf{Restarts are immune.} A failure during a restart or a wait is absorbed and costs nothing. A real restart can fail, and at
+4\,000 machines a restart of 20 minutes sees a failure about half the time.
+\item \textbf{Free \omterm{def:dt:project-a-cluster-simulator:cordon}{cordons} and saves of fixed cost.} A cordoned machine is replaced by a good one at once, and a remote save costs the same
+whether or not other jobs are writing. Both are optimistic.
+\item \textbf{A young fleet.} The Weibull results depend on starting with new machines. A fleet that has run for a year, with only some
+machines replaced, is in between; Schroeder and Gibson also report failure rates that fall over a system's first months.
+\end{itemize}
+
+\begin{dated}{2026-11}{What fleets of machines report}\label{dat:dt:project-a-cluster-simulator:fleets}
+Schroeder and Gibson (DSN 2006) studied nine years of failures on 22 Los Alamos systems: failure rates from 20 to 1\,000 a year per system,
+times between failures fitted by a Weibull distribution of shape 0.7 to 0.8, rates that fall over a system's first months, mean repairs
+from under an hour to more than a day, and in one system's early years more than 30~per cent of failures at the same moment as another.
+Ford et al.\ (OSDI 2010) found that 37~per cent of failures in Google's storage clusters were part of a burst of at least two nodes, and
+that racks were an important failure domain. The SCR report of Lawrence Livermore (2010) describes multi-level saves 100 to 1\,000 times
+faster than the \omterm{def:dt:storage:pfs}{parallel file system}, effective against 85~per cent of failures, and a gain in machine efficiency of up to 35~per cent.
+\end{dated}
+
+\begin{omsources}
+\item B.~Schroeder and G.~A.~Gibson, ``A large-scale study of failures in high-performance computing systems'', \emph{DSN} 2006.
+\item D.~Ford, F.~Labelle, F.~I.~Popovici, M.~Stokely, V.-A.~Truong, L.~Barroso, C.~Grimes and S.~Quinlan, ``Availability in globally
+distributed storage systems'', \emph{OSDI} 2010.
+\item A.~Moody, G.~Bronevetsky, K.~Mohror and B.~R.~de~Supinski, ``Design, modeling, and evaluation of a scalable multi-level checkpointing
+system'', \emph{SC} 2010, and the report LLNL-TR-440491 (only its abstract was read for this book).
+\item J.~W.~Young, ``A first order approximation to the optimum checkpoint interval'', \emph{Communications of the ACM} 17(9), 1974.
+\item S.~Zhang et al., ``OPT: open pre-trained transformer language models'', arXiv:2205.01068, 2022.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-a-cluster-simulator:1}
+Run \texttt{exercises/tie\_order.py}. A save ends and a machine fails at the same instant. Which goes first under the clock's
+\texttt{order}, and which with equal orders? Why is putting failures first the safe choice for a simulator of checkpoints?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-a-cluster-simulator:2}
+Run \texttt{exercises/mtbf\_scale.py}. For $m = 1\,700$ hours, $C = 10$ minutes and $R = 20$ minutes, compute $M$, \omterm{prop:dt:project-a-fault-tolerant-trainer:young}{Young's interval} and the
+exact overhead there for 124, 1\,000 and 10\,000 machines. What does the last line say about saves of ten minutes?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-a-cluster-simulator:3}
+Run \texttt{exercises/hour\_books.py}. Check that the wall time is the sum of work, saves, redone work, restarts and waits, with instant
+replacement and with eight spares and repairs of a day. Why is this a useful test of a simulator, and what bug would it not catch?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-a-cluster-simulator:4}
+Run \texttt{exercises/crn.py}. Is $T = 0.75$ hours better than $T = 0.5$ on 1\,000 machines? Compare the standard error of the difference
+with common random numbers and with independent seeds. Then explain the eight positive $z$ of \cref{lst:dt:project-a-cluster-simulator:formula}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-a-cluster-simulator:5}
+Run \texttt{exercises/rack\_size.py}. With half of each failure moved to the rack, how do the time between stops and the best interval
+change as racks grow from 8 to 64 machines? Derive the limit of the time between stops.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-a-cluster-simulator:6}
+Run \texttt{exercises/bad\_factor.py}. How bad must one machine in 124 be before a \omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} at the second failure gains more than its
+standard error? What does the \omterm{def:dt:project-a-cluster-simulator:cordon}{cordon} cost that this model does not count?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:project-a-cluster-simulator:7}
+Run \texttt{exercises/shape\_sweep.py}: Weibull lifetimes of shape 0.5, 0.7, 1 and 1.5, always with a mean of 1\,700 hours. How do the
+stops and the best interval move? Explain the shape 1.5 row, and say what $M$ Young's formula should be given.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:project-a-cluster-simulator:8}
+Run \texttt{exercises/spares\_needed.py}. The failures during one repair time are Poisson with mean $nr/m$. How many spares make it unlikely
+that a failure finds none free, for repairs of 6, 24 and 72 hours? Compare with \cref{lst:dt:project-a-cluster-simulator:spare}.
+\end{exercise}
+
+\section{Problem: The policy frontier}\label{sec:dt:project-a-cluster-simulator:problem}
+
+\begin{problem}[{Weekend problem --- The policy frontier}]\label{pb:dt:project-a-cluster-simulator:1}
+On 1\,000 machines of mean lifetime 1\,700 hours, a restart takes 20 minutes, a local save one minute, and one failure in five is hard. The
+remote save takes $C$ minutes: the checkpoint's size divided by the bandwidth to the store. The script \texttt{exercises/weekend.py}
+evaluates what follows.
+
+\textbf{Part I: the intervals.}
+\begin{enumerate}
+\item With two levels, every failure stops the job, but only hard ones need the remote save. Argue from Young's rule that the local saves
+should come every $\sqrt{2cM}$ and the remote ones every $\sqrt{2CM/h}$, where $c$ is the local save and $h$ the hard share. How many local
+saves make one remote save?
+\item Evaluate both, and the one-level interval, for $C$ from 1 to 80 minutes.
+\end{enumerate}
+
+\textbf{Part II: the frontier.}
+\begin{enumerate}[resume]
+\item For each $C$ and for exponential, rack and Weibull failures, compare the overhead of one level with that of two. Plot both against
+$C$: this is the policy frontier.
+\item Where does two levels begin to beat one, and how sure is the simulator of it? Use the standard error of the difference.
+\end{enumerate}
+
+\textbf{Part III: what moves the frontier.}
+\begin{enumerate}[resume]
+\item Explain why the gain of two levels grows with $C$.
+\item Rack failures are always hard here. Why does the frontier under racks still favour two levels?
+\item Halving $C$ costs storage bandwidth, which costs money. From the frontier, what is halving $C$ from 20 to 10 minutes worth, with one
+level and with two?
+\end{enumerate}
+\end{problem}
+
+\Cref{fig:dt:project-a-cluster-simulator:frontier} draws the frontier of Part~II as the script computes it.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=6cm,xmode=log,ymode=log,xmin=0.9,xmax=90,ymin=0.2,ymax=8,xlabel={remote save $C$ (minutes)},
+  ylabel={overhead},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  xtick={1,2,5,10,20,40,80},xticklabels={1,2,5,10,20,40,80},ytick={0.25,0.5,1,2,4,8},yticklabels={0.25,0.5,1,2,4,8},
+  legend columns=3,legend cell align=left,legend style={font=\footnotesize,at={(0.5,-0.22)},anchor=north,draw=none,
+  /tikz/every even column/.append style={column sep=6pt}},table/col sep=comma]
+\addplot[omProp,thick,mark=square*,mark size=1.3pt] table[x=C,y=one]{figdata/distributed/21-project-a-cluster-simulator/frontier_weibull.csv};
+\addplot[omProp,thick,dashed,mark=square,mark size=1.3pt] table[x=C,y=two]{figdata/distributed/21-project-a-cluster-simulator/frontier_weibull.csv};
+\addplot[omThm,thick,mark=*,mark size=1.3pt] table[x=C,y=one]{figdata/distributed/21-project-a-cluster-simulator/frontier_exponential.csv};
+\addplot[omThm,thick,dashed,mark=o,mark size=1.3pt] table[x=C,y=two]{figdata/distributed/21-project-a-cluster-simulator/frontier_exponential.csv};
+\addplot[omDef,thick,mark=triangle*,mark size=1.5pt] table[x=C,y=one]{figdata/distributed/21-project-a-cluster-simulator/frontier_racks.csv};
+\addplot[omDef,thick,dashed,mark=triangle,mark size=1.5pt] table[x=C,y=two]{figdata/distributed/21-project-a-cluster-simulator/frontier_racks.csv};
+\legend{Weibull: one level,Weibull: two levels,exponential: one level,exponential: two levels,racks: one level,racks: two levels}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The policy frontier on 1\,000 machines: overhead against the time of a remote save, for one level at the formula's best
+interval (solid) and two levels with a local save of one minute (dashed), under three failure models; one failure in five is hard. 40
+runs a point with common random numbers. Data: \texttt{fig\_all.py}, from \texttt{exercises/weekend.py}.}\label{fig:dt:project-a-cluster-simulator:frontier}
+\end{omfigure}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:project-a-cluster-simulator:1}
+Design the checkpoint policy for a training run on 10\,000 machines. What do you need to know, what do you choose, and how do you check
+it?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:project-a-cluster-simulator:2}
+You have written a simulator of failures and checkpoints. How do you test it, given that any number it prints looks plausible?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:project-a-cluster-simulator:3}
+What do \omterm{def:dt:project-a-cluster-simulator:correlated}{correlated failures} do to a training job, and to the storage that holds its checkpoints?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:project-a-cluster-simulator:4}
+Young's formula assumes exponential failures. Real fleets fit a Weibull distribution of shape below one. Does it matter, and what would you
+do about it?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:project-a-cluster-simulator:5}
+How many spare machines should a cluster of 1\,000 keep for one training job, and what decides it?
+\end{interviewq}

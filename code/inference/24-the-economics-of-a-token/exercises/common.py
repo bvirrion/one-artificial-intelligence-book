@@ -1,0 +1,12 @@
+"""Helpers the exercises share: a step's functions, run without its printing."""
+import contextlib
+import io
+import runpy
+from pathlib import Path
+
+STEPS = Path(__file__).resolve().parents[1] / "steps"
+
+
+def step(name):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return runpy.run_path(str(STEPS / name), run_name="exercise")

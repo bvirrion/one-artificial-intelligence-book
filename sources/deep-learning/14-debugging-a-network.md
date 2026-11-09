@@ -1,0 +1,39 @@
+# 14. Debugging a Network --- brief and source ledger
+
+## Brief
+
+- **Data ruling (2026-11-05).** Fashion-MNIST (MIT, fetched at run time, `reference` tests only) and `load_digits`, plus generated seeded images from `lab/images.py`, and the text says when they are generated. EuroSAT stays out: read generated textures in its place, and rerun its probes. Print only a few samples, credit the source and licence next to the figure and in the colophon, and say they are not under the book's own licence.
+- **Kind.** lesson, 18 pp
+- **Hook.** Ten small programs, each with one fault, none with an error message. We read their curves and find each fault with the same short ladder of checks.
+- **Sections.** The ladder; Overfit one batch; Reading gradient norms; Ten silent bugs; A symptom table.
+- **Defines.** overfit one batch; gradient norm; update-to-weight ratio; silent bug.
+- **Uses (defined elsewhere).** everything of Part II; forward hook, gradient hook (ch. 5); running statistics, training mode (ch. 10); learning-rate schedule (ch. 12); leakage (B2.10); leak (B5.7, pointer).
+- **Listing arc.** s01 the healthy baseline: Fashion-MNIST subset, small net, its loss curve; every later bug compares with it; s02 rung 1: the first loss against ln K; rung 2: overfit one batch, into lab/debug.py; s03 rung 3: gradient norms per layer and update-to-weight ratio, into lab/debug.py; s04 rung 4: look at a batch: labels with pictures; s05 bug 1: zero_grad forgotten; s06 bug 2: images and labels shuffled separately; s07 bug 3: softmax before cross-entropy; s08 bug 4: (N,1) against (N) in a regression loss; s09 bug 5: a layer in a plain list, not registered; s10 bug 6: dropout or batch norm left in training mode at evaluation; s11 bug 7: inputs on 0-255; s12 bug 8: reshape in place of permute; s13 bug 9: detach left in the middle; s14 bug 10: scheduler stepped per batch; each of s05-s14 applies one rung and names the fault; s15 the symptom table, generated from the runs: first loss, one-batch loss, final score
+- **Staged failures.** The ten above, each boxed with what really happens: bugs 1, 3, 7 and 8 are expected to train to a worse score (wrong), bugs 2 and 4 to reach a chance-level or mean-level plateau (nolearn), bugs 5, 9 and 10 partly (nolearn or wrong). Assign the marker after the run, and if a bug does not hurt, say so and replace it. Keep a test per bug: the ladder must flag it, and must not flag the healthy baseline.
+- **Figures.** the ladder as a decision tree (TikZ); chart: ten small loss curves against the healthy one, small multiples; chart: per-layer gradient norms, healthy against bug 9; the symptom table as a heat grid generated from the runs
+- **Lab components.** lab/debug.py: expected_first_loss(num_classes) -> float; overfit_one_batch(model, x, y, loss_fn, steps=200, lr=1e-3) -> list[float]; grad_norms(model) -> dict[str, float]; update_ratios(model, lr) -> dict[str, float]. Books 5, 6 and 9 may call them.
+- **Data.** Fashion-MNIST 2,000 images and the digits for CI. CPU: each bug under 10 s, the whole chapter about 3 min.
+- **Weekend problem.** Triage: given a list of symptom vectors and the cost of each check, plan the order of checks. Named result: mean time to diagnosis, the expected cost of the ladder against checking in random order, from the measured symptom table.
+- **Facts to verify.** Karpathy, A Recipe for Training Neural Networks (2019): the overfit-one-batch habit as a citation; Update-to-weight rule of thumb (about 1e-3), if quoted, with its source; otherwise show the measured range; No lab attributed without a ledger row; this chapter should need no lab name
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Karpathy's recipe: neural net training "fails silently"; a misconfigured net "will train but silently work a bit worse"; verify the loss starts at -log(1/n_classes); "Overfit a single batch of only a few examples (e.g. as little as two)"; visualise data "immediately before your y_hat = model(x)"; "use backprop to chart dependencies": a trivial loss on example i should give a non-zero gradient "only on the i-th input" | A. Karpathy, "A Recipe for Training Neural Networks", blog post, 2019-04-25 | https://karpathy.github.io/2019/04/25/recipe/ | 2026-11-06 | page read; each phrase quoted verbatim from the page (headings "2) Neural net training fails silently" and "use backprop to chart dependencies") | opening, section 14.1, exercise 8 |
+| F2 | CS231n: the ratio of the update magnitudes to the value magnitudes, "A rough heuristic is that this ratio should be somewhere around 1e-3"; the notes' code computes it for a plain SGD update (update = -learning_rate*dW); sanity check "-ln(0.1) = 2.302" for 10 classes at initialisation; overfit "a tiny portion (e.g. 20 examples)" to zero cost | Stanford CS231n course notes, "Neural Networks Part 3: Learning and Evaluation" | https://cs231n.github.io/neural-networks-3/ | 2026-11-06 | page read: sections "Sanity Checks" and "Ratio of weights:updates", the update_scale/param_scale snippet quoted | section 14.1 (rung 3), definition 14.4 |
+| F3 | ModuleList "Holds submodules in a list" and its modules "are properly registered, and will be visible by all Module methods" | PyTorch 2.14 documentation, torch.nn.ModuleList | https://docs.pytorch.org/docs/2.14/generated/torch.nn.ModuleList.html | 2026-11-06 | both phrases quoted from the page | bug 5 |
+| F4 | CosineAnnealingLR performs cosine annealing without restarts, "so Tcur=t and increases monotonically with each call to step()"; eta_t = eta_min + (eta_max - eta_min)(1 + cos(pi T_cur / T_max))/2, from SGDR | PyTorch 2.14 documentation, torch.optim.lr_scheduler.CosineAnnealingLR | https://docs.pytorch.org/docs/2.14/generated/torch.optim.lr_scheduler.CosineAnnealingLR.html | 2026-11-06 | phrase quoted; the closed form checked against the rates printed by exercises/per_batch_lr.py (0.001, 0.0005, 0 every 5 batches) | bug 10, exercise 7 |
+| EXCLUDED | Karpathy's further habits (fix random seed, human baselines, input-independent baseline) | same page | https://karpathy.github.io/2019/04/25/recipe/ | 2026-11-06 | read, not used in the chapter | none |
+
+## Changed from the brief
+
+- Bug 7 (inputs on 0-255) did not hurt: with Adam it scored 81.5 % against 80.6 % for the healthy run. Kept, not replaced, as "the bug that did not hurt", because rungs 1 and 3 flag it loudly and it breaks the input contract; exercise 6 shows SGD with momentum at 0.01 dead at 10 % with raw pixels (healthy 76.3 %). Printed as a paragraph, not a failure box.
+- Bug 8 (reshape in place of permute) was replaced by a transpose in the training path only: a consistent permutation of the pixels cannot hurt an MLP (chapter 2 found the same), so the bug is staged as a train/test mismatch (8 % test accuracy).
+- Bug 6 is dropout only (0.6 points, two evaluations disagree); batch norm is pointed to chapter 10.
+- Rung 4 cannot "look" in a test: it counts the batch's labels that match the nearest class mean (44 of 64 healthy, 4 shuffled, 2 transposed).
+- The one-batch check uses a full batch of 64, not Karpathy's two: two images are memorised even with bug 9's detach (exercise 2).
+- The lab's update_ratios is the plain-SGD ratio (lr * |g| / |w|); Adam's real first step is about lr * sqrt(3 fan_in), about 1,000 times larger on this net (exercise 4). The text says so; CS231n's 1e-3 heuristic is quoted as an SGD rule.
+- Overfit-one-batch never detected a bug the full run missed; it localises (weekend problem: the best order puts it last, mean time to diagnosis 190.1 steps against 321.3 for the ladder's order and 349.7 at random).
+- Ten bugs, but bug 4 is a regression on load_digits with its own program; the symptom table and grid hold nine.
+- Pages: body 16 pp against 18.

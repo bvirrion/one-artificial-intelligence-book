@@ -1,0 +1,361 @@
+\chapter{Data Parallelism}\label{ch:dt:data-parallelism}
+
+Four lines turn the trainer of a single process into a distributed one: join a group, wrap the model, take this process's slice of
+each batch, and leave the group at the end. The library behind the second line, PyTorch's \texttt{DistributedDataParallel}, does a
+great deal that the line does not show. This chapter asks what, at construction and at every step, and checks each answer with a run.
+Three of the questions are answered by failures: one crashes with a message that says what to do, one hangs, and one prints nothing at all
+and is wrong.
+
+\section{The mean of means}\label{sec:dt:data-parallelism:mean}
+
+The idea rests on one identity. The loss of a batch is the mean of the losses of its tokens, so its gradient is the mean of their gradients.
+Cut a batch of 32 windows into four slices of 8, compute the gradient of each slice on its own, and the mean of the four is the gradient of
+the whole batch. We check it on one process first.
+
+\omcode{code/distributed/03-data-parallelism/steps/s01_mean_of_means.py}{1}{29}{A new file: one batch of 32 windows, its gradient, and the mean of the gradients of four slices.}\label{lst:dt:data-parallelism:mean}
+\omoutput{code/distributed/03-data-parallelism/outputs/s01_mean_of_means.txt}{The two agree to within one spacing of float32 at the size of the largest entry.}
+
+The difference is rounding, smaller than the gap between two neighbouring float32 numbers near the largest entry. The identity needs the slices
+to be the same size. Here is what happens when they are not, as when one worker's shard holds more data than the others'.
+
+\begin{failure}{wrong}{A mean of means over unequal slices}\label{brk:dt:data-parallelism:unequal}
+\omcodes{code/distributed/03-data-parallelism/steps/s02_unequal.py}{7-7,30-32}{Change the slices of the file of \cref{lst:dt:data-parallelism:mean} to 20, 4, 4 and 4 windows, and add a mean weighted by the size of each slice.}\label{lst:dt:data-parallelism:unequal}
+\omoutput{code/distributed/03-data-parallelism/outputs/s02_unequal.txt}{The plain mean of means is 47\,\% away from the gradient of the batch; weighted by size, it is the gradient.}
+No error, and the training that follows will run and its loss will fall. But the step it takes is not the step of this batch: the 20 windows of
+the first slice count for a quarter, as much as each slice of 4. Each window of a small slice weighs five times as much as a window of the large one.
+\end{failure}
+
+Since the windows are drawn at random, the plain mean is still an unbiased estimate of the expected gradient, only a noisier one; the weekend
+problem measures how much noisier. It becomes biased when the size of a slice depends on what is in it, for instance when one worker gets the long
+documents. Every trainer in this book gives every rank the same number of windows, and \cref{sec:dt:data-parallelism:uneven} shows what happens
+when a rank runs out.
+
+\section{Replicas}\label{sec:dt:data-parallelism:replicas}
+
+\begin{definition}[Data parallelism, replica and synchronous SGD]\label{def:dt:data-parallelism:dp}
+In \emph{data parallelism}\index{data parallelism}, each of $P$ processes holds a full copy of the model, a \emph{replica}\index{replica}, and
+computes the gradient on its own slice of every batch. In \emph{synchronous SGD}\index{synchronous SGD}, the processes \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} the gradients
+to their mean before every optimiser step, so that the replicas take the same step and stay identical.
+\end{definition}
+
+PyTorch's processes find each other through a process group. Rank 0 hosts a small key-value store at an address that every process is given,
+and the others register with it. The backend called gloo runs \omterm{def:dt:collectives-from-scratch:collective}{collectives} on CPU tensors. We give every group a timeout of five seconds,
+which matters later.
+
+\omcode{code/distributed/03-data-parallelism/steps/s03_group.py}{1}{38}{A new file: four processes join a gloo group and \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} their ranks.}\label{lst:dt:data-parallelism:group}
+\omoutput{code/distributed/03-data-parallelism/outputs/s03_group.txt}{$0 + 1 + 2 + 3 = 6$ on every rank.}
+
+Now the four lines, in the file of \cref{lst:dt:data-parallelism:group}: \texttt{start} joins the group, \texttt{DDP} wraps the model,
+\texttt{global\_batch} gives each rank its slice of the global batch of 32, and \texttt{destroy\_process\_group} leaves. The training loop is
+the loop of one process. It does not mention other ranks at all.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s04_wrap.py}{6-15,24-41}{Change the imports and the constants of \cref{lst:dt:data-parallelism:group}, and add the model and the training loop of one process.}\label{lst:dt:data-parallelism:loop}
+\omcodes{code/distributed/03-data-parallelism/steps/s04_wrap.py}{44-47,63-66}{Replace the worker's body and the end of the file: wrap the model in DDP, train three steps, and print each rank's losses and a fingerprint of its weights.}\label{lst:dt:data-parallelism:wrap}
+\omoutput{code/distributed/03-data-parallelism/outputs/s04_wrap.txt}{The losses differ by rank, since each rank's slice holds different windows. The weights are identical on every rank of a world.}
+
+Every \omterm{def:dt:data-parallelism:dp}{replica} ends with the same weights, bit for bit, and two ranks end with other weights than four. Both should train the same model as one
+process on the whole batch of 32, up to the order of the additions. We measure how far ``up to'' goes, over 100 steps.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s05_against_one.py}{8-8,13-14,30-30,41-42,48-50,66-74}{Change the file of \cref{lst:dt:data-parallelism:wrap} at these lines: record every weight after every step, train one process without DDP, and compare.}\label{lst:dt:data-parallelism:againstone}
+\omoutput{code/distributed/03-data-parallelism/outputs/s05_against_one.txt}{The \omterm{def:dt:data-parallelism:dp}{replicas} stay within a few millionths of the run of one process, which is a few float32 spacings at the size of the largest weight.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xmode=log,ymode=log,xmin=0.8,xmax=125,ymin=5e-8,ymax=6e-5,xtick={1,2,5,10,20,50,100},
+  xticklabels={1,2,5,10,20,50,100},xlabel={step},ylabel={largest $|w_{\mathrm{DDP}} - w_{\mathrm{one}}|$},tick label style={font=\small},
+  label style={font=\small},grid=major,grid style={gray!25},legend cell align=left,
+  legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west,fill=white,draw=none},legend columns=3,table/col sep=comma]
+\addplot[omDef,very thick,mark=*] table[x=step,y=two]{figdata/distributed/03-data-parallelism/against_one.csv};
+\addplot[omThm,very thick,mark=square*,densely dashed] table[x=step,y=four]{figdata/distributed/03-data-parallelism/against_one.csv};
+\addplot[gray,dashed,domain=0.8:125] {4.77e-7};
+\legend{two ranks,four ranks,one float32 spacing at 4.18}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The largest weight difference between DDP and one process, from \cref{lst:dt:data-parallelism:againstone}, on the laptop. Both axes logarithmic. The two runs reach the same few spacings and stay there over 100 steps. Data: \texttt{fig\_all.py}.}\label{fig:dt:data-parallelism:againstone}
+\end{omfigure}
+
+At four ranks the difference reaches its level in the very first step, and at two ranks within twenty (\cref{fig:dt:data-parallelism:againstone}).
+The gradients themselves differ by about $10^{-9}$, as in \cref{lst:dt:data-parallelism:mean}; the optimiser makes it larger. Adam's first
+update of a weight is close to $\pm$ the learning rate whatever the size of its gradient, so a gradient near zero that moves by a rounding error
+can move its update by thousands of times as much. \Cref{exo:dt:data-parallelism:7} finds the entry that does it. The difference does not grow
+further in these 100 steps. Over a long run it may, and chapter~6 asks when that matters.
+
+\section{What DDP does at construction}\label{sec:dt:data-parallelism:construction}
+
+\begin{definition}[DistributedDataParallel]\label{def:dt:data-parallelism:ddp}
+\emph{DistributedDataParallel}\index{DistributedDataParallel} (DDP) is PyTorch's wrapper for \omterm{def:dt:data-parallelism:dp}{synchronous SGD}. At construction it copies rank 0's
+parameters and buffers to every rank; during each backward pass it \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} the gradients to their mean, in buckets, while the pass is still
+running. Every rank then runs its own optimiser.
+\end{definition}
+
+The first sentence of the definition is a claim we can test. Seed each rank differently, which is a common mistake when the seed comes from the rank,
+and look at the weights before and after the wrap.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s06_ctor.py}{44-48,64-65}{Replace the worker of \cref{lst:dt:data-parallelism:wrap} and the end of the file: every rank draws its own weights, and we print their fingerprints before and after the wrap.}\label{lst:dt:data-parallelism:ctor}
+\omoutput{code/distributed/03-data-parallelism/outputs/s06_ctor.txt}{Four different models before the wrap, rank 0's model on every rank after it.}
+
+The library's design note says the constructor \omterm{def:dt:collectives-from-scratch:collective}{broadcasts} the \texttt{state\_dict} of rank 0, ``to make sure that all model \omterm{def:dt:data-parallelism:dp}{replicas} start from the
+exact same state''. This hides the mistake for the weights, and only for them: a data loader seeded by the same rank-based seed still gives each rank its own
+order of data, which may be what you meant or not. Chapter~6 hunts the cases the \omterm{def:dt:collectives-from-scratch:collective}{broadcast} does not cover.
+
+\section{What DDP does in backward}\label{sec:dt:data-parallelism:backward}
+
+When does the averaging happen? The optimiser step comes right after \texttt{backward}, and there is no call in our loop that averages anything.
+So it must happen inside \texttt{backward}. We check by computing one rank's own gradient, with averaging switched off by \texttt{no\_sync}, then
+the gradient after a normal backward pass, and comparing each with the mean of all four own gradients. A hook on each parameter records when its
+gradient is complete.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s07_when.py}{8-8,45-62,78-82}{Replace the worker of \cref{lst:dt:data-parallelism:wrap} and the end of the file: one backward pass without averaging, one with, and the order in which gradients complete.}\label{lst:dt:data-parallelism:when}
+\omoutput{code/distributed/03-data-parallelism/outputs/s07_when.txt}{When \texttt{backward} returns, every \texttt{p.grad} already holds the mean over the four ranks. Gradients complete from the last layer to the first.}
+
+The mean is there when \texttt{backward} returns, equal here to the bit to our own \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of the four gradients. The order is the reverse of the
+order of the parameters in the model, since backpropagation starts at the output: the head's gradients are complete while the embeddings' are
+still being computed. DDP uses this to overlap. As soon as a group of gradients is complete it starts their \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, and the rest of the backward
+pass runs while the bytes travel.
+
+\section{Buckets and hooks}\label{sec:dt:data-parallelism:buckets}
+
+\begin{definition}[Gradient bucket]\label{def:dt:data-parallelism:bucket}
+A \emph{gradient bucket}\index{gradient bucket} is a group of parameters whose gradients DDP copies into one flat buffer and \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} in a single
+call, once every gradient in the group is complete. Buckets hold whole parameters, up to a size cap; every rank reduces them in the same order.
+\end{definition}
+
+One \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} per parameter would pay the latency of chapter~2 once per parameter; one \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} for the whole model would wait for the end of the
+backward pass and overlap nothing. Buckets sit in between. DDP lets us see each bucket by registering a communication hook, a function it calls
+instead of the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}; ours counts and then calls the standard \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s08_buckets.py}{8-8,11-11,45-58,74-75}{Replace the worker of \cref{lst:dt:data-parallelism:wrap} and the end of the file: a hook that records the size of every bucket, at the default cap and at 0.01\,MiB.}\label{lst:dt:data-parallelism:buckets}
+\omoutput{code/distributed/03-data-parallelism/outputs/s08_buckets.txt}{At the default cap, one bucket for the whole model. At a small cap, one bucket in the first step and three from the second.}
+
+The model has 37\,376 parameters, about 150\,kB in float32, so it fits in one bucket of the default 25\,MiB and the overlap is nil. With a cap of
+0.01\,MiB the first step still sends one bucket. From the second step there are three, of 16\,896, 3\,072 and 17\,408 entries: the head, the three
+attention matrices, and the two embeddings, in the order their gradients completed in \cref{lst:dt:data-parallelism:when}. The design paper of DDP
+describes buckets fixed at construction, in the reverse order of the parameters, as ``an approximation''; the version we run evidently regrouped
+after watching one step. No bucket splits a parameter, which is why the first holds 16\,896 entries under a cap of about 2\,600. \Cref{fig:dt:data-parallelism:step}
+draws one step.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=0.78cm,y=0.62cm]
+\foreach \r in {0,1} {
+  \begin{scope}[shift={(0,-2.3*\r)}]
+  \node[anchor=east] at (-0.2,0) {rank \r};
+  \fill[omMeth!35] (0,-0.35) rectangle (0.4,0.35);
+  \fill[omDef!40] (0.4,-0.35) rectangle (4.5,0.35); \node at (2.45,0) {forward};
+  \fill[omDef!70] (4.5,-0.35) rectangle (6.5,0.35); \node at (5.5,0) {head};
+  \fill[omDef!55] (6.5,-0.35) rectangle (8.5,0.35); \node at (7.5,0) {attention};
+  \fill[omDef!70] (8.5,-0.35) rectangle (11,0.35); \node at (9.75,0) {embeddings};
+  \fill[omThm!60] (6.5,-1.0) rectangle (8.2,-0.55); \node[font=\scriptsize] at (7.35,-0.78) {bucket 1};
+  \fill[omThm!60] (8.5,-1.0) rectangle (9.5,-0.55); \node[font=\scriptsize] at (9,-0.78) {2};
+  \fill[omThm!60] (11,-1.0) rectangle (12.8,-0.55); \node[font=\scriptsize] at (11.9,-0.78) {bucket 3};
+  \fill[omMeth!60] (12.8,-0.35) rectangle (15,0.35); \node at (13.9,0) {optimiser};
+  \end{scope}
+}
+\draw[->] (0,-3.7) -- (15.6,-3.7) node[right] {time};
+\draw[|-|] (4.5,0.6) -- node[above] {backward: gradients complete from the head down} (11,0.6);
+\end{tikzpicture}
+
+\omcaption{One DDP step at two ranks, with the three buckets of \cref{lst:dt:data-parallelism:buckets}. Each bucket's \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} (below each rank's bar) starts once its gradients are complete, while the backward pass goes on; the last must wait for the end of the pass. The thin bar before the forward pass is the copy of rank 0's buffers. Then each rank runs its own optimiser on the averaged gradients. Schematic, not to scale.}\label{fig:dt:data-parallelism:step}
+\end{omfigure}
+
+The same machinery explains gradient accumulation. Several backward passes add their gradients into \texttt{p.grad} before one optimiser step, and
+only the last needs to be averaged. \texttt{no\_sync} switches the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} off for the passes inside it.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s09_no_sync.py}{1-1,15-15,46-58,74-75}{Change the file of \cref{lst:dt:data-parallelism:buckets} at these lines: four micro-batches per optimiser step, without and with \texttt{no\_sync} on the first three.}\label{lst:dt:data-parallelism:nosync}
+\omoutput{code/distributed/03-data-parallelism/outputs/s09_no_sync.txt}{With \texttt{no\_sync}, one \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} for four micro-batches.}
+
+The forward pass must be inside the context too; the documentation warns that otherwise the gradients are synchronised anyway. Chapter~9 counts what
+this saves. \Cref{exo:dt:data-parallelism:4} checks that the accumulated gradient is the gradient of the large batch, once the loss is scaled.
+
+\section{Buffers}\label{sec:dt:data-parallelism:buffers}
+
+Not everything in a model is a parameter. Batch normalisation keeps running means and variances in buffers, updated by the forward pass, not by gradients,
+so the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} never touches them. DDP's answer is to copy rank 0's buffers to every rank at the start of each forward pass. In PyTorch~2.14 this is the flag
+\texttt{forward\_sync\_buffers}; its older name, \texttt{broadcast\_buffers}, is deprecated. We give each rank data shifted by its rank, as shards
+often differ, and read the first running mean after three steps.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s10_buffers.py}{6-7,20-28,44-46}{Change the file of \cref{lst:dt:data-parallelism:group} at these lines: a small model with batch normalisation, trained three steps with and without the buffer sync.}\label{lst:dt:data-parallelism:buffers}
+\omoutput{code/distributed/03-data-parallelism/outputs/s10_buffers.txt}{The four ranks disagree either way. Rank 0's value is the same with and without the sync.}
+
+With the sync, the ranks still disagree at the end: each forward pass starts from rank 0's buffers and then updates them with its own batch, so after
+the last step every rank is one update away from rank 0. Rank 0's value is the same in both runs, because rank 0 only ever sees its own data. The synced
+statistics are therefore rank 0's, not the mean over ranks, and they are what a checkpoint saved by rank 0 will hold. A model whose ranks see different
+data, as here, gets the statistics of one shard. \Cref{exo:dt:data-parallelism:5} asks what to do about it.
+
+\section{Unused parameters}\label{sec:dt:data-parallelism:unused}
+
+A model sometimes holds a parameter that a forward pass does not use: a second head kept for later, a branch taken only on some inputs. Its gradient is
+never complete, so its bucket never fills.
+
+\begin{failure}{crashes}{A parameter that forward never uses}\label{brk:dt:data-parallelism:unused}
+\omcodes{code/distributed/03-data-parallelism/steps/s11_unused.py}{3-3,9-9,12-12,28-30,50-54,70-74}{Change the file of \cref{lst:dt:data-parallelism:wrap} at these lines: give the model a second head it never calls, and report how far each rank got.}\label{lst:dt:data-parallelism:unusedcode}
+\omoutput{code/distributed/03-data-parallelism/outputs/s11_unused.txt}{Every rank completes the first step and fails at the second, with a message that says what to do.}
+The first step completes, and its optimiser step runs, with the second head's gradient never reduced. The error comes at the start of the second step, when
+DDP finds that the reduction it started in the first never finished. On a cluster it reaches you after the job has been scheduled, has loaded its data and
+has run one step, which is the expensive way to learn it.
+\end{failure}
+
+The fix is in the message. With \texttt{find\_unused\_parameters=True}, DDP walks the autograd graph after every forward pass, marks the parameters it
+does not find as ready, and the design paper adds that it \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} a small bitmap of them, since a parameter unused on one rank may be used on another.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s12_find_unused.py}{1-3,47-47,69-70}{Change the wrap of \cref{lst:dt:data-parallelism:unusedcode} and the printing at the end, and delete the import of \texttt{textwrap}.}\label{lst:dt:data-parallelism:findunused}
+\omoutput{code/distributed/03-data-parallelism/outputs/s12_find_unused.txt}{All three steps.}
+
+Walking the graph has a cost, and the design note says so. We time 100 steps of the model without the unused head, with the flag off and on, twice each.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s13_unused_cost.py}{3-6,12-12,17-17,48-54,70-73}{Change the file of \cref{lst:dt:data-parallelism:wrap} at these lines: time 100 steps with the flag off and on, alternately, and keep the best of two.}\label{lst:dt:data-parallelism:unusedcost}
+\omoutput{code/distributed/03-data-parallelism/outputs/s13_unused_cost.txt}{On the laptop. Our model has seven parameters, so the walk is cheap; in three runs the ratio was 0.99, 1.10 and 1.14.}
+
+On a model of seven parameters the cost is lost in the noise. On a large model it is not, and the library prints a warning when the flag finds nothing,
+which \cref{lst:dt:data-parallelism:unusedcost} silences: turn the flag on only when the model needs it.
+
+\section{Uneven inputs}\label{sec:dt:data-parallelism:uneven}
+
+Every \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} needs every rank. If one rank's shard holds a batch fewer than the others', it leaves the loop one step early, and the others wait in an
+\omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} that it never joins. In our run rank 0 then saves a checkpoint, which takes eight seconds.
+
+\begin{failure}{hangs}{One rank runs out of data}\label{brk:dt:data-parallelism:uneven}
+\omcodes{code/distributed/03-data-parallelism/steps/s14_uneven.py}{3-3,9-9,46-55,71-72}{Change the file of \cref{lst:dt:data-parallelism:wrap} at these lines: rank 0 has two batches and the others three, and rank 0 then saves for eight seconds.}\label{lst:dt:data-parallelism:unevencode}
+\omoutput{code/distributed/03-data-parallelism/outputs/s14_uneven.txt}{On the laptop. Three ranks wait in their third \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} until the group's timeout of five seconds.}
+Ranks 1 to 3 do not know that rank 0 is done; for all they know it is slow. They wait until the timeout we set. PyTorch's default timeout for gloo is
+30 minutes, so without ours this run would have sat idle for half an hour before saying anything, and a run whose rank 0 never comes back hangs until
+someone notices.
+\end{failure}
+
+Dropping the last incomplete batch everywhere is the simplest fix, and chapter~10 makes shards even. When the inputs cannot be made even, PyTorch offers a
+context manager, \texttt{Join}: a rank that runs out keeps answering the others' \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} with zeros until every rank is done.
+
+\omcodes{code/distributed/03-data-parallelism/steps/s15_join.py}{9-9,12-12,50-51,57-58}{Change the file of \cref{lst:dt:data-parallelism:unevencode} at these lines: train inside \texttt{Join}, and print a fingerprint of the weights.}\label{lst:dt:data-parallelism:join}
+\omoutput{code/distributed/03-data-parallelism/outputs/s15_join.txt}{On the laptop. Every rank finishes, and with the same weights.}
+
+All four ranks end with the same weights, rank 0 included, although it took one step fewer. The third step's \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} had zeros where rank 0's gradient
+would have been, and \cref{exo:dt:data-parallelism:6} works out what that does to the step.
+
+\begin{dated}{2026-11}{DistributedDataParallel in PyTorch 2.14}\label{dat:dt:data-parallelism:ddp}
+In PyTorch~2.14, the default bucket cap of DDP is 25\,MiB, \texttt{find\_unused\_parameters} is off by default, and \texttt{broadcast\_buffers} is deprecated
+since version~2.13 in favour of \texttt{forward\_sync\_buffers}, which syncs buffers at the beginning of the forward pass. The default timeout of a process
+group is 10 minutes for NCCL and 30 minutes for the other backends, gloo among them. The design paper of 2020 describes version~1.5, whose buckets were fixed
+at construction; the version we run regrouped them after one step. Defaults and names of this kind change between versions.
+\end{dated}
+
+\begin{omsources}
+\item S.~Li et al., ``PyTorch Distributed: experiences on accelerating data parallel training'', arXiv:2006.15704, 2020.
+\item PyTorch 2.14 documentation: ``DistributedDataParallel'', ``Distributed Data Parallel'' (design note) and ``Distributed communication package --- torch.distributed''.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:data-parallelism:1}
+Let a batch of $N$ windows of $T$ tokens be cut into $P$ slices of $N/P$ windows. Show that the mean of the $P$ slice gradients equals the gradient of the
+batch's loss. Which assumption fails when the windows have different lengths, as with padded documents?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:data-parallelism:2}
+\Cref{lst:dt:data-parallelism:ctor} shows that DDP repairs differently seeded weights. Name two things it does not repair, and say how each would show up in a run.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:data-parallelism:3}
+The model has 37\,376 parameters in float32. How many bytes does one step \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, and how many buckets would a cap of 25\,MiB give? With a cap of
+0.01\,MiB, explain each of the bucket sizes 16\,896, 3\,072 and 17\,408 from the parameter sizes of \cref{lst:dt:data-parallelism:when}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:data-parallelism:4}
+Run \texttt{exercises/accumulate.py}, which adds the gradients of four micro-batches of 8 windows in \texttt{p.grad} and compares them with the gradient of
+the 32 windows. Explain the factor it prints, and the fix. With DDP and \texttt{no\_sync} on the first three micro-batches, what does the final \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} average?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:data-parallelism:5}
+Explain each of the eight numbers of \cref{lst:dt:data-parallelism:buffers}. Then propose two ways to give every rank batch-normalisation statistics that come
+from all the data, and say what each costs per step.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:data-parallelism:6}
+In \cref{lst:dt:data-parallelism:join}, DDP divides the summed gradients by the initial \omterm{def:dt:collectives-from-scratch:rank}{world size}, 4, by default, even in the third step where rank 0 contributes
+zeros. Write the third step's averaged gradient in terms of the three slice gradients. What does the documentation say this default achieves, and what
+would the other setting compute instead?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:data-parallelism:7}
+Adam's first update of a weight, after bias correction, is $u(g) = \eta\, g/(|g| + \epsilon)$, with $\eta = 3 \times 10^{-3}$ and $\epsilon = 10^{-8}$. Show that a
+change $\delta$ in $g > 0$ changes the update by about $\eta\,\epsilon\,\delta/(g + \epsilon)^2$. For which $g$ is this largest? Run \texttt{exercises/adam\_first\_step.py},
+which applies $u$ to the gradient of the batch and to the mean of four slice gradients, and use it to explain the first row of
+\cref{lst:dt:data-parallelism:againstone}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:data-parallelism:8}
+A backward pass takes $B$ milliseconds and produces the gradient at a steady rate. It is cut into $k$ equal buckets, each all-reduced in $\alpha + s\beta$, with
+$s$ its size, as soon as it is complete, one at a time. Show that the step ends at $B + \alpha + S\beta/k$ if the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} keep up, where $S$ is the size of the
+gradient. When do they keep up? Find the $k$ that minimises the time when they do not, and explain why a default of 25\,MiB is a compromise.
+\end{exercise}
+
+\section{Problem: The imbalance penalty}
+
+\begin{problem}[{Weekend problem --- The imbalance penalty}]\label{pb:dt:data-parallelism:1}
+$P$ ranks hold slices of $n_1, \dots, n_P$ windows of one global batch of $N = \sum_i n_i$ windows, drawn independently from the data. Each window's gradient
+is a random vector with mean $\mu$ and total variance $\sigma^2$, that is $\mathbb{E}\,\|g - \mu\|^2 = \sigma^2$. Rank $i$ computes the mean $\bar g_i$ of its slice.
+
+\medskip\noindent\textbf{Part I --- The right weights.}
+\begin{enumerate}
+\item Show that the weighted mean $\sum_i (n_i/N)\,\bar g_i$ is the gradient of the batch's loss.
+\item Show that the plain mean $\frac{1}{P}\sum_i \bar g_i$ is also an unbiased estimate of $\mu$.
+\item How can a rank compute the weighted mean with one \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, without knowing the other ranks' $n_i$ in advance?
+\item With \cref{lst:dt:data-parallelism:unequal}'s slices of 20, 4, 4 and 4, give the weight of one window of each slice in the plain mean.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The variance.}
+\begin{enumerate}[resume]
+\item Show that the weighted mean has expected squared error $\sigma^2/N$.
+\item Show that the plain mean has expected squared error $\frac{\sigma^2}{P^2}\sum_i 1/n_i$.
+\item Define the \emph{imbalance penalty factor} $F = \frac{N}{P^2}\sum_i \frac{1}{n_i}$, the ratio of the two. Show that $F \ge 1$, with equality exactly when all
+slices are equal.
+\item Compute $F$ for slices of 20, 4, 4 and 4. How many windows would a weighted mean need to be as noisy as the plain mean of these 32?
+\item Compute $F$ when one of $P$ slices holds $(1 + r)$ times the windows of each of the others, and its limit as $P \to \infty$ at fixed $r$.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- A measurement on real gradients.}
+\begin{enumerate}[resume]
+\item Run \texttt{exercises/imbalance.py}, which draws 200 global batches of 32 windows, slices them 20, 4, 4 and 4, and compares both means with a gradient
+estimated from 4\,096 windows. Compare the measured ratio with $F$.
+\item The reference gradient is itself an estimate. Why does its error add the same amount to both mean squared errors, and which way does it move the ratio?
+\item The windows of a real corpus overlap and are not independent. Which assumption of Part~II does that break, and why did the ratio still agree?
+\item Give a case where the plain mean is biased, not just noisy, and say what it does to training.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- What a dropped batch costs.}
+\begin{enumerate}[resume]
+\item An epoch of $M$ windows is sharded over $P$ ranks in batches of $b$ windows per rank. If $M$ is not a multiple of $Pb$, how many windows does dropping the
+last incomplete global batch discard, at most?
+\item With $M = 10^6$, $P = 64$ and $b = 32$, compute that number and its share of the epoch.
+\item Instead of dropping, the last batch could be split unevenly and weighted correctly. Compare its noise with a full batch, using $F$.
+\item \texttt{Join} with its default divides by the initial \omterm{def:dt:collectives-from-scratch:rank}{world size}. In the last step of an epoch where $k$ of $P$ ranks have run out, by what factor is the
+step smaller than a correctly weighted one?
+\item Which do you choose for a pretraining run of a million steps, and which for a fine-tuning run of two hundred? Explain.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:dt:data-parallelism:1}
+Walk through what \omterm{def:dt:data-parallelism:ddp}{DistributedDataParallel} does at construction and at each training step.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:dt:data-parallelism:2}
+Why does \omterm{def:dt:data-parallelism:dp}{data parallelism} average gradients and not weights?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:data-parallelism:3}
+Your DDP job crashes at the second step with ``Expected to have finished reduction in the prior iteration''. What happened, and what are your options?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:dt:data-parallelism:4}
+A data-parallel job hangs at the end of every epoch, on all ranks but one. What do you suspect, and how do you confirm it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:dt:data-parallelism:5}
+You train a model with batch normalisation on eight GPUs with DDP. Its evaluation is worse than the same model trained on one GPU with the same global batch.
+Give two reasons.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:dt:data-parallelism:6}
+How does DDP overlap communication with the backward pass, and what limits the overlap? How would you choose the bucket size?
+\end{interviewq}

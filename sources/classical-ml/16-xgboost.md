@@ -1,0 +1,37 @@
+# 16. XGBoost --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson
+- **Hook.** We take the first tree out of a trained XGBoost model and read one leaf's weight: a number with six decimals. Then we compute it by hand, from two sums over the rows in that leaf and one constant, and get the same six decimals. The rest of the library is engineering around that formula.
+- **Sections.** A second-order objective; The leaf weight and the split gain; Reproducing the library; Regularisation knobs and what they mean; Missing values and sparse data; Finding splits fast.
+- **Defines.** Newton boosting; regularised objective; structure score; sparsity-aware split finding; quantile sketch.
+- **Uses (defined elsewhere).** Book 1 ch. 14: Taylor expansion, curvature, Newton's method; ch. 15: gradient boosting, shrinkage, early stopping; ch. 7: logit; ch. 8: L2 penalty; Book 7 ch. 2: cache line, memory hierarchy, in the reading of the paper's cache-aware section (short recall, prose pointer).
+- **Listing arc.** s01 new file: gradient and Hessian of log-loss; finite-difference check; s02 add the optimal leaf weight -G/(H + lambda), on 8 rows, by hand; s03 add the gain formula; best split on those rows; s04 add our one-round tree on the bundled table; xgboost with tree_method=exact, an explicit base_score, one round; get_dump; assert agreement of split and leaf values; s05 several rounds of our booster against the library: predictions compared; s06 read raw outputs as probabilities (failure below); s07 lambda, gamma and min_child_weight, one at a time; s08 min_child_weight as a count (failure below): it sums Hessians, not rows; s09 inject NaN: the learned default direction; printed from the dump; s10 missingness that depends on the label: NaN against -999 as sentinel; s11 labels 1 to 7 (failure below); s12 exact against hist against depth, timing in MEASURED.txt, on a Covertype sample; s13 early stopping callback: best round; confirm from the docs of the pinned version whether predict uses it, and test it; s14 scale_pos_weight: AUC stays, probabilities move (failure below, pointer to ch. 27)
+- **Staged failures.** wrong: margins read as probabilities, because a parameter or output_margin was used: plausible-looking numbers outside 0 to 1, or a threshold at the wrong place; wrong: min_child_weight read as a row count stops splits on confident logistic nodes; crashes: labels not starting at 0: XGBClassifier's own error; wrong: scale_pos_weight distorts probabilities while AUC looks unchanged
+- **Paper files.** Chen and Guestrin, 2016, XGBoost: A Scalable Tree Boosting System, arXiv:1603.02754. Reproduction: its leaf weight and gain equations, s02 to s04. What mattered: the regularised second-order objective, sparsity handling, speed. Superseded in part by histogram methods (ch. 17)
+- **Figures.** the first tree of the model, with hand-computed values, from the dump; validation loss against round for lambda and shrinkage settings; time against rows, exact and histogram, log-log; default-direction schematic
+- **Lab components.** none
+- **Data.** Bundled load_breast_cancer; a generated forest-cover-like table of many rows for timing (`reference`), CI on a small one; said to be generated.
+- **Weekend problem.** A leaf by hand. Named result: on 8 rows, a tree worked by hand to four decimals, then matched against the library's dump, with lambda = 1 and the margin at the base score, followed by the second round.
+- **Facts to verify.** Chen and Guestrin 2016, arXiv:1603.02754: equations, paper's count of challenge wins (read it, do not recall it); XGBoost documentation for 3.2: default tree_method (hist), base_score estimation, early-stopping behaviour; a dated box; Phase A probe: Covertype sample 50k rows, 200 trees depth 6, one thread, under 10 s; exact on 10k rows and 50 trees about 5 s
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Chen and Guestrin, XGBoost, KDD 2016: regularised objective Omega = gamma T + lambda/2 ||w||^2; eqs (5)-(7) leaf weight, structure score, split gain with 1/2 and -gamma; Alg. 1 exact greedy; Alg. 3 sparsity-aware with learned default direction; sec. 3.3 weighted quantile sketch, objective as weighted squared loss with labels g/h and weights h; second-order method credited to Friedman, Hastie, Tibshirani [12]; shrinkage credited to Friedman [11] = Stochastic gradient boosting 2002; 17 of 29 Kaggle-blog 2015 winning solutions used XGBoost; Table 3 Higgs-1M 500 trees: XGBoost 0.6841 s/tree AUC 0.8304, scikit-learn 28.51 s/tree AUC 0.8302 | arXiv, authors' deposit, v3 | https://arxiv.org/abs/1603.02754 | 2026-11-05 | read in full text (pdftotext); the PDF carries author e-mail addresses, not copied | paper file; sections 1-3, 5 |
+| F2 | XGBoost 3.2.0 parameters: eta 0.3, gamma 0 (min_split_loss), max_depth 6, min_child_weight 1 "Minimum sum of instance weight (hessian) needed in a child", linear regression = number of instances; lambda 1, alpha 0; tree_method auto = hist; exact, approx, hist; max_bin 256; scale_pos_weight with typical value sum(neg)/sum(pos); base_score "automatically estimated for selected objectives" | XGBoost documentation, release 3.2.0 | https://xgboost.readthedocs.io/en/release_3.2.0/parameter.html | 2026-11-05 | page read | dat:cml:xgboost:defaults; knobs; failures |
+| F3 | XGBClassifier docstring (installed 3.2.0): early_stopping_rounds; after early stopping predict and apply use best_iteration; trees kept unless the EarlyStopping callback; missing defaults to numpy.nan | XGBoost 3.2.0 Python API page (Booster.predict: best_iteration after early stopping; DMatrix missing defaults to np.nan) and the installed XGBClassifier docstring | https://xgboost.readthedocs.io/en/release_3.2.0/python/python_api.html | 2026-11-05 | page read in part; docstring read in full | Stopping, and weights |
+
+## What the steps changed
+
+- All data generated (make_classification noisy and imbalanced tables, a planted-missingness table, a seven-class table numbered 1-7) or bundled (breast cancer, diabetes, iris). No Covertype: s12 times a generated wide table instead.
+- The library's dump gain is the bracket of eq. (7) without the 1/2, and gamma is compared with it (exercise 2): the library's gamma acts as twice the paper's. Measured on 3.2.0, not found stated in the docs read.
+- The library's softmax Hessian is 2p(1-p), twice the diagonal (exercise 7), measured; not found in the docs read.
+- Our Newton booster matches the library to 2.4e-6 on training rows over 50 rounds; one test row differs from round 7 on, by a tie between worst radius and worst area (same training partition).
+- The margins failure is subtle only on a noisy table: on breast cancer the margins are far from 0.5 and accuracy does not move, so s06 uses a generated noisy table.
+- min_child_weight 20 stops all learning from round 10 on breast cancer (tests 0.925 against 0.956).
+- Informative missingness: NaN, -999 and mean imputation are within 0.004 for trees (a spike can be isolated); random filling loses it (0.6611); for a linear model the flag matters (0.6488 against 0.5030, exercise 6).
+- scale_pos_weight: AUC 0.887 to 0.885, mean probability 0.047 to 0.124 for a 0.060 base rate.
+- The XGBoost paper credits shrinkage to Friedman's 2002 paper; scikit-learn's guide credits it to the 2001 paper (ch. 15). Neither original read; ch. 15 says only what scikit-learn's guide says.

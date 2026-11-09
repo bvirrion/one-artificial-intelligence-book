@@ -1,0 +1,402 @@
+\chapter{Kubernetes for Training}\label{ch:dt:kubernetes-for-training}
+
+Two training jobs of four workers each arrive on a cluster with six free slots. The scheduler places workers one at a time, as they come; each
+job gets three and waits for its fourth, which can only come from the other. Nobody has failed, every slot is allocated, and nothing will ever
+run. Kubernetes was built to keep services running, where each copy of a service is useful on its own; a training job is useful only when all
+its workers are up together. This chapter is about that gap, and about what fills it.
+
+\section{What we can and cannot run here}\label{sec:dt:kubernetes-for-training:here}
+
+A Kubernetes cluster is a control plane, a set of programs that hold the desired state of the cluster and act on it, and machines called nodes
+that run containers. Running one needs a container runtime and several daemons, none of which this chapter installs. \texttt{lab.kubesim} is a
+simulator of some 400 lines, and every output of it begins with \texttt{kubesim:\ a teaching simulator, not Kubernetes}.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.3\linewidth}p{0.62\linewidth}}
+\toprule
+real here & the manifests, read as YAML; at three steps, the trainer as real processes on lab.ddp, with real sockets \\
+copied from the documentation & field names and types (a table written from the API reference), the Job \omterm{def:dt:kubernetes-for-training:controller}{controller}'s rules (one \omterm{def:dt:kubernetes-for-training:pod}{pod} per
+index, replacements, \texttt{backoffLimit} 6), the index in \texttt{JOB\_COMPLETION\_INDEX} and in the hostname, OOMKilled with exit code 137,
+preemption by priority, SIGTERM then SIGKILL after the grace period \\
+modelled & the clock (ticks), nodes as slots of CPU, the scheduler (first fit, one \omterm{def:dt:kubernetes-for-training:pod}{pod} at a time or one job at a time), a lost node (its
+processes frozen) \\
+left out & containers and images, the network, the API server and its storage, the many scoring rules of the real scheduler, autoscaling \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The manifests printed below are real manifests, and a reader with a cluster can apply them; we have not, and the documentation is the
+reference wherever the simulator and Kubernetes might differ.
+
+\section{Objects and controllers}\label{sec:dt:kubernetes-for-training:objects}
+
+Everything in Kubernetes is an object: a record with a kind, a name, a \texttt{spec} that says what is wanted, and a \texttt{status} that says
+what is. One writes objects as YAML manifests and sends them to the API server, the one program that stores them.
+
+\begin{definition}[Pod]\label{def:dt:kubernetes-for-training:pod}
+A \emph{pod}\index{pod} is the smallest unit that Kubernetes places and runs: one or more containers that share a machine, a network address
+and a life, started together on one node and never moved; a pod that is lost is replaced by a new pod, not restarted elsewhere.
+\end{definition}
+
+\omcode{code/distributed/16-kubernetes-for-training/steps/s01_objects.py}{1}{28}{A new file: a \omterm{def:dt:kubernetes-for-training:pod}{Pod} manifest, read and checked against the
+fields of the API reference; then the same manifest with two mistakes.}\label{lst:dt:kubernetes-for-training:objects}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s01_objects.txt}{The good manifest passes; a list where a string belongs and a
+misspelt field are refused.}
+
+\texttt{kubectl apply} validates against the API's schema by default and fails the request; told to ignore the schema, it silently drops
+unknown fields. That is the failure the check is for: a misspelt \texttt{resources}, dropped, leaves the \omterm{def:dt:kubernetes-for-training:pod}{pod} with no request and no limit,
+placed anywhere and held to nothing.
+
+\begin{definition}[Controller]\label{def:dt:kubernetes-for-training:controller}
+A \emph{controller}\index{controller} is a program that watches objects of some kinds, compares the state they describe with the state of the
+cluster, and acts to bring the second closer to the first, by creating, changing or deleting other objects through the API server.
+\end{definition}
+
+The Job \omterm{def:dt:kubernetes-for-training:controller}{controller}, for instance, does not run anything itself: it asks the API server for \omterm{def:dt:kubernetes-for-training:pod}{pods}, and other programs place and run them.
+
+\section{The reconcile loop}\label{sec:dt:kubernetes-for-training:reconcile}
+
+\begin{definition}[Reconcile loop]\label{def:dt:kubernetes-for-training:reconcile}
+A \emph{reconcile loop}\index{reconcile loop} is the body of a \omterm{def:dt:kubernetes-for-training:controller}{controller}: observe the current state, compare it with the desired state, take
+the actions that reduce the difference, and repeat, without remembering what happened before; the same steps repair a deletion, a crash or a
+change of mind.
+\end{definition}
+
+The smallest \omterm{def:dt:kubernetes-for-training:controller}{controller} keeps a number of \omterm{def:dt:kubernetes-for-training:pod}{pods} alive. Ours is ten lines, called once a tick.
+
+\omcode{code/distributed/16-kubernetes-for-training/steps/s02_reconcile.py}{1}{30}{A new file: a \omterm{def:dt:kubernetes-for-training:controller}{controller} of our own that keeps
+\texttt{WANT} \omterm{def:dt:kubernetes-for-training:pod}{pods} labelled \texttt{app=worker}.}\label{lst:dt:kubernetes-for-training:reconcile}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s02_reconcile.txt}{A deleted \omterm{def:dt:kubernetes-for-training:pod}{pod} is replaced at the next tick; a smaller
+\texttt{WANT} deletes one.}
+
+The loop never asks why a \omterm{def:dt:kubernetes-for-training:pod}{pod} is missing. That is its strength for services, where any copy will do, and the source of every difficulty below,
+since a training worker is not any copy: it has a rank, and peers waiting for it.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,box/.style={draw,rounded corners=2pt,align=center,minimum height=0.9cm,inner sep=4pt},
+  lab/.style={fill=white,inner sep=1pt,font=\scriptsize}]
+\node[box,fill=omDef!15,minimum width=3.4cm,minimum height=1.6cm] (api) at (0,0) {API server\\[2pt]objects:\\spec and status};
+\node[box,minimum width=2.8cm] (ctl) at (-5.2,1.3) {controllers\\(Job, our own)};
+\node[box,minimum width=2.8cm] (sch) at (-5.2,-1.3) {scheduler\\one pod at a time};
+\node[box,minimum width=2.8cm] (k1) at (5.2,1.3) {node 1: kubelet\\runs its pods};
+\node[box,minimum width=2.8cm] (k2) at (5.2,-1.3) {node 2: kubelet\\runs its pods};
+\draw[->] ([yshift=0.15cm]ctl.east) -- node[lab,above=1pt] {watch} ([yshift=0.65cm]api.west);
+\draw[<-] ([yshift=-0.2cm]ctl.east) -- node[lab,below=1pt] {create pods} ([yshift=0.3cm]api.west);
+\draw[->] ([yshift=0.2cm]sch.east) -- node[lab,above=1pt] {bind to a node} ([yshift=-0.3cm]api.west);
+\draw[<-] ([yshift=-0.15cm]sch.east) -- node[lab,below=1pt] {pending pods} ([yshift=-0.65cm]api.west);
+\draw[<->] ([yshift=0.5cm]api.east) -- node[lab,above=1pt] {pods, status} (k1.west);
+\draw[<->] ([yshift=-0.5cm]api.east) -- node[lab,below=1pt] {pods, status} (k2.west);
+\end{tikzpicture}
+
+\omcaption{Who does what. Every component talks to the API server only; each runs its own \omterm{def:dt:kubernetes-for-training:reconcile}{reconcile loop} on the objects it watches. A \omterm{def:dt:kubernetes-for-training:pod}{pod}
+reaches a node through three loops: the Job \omterm{def:dt:kubernetes-for-training:controller}{controller} creates it, the scheduler binds it, the node's kubelet runs it.}\label{fig:dt:kubernetes-for-training:loops}
+\end{omfigure}
+
+\section{Pods one at a time}\label{sec:dt:kubernetes-for-training:podwise}
+
+A training job of four workers is a Job whose four \omterm{def:dt:kubernetes-for-training:pod}{pods} run at once. The scheduler places pending \omterm{def:dt:kubernetes-for-training:pod}{pods} one per scheduling attempt, and the
+attempts run one after another; ours places each on the first node with a free slot, where the real one scores the nodes first.
+Its default score prefers the emptiest node, which spreads small jobs out: right for services, and the worst placement for training
+jobs, which need whole empty nodes (\cref{sec:dt:scheduling-a-shared-cluster:fragment}).
+
+\omcode{code/distributed/16-kubernetes-for-training/steps/s03_scheduler.py}{1}{19}{A new file, simulated: one Job of four \omterm{def:dt:kubernetes-for-training:pod}{pods} on two nodes
+of three slots.}\label{lst:dt:kubernetes-for-training:scheduler}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s03_scheduler.txt}{The Job creates four \omterm{def:dt:kubernetes-for-training:pod}{pods}, the scheduler places them one by
+one, and the job runs once all four are up.}
+
+A simulated \omterm{def:dt:kubernetes-for-training:pod}{pod} of a job makes progress only while every \omterm{def:dt:kubernetes-for-training:pod}{pod} of its job is running, as a training process waits in its first \omterm{def:dt:collectives-from-scratch:collective}{collective} until
+its peers have joined. Now two such jobs arrive together, and their eight \omterm{def:dt:kubernetes-for-training:pod}{pods} reach the scheduler in an order that neither controls; the
+simulator draws it with a seed.
+
+\begin{failure}{hangs}{Two half-placed gangs on a full cluster}\label{brk:dt:kubernetes-for-training:deadlock}
+\omcodes{code/distributed/16-kubernetes-for-training/steps/s04_deadlock.py}{1-1,16-26}{Change \cref{lst:dt:kubernetes-for-training:scheduler}:
+two jobs of four, their \omterm{def:dt:kubernetes-for-training:pod}{pods} shuffled, and fifty ticks later the state of the cluster.}\label{lst:dt:kubernetes-for-training:deadlock}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s04_deadlock.txt}{Six of six slots allocated, no work done, and two \omterm{def:dt:kubernetes-for-training:pod}{pods} that
+will never fit.}
+
+Each job holds three slots and waits for a fourth that the other holds. No \omterm{def:dt:kubernetes-for-training:pod}{pod} has failed, so no \omterm{def:dt:kubernetes-for-training:controller}{controller} acts; the scheduler sees two \omterm{def:dt:kubernetes-for-training:pod}{pods}
+that do not fit, which is ordinary on a busy cluster. A dashboard of \omterm{def:dt:slurm:allocation}{allocation} shows a full cluster, and one of utilisation shows six idle
+workers, if anyone is looking at it. The seed was the first one tried; 223 of 400 seeds deadlock, near the $16/28$ that the weekend problem
+computes.
+\end{failure}
+
+\section{Gangs}\label{sec:dt:kubernetes-for-training:gangs}
+
+\begin{definition}[Gang scheduling]\label{def:dt:kubernetes-for-training:gang}
+\emph{Gang scheduling}\index{gang scheduling} places a group of \omterm{def:dt:kubernetes-for-training:pod}{pods} all at once or not at all: the scheduler binds the group's \omterm{def:dt:kubernetes-for-training:pod}{pods} only if it
+has found a place for every one of them, or for a stated minimum, and otherwise leaves them all waiting and their slots free for others.
+\end{definition}
+
+\omcodes{code/distributed/16-kubernetes-for-training/steps/s05_gang.py}{1-1,16-24}{Change \cref{lst:dt:kubernetes-for-training:deadlock}: the
+same jobs, placed as gangs.}\label{lst:dt:kubernetes-for-training:gang}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s05_gang.txt}{One job runs while the other waits whole; then the other runs.}
+
+Two slots stay free while \texttt{a} runs, which is the price: a gang of four cannot use them, and a scheduler that wants them used must find a
+job that fits, the backfill of chapter~17. The minimum matters. A trainer whose world is fixed at four needs all four; with a minimum of three,
+exercise~4 shows three \omterm{def:dt:kubernetes-for-training:pod}{pods} holding slots for nothing again, in a milder form.
+
+\begin{dated}{2026-11}{Gang scheduling in Kubernetes}\label{dat:dt:kubernetes-for-training:gangs}
+Kubernetes~1.37 has \omterm{def:dt:kubernetes-for-training:gang}{gang scheduling} in its own scheduler as a beta feature, disabled by default and enabled with the \texttt{GenericWorkload}
+feature gate: \omterm{def:dt:kubernetes-for-training:pod}{pods} that belong to a PodGroup are bound only when at least \texttt{minCount} of them can be placed, and otherwise go back to
+the queue. Before it, and still on most clusters, gangs come from projects around the scheduler: the coscheduling plugin of
+\texttt{scheduler-plugins} groups \omterm{def:dt:kubernetes-for-training:pod}{pods} by a label and a minimum; Volcano, a batch system of the Cloud Native Computing Foundation, schedules
+whole jobs; Kueue admits a job when its quota allows and offers all-or-nothing admission with a timeout, without replacing the scheduler; and
+JobSet manages a group of Jobs as one unit, recreating all of them when one fails.
+\end{dated}
+
+\section{Rank from an index}\label{sec:dt:kubernetes-for-training:indexed}
+
+\begin{definition}[Indexed job]\label{def:dt:kubernetes-for-training:indexed}
+An \emph{indexed job}\index{indexed job} is a Kubernetes Job in the \texttt{Indexed} completion mode: it creates one \omterm{def:dt:kubernetes-for-training:pod}{pod} per index from 0 to
+its number of completions minus one, gives each \omterm{def:dt:kubernetes-for-training:pod}{pod} its index in the environment variable \texttt{JOB\_COMPLETION\_INDEX} and in its hostname,
+and replaces a failed \omterm{def:dt:kubernetes-for-training:pod}{pod} with a new \omterm{def:dt:kubernetes-for-training:pod}{pod} of the same index.
+\end{definition}
+
+The index is the rank. Rank~0's address comes from its hostname, \texttt{train-0}, made resolvable by a headless Service: one whose
+\texttt{clusterIP} is \texttt{None}, so that DNS answers with the \omterm{def:dt:kubernetes-for-training:pod}{pods} themselves, \texttt{train-0.train} here. The manifest is the whole job.
+
+\omcode{code/distributed/16-kubernetes-for-training/steps/train.yaml}{1}{35}{The Service and the Job of a training run of four \omterm{def:dt:kubernetes-for-training:pod}{pods}, as they
+would be applied to a cluster.}\label{lst:dt:kubernetes-for-training:yaml}
+
+The trainer is chapter~7's, with its rank from the index. In the simulator, every hostname is this machine, so the group meets on
+\texttt{127.0.0.1}.
+
+\omcode{code/distributed/16-kubernetes-for-training/steps/pod_trainer.py}{1}{35}{The trainer the \omterm{def:dt:kubernetes-for-training:pod}{pods} run: its settings, and a SIGTERM that
+interrupts even a wait on a peer.}\label{lst:dt:kubernetes-for-training:trainer}
+\omcode{code/distributed/16-kubernetes-for-training/steps/pod_trainer.py}{36}{73}{Add: the group, the resume and the loop, which saves every
+\texttt{EVERY} steps.}\label{lst:dt:kubernetes-for-training:trainerloop}
+
+Each \omterm{def:dt:kubernetes-for-training:pod}{pod} of the simulator becomes a real process when the Cluster is given a runner, the part a node plays.
+
+\omcode{code/distributed/16-kubernetes-for-training/steps/s06_indexed.py}{1}{27}{A new file: the manifests applied, every \omterm{def:dt:kubernetes-for-training:pod}{pod} a real
+process.}\label{lst:dt:kubernetes-for-training:indexed}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s06_indexed.txt}{Four ranks from four indices, and one fingerprint.}
+
+\section{One pod dies}\label{sec:dt:kubernetes-for-training:onedies}
+
+A machine that fails does not close its connections: it stops answering. The simulator imitates that by freezing the processes of a node and
+marking its \omterm{def:dt:kubernetes-for-training:pod}{pods} failed, as Kubernetes does once it declares the node lost. The Job \omterm{def:dt:kubernetes-for-training:controller}{controller} then does what it was built for.
+
+\begin{failure}{hangs}{A replaced pod and peers on a dead group}\label{brk:dt:kubernetes-for-training:onedies}
+\omcodes{code/distributed/16-kubernetes-for-training/steps/s07_one_dies.py}{1-1,7-7,10-13,22-49}{Change
+\cref{lst:dt:kubernetes-for-training:indexed}: slower steps, a timeout of 3 seconds for rank 0, and node2 lost after a second of
+training.}\label{lst:dt:kubernetes-for-training:onedies}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s07_one_dies.txt}{The replacements wait for a rank 0 that no longer listens; rank
+0 waits for peers that will never answer, until its timeout, on the laptop.}
+
+The Job \omterm{def:dt:kubernetes-for-training:controller}{controller} replaced the two lost \omterm{def:dt:kubernetes-for-training:pod}{pods} within a tick, as documented, and each replacement started a fresh rank that knocked on a group
+already formed and closed. Meanwhile the surviving ranks waited on two frozen peers. Here that lasted three seconds, because rank 0 was given
+a timeout; with gloo's default it would be thirty minutes, and with none, for ever. When the survivors fail, the Job replaces them too, one by
+one, each replacement counting against \texttt{backoffLimit}, and whether the new \omterm{def:dt:kubernetes-for-training:pod}{pods} ever meet as a group depends on when each starts.
+\end{failure}
+
+The Job \omterm{def:dt:kubernetes-for-training:controller}{controller} treats \omterm{def:dt:kubernetes-for-training:pod}{pods} as independent, which is right for a batch of independent tasks and wrong for a gang. A \omterm{def:dt:kubernetes-for-training:pod}{pod} failure policy can
+end the Job at the first failure (\texttt{FailJob}), or ignore some failures (\texttt{Ignore}); neither restarts the group. What a gang needs is
+chapter~13's \omterm{def:dt:elastic-and-fault-tolerant-training:gang}{gang restart}: one \omterm{def:dt:kubernetes-for-training:pod}{pod} fails, all are stopped, all start again from the last checkpoint. That is a \omterm{def:dt:kubernetes-for-training:controller}{controller} of a few lines, the
+behaviour JobSet provides for its child Jobs.
+
+\omcodes{code/distributed/16-kubernetes-for-training/steps/s08_restart_all.py}{1-1,7-7,13-25,37-49}{Change
+\cref{lst:dt:kubernetes-for-training:onedies}: a checkpoint on a shared path, and a \omterm{def:dt:kubernetes-for-training:controller}{controller} that deletes every \omterm{def:dt:kubernetes-for-training:pod}{pod} of the job when one has
+failed.}\label{lst:dt:kubernetes-for-training:restartall}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s08_restart_all.txt}{One restart, a resume from step 100, and the fingerprint of
+\cref{lst:dt:kubernetes-for-training:indexed}.}
+
+The \omterm{def:dt:kubernetes-for-training:controller}{controller} deleted six \omterm{def:dt:kubernetes-for-training:pod}{pods}, the four of the group and the two replacements that the Job had just made, and the Job made four new ones.
+The run ends on \texttt{c881bd8d1239}, the unbroken run's weights. Deleting a \omterm{def:dt:kubernetes-for-training:pod}{pod} sends SIGTERM and, after the grace period, SIGKILL, so rank 0
+stopped at once, in the middle of a wait, because its handler raises; a handler that only sets a flag would have waited three more seconds for
+its timeout.
+
+\section{Requests, limits and being killed}\label{sec:dt:kubernetes-for-training:requests}
+
+\begin{definition}[Resource request]\label{def:dt:kubernetes-for-training:request}
+A \emph{resource request}\index{resource request} is the amount of a resource, such as CPU, memory or accelerators, that a container states it
+needs; the scheduler places a \omterm{def:dt:kubernetes-for-training:pod}{pod} only on a node whose unrequested capacity covers it, and the container may use more when the node has it to
+spare, up to its \emph{limit}.
+\end{definition}
+
+The scheduler counts requests, not use. Memory above the limit is not slowed down, as CPU is: the kernel kills the process.
+
+\begin{failure}{crashes}{OOMKilled, three times}\label{brk:dt:kubernetes-for-training:oom}
+\omcode{code/distributed/16-kubernetes-for-training/steps/s09_oom.py}{1}{21}{A new file, simulated: a \omterm{def:dt:kubernetes-for-training:pod}{pod} that requests 1~GiB, peaks at
+3~GiB, and has a limit of 2~GiB, then of 4~GiB.}\label{lst:dt:kubernetes-for-training:oom}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s09_oom.txt}{Exit code 137 three times, and the Job gives up; with room for the
+peak, it completes.}
+
+The \omterm{def:dt:kubernetes-for-training:pod}{pod} is killed at its peak, the Job replaces it, and the replacement peaks at the same step. The reason \texttt{OOMKilled} and the exit code
+$137 = 128 + 9$, killed by SIGKILL, are what Kubernetes shows. The first lesson is that a limit must cover the peak, which for a trainer is
+reached at the first save or the first long batch, not at the first step; the second is that a crash that repeats exactly is not a reason to
+retry, and a \omterm{def:dt:kubernetes-for-training:pod}{pod} failure policy can say so.
+\end{failure}
+
+A \omterm{def:dt:kubernetes-for-training:pod}{pod} of higher priority that does not fit evicts \omterm{def:dt:kubernetes-for-training:pod}{pods} of lower priority. The victims receive SIGTERM and their grace period, 30 seconds by
+default, then SIGKILL. For a gang, one victim stops the whole group.
+
+\omcode{code/distributed/16-kubernetes-for-training/steps/s10_priority.py}{1}{40}{A new file, simulated: a gang of six at low priority,
+saving every 100 steps; an urgent job of two at step 250.}\label{lst:dt:kubernetes-for-training:priority}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s10_priority.txt}{With 5 seconds of grace the save does not fit: 50 steps of six
+\omterm{def:dt:kubernetes-for-training:pod}{pods} are lost. With 30, it does.}
+
+The urgent job took two slots; the restart \omterm{def:dt:kubernetes-for-training:controller}{controller} stopped the four other \omterm{def:dt:kubernetes-for-training:pod}{pods}, which then held nothing; and the gang came back whole when
+the urgent job was done. The grace period is the training job's to set, and it must cover a save; the save interval decides what is lost when
+it does not. Exercise~7 puts prices on both.
+
+\section{What it adds and costs}\label{sec:dt:kubernetes-for-training:costs}
+
+A gang starts when its slowest \omterm{def:dt:kubernetes-for-training:pod}{pod} has started: the image pulled, the container created, the process at its first \omterm{def:dt:collectives-from-scratch:collective}{collective}. The simulation
+gives each \omterm{def:dt:kubernetes-for-training:pod}{pod} a start time of median 40 seconds and a long tail, and takes the largest over the gang.
+
+\omcode{code/distributed/16-kubernetes-for-training/steps/s11_startup.py}{1}{9}{A new file, simulated: the start of a gang is the maximum of
+its \omterm{def:dt:kubernetes-for-training:pod}{pods}' starts.}\label{lst:dt:kubernetes-for-training:startup}
+\omoutput{code/distributed/16-kubernetes-for-training/outputs/s11_startup.txt}{Each eightfold growth of the gang adds about a minute to the
+median start.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.6cm},width=6.6cm,height=5cm,tick label style={font=\small},
+  label style={font=\small},title style={font=\small},grid=major,grid style={gray!25},table/col sep=comma]
+\nextgroupplot[xlabel={load: pods asked for / slots},ylabel={P(half-placed gangs)},ymin=0,ymax=1.05,
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none,fill=white},legend cell align=left]
+\addplot[thick,omDef,mark=*,mark size=1.2pt] table[x=load,y=g4]{figdata/distributed/16-kubernetes-for-training/deadlock.csv};
+\addplot[thick,omThm,mark=square*,mark size=1.2pt] table[x=load,y=g8]{figdata/distributed/16-kubernetes-for-training/deadlock.csv};
+\legend{gangs of 4 on 16 slots,gangs of 8 on 32 slots}
+\nextgroupplot[xmode=log,log basis x=2,xmin=0.7,xmax=6000,xtick={1,8,64,512,4096},xticklabels={1,8,64,512,4096},
+  xlabel={pods in the gang, simulated},ylabel={seconds to start},ymin=0,
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none,fill=white},legend cell align=left]
+\addplot[thick,omDef,mark=*,mark size=1.2pt] table[x=pods,y=median]{figdata/distributed/16-kubernetes-for-training/startup.csv};
+\addplot[thick,omThm,dashed,mark=square*,mark size=1.2pt] table[x=pods,y=p99]{figdata/distributed/16-kubernetes-for-training/startup.csv};
+\legend{median,99th percentile}
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Left: the chance that the slots fill with no job complete, when every \omterm{def:dt:kubernetes-for-training:pod}{pod} is placed alone in a random order, computed exactly by
+\texttt{exercises/deadlock.py}; larger gangs reach near certainty at lower load. Right: the start of a gang against its size, from
+\cref{lst:dt:kubernetes-for-training:startup}, simulated. Data: \texttt{fig\_all.py}.}\label{fig:dt:kubernetes-for-training:charts}
+\end{omfigure}
+
+Kubernetes adds a uniform interface for everything a team runs, services and jobs alike, \omterm{def:dt:kubernetes-for-training:controller}{controllers} that anyone can write, and an ecosystem.
+It costs a control plane whose load grows with the number of objects, a scheduler that knows nothing of gangs or ranks unless one adds that
+knowledge, and minutes of start time per gang. The largest public clusters show both sides.
+
+\begin{dated}{2026-11}{Training on very large Kubernetes clusters}\label{dat:dt:kubernetes-for-training:scale}
+Google described in November 2025 a cluster of 130\,000 nodes run in an experimental mode, twice the 65\,000 that its managed Kubernetes
+supported, with Kueue managing quotas and JobSet the training jobs. It reported 1\,000 \omterm{def:dt:kubernetes-for-training:pod}{pods} created and bound a second, and 39\,000 \omterm{def:dt:kubernetes-for-training:pod}{pods}
+preempted in 93 seconds when higher-priority work arrived, and named native \omterm{def:dt:kubernetes-for-training:gang}{gang scheduling} as work in progress. In January 2021 OpenAI wrote
+that it ran Kubernetes clusters of 7\,500 nodes for training research models; we could not read that post itself, and use only its size, date
+and purpose, which secondary accounts agree on.
+\end{dated}
+
+\section{Against Slurm}\label{sec:dt:kubernetes-for-training:slurm}
+
+\Cref{lst:dt:kubernetes-for-training:yaml} and chapter~15's \omterm{def:dt:slurm:script}{job scripts} describe the same thing differently. Slurm allocates a job as a
+whole, so a training job is a gang by construction; its ranks come from \texttt{srun}; a job's end is its script's exit code; and requeueing a
+whole job is one option. Kubernetes places \omterm{def:dt:kubernetes-for-training:pod}{pods}, so a gang needs a plugin or an extension; its ranks come from an \omterm{def:dt:kubernetes-for-training:indexed}{indexed job}; a failed \omterm{def:dt:kubernetes-for-training:pod}{pod} is
+replaced alone unless a \omterm{def:dt:kubernetes-for-training:controller}{controller} says otherwise; and it runs services, notebooks and jobs side by side under one interface. A team that only
+trains large models gets a simpler system from Slurm. A team that serves what it trains, or runs many small jobs, often prefers one platform for
+everything and pays for the gang behaviour with Kueue, JobSet or Volcano. Both need the checkpoint, the \omterm{def:dt:elastic-and-fault-tolerant-training:gang}{gang restart} and the timeouts of
+chapters~12 to~14; neither provides them.
+
+\begin{omsources}
+\item The Kubernetes Authors, Kubernetes documentation (v1.37): ``Controllers'', ``Jobs'', ``Scheduling Framework'', ``Gang Scheduling'',
+``Pod Priority and Preemption'', ``Resource Management for Pods and Containers'', ``Service'', and the tasks ``Job with Pod-to-Pod
+Communication'' and ``Assign Memory Resources to Containers and Pods''.
+\item JobSet and Kueue documentation, Overview pages; Volcano documentation; \texttt{kubernetes-sigs/scheduler-plugins}, coscheduling README.
+\item Google Cloud, ``How Google Does It: Building the largest known Kubernetes cluster, with 130,000 nodes'', 22 November 2025.
+\item OpenAI, ``Scaling Kubernetes to 7,500 nodes'', January 2021 (not read; record and secondary accounts only).
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:kubernetes-for-training:1}
+Run \texttt{exercises/bad.py}. The manifest has three mistakes; the field table finds two. What is the third, and what would happen to a
+training job that has it?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:kubernetes-for-training:2}
+Run \texttt{exercises/backoff.py}. How long does a Job whose \omterm{def:dt:kubernetes-for-training:pod}{pod} always fails at once spend waiting before it is marked failed, with the default
+\texttt{backoffLimit} and with 20? Why does this matter less for a training job than for a batch of short tasks?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:kubernetes-for-training:3}
+Run \texttt{exercises/two\_controllers.py}, where two \omterm{def:dt:kubernetes-for-training:controller}{controllers} keep three and four \omterm{def:dt:kubernetes-for-training:pod}{pods} with the same label. Describe what happens, and say
+how Kubernetes keeps two \omterm{def:dt:kubernetes-for-training:controller}{controllers} from fighting over the same \omterm{def:dt:kubernetes-for-training:pod}{pods}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:kubernetes-for-training:4}
+Run \texttt{exercises/mincount.py}: two gangs of four on seven slots, with a minimum count of 4, then of 3. Explain the slot-ticks held without
+running, and say when a minimum below the gang's size is the right choice.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:kubernetes-for-training:5}
+In \cref{lst:dt:kubernetes-for-training:onedies}, rank 0 gives up after three seconds, rank 1 at once after it, and the replacements of ranks 2
+and 3 would give up after about five. Explain each number from \texttt{lab.ddp} and the trainer, and say what a replaced \omterm{def:dt:kubernetes-for-training:pod}{pod} would need in order
+to join the group it was meant for.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:kubernetes-for-training:6}
+Four \omterm{def:dt:kubernetes-for-training:pod}{pods} each request 1~GiB of memory with a limit of 4~GiB, on a node with 8~GiB, and each reaches 3~GiB at its first save. Does the scheduler
+place them all? What happens at the first save, and which settings would you change?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:kubernetes-for-training:7}
+Run \texttt{exercises/preempt\_cost.py}: a gang of 64 \omterm{def:dt:kubernetes-for-training:pod}{pods} preempted at a random moment, with saves every 10, 30 or 60 minutes, and a save that
+does or does not fit the grace period. Explain the table. A cluster preempts this job twice a day; compare the saving from a longer grace period
+with the saving from more frequent saves, and say what each costs.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:kubernetes-for-training:8}
+A team of twelve trains models on 256 accelerators, serves the best ones on the same machines, and runs hundreds of small evaluation jobs a
+day. Would you give it Slurm, Kubernetes, or both? Say what each choice requires for the training runs to restart as gangs from checkpoints.
+\end{exercise}
+
+\section{Problem: The half-placed gang}\label{sec:dt:kubernetes-for-training:problem}
+
+\begin{problem}[{Weekend problem --- The half-placed gang}]\label{pb:dt:kubernetes-for-training:1}
+$k$ jobs of $g$ \omterm{def:dt:kubernetes-for-training:pod}{pods} each arrive together on $S$ free slots, with $S < kg$, and every \omterm{def:dt:kubernetes-for-training:pod}{pod} is placed alone, in a uniformly random order, until
+the slots are full. Call the result \emph{half-placed} when no job has all its $g$ \omterm{def:dt:kubernetes-for-training:pod}{pods} placed. \texttt{exercises/deadlock.py} computes what
+follows.
+
+\textbf{Part I: counting.}
+\begin{enumerate}
+\item Show that the placed \omterm{def:dt:kubernetes-for-training:pod}{pods} are a uniformly random subset of size $S$ of the $kg$ \omterm{def:dt:kubernetes-for-training:pod}{pods}, and that the probability of a half-placed result is
+the number of subsets of size $S$ that contain at most $g - 1$ \omterm{def:dt:kubernetes-for-training:pod}{pods} of each job, divided by $\binom{kg}{S}$.
+\item Compute it for 2 jobs of 4 on 6 slots by hand, and compare with the simulator over 400 seeds.
+\item Write the count as a recurrence over the jobs and compute it for the cases of the script's table. Why is it exactly 0 for 5 jobs of 4 on
+16 slots?
+\end{enumerate}
+
+\textbf{Part II: load and size.}
+\begin{enumerate}[resume]
+\item From \cref{fig:dt:kubernetes-for-training:charts}, how does the probability change with the load and with the size of the gangs at the
+same load? Explain the second effect.
+\end{enumerate}
+
+\textbf{Part III: what a gang scheduler recovers.}
+\begin{enumerate}[resume]
+\item Compare the share of slots held by complete jobs when the slots first fill, under pod-at-a-time placement and under gang placement.
+\item The model stops at the first fill. Describe a case in which pod-at-a-time placement is not half-placed at the first fill but becomes so
+later, as jobs finish and new \omterm{def:dt:kubernetes-for-training:pod}{pods} arrive.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:kubernetes-for-training:1}
+Why does the default Kubernetes scheduler handle distributed training jobs badly?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:kubernetes-for-training:2}
+How does a \omterm{def:dt:kubernetes-for-training:pod}{pod} of a distributed training job on Kubernetes learn its rank and the address of rank 0?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:kubernetes-for-training:3}
+One \omterm{def:dt:kubernetes-for-training:pod}{pod} of a 64-pod training job is killed when its node fails. What happens with a plain Job, and what should happen?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:kubernetes-for-training:4}
+Your training \omterm{def:dt:kubernetes-for-training:pod}{pods} keep ending with exit code 137. What do you check?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:kubernetes-for-training:5}
+Your team runs training and serving. Kubernetes or Slurm?
+\end{interviewq}

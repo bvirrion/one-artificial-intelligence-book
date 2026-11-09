@@ -1,0 +1,316 @@
+\chapter{Parameter-Efficient Fine-Tuning}\label{ch:pst:parameter-efficient-fine-tuning}
+
+Chapter~2 changed every one of the small model's 171\,264 parameters to teach it six kinds of task, and it paid for that with most of what pretraining had built. A large model fine-tuned the same way would be a full copy per task, and its optimiser would need memory for two more copies. This chapter trains a few thousand new numbers instead and leaves the model's own weights exactly as they were. The mechanism works to the last bit: the base model is untouched, and switching the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} off gives it back. Whether the few thousand numbers learn as much is a different question, and at our scale the answer is no, for a reason we can point to.
+
+\section{Too many parameters to change}\label{sec:pst:parameter-efficient-fine-tuning:change}
+
+If fine-tuning only needs to move a weight matrix in a few directions, the change it makes should be close to a matrix of low rank, in the sense of Book~1, chapter~7. We can check that on the run of chapter~2: fine-tune, subtract the weights before from the weights after, and take the singular values of each change.
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s01_spectrum.py}{1}{27}{A new file: fine-tune as in chapter~2, then the singular values of the change to every matrix of the two blocks.}\label{lst:pst:parameter-efficient-fine-tuning:spectrum}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s01_spectrum.txt}{For 90\,\% of its squared size, a change needs 12 to 43 of its 64 directions; a random matrix needs 33.}
+
+The changes to the query and key matrices are the most concentrated: 90\,\% of their squared size lies in 12 to 17 directions out of 64. The value, output and feed-forward changes are spread over 20 to 43, and the first block's feed-forward change is less concentrated than a random matrix of the same shape. \Cref{fig:pst:parameter-efficient-fine-tuning:spectrum} draws three of the spectra. So the change that full fine-tuning found here is not of rank 4. An \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} of rank 4 cannot copy it; it can only hope that some other change, of low rank, does the job nearly as well. Measuring that is the point of this chapter.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.8cm,ymode=log,xlabel={singular value, in order},ylabel={size, relative to the largest},
+  xmin=1,xmax=64,ymin=0.005,ymax=1.2,tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.03,0.03)},anchor=south west,draw=none,fill=white},legend cell align=left,
+  table/col sep=comma,grid=major,grid style={gray!20}]
+\addplot[omDef,very thick] table[x=i,y=query]{figdata/post-training/03-parameter-efficient-fine-tuning/spectrum.csv};
+\addplot[omThm,very thick,dashed] table[x=i,y=value]{figdata/post-training/03-parameter-efficient-fine-tuning/spectrum.csv};
+\addplot[orange!80!black,thick,dashdotted] table[x=i,y=feed_forward]{figdata/post-training/03-parameter-efficient-fine-tuning/spectrum.csv};
+\addplot[gray,thick,dotted] table[x=i,y=random]{figdata/post-training/03-parameter-efficient-fine-tuning/spectrum.csv};
+\legend{query change (block 1),value change (block 1),feed-forward change (block 2),random matrix}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Singular values of the changes full fine-tuning made in chapter~2, each divided by its largest, on a log scale. A random $64 \times 64$ matrix gives the dotted line. Data: \texttt{fig\_lora.py}.}\label{fig:pst:parameter-efficient-fine-tuning:spectrum}
+\end{omfigure}
+
+\begin{definition}[Parameter-efficient fine-tuning, adapter]\label{def:pst:parameter-efficient-fine-tuning:peft}
+\emph{Parameter-efficient fine-tuning}\index{parameter-efficient fine-tuning} trains a small set of parameters, new or chosen, and keeps the rest of a pretrained model frozen. An \emph{adapter}\index{adapter} is such a set of new parameters, added to a model to change its behaviour, and stored apart from it.
+\end{definition}
+
+The first \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} were small extra layers inserted in every block, trained alone; on GLUE, a standard benchmark of language tasks, they came within 0.4\,\% of full fine-tuning while adding 3.6\,\% of the parameters per task. Their cost is that every forward pass now runs the extra layers. The \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} of this chapter avoids that cost.
+
+\section{A low-rank update}\label{sec:pst:parameter-efficient-fine-tuning:lowrank}
+
+Keep the weight $W_0$ of a linear layer frozen, and add a branch that computes $\frac{\alpha}{r} BAx$, where $A$ is $r \times k$ and $B$ is $d \times r$. The branch passes the input through $r$ numbers, so the change it makes to the layer, $\frac{\alpha}{r}BA$, has rank at most $r$.
+
+\begin{definition}[Low-rank adaptation, LoRA]\label{def:pst:parameter-efficient-fine-tuning:lora}
+\emph{Low-rank adaptation}\index{low-rank adaptation}, or \emph{LoRA}\index{LoRA}, freezes a weight $W_0$ and learns its change as a product of two thin matrices, so that the layer computes $W_0x + \frac{\alpha}{r}BAx$. $A$ starts at random and $B$ at zero, $r$ is the rank and $\alpha$ a fixed constant.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,box/.style={draw,thick,minimum height=9mm,align=center,inner sep=3pt},
+  arr/.style={->,thick}]
+\node (x) at (0,0) {$x$};
+\node[box,fill=gray!12,minimum width=34mm] (W) at (3.6,0.9) {$W_0$, frozen\\[-1pt]\scriptsize $d \times k$};
+\node[box,fill=omThm!12,minimum width=14mm] (A) at (2.0,-1.0) {$A$\\[-1pt]\scriptsize $r \times k$};
+\node[box,fill=omThm!12,minimum width=14mm] (B) at (5.2,-1.0) {$B$\\[-1pt]\scriptsize $d \times r$};
+\node[draw,thick,circle,inner sep=1pt] (plus) at (7.2,0) {$+$};
+\node (y) at (8.6,0) {$y$};
+\draw[arr] (x) -- (0.8,0) |- (W.west);
+\draw[arr] (0.8,0) |- (A.west);
+\draw[arr] (A) -- node[above,font=\scriptsize] {$r$ numbers} (B);
+\draw[arr] (B.east) -| node[pos=0.25,below,font=\scriptsize] {$\times\,\alpha/r$} (plus.south);
+\draw[arr] (W.east) -| (plus.north);
+\draw[arr] (plus) -- (y);
+\node[font=\scriptsize,text=gray,align=left,anchor=west] at (9.0,0.9) {no gradient};
+\node[font=\scriptsize,text=omThm,align=left,anchor=west] at (9.0,-1.0) {trained;\\$B = 0$ at the start};
+\end{tikzpicture}
+
+\omcaption{A layer with a low-rank \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}. The input goes through the frozen weight as before, and through a narrow branch of $r$ numbers whose output is scaled by $\alpha/r$ and added. Because $B$ starts at zero, the branch adds nothing until it has trained.}\label{fig:pst:parameter-efficient-fine-tuning:branch}
+\end{omfigure}
+
+Here is the layer on its own, with a toy task: a frozen $64 \times 64$ weight, and a target that is that weight plus a change of rank 2.
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s02_lora_linear.py}{1}{20}{A new file: the adapted layer, the frozen map plus a branch of rank $r$ scaled by $\alpha/r$, with $B$ at zero.}\label{lst:pst:parameter-efficient-fine-tuning:layer}
+The rest of the file builds the toy task and trains only $A$ and $B$ on it.
+
+\enlargethispage{3\baselineskip}% keeps the box's last lines and caption on one page
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s02_lora_linear.py}{23}{41}{The rest of the file: the adapted layer checked at the start, then trained to a change of rank 2.}\label{lst:pst:parameter-efficient-fine-tuning:start}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s02_lora_linear.txt}{At the start the adapted layer is the frozen one, to the bit. Only $B$ has a gradient at first, and the change is learned exactly.}
+
+\section{Starting from zero}\label{sec:pst:parameter-efficient-fine-tuning:zero}
+
+The difference at the start is 0.0, not a small number: with $B = 0$ the branch adds zeros, and the adapted model is the base model until the first step. That is why we can trust any change in behaviour to the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}. The gradients show the other half of the design. The gradient of $A$ is $\frac{\alpha}{r}B^\top g\,x^\top$, where $g$ is the gradient at the layer's output, and it is zero while $B$ is. The gradient of $B$ is $\frac{\alpha}{r}g\,(Ax)^\top$, and it is not, because $A$ is random. So $B$ moves first, and then $A$ can.
+
+\begin{failure}{nolearn}{Both matrices at zero}\label{brk:pst:parameter-efficient-fine-tuning:zero}
+Zero looks like the safe start for both.
+\omcodes{code/post-training/03-parameter-efficient-fine-tuning/steps/s03_both_zero.py}{1-2,12-12}{In the file of \cref{lst:pst:parameter-efficient-fine-tuning:layer}, replace the line that draws $A$, and delete the import of \texttt{math}.}\label{lst:pst:parameter-efficient-fine-tuning:zerocode}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s03_both_zero.txt}{The loss never moves, and both gradients are exactly zero at every step.}
+Each gradient is a product with the other matrix, so both are zero, forever: no step, however long, leaves the starting point. Nothing crashes and nothing warns. The loss curve is a flat line, which is the only sign. Exactly one of the two must start non-zero, and it is $A$, so that the branch still starts at zero.
+\end{failure}
+
+Now the whole model. \texttt{lab.lora.add\_lora} freezes every parameter, then wraps the query, key, value and output matrices of every attention layer with an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} of rank 4. We record the base weights, train for 100 steps, and check two promises: no base weight changed, and switching the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} off gives back the base model's logits.
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s04_add_lora.py}{1}{27}{A new file: add the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters}, train 100 steps, and check that the base model is untouched.}\label{lst:pst:parameter-efficient-fine-tuning:addlora}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s04_add_lora.txt}{4\,096 trainable parameters, 2.3\,\% of the model. No base weight changed, and the logits with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} off are the base model's.}
+
+\begin{failure}{wrong}{Adapters without freezing}\label{brk:pst:parameter-efficient-fine-tuning:nofreeze}
+Wrap the layers by hand and forget to freeze the model first.
+\omcodes{code/post-training/03-parameter-efficient-fine-tuning/steps/s05_no_freeze.py}{3-3,14-18}{In the file of \cref{lst:pst:parameter-efficient-fine-tuning:addlora}, replace the call to \texttt{add\_lora} by a loop.}\label{lst:pst:parameter-efficient-fine-tuning:nofreezecode}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s05_no_freeze.txt}{Every parameter trains, every base tensor changes, and the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} switched off no longer gives the base model.}
+This run would train, and its task score might even look better than the real \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}'s, because it is full fine-tuning with a few extra numbers. Its first line says so, and the two checks catch it. Print the trainable count at the start of every \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} run, and keep the check that the base is untouched in the tests.
+\end{failure}
+
+\section{Measured against full fine-tuning}\label{sec:pst:parameter-efficient-fine-tuning:measured}
+
+Now the comparison that matters: the same 3\,000 examples and 1\,500 steps as chapter~2, three seeds each. Besides full fine-tuning and the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}, we add a control that any table of this kind needs: train only the output head, a cheap change that an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} should beat. The \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} and the head get a learning rate of $3 \times 10^{-3}$, full fine-tuning keeps chapter~2's $10^{-3}$. The last column is the loss of the stop token at the end of each reply in the suite, which we will need.
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s06_compare.py}{1}{15}{A new file: three ways to fine-tune, three seeds each, read from the cache of \texttt{lab.lora.lora\_trial}.}\label{lst:pst:parameter-efficient-fine-tuning:compare}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s06_compare.txt}{The \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} scores 0.14, full fine-tuning 0.55. The \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} stops on only 0.78 of the replies, and the stop token still costs it 4.5 nats.}
+
+The \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} beats the control, 0.14 against 0.10, and loses to full fine-tuning by a factor of four. Is that the rank, or the learning rate? A sweep of both answers it.
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s07_ranks.py}{1}{13}{A new file: ranks 1 to 16 with $\alpha = 8$ fixed, and two other learning rates at rank 4.}\label{lst:pst:parameter-efficient-fine-tuning:ranks}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s07_ranks.txt}{The score grows with the rank, slowly: 0.07 at rank 1, 0.23 at rank 16. The learning rate of the table is the best of three.}
+
+Each doubling of the rank buys a little, and rank 16 gives 0.23, with a wide spread over the seeds. The stop rate stays between 0.67 and 0.80 at every rank. \Cref{fig:pst:parameter-efficient-fine-tuning:params} puts all the runs of this section on one axis.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=6cm,xmode=log,xlabel={trainable parameters},ylabel={task score, median of 3 seeds},
+  xmin=400,xmax=600000,ymin=0,ymax=0.65,tick label style={font=\small},label style={font=\small},
+  table/col sep=comma,grid=major,grid style={gray!20}]
+\addplot[omThm,very thick,mark=*,nodes near coords,point meta=explicit symbolic,
+  nodes near coords style={font=\scriptsize,anchor=south east,text=black}] table[x=trainable,y=score,meta=label]{figdata/post-training/03-parameter-efficient-fine-tuning/ranks.csv};
+\addplot[only marks,mark=square*,omDef,nodes near coords,point meta=explicit symbolic,
+  nodes near coords style={font=\scriptsize,anchor=south east,text=black}] table[x=trainable,y=score,meta=label]{figdata/post-training/03-parameter-efficient-fine-tuning/others.csv};
+\addplot[only marks,mark=square*,omDef,nodes near coords,point meta=explicit symbolic,
+  nodes near coords style={font=\scriptsize,anchor=north,text=black}] table[x=trainable,y=score,meta=label]{figdata/post-training/03-parameter-efficient-fine-tuning/head.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Task score against the number of trained parameters. Circles: \omterm{def:pst:parameter-efficient-fine-tuning:lora}{LoRA} on attention at ranks 1 to 16. Squares: full fine-tuning, the head alone, and \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} with the head trained too. Data: \texttt{fig\_lora.py}.}\label{fig:pst:parameter-efficient-fine-tuning:params}
+\end{omfigure}
+
+\section{Where adapters go, and what they cannot do}\label{sec:pst:parameter-efficient-fine-tuning:head}
+
+The stop column points at the cause. In pretraining the stop token never occurred, so the row of the output head that scores it was pushed down at every step, and an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on attention never touches the head. To make the model stop, the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} must move the features so far towards that row that its score wins anyway, with a few thousand numbers. Full fine-tuning simply retrains the row. We place the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} elsewhere, and then let the head train beside it.
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s08_where.py}{1}{18}{A new file: the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on attention, on the feed-forward layers, on both, and each with the head trained too.}\label{lst:pst:parameter-efficient-fine-tuning:where}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s08_where.txt}{On the feed-forward layers alone the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} does worse; on both it does a little better. Training the head too lifts the stop rate to 1.00 and the score to 0.32 and 0.37.}
+
+Where the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} sits matters less than whether the head can move. On attention and feed-forward together it scores 0.21, still stopping on only 0.67 of the replies. With the head trained as well, the stop token's loss falls from about 4.5 nats to 0.4, every reply stops, and the score more than doubles, to 0.32. The head is 33\,792 numbers, eight times the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}, and alone it scored 0.10: neither part does much without the other. \Cref{exo:pst:parameter-efficient-fine-tuning:7} trains a single row of the head, the stop token's, and measures how much of the gap that closes.
+
+This is a property of the task as much as of the method. Our fine-tune asks the model to emit a token it was trained never to emit. Most fine-tunes of a large model do not: they reuse tokens the model already writes, and an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on attention can reach them. A fine-tune that adds a new special token, a new end-of-turn marker as in the LIMA paper file of chapter~2, has our problem, and the usual remedy is ours too: train that token's rows beside the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}.
+
+The \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}'s real promise is the base model. Each run below also measures the loss on chapter~2's held-out text after training, and for the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} switched off.
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s09_text.py}{1}{10}{A new file: the loss on held-out text after each kind of fine-tuning, one seed, with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on and off.}\label{lst:pst:parameter-efficient-fine-tuning:text}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s09_text.txt}{With the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} off, the loss is the base model's 2.872 exactly. Once the head is trained too, switching the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} off no longer gives the base model back.}
+
+The base model's loss on this text was 2.872 in chapter~2, and with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} switched off it is 2.872 again, to the last digit, because not one base weight changed. With the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on, it is 5.176, less damage than full fine-tuning's 6.757. The guarantee is gone as soon as anything outside the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} trains: with the head, the switched-off model has a loss of 5.033, because the head it uses is the fine-tuned one.
+
+Set this against chapter~2. Full fine-tuning at a lower rate, $3 \times 10^{-4}$, scored 0.41 with a text loss of 4.669, better on both counts than every \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} here with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on. On this model, then, the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} does not buy a better trade between task and text. What it buys is the switch, and the size of what must be stored.
+
+\section{Merging and swapping}\label{sec:pst:parameter-efficient-fine-tuning:merge}
+
+The branch costs a little at every forward pass. Since $W_0x + \frac{\alpha}{r}BAx = (W_0 + \frac{\alpha}{r}BA)x$, we can add the change into the weight once, and run the model as if it had never been adapted.
+
+\begin{definition}[Adapter merging]\label{def:pst:parameter-efficient-fine-tuning:merging}
+\emph{Adapter merging}\index{adapter merging} adds an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}'s change, $\frac{\alpha}{r}BA$ for \omterm{def:pst:parameter-efficient-fine-tuning:lora}{LoRA}, into the frozen weight it adapts, so that the model runs without the branch. Unmerging subtracts it again and gives back the base weight, up to rounding.
+\end{definition}
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s10_merge.py}{1}{31}{A new file: train an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}, then score it as a branch, merged, and unmerged.}\label{lst:pst:parameter-efficient-fine-tuning:merge}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s10_merge.txt}{The merged model scores what the branch scored, its logits agree to $5 \times 10^{-5}$, and unmerging gives back the base weights to $6 \times 10^{-8}$.}
+
+The merged model scores the same 0.14. Its logits differ from the branch's by at most $4.7 \times 10^{-5}$, against changes to the weights as large as 0.504: that is rounding, from adding the same numbers in another order. Unmerging subtracts the change and leaves the base weights within $6 \times 10^{-8}$ of where they were. So a merged \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} costs nothing at inference, which is the paper's claim, and it is exact here.
+
+\begin{failure}{wrong}{A merge without the scale}\label{brk:pst:parameter-efficient-fine-tuning:scale}
+Write the merge by hand, from the definition $W_0 + BA$ in the paper's first equation, and forget the factor $\alpha/r$.
+\omcodes{code/post-training/03-parameter-efficient-fine-tuning/steps/s11_wrong_scale.py}{4-4,9-13,29-29}{In the file of \cref{lst:pst:parameter-efficient-fine-tuning:merge}, add a merge of your own and call it.}\label{lst:pst:parameter-efficient-fine-tuning:scalecode}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s11_wrong_scale.txt}{The merged model scores 0.00, its logits move by up to 12.9, and unmerging leaves 0.252 in the base weights.}
+With $\alpha = 8$ and $r = 4$ the branch adds twice $BA$, so this merge adds half of the change the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} learned, and the model it makes is neither the base nor the adapted one: it scores 0.00. The unmerge, done correctly, then subtracts the full change and leaves minus half of it in the weights, so the mistake outlives the merge if the base was not kept. The check is the one \cref{lst:pst:parameter-efficient-fine-tuning:merge} prints: before any merged weights leave the run, compare their logits with the branch's on a batch.
+\end{failure}
+
+Merged weights serve one \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} at a time. Kept apart, \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} can be swapped on one base model at will. We train two, one on sums and comparisons, one on first letters and last words, from the same starting \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}, and load each in turn.
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s12_two_adapters.py}{1}{27}{A new file: two \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} for two jobs on one frozen model, each scored on both jobs.}\label{lst:pst:parameter-efficient-fine-tuning:two}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s12_two_adapters.txt}{Each \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} does its own job and nothing of the other's. With neither loaded, the model is the base and scores 0.00.}
+
+Each \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} scores on its own job, 0.64 on numbers and 0.35 on letters, and 0.00 on the other's. With the fresh \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}, whose $B$ is zero, the model is the base model again, and scores nothing. One copy of the model in memory serves both jobs, and a job costs 4\,096 numbers to store. The weakness of \cref{sec:pst:parameter-efficient-fine-tuning:head} is still there: they stop on 0.60 and 0.71 of the replies.
+
+\begin{failure}{crashes}{An adapted model's weights loaded into a plain one}\label{brk:pst:parameter-efficient-fine-tuning:statedict}
+Save the adapted model's state and load it into a plain model of the same shape, to serve it without \texttt{lab.lora}.
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s13_state_dict.py}{1}{19}{A new file: an adapted model, its state loaded into a plain one.}\label{lst:pst:parameter-efficient-fine-tuning:statedictcode}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s13_state_dict.txt}{The error names every key the plain model wanted and did not get, and every key it got and did not want.}
+Read the two lists side by side. The plain model wants \texttt{blocks.0.attention.query.weight}; the adapted state has the same weight one level down, under \texttt{query.linear.weight}, and two keys the plain model has no place for, \texttt{query.A} and \texttt{query.B}. The error is the loader being strict, which is what we want: with \texttt{strict=False} it would have loaded nothing into those layers and kept their random weights, and served a broken model in silence.
+\end{failure}
+
+The fix is to merge, rename, and drop the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}'s own keys.
+
+\omcodes{code/post-training/03-parameter-efficient-fine-tuning/steps/s14_export.py}{4-4,13-24}{In the file of \cref{lst:pst:parameter-efficient-fine-tuning:statedictcode}, replace the last lines: merge, rename the keys, drop $A$ and $B$, and load.}\label{lst:pst:parameter-efficient-fine-tuning:export}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s14_export.txt}{The plain model loads, computes the same logits, and is as large as the base model. The \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} alone is 4\,096 numbers.}
+
+\begin{definition}[Prefix tuning]\label{def:pst:parameter-efficient-fine-tuning:prefix}
+\emph{Prefix tuning}\index{prefix tuning} keeps a model frozen and trains a short sequence of vectors that every attention layer sees in front of the input, as if they were the keys and values of extra positions.
+\end{definition}
+
+\omterm{def:pst:parameter-efficient-fine-tuning:prefix}{Prefix tuning} is the other common family. Its authors report performance comparable to full fine-tuning on table-to-text and summarisation tasks, training 0.1\,\% of the parameters. It changes no weight at all, so there is nothing to merge, but its vectors take positions of the window, and every request pays for them in attention. \Cref{exo:pst:parameter-efficient-fine-tuning:6} counts both costs for our model.
+\section{What an adapter saves, measured}\label{sec:pst:parameter-efficient-fine-tuning:speed}
+
+An \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} is said to make training cheaper. We time it rather than assume it: a forward pass and a training step on a batch of 16, for the small and the base model, with and without an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} of rank 4 on attention, and the time to merge and unmerge it. The step also counts the numbers the optimiser keeps.
+
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s15_speed.py}{1}{20}{A new file: a timer that reports the median of forty calls.}\label{lst:pst:parameter-efficient-fine-tuning:timer}
+\omcode{code/post-training/03-parameter-efficient-fine-tuning/steps/s15_speed.py}{23}{53}{The same file, continued: time the four cases.}\label{lst:pst:parameter-efficient-fine-tuning:speed}
+\omoutput{code/post-training/03-parameter-efficient-fine-tuning/outputs/s15_speed.txt}{On the laptop, one thread: the forward pass is slower with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}, a training step is faster, and the optimiser keeps 42 to 58 times fewer numbers. A merge and unmerge take at most a tenth of a forward pass.}
+
+The forward pass is slower with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}, by 13\,\% on the small model and 29\,\% on the base one, because the branch is extra work and nothing is skipped. A training step is faster, by 15\,\% and 19\,\%: the backward pass still carries gradients through every layer, but it no longer computes the gradients of the frozen weights, and the optimiser updates 4\,096 or 16\,384 numbers instead of all of them. The large saving is the optimiser's state, two numbers per trained parameter for AdamW: 342\,528 against 8\,192 on the small model. At our size that is a few megabytes either way. At the paper's it is the difference between 1.2\,TB and 350\,GB of training memory, which is why the method exists. Merging and unmerging the whole \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} costs 0.3 milliseconds on the small model, a tenth of one forward pass, so swapping \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} between batches is cheap.
+\section{LoRA: what the paper did}\label{sec:pst:parameter-efficient-fine-tuning:paper}
+
+\begin{paperfile}{Hu et al., 2021, LoRA: Low-Rank Adaptation of Large Language Models}\label{pap:pst:parameter-efficient-fine-tuning:lora}
+\sfield{The problem} Fine-tuning every weight of a model of 175 billion parameters makes a full copy per task, and training it with Adam needs memory for the weights, their gradients and two optimiser states. Earlier efficient methods added layers, which slow every forward pass, or used up positions of the input.
+\sfield{The key idea} The change that fine-tuning makes to a weight may have a low ``intrinsic rank''. So freeze the weight $W_0$ and train the change as a product $BA$ of rank $r$.
+\sfield{The derivation} $h = W_0x + BAx$, with $A$ drawn at random and $B$ zero, so the change is zero at the start, and the branch scaled by $\alpha/r$. With Adam, tuning $\alpha$ is roughly tuning the learning rate, so the paper sets $\alpha$ to the first $r$ it tries and does not tune it. At deployment $W = W_0 + BA$ is computed once, so a merged model is exactly as fast as the original; switching tasks subtracts one $BA$ and adds another.
+\sfield{What actually mattered} Which matrices are adapted: with a fixed budget of parameters, adapting both the query and value matrices beat putting everything in one. A rank as small as one was enough for those two on the paper's GPT-3 tasks, while on a smaller model the best rank was 4 to 16. The study adapts attention only and leaves the feed-forward layers frozen. On GPT-3 the paper reports training memory falling from 1.2\,TB to 350\,GB, a checkpoint from 350\,GB to 35\,MB, and a training step 25\,\% faster.
+\sfield{What superseded it} Variants followed that change how the update is parameterised, or keep the frozen base in fewer bits. This chapter measures none of them.
+\sfield{A small reproduction} The mechanism reproduces exactly: a zero start, a frozen base whose bytes never change, a merge that agrees with the branch to rounding, swapping. The headline does not: at our scale an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on attention scores well below full fine-tuning, and the reason is visible, the stop token. Our model is 64 wide, so rank 4 is a sixteenth of full rank, not the paper's three-thousandth.
+\end{paperfile}
+
+\begin{dated}{2026-11}{LoRA at the scale of GPT-3 (not reproduced)}\label{dat:pst:parameter-efficient-fine-tuning:scale}
+The paper's largest model has 96 layers of width 12\,288 and 175 billion parameters. An \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} of rank 4 on its query and value matrices trains $96 \times 2 \times 4 \times (12\,288 + 12\,288) = 18\,874\,368$ numbers, about 9\,300 times fewer than the model, which the paper rounds to 18 million and ``roughly 10\,000$\times$''. At two bytes a number that is 37.7 million bytes, 36 binary megabytes, which the paper gives as 35\,MB. It also notes that storing 100 adapted models takes about 354\,GB, against 35\,TB for 100 full copies. None of this is measured here.
+\end{dated}
+All results of this chapter are measured here, on the small model and generated tasks, with three seeds where a comparison rests on them and one for the text losses and the merges. The timings are of one laptop thread. The paper's numbers at the scale of GPT-3 are not reproduced; the dated box computes what can be computed on paper.
+
+\begin{omsources}
+\item E.~J.~Hu et al., ``LoRA: low-rank adaptation of large language models'', arXiv:2106.09685, 2021.
+\item N.~Houlsby et al., ``Parameter-efficient transfer learning for NLP'', arXiv:1902.00751, 2019.
+\item X.~L.~Li and P.~Liang, ``Prefix-tuning: optimizing continuous prompts for generation'', arXiv:2101.00190, 2021.
+\item T.~B.~Brown et al., ``Language models are few-shot learners'', arXiv:2005.14165, 2020.
+\end{omsources}
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pst:parameter-efficient-fine-tuning:1}
+An \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} of rank $r$ on a $d \times k$ weight has $r(d + k)$ parameters. Check the 4\,096 of \cref{lst:pst:parameter-efficient-fine-tuning:addlora}, and every count of \cref{lst:pst:parameter-efficient-fine-tuning:ranks}. At what rank does an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on a $64 \times 64$ matrix have as many parameters as the matrix itself, and what is its rank then, as a matrix?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:parameter-efficient-fine-tuning:2}
+With $\alpha = 8$ held fixed, what is the scale $\alpha/r$ at each rank of \cref{lst:pst:parameter-efficient-fine-tuning:ranks}? Adam moves each entry of $A$ and $B$ by about the learning rate per step, whatever the size of its gradient. Use this to say why the paper keeps $\alpha$ fixed rather than the scale, and what would happen to the first steps at $r = 16$ if the scale were kept at 2 instead.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:parameter-efficient-fine-tuning:3}
+For $y = W_0 x + s\,BAx$ and a loss $L$, write the gradients of $L$ with respect to $A$ and $B$ in terms of $g = \partial L/\partial y$. Use them to explain the first line of \cref{lst:pst:parameter-efficient-fine-tuning:start}, where $A$'s gradient is zero and $B$'s is not, and the flat line of \cref{brk:pst:parameter-efficient-fine-tuning:zero}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:parameter-efficient-fine-tuning:4}
+Redo the paper's count on paper. A model has 96 layers of width 12\,288, and an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} of rank 4 sits on the query and value matrices of every layer. How many parameters does it train? How many times fewer than 175 billion, and how many megabytes at two bytes a number? Compare with the paper's 18 million and its 35\,MB.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:parameter-efficient-fine-tuning:5}
+\texttt{exercises/rank\_needed.py} repeats the toy of \cref{lst:pst:parameter-efficient-fine-tuning:start} with a change of rank 2 and of rank 16, and \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} of rank 1, 2, 4 and 16. Predict which runs reach a loss of zero before you run it. What does the residual loss of a rank-4 \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} against a rank-16 change measure?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:parameter-efficient-fine-tuning:6}
+\omterm{def:pst:parameter-efficient-fine-tuning:prefix}{Prefix tuning} keeps $p$ trained key and value vectors at the front of every attention layer. Count its parameters for our small model with $p = 8$, and compare with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} of \cref{lst:pst:parameter-efficient-fine-tuning:addlora}. What does the prefix cost that the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} does not, in a window of 64 positions?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:parameter-efficient-fine-tuning:7}
+\Cref{sec:pst:parameter-efficient-fine-tuning:head} blames the stop token for \omterm{def:pst:parameter-efficient-fine-tuning:lora}{LoRA}'s low score. Test it: \texttt{lab.lora.end\_row\_trial} trains the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} plus one row of the head, the stop token's, 64 numbers, and \texttt{exercises/end\_row.py} compares it with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} alone and with the whole head trained. How much of the gap does one row close? What does the rest of the gap tell you?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:parameter-efficient-fine-tuning:8}
+Two customers' requests arrive in one batch, each with its own \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}. Merged weights cannot serve both in one pass. \texttt{exercises/mixed\_batch.py} keeps the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} as branches and picks each row's $A$ and $B$ by index. Check that it agrees with running each \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} alone, then count its extra multiplications per token against a merged model, for rank $r$ and width $d$.
+\end{exercise}
+\section{Problem: The break-even count}
+
+\begin{problem}[{Weekend problem --- The break-even count}]\label{pb:pst:parameter-efficient-fine-tuning:1}
+A hundred customers each want the small model fine-tuned on their own tasks. One option keeps a full fine-tuned copy per customer. The other keeps one frozen base and an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} per customer, merged in when a customer's requests are served, or kept as a branch. Here we price both on this chapter's measurements, and find the number of customers above which \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} win. Use the laptop timings of \cref{lst:pst:parameter-efficient-fine-tuning:speed} and four bytes a number.
+
+\medskip\noindent\textbf{Part I --- Storage.}
+\begin{enumerate}
+\item How many bytes are a full copy of the small model, and an \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} of rank 4 on attention? The same for the base model, of width 128 and four blocks.
+\item Write the storage of $N$ customers under each option, and find the $N$ at which they are equal. Why is the answer so small, and what does it leave out?
+\item The paper's own numbers give 354\,GB for 100 adapted models against 35\,TB for 100 copies. Check the ratio against yours at $N = 100$. Why are the two ratios so different?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Swapping.}
+\begin{enumerate}[resume]
+\item A merged server switches customer by unmerging one \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} and merging the next. Read the cost of a merge and an unmerge from \cref{lst:pst:parameter-efficient-fine-tuning:speed}, and compare it with a forward pass on a batch of 16.
+\item Requests arrive in batches of 16, each batch from one customer chosen at random among $N$. What fraction of batches needs a switch? What share of the server's time goes to switching, for $N = 2$ and $N = 100$?
+\item A branch server never merges: every forward pass runs the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} beside the frozen weight. Count the extra multiplications per token for rank $r$ on $m$ matrices of width $d$, against a merged model, and give their share for our small model at $r = 4$.
+\item Which server would you run for $N = 100$ with mixed batches, and why can the merged server not serve a mixed batch in one pass?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Quality.}
+\begin{enumerate}[resume]
+\item The \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} costs task score. Read the gap between full fine-tuning and the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on attention from \cref{lst:pst:parameter-efficient-fine-tuning:compare}, and between full fine-tuning and the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} with the head from \cref{lst:pst:parameter-efficient-fine-tuning:where}.
+\item If the head is trained too, it becomes part of each customer's \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter}. Redo the storage of question~2 with it, and the break-even $N$.
+\item A customer pays in proportion to the task score their model reaches. Express the cost of choosing \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} as a fraction of revenue, using the median scores.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The count.}
+\begin{enumerate}[resume]
+\item A memory budget of $M$ bytes holds the models. How many customers can be served without reloading from disk under each option, for $M$ equal to ten full copies?
+\item Put the parts together: the \emph{break-even count} is the number of customers above which one base with \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} costs less, in storage and in serving time, than a copy per customer, at a stated loss of task score. Give it for the small model with the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on attention, and with the head.
+\item Which of your numbers would change at the paper's scale, and in which direction? Name the one that decides the answer there.
+\end{enumerate}
+\end{problem}
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{post-training}]\label{iq:pst:parameter-efficient-fine-tuning:1}
+What does \omterm{def:pst:parameter-efficient-fine-tuning:lora}{LoRA} train, and why is one of its two matrices initialised at zero? What goes wrong if both are?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{post-training, inference}]\label{iq:pst:parameter-efficient-fine-tuning:2}
+You merged a \omterm{def:pst:parameter-efficient-fine-tuning:lora}{LoRA} \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} into the base weights, and the merged model scores worse than the \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} did. What do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, research}]\label{iq:pst:parameter-efficient-fine-tuning:3}
+When would you choose full fine-tuning over \omterm{def:pst:parameter-efficient-fine-tuning:lora}{LoRA}, and what experiment would settle it for a given task?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:pst:parameter-efficient-fine-tuning:4}
+How would you serve a hundred customers' \omterm{def:pst:parameter-efficient-fine-tuning:lora}{LoRA} \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapters} on one base model, with requests from all of them arriving mixed?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training}]\label{iq:pst:parameter-efficient-fine-tuning:5}
+Your fine-tune introduces a new special token that the model must learn to emit. You train a \omterm{def:pst:parameter-efficient-fine-tuning:lora}{LoRA} \omterm{def:pst:parameter-efficient-fine-tuning:peft}{adapter} on the attention weights only. What do you expect, and what would you add?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, post-training}]\label{iq:pst:parameter-efficient-fine-tuning:6}
+Does \omterm{def:pst:parameter-efficient-fine-tuning:lora}{LoRA} reduce the compute of a training step? Where exactly do its savings in memory and time come from, and where do they not?
+\end{interviewq}

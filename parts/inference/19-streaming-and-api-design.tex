@@ -1,0 +1,311 @@
+\chapter{Streaming and API Design}\label{ch:inf:streaming-and-api-design}
+
+The user closes the tab five tokens into an answer of a hundred. The gateway notices at its next write, closes its connection to the engine, and moves on; the engine notices nothing and writes the other 95 tokens, for no one, in a slot another user is waiting for. Whether those 95 tokens are billed depends on who counts them, and the gateway, which counts what it sent, says seven. That one request has broken three of this chapter's rules, and the wire format has not come up yet. This chapter builds the layer between a user and chapter~16's engine: HTTP by hand, a stream of events, text that is whole characters, cancellation that reaches the worker, usage that the worker reports, and a retry that is not billed twice.
+
+\section{From a socket to a stream}
+
+An HTTP/1.1 request is lines of text: a request line, headers, a blank line, then a body whose length a header gives. A response is the same shape. Before using a library, write both by hand once, on a socket:
+
+\omcode{code/inference/19-streaming-and-api-design/steps/s01_http.py}{1}{19}{A new file: read a request from a socket, its line, its headers, and a body of the length they announce.}\label{lst:inf:streaming-and-api-design:read}
+\omcode{code/inference/19-streaming-and-api-design/steps/s01_http.py}{21}{49}{The rest of the file: a complete response whose length is written first, a thread for each connection, a handler, and one request sent by hand.}\label{lst:inf:streaming-and-api-design:http}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s01_http.txt}{Exact: every line of the response ends in a carriage return and a line feed, and the body is 54 bytes, as announced.}
+
+The response says its length before its body, so the server must have the whole body first. For a model's answer that is the whole generation: seconds of nothing, then everything. To send text as it is made, HTTP/1.1 has another way to frame a body.
+
+\begin{definition}[Chunked transfer encoding]\label{def:inf:streaming-and-api-design:chunked}
+\emph{Chunked transfer encoding}\index{chunked transfer encoding} is HTTP/1.1's framing of a body whose length is not known in advance: a series of chunks, each its size in hexadecimal on a line, then that many bytes and a line end, closed by a chunk of size zero. The response says \texttt{Transfer-Encoding: chunked} instead of a length.
+\end{definition}
+
+\omcodes{code/inference/19-streaming-and-api-design/steps/s02_chunked.py}{4-4,42-63}{In the file of \cref{lst:inf:streaming-and-api-design:http}, add a chunk writer and a handler that sends one chunk for each word, 5\,ms apart, then the empty chunk; replace the main with a streamed request.}\label{lst:inf:streaming-and-api-design:chunked}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s02_chunked.txt}{Exact: six chunks of three and four bytes, each with its size in hexadecimal, and the chunk of size zero that ends the body.}
+
+Each word goes out the moment it is written. Or should: \texttt{send\_chunk} writes three small pieces, and TCP has a rule about small pieces. Nagle's algorithm, from 1984, holds back a small segment while an earlier one is still unacknowledged, so that a terminal typing one character at a time does not flood a network with tiny packets; a receiver, for its part, may delay its acknowledgement in the hope of sending it with data. The Linux socket option \texttt{TCP\_NODELAY} turns the first rule off (source ledger). \Cref{lst:inf:streaming-and-api-design:nagle} measures both patterns a streaming server meets, with and without it: a chunk every 5\,ms in three writes, and fifty requests on one kept-alive connection, each written as a head and then a body.
+
+\omcode{code/inference/19-streaming-and-api-design/steps/s03_nagle.py}{1}{37}{A new file: a server thread and a connected client, with TCP\_NODELAY set on both or on neither; a server that streams 200 chunks, and one that answers 50 requests on one connection.}\label{lst:inf:streaming-and-api-design:nagle}
+\omcode{code/inference/19-streaming-and-api-design/steps/s03_nagle.py}{40}{58}{The rest of the file: the gap between complete chunks, and each request's time to its answer.}\label{lst:inf:streaming-and-api-design:naglemain}
+
+\begin{failure}{wrong}{A request in two writes}\label{brk:inf:streaming-and-api-design:nagle}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s03_nagle.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the stream is on time either way; a request written in two pieces waits 44\,ms without TCP\_NODELAY, against 0.08\,ms with it.}
+The stream is not the problem. A chunk every 5\,ms arrives every 5.1\,ms with Nagle on or off, because the client sends nothing back and acknowledges each segment at once. The request is the problem: a client that writes its head, then its body, then waits, has its body held back until the head is acknowledged, and the server, which has nothing to send until the body arrives, delays that acknowledgement. Each request waits 44\,ms, the receiver's delayed-acknowledgement timer; with \texttt{TCP\_NODELAY} it is answered in 0.08\,ms. \omterm{def:inf:anatomy-of-a-request:numbers}{Time to first token} is measured by the user from the request, so this is 44\,ms added to every request on a kept-alive connection. Set \texttt{TCP\_NODELAY} on every socket of a serving path, as chapter~16's worker and router already do, and write each message in one call.
+\end{failure}
+
+\Cref{fig:inf:streaming-and-api-design:nagle} draws the fifty requests. The first is answered at once: a connection starts in a mode that acknowledges every segment, and leaves it once traffic flows both ways.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5cm,xlabel={request on one connection},ylabel={time to its answer (ms)},xmin=0,
+  xmax=51,ymin=0,ymax=60,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=2,
+  /tikz/every even column/.append style={column sep=6pt}},legend cell align=left]
+\addplot[ocRed,thick,mark=*,mark size=1pt] table[x=request,y=nagle]{figdata/inference/19-streaming-and-api-design/measured_nagle.csv};
+\addlegendentry{Nagle on (the default)}
+\addplot[ocBlue,thick,mark=square*,mark size=1pt] table[x=request,y=nodelay]{figdata/inference/19-streaming-and-api-design/measured_nagle.csv};
+\addlegendentry{TCP\_NODELAY}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the time from the first byte of each of 50 requests on one connection to its answer, each request written as a head and a body, with Nagle's algorithm on and off. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_streaming.py}).}\label{fig:inf:streaming-and-api-design:nagle}
+\end{omfigure}
+
+\section{Server-sent events}
+
+Chunks carry bytes; a client needs messages. A browser's standard for a server that pushes messages down one long response is \omterm{def:inf:streaming-and-api-design:sse}{server-sent events}.
+
+\begin{definition}[Server-sent events]\label{def:inf:streaming-and-api-design:sse}
+\emph{Server-sent events}\index{server-sent events} (SSE) is a text format for a stream of messages from server to client over one HTTP response of type \texttt{text/event-stream}: each event is lines of \texttt{field:\ value}, chiefly \texttt{data:}, and a blank line ends it. The stream is UTF-8, and a client that loses the connection may reconnect with the last event's \texttt{id}.
+\end{definition}
+
+The gateway of \cref{lst:inf:streaming-and-api-design:gateway} is the server of \cref{lst:inf:streaming-and-api-design:chunked} in front of chapter~16's engine, serving BASE: it turns the prompt into ids with Book~5's tokeniser, sends them to the router, and writes each token that comes back as an event. The client parses events as the standard says: a \texttt{data:} line adds its value, a blank line ends the event, and a line with no colon names a field with no value, which a client ignores.
+
+\omcodes{code/inference/19-streaming-and-api-design/steps/s04_sse.py}{1-10,26-26,35-56}{In the file of \cref{lst:inf:streaming-and-api-design:chunked}, replace the imports, remove the complete response, and replace the handler: a chunk in one write, the router's tokens for a prompt, and a handler that writes each token's bytes as an event, then \texttt{[DONE]}.}\label{lst:inf:streaming-and-api-design:gateway}
+\omcode{code/inference/19-streaming-and-api-design/steps/s04_sse.py}{59}{83}{The rest of the file: a client that parses events, a request through \texttt{http.client}, which undoes the chunking, and the engine's text against the client's.}\label{lst:inf:streaming-and-api-design:client}
+
+\begin{failure}{wrong}{A token that contains a newline}\label{brk:inf:streaming-and-api-design:newline}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s04_sse.txt}{Exact: the engine's first token is two newlines; the client reads 24 events and loses them.}
+BASE's first token after this prompt is a paragraph break, \texttt{\textbackslash n\textbackslash n}, one token of two bytes. Written raw, its event is \texttt{data: } and a line end, then two more line ends: the first ends the \texttt{data:} line with an empty value, the second ends the event, the third is a blank line between events. The client sees an empty event and the paragraph break is gone, without any error. Any text in a format whose delimiters it may contain must be escaped; here the delimiter is the line end, and model output is full of them.
+\end{failure}
+
+The fix is to send a structured value: each event's data is a JSON object, and JSON writes a newline inside a string as the two characters \texttt{\textbackslash n}.
+
+\omcodes{code/inference/19-streaming-and-api-design/steps/s05_json.py}{54-55,75-75}{In the file of \cref{lst:inf:streaming-and-api-design:client}, replace each event's raw bytes with a JSON object, and read it back.}\label{lst:inf:streaming-and-api-design:json}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s05_json.txt}{Exact: the client's text is the engine's, paragraph break included.}
+
+\Cref{fig:inf:streaming-and-api-design:wire} shows one event as it crosses the wire: the chunk's frame around the event's frame around the JSON around the text. A token of two bytes costs 30 on the wire (\cref{exo:inf:streaming-and-api-design:1}), which at tens of tokens a second is nothing.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small\ttfamily,node distance=0pt]
+\node[draw=black!50,fill=black!8,minimum height=7mm,inner sep=3pt] (size) {18\textbackslash r\textbackslash n};
+\node[draw=ocBlue,fill=ocBlue!12,minimum height=7mm,inner sep=3pt,right=of size] (data) {data:\textvisiblespace};
+\node[draw=omDef,fill=omDef!12,minimum height=7mm,inner sep=3pt,right=of data] (json) {\{\textquotedbl text\textquotedbl:\textvisiblespace\textquotedbl\textbackslash\textbackslash n\textbackslash\textbackslash n\textquotedbl\}};
+\node[draw=ocBlue,fill=ocBlue!12,minimum height=7mm,inner sep=3pt,right=of json] (end) {\textbackslash n\textbackslash n};
+\node[draw=black!50,fill=black!8,minimum height=7mm,inner sep=3pt,right=of end] (crlf) {\textbackslash r\textbackslash n};
+\draw[decorate,decoration={brace,amplitude=4pt}] (size.north west) ++(0,2mm) -- node[above=4pt,font=\small\rmfamily] {chunk: size, then 24 bytes, then a line end} ([yshift=2mm]crlf.north east);
+\draw[decorate,decoration={brace,amplitude=4pt,mirror}] (data.south west) ++(0,-2mm) -- node[below=4pt,font=\small\rmfamily] {one event: a data line and a blank line} ([yshift=-2mm]end.south east);
+\draw[decorate,decoration={brace,amplitude=4pt,mirror}] ([yshift=-11mm]json.south west) -- node[below=4pt,font=\small\rmfamily] {the token, two newlines, as JSON} ([yshift=-11mm]json.south east);
+\end{tikzpicture}
+
+\omcaption{Follow one event of \cref{lst:inf:streaming-and-api-design:json} on the wire: the token \texttt{\textbackslash n\textbackslash n} as a JSON string, inside an SSE \texttt{data:} line and its blank line, inside an HTTP chunk of 0x18 = 24 bytes. A schematic; \textvisiblespace\ is a space.}\label{fig:inf:streaming-and-api-design:wire}
+\end{omfigure}
+
+\section{A token is not a character}
+
+The JSON fix calls \texttt{decode()} on each token's bytes, and every token BASE has written so far is ASCII. Book~5's tokeniser works on bytes: a character it never merged, such as \emph{é}, is two tokens of one byte each, and so is any character outside its training text. A stream that sends text must decide what to do with the first byte of a character whose second byte has not been made yet.
+
+\omcode{code/inference/19-streaming-and-api-design/steps/s06_split_char.py}{1}{12}{A new file: a French sentence, its tokens and their bytes, and the sentence streamed one token at a time, each token's bytes decoded alone.}\label{lst:inf:streaming-and-api-design:split}
+
+\begin{failure}{crashes}{A character split between two tokens}\label{brk:inf:streaming-and-api-design:split}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s06_split_char.txt}{Exact: \emph{é} is tokens 195 and 169; decoding 195 alone raises \texttt{UnicodeDecodeError}.}
+In UTF-8 a character takes one to four bytes, and the first byte says how many follow (source ledger). Byte \texttt{0xc3} starts a two-byte character, so alone it is \emph{unexpected end of data}. A server that decodes each token alone crashes on the first accented letter, or, with \texttt{errors=\textquotedbl replace\textquotedbl}, sends a replacement character in its place and then another for the orphaned second byte: two wrong characters instead of one right one. The SSE standard leaves no way out, since a stream is UTF-8 and nothing else.
+\end{failure}
+
+\begin{definition}[Incomplete character buffer]\label{def:inf:streaming-and-api-design:buffer}
+An \emph{incomplete character buffer}\index{incomplete character buffer} holds the leading bytes of a multibyte character at the end of what has been generated, and releases them only when the character is complete; a stream of text sends only whole characters, at the cost of holding at most three bytes.
+\end{definition}
+
+Python's incremental decoder is such a buffer. The same object can hold back one more thing. A \emph{stop string} ends an answer when it appears, and it can span tokens: \texttt{\textquotedbl{} point\textquotedbl} is four of BASE's tokens. A stream that sent each token as it came would have shown the user \texttt{\textquotedbl{} p\textquotedbl}, \texttt{\textquotedbl o\textquotedbl} and \texttt{\textquotedbl in\textquotedbl} before it saw the stop. So the detokeniser also holds any tail of its text that could be the start of the stop string:
+
+\omcode{code/inference/19-streaming-and-api-design/steps/s07_detok.py}{1}{34}{In the file of \cref{lst:inf:streaming-and-api-design:split}, replace the streaming: a detokeniser that releases whole characters only, and never a text that could begin its stop string; the sentence again, and a reply with and without a stop string.}\label{lst:inf:streaming-and-api-design:detok}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s07_detok.txt}{Exact: the first byte of each accented letter releases nothing and the second releases the letter; with the stop string, the three tokens that could begin it release nothing, and the fourth ends the answer.}
+
+Some tokens now release an empty string, and the gateway must not send an empty event for them; others release more than their own text. So the number of events a client receives is not the number of tokens generated, which matters in a moment, when someone counts them. \Cref{exo:inf:streaming-and-api-design:3} cuts four scripts, and in Hindi every character but the space is split; \cref{exo:inf:streaming-and-api-design:4} measures how often the stop string's buffer holds text back.
+
+\section{Cancellation}
+
+Now the opening of the chapter. \Cref{lst:inf:streaming-and-api-design:disconnect} gives the gateway the detokeniser and a reaction to a client that has gone: when a write to it fails, it stops reading from the router and closes that connection. A client reads five events and closes its connection, as a user closing a tab does; the worker's counters say what it computed:
+
+\omcode{code/inference/19-streaming-and-api-design/steps/s08_disconnect.py}{1}{14}{In the file of \cref{lst:inf:streaming-and-api-design:json}, add the imports and the detokeniser of \cref{lst:inf:streaming-and-api-design:detok}; record how many events each request's thread sent.}\label{lst:inf:streaming-and-api-design:disconnectstart}
+\omcode{code/inference/19-streaming-and-api-design/steps/s08_disconnect.py}{52}{66}{Replace the handler: send whole characters only, and when a write fails, close the generator, which closes the router's connection.}\label{lst:inf:streaming-and-api-design:disconnect}
+\omcode{code/inference/19-streaming-and-api-design/steps/s08_disconnect.py}{80}{103}{Replace the end of the file: a client that may close after a number of events, and two requests of 100 tokens, one read to the end and one left after 5 events.}\label{lst:inf:streaming-and-api-design:leave}
+
+\begin{failure}{wrong}{No \omterm{def:inf:streaming-and-api-design:cancel}{cancellation propagation}}\label{brk:inf:streaming-and-api-design:nocancel}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s08_disconnect.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the client read 5 events and left; the gateway noticed after 7; the worker computed all 100 tokens.}
+The gateway noticed: its writes failed after seven events, the first write after a close succeeding before the peer's reset comes back. It closed its connection to the router, and the router's next write to it failed too. Then nothing more: chapter~16's router never tells the worker, and the worker computes the remaining 93 tokens for nobody, in a slot and in \omterm{def:inf:kv-memory:paged}{KV blocks} that a waiting request could have used. Under load, every abandoned answer is a request refused or delayed. \Cref{fig:inf:streaming-and-api-design:waste} shows how much: with users leaving at a random point of their answer, half the abandoned answer on average is computed for nobody, so a fifth of users leaving wastes a tenth of all output tokens.
+\end{failure}
+
+\begin{definition}[Cancellation propagation]\label{def:inf:streaming-and-api-design:cancel}
+\emph{Cancellation propagation} \index{cancellation propagation} passes a request's cancellation from the layer that learns of it, usually the one that faces the client, through every layer below, down to the one that holds its resources, so that each stops its work and frees what it held. It is the reverse path of a request, and it needs a message on every hop.
+\end{definition}
+
+Our path has three hops. The gateway has a socket to the router and must say \emph{stop} on it without losing the ability to hear the answer, because the worker's last word will be the usage. Closing only the writing half of the socket does both: the router reads an end of input, and the gateway can still read. The router then sends \texttt{cancel id} to the worker on the same socket that carries its requests. The worker frees the request's slot and blocks at once and answers with its end line, which now carries the request's usage: prompt tokens, those of them found in the prefix cache, and output tokens computed. \Cref{fig:inf:streaming-and-api-design:path} shows the path.
+
+\omcodes{code/inference/19-streaming-and-api-design/steps/s09_router.rs}{24-24,35-47,54-58,77-97}{In the file of chapter~16's router, \texttt{lab/engine/router.rs} (\cref{lst:inf:project-a-small-serving-engine:dispatch}), change the worker's socket to one shared under a lock; keep the client's reader, and add a second thread that watches it: its next line or its end of input cancels the request, in the router's queue if it is there, at the worker if not.}\label{lst:inf:streaming-and-api-design:router}
+\omcodes{code/inference/19-streaming-and-api-design/steps/s09_router.rs}{109-109,122-122,135-136,159-159,184-184}{In the same file, add the lock to each write to the worker, pass on an end line that carries usage, and change the self-test's stand-in worker to the new end line.}\label{lst:inf:streaming-and-api-design:router2}
+\omcodes{code/inference/19-streaming-and-api-design/steps/s09_worker.cpp}{20-20,157-157,279-299,320-324}{In the file of chapter~16's worker, \texttt{lab/engine/worker.cpp} (\cref{lst:inf:project-a-small-serving-engine:main}), add a count of the prompt positions found in the cache; replace each request's end line with a usage line; add \texttt{cancel id}, which frees that request's blocks and slot and sends its usage line.}\label{lst:inf:streaming-and-api-design:worker}
+
+\omcodes{code/inference/19-streaming-and-api-design/steps/s10_cancel.py}{4-6,45-59}{In the file of \cref{lst:inf:streaming-and-api-design:leave}, add the usage read from the end line, and on \texttt{send(True)} close the socket's writing half.}\label{lst:inf:streaming-and-api-design:cancelgen}
+\omcodes{code/inference/19-streaming-and-api-design/steps/s10_cancel.py}{69-73,102-117}{Replace the reaction to a failed write: cancel and read on to the end line; start the engine of \cref{lst:inf:streaming-and-api-design:worker} and print each request's usage.}\label{lst:inf:streaming-and-api-design:cancel}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s10_cancel.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the abandoned request stops after 9 tokens, and its end line says so.}
+
+The worker now computes 9 tokens for the client that left after 5, against 100. The four extra are the cancellation's lag: the gateway's writes go on succeeding for two events after the client has gone, and the worker goes on writing while the cancellation travels down two hops. The usage line says 9 output tokens, which is what was computed. The engine of \cref{lst:inf:streaming-and-api-design:worker} also handles the request that never reached the worker: the router drops it from its queue and answers \texttt{end 0 0 0} (\cref{exo:inf:streaming-and-api-design:8}).
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,box/.style={draw=black!60,rounded corners=2pt,minimum width=2.6cm,minimum height=7mm,fill=black!4}]
+\node[box] (c) at (0,0) {client};
+\node[box] (g) at (0,-1.7) {gateway};
+\node[box] (r) at (0,-3.4) {router};
+\node[box] (w) at (0,-5.1) {worker};
+\foreach \a/\b/\t in {c/g/{closes its connection},g/r/{a write fails: \texttt{shutdown(SHUT\_WR)}},r/w/{end of input: \texttt{cancel id}}}
+  \draw[->,thick,ocRed] ([xshift=-6mm]\a.south) -- node[left=2pt,font=\footnotesize,text=ocRed] {\t} ([xshift=-6mm]\b.north);
+\foreach \a/\b/\t in {w/r/{\texttt{id end 10 0 9}: slot and blocks freed},r/g/{\texttt{end 10 0 9}}}
+  \draw[->,thick,ocBlue] ([xshift=6mm]\a.north) -- node[right=2pt,font=\footnotesize,text=ocBlue] {\t} ([xshift=6mm]\b.south);
+\node[right=4mm of g,font=\footnotesize,text=ocBlue] {records 9 output tokens to bill};
+\end{tikzpicture}
+
+\omcaption{Follow a cancellation down the engine of \cref{lst:inf:streaming-and-api-design:router,lst:inf:streaming-and-api-design:worker} and the usage back up: each hop learns of it from the one above, and the worker's end line is the only count of what was computed. A schematic; the numbers are those of \cref{lst:inf:streaming-and-api-design:cancel}'s run.}\label{fig:inf:streaming-and-api-design:path}
+\end{omfigure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.2cm,xlabel={users who leave early (\%)},ylabel={output computed for nobody (\%)},
+  xmin=0,xmax=50,ymin=0,ymax=28,tick label style={font=\small},label style={font=\small},grid=major,
+  grid style={gray!25},table/col sep=comma,legend style={font=\small,at={(0.02,0.98)},anchor=north west},
+  legend cell align=left]
+\addplot[ocRed,thick,mark=*,mark size=1.2pt] table[x=leave,y=none]{figdata/inference/19-streaming-and-api-design/waste.csv};
+\addlegendentry{no cancellation}
+\addplot[ocBlue,thick,mark=square*,mark size=1.2pt] table[x=leave,y=cancel]{figdata/inference/19-streaming-and-api-design/waste.csv};
+\addlegendentry{cancellation, 5 tokens late}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the share of all output tokens computed after their user left against the share of users who leave, each at a uniformly drawn point of the answer, on chapter~9's chat trace (1\,702 requests), without cancellation and with one that stops the worker 5 tokens after the user left. Exact, by seeded simulation (\texttt{fig\_streaming.py}).}\label{fig:inf:streaming-and-api-design:waste}
+\end{omfigure}
+
+\section{Backpressure}
+
+A user who reads slowly is the opposite problem: the tokens are wanted, but faster than they are taken. Somewhere they pile up. Backpressure, the term Book~9 owns, is the answer of each stage to a slower stage after it: slow down, buffer within a bound, or drop. Chapter~16 met the worst answer, a router that wrote to a slow client from the thread that read the worker, so that one client stopped every other; its router gives each client a thread and a channel, and the worker never waits. The tokens of a slow reader then wait in three places: its channel in the router, which has no bound, the gateway's thread, blocked in its write, and the kernel's socket buffers. \Cref{exo:inf:streaming-and-api-design:7} shrinks a slow reader's receive buffer to 4\,KiB and has it read nothing for 3 seconds: the other user's answer is untouched. At a hundred tokens of 30 bytes nothing is at risk. A server that streams long answers to many clients needs the bound the router lacks: a queue of so many events per client, and a rule for when it is full, which for a language model is to cancel the request, as if the client had left, since a stream cannot skip tokens.
+
+\section{Counting usage}
+
+A provider bills by tokens, so the count is part of the API. The gateway is the obvious place to count: it sees every event go out. \Cref{lst:inf:streaming-and-api-design:usage} sends ten requests, six of which leave early, and counts output tokens three ways.
+
+\begin{definition}[Usage accounting]\label{def:inf:streaming-and-api-design:usage}
+\emph{Usage accounting}\index{usage accounting} records, for each request, the tokens it consumed, in classes that are priced differently: prompt tokens, prompt tokens read from a cache, and output tokens, counted where they are computed and attached to the request whether it finished, stopped or was cancelled.
+\end{definition}
+
+\omcode{code/inference/19-streaming-and-api-design/steps/s11_usage.py}{105}{119}{In the file of \cref{lst:inf:streaming-and-api-design:cancel}, replace the main: ten requests of which six leave early; the output tokens counted from the events sent, from the worker's end lines, and from its counters.}\label{lst:inf:streaming-and-api-design:usage}
+
+\begin{failure}{wrong}{Usage counted from the events sent}\label{brk:inf:streaming-and-api-design:chunks}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s11_usage.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the events sent undercount the tokens computed, 499 against 521; the end lines agree with the worker.}
+Counting events undercounts by 22 tokens in ten requests: the tokens computed after each user left were never sent, and the gateway cannot count what it never saw. It is also wrong the other way for other text: an event is not a token, since a split character makes two tokens and one event, and a held stop string makes several. The worker's end lines add up to its own counter exactly, because they are the same count. Whether to bill the tokens a cancelled stream computed or only those it delivered is a business decision; the API must say which, and only the worker's count can support either.
+\end{failure}
+
+\section{Designing the API}
+
+One more failure lives between the client and the gateway. A connection drops after five events; the client does not know whether the server will finish, and sends the request again. Without anything to tie the two attempts together, the gateway cancels the first, bills its tokens, and generates and bills the second. An \omterm{def:inf:streaming-and-api-design:idempotency}{idempotency key} ties them.
+
+\begin{definition}[Idempotency key]\label{def:inf:streaming-and-api-design:idempotency}
+An \emph{idempotency key}\index{idempotency key} is a unique value a client sends with a request that is not safe to repeat, such as a POST, and sends again with each retry of it, so that the server performs the request once and answers every retry with the result of that one execution.
+\end{definition}
+
+\omcodes{code/inference/19-streaming-and-api-design/steps/s12_idempotency.py}{16-16,59-92}{In the file of \cref{lst:inf:streaming-and-api-design:usage}, keep a store of answers by key: a retry waits for the first execution and gets its events again; a request with a key whose client leaves is finished, not cancelled.}\label{lst:inf:streaming-and-api-design:key}
+\omcodes{code/inference/19-streaming-and-api-design/steps/s12_idempotency.py}{106-110,125-133}{Send the key as a header, and replace the main: a connection that drops after 5 events and a retry, without a key and with one.}\label{lst:inf:streaming-and-api-design:keymain}
+\omoutput{code/inference/19-streaming-and-api-design/outputs/s12_idempotency.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: without a key, two executions are billed; with one, a single execution of 100 tokens.}
+
+Without a key the user pays for the 14 tokens of an execution that was cancelled, and gets the answer from the start a second time. With a key the first execution runs to its end although its client has gone, because a retry is expected, and the retry receives the stored events; one execution, billed once. The key changes the disconnect policy: a request that may be retried is finished, one that may not is cancelled. The cost is a store of answers kept for as long as a retry may come, which at scale is real memory (\cref{exo:inf:streaming-and-api-design:6}).
+
+The gateway is now a small API. Written down, it is these decisions, each one met in this chapter:
+
+\begin{itemize}
+\item \textbf{Request.} A JSON body with the prompt or messages, \texttt{max\_tokens}, sampling parameters, stop strings and \texttt{stream}; an optional \texttt{Idempotency-Key} header.
+\item \textbf{Stream.} \texttt{text/event-stream}, one JSON object per event, text in whole characters only, typed events (text, usage, error) rather than a bare string, and an explicit last event.
+\item \textbf{Usage.} Prompt, cached and output tokens, from the worker, sent at the end of the stream and recorded for a cancelled stream too.
+\item \textbf{Errors.} A status code before the stream starts (bad request, rate limited, overloaded); an error event after it, since the status line has already been sent.
+\item \textbf{Limits.} The longest prompt and answer, a request and token rate per key (chapter~11's \omterm{def:inf:scheduling:bucket}{token bucket}), and a timeout on a client that does not read.
+\end{itemize}
+
+Two public APIs make these decisions in their own way (\cref{dat:inf:streaming-and-api-design:apis}); the header for idempotency is still a draft (\cref{dat:inf:streaming-and-api-design:draft}).
+
+\begin{dated}{2026-11}{Streaming in two public model APIs}\label{dat:inf:streaming-and-api-design:apis}
+Accessed 2026-11-07. OpenAI's Chat Completions reference says that with \texttt{stream} set the response is streamed as \omterm{def:inf:streaming-and-api-design:sse}{server-sent events}, and that with \texttt{stream\_options.include\_usage} an additional chunk is streamed before the \texttt{data: [DONE]} message, whose \texttt{usage} field holds the token usage for the entire request, the other chunks carrying a null \texttt{usage}; if the stream is interrupted, the final usage chunk may not be received. Anthropic's streaming documentation describes a flow of named events: \texttt{message\_start}, then for each content block \texttt{content\_block\_start}, \texttt{content\_block\_delta} events and \texttt{content\_block\_stop}, then \texttt{message\_delta} events, whose \texttt{usage} counts are cumulative, then \texttt{message\_stop}; \texttt{ping} events may appear anywhere, and an error such as \texttt{overloaded\_error} can arrive as an event in the stream.
+\end{dated}
+
+\begin{dated}{2026-11}{The Idempotency-Key header}\label{dat:inf:streaming-and-api-design:draft}
+Accessed 2026-11-07. The IETF HTTPAPI working group's draft \emph{The Idempotency-Key HTTP Header Field} is at version 08, updated 2026-10-22, an active Internet-Draft and not an RFC. It defines the header for making non-idempotent methods such as POST fault-tolerant, and says a server should answer 409 Conflict when a request with the same key is still being processed, and 422 when a key is reused with a different payload.
+\end{dated}
+
+\section{What the chapter measured}
+
+\textbf{Exact.} HTTP/1.1 requests, responses and chunks on the wire; an SSE stream that loses a newline token when it sends raw text, and keeps it as JSON; a split UTF-8 character's crash and the buffer that fixes it; a stop string held back over four tokens; the waste of abandoned answers on a chat trace, without cancellation and with it.
+
+\textbf{Measured on the laptop.} 44\,ms added to every request written in two pieces on a kept-alive connection without \texttt{TCP\_NODELAY}, and no effect on a stream; 100 tokens computed for a client that read 5, and 9 once the cancellation reaches the worker; usage counted from events 22 tokens short of the worker's count in ten requests; a retry billed twice without an \omterm{def:inf:streaming-and-api-design:idempotency}{idempotency key} and once with it.
+
+\textbf{Not measured here.} Real networks, browsers, proxies that buffer a stream, HTTP/2, and any real provider's billing.
+
+\begin{omsources}
+\item WHATWG, \emph{HTML Living Standard}, section ``\omterm{def:inf:streaming-and-api-design:sse}{Server-sent events}''; RFC 9112, \emph{HTTP/1.1}, section 7.1, chunked transfer coding; RFC 3629, \emph{UTF-8, a transformation format of ISO 10646} (2003); RFC 896, J. Nagle, \emph{Congestion Control in IP/TCP Internetworks} (1984); Linux \texttt{tcp(7)} manual page; all read, accessed 2026-11-07.
+\item OpenAI API reference, Chat Completions, create; Anthropic, Claude documentation, Streaming messages; IETF, draft-ietf-httpapi-idempotency-key-header-08; all read, accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:streaming-and-api-design:1}
+\texttt{exercises/ex1\_overhead.py} prints the bytes on the wire of one event, as \cref{lst:inf:streaming-and-api-design:json} writes it, for four tokens. Run it. At 50 tokens a second, how many bytes a second does one stream cost, and when would the framing matter?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:streaming-and-api-design:2}
+\texttt{exercises/ex2\_parser.py} feeds five streams that the SSE standard allows to the client's parser of \cref{lst:inf:streaming-and-api-design:client}. Run it. Which does the parser get right, which does it get wrong, and what would the server of this chapter have to send for each mistake to matter?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:streaming-and-api-design:3}
+\texttt{exercises/ex3\_scripts.py} cuts a sentence in English, French, Hindi and emoji with BASE's tokeniser and counts the characters split across tokens. Run it. Why is every Hindi character split, and how many bytes can the buffer of \cref{def:inf:streaming-and-api-design:buffer} hold at most?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:streaming-and-api-design:4}
+\texttt{exercises/ex4\_holdback.py} runs BASE's greedy replies to ten prompts through the detokeniser of \cref{lst:inf:streaming-and-api-design:detok} with three stop strings, and counts the tokens whose text is held back. Run it. What sets the cost of a stop string, and which stop strings should an API refuse?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:streaming-and-api-design:5}
+Users leave at a uniformly drawn point of their answer. Show that a share $a$ of users leaving wastes a share of about $a/2$ of the output tokens, then check it with \texttt{exercises/ex5\_waste.py}, which also gives the waste with a cancellation that lags by 1, 5 and 20 tokens. Where in the stack does the lag come from, and which part of it could you remove?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:streaming-and-api-design:6}
+An API keeps each \omterm{def:inf:streaming-and-api-design:idempotency}{idempotency key}'s answer for 24 hours. \texttt{exercises/ex6\_store.py} sizes the store for three services. Run it. What would you store instead of the events, and what does the draft of \cref{dat:inf:streaming-and-api-design:draft} let you answer instead of waiting for the first execution?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:streaming-and-api-design:7}
+\texttt{exercises/ex7\_slow\_reader.py} runs the gateway and engine of \cref{lst:inf:streaming-and-api-design:keymain} with one user who reads nothing for 3 seconds through a receive buffer of 4\,KiB, and one who reads normally. Run it. Where do the slow user's tokens wait, and why does the other not notice? Were the answer 20\,000 tokens, which BASE's context of 128 does not allow, what would happen at each place they wait?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:streaming-and-api-design:8}
+\texttt{exercises/ex8\_cancel\_queued.py} starts the engine of \cref{lst:inf:streaming-and-api-design:worker} with one slot, queues four requests, then sends a fifth and leaves after 10\,ms. Run it. What does the fifth receive, and what did the worker compute? Read \texttt{cancel} in \cref{lst:inf:streaming-and-api-design:router}: what happens if the cancel arrives just as the dispatcher takes the request from the queue?
+\end{exercise}
+
+\section{Problem: The cost of being polite}
+
+\begin{problem}[{Weekend problem --- The cost of being polite}]\label{pb:inf:streaming-and-api-design:1}
+A service serves chapter~9's chat trace. Some users leave before the end of their answer, and compute costs \$2 per million output tokens computed, an assumed price. \texttt{exercises/pb\_polite.py} computes what the parts use; reason through each first.
+
+\textbf{Part I --- The waste.} For 10, 20 and 30\,\% of users leaving, what share of output is computed for nobody without cancellation, and with a cancellation 5 tokens late? What is each worth in a month at this rate, and at a thousand times the traffic?
+
+\textbf{Part II --- What to bill.} With 20\,\% leaving, compare the tokens delivered with the tokens computed. Which would you bill, and what must the API documentation say about a cancelled stream?
+
+\textbf{Part III --- A client that leaves on purpose.} A client opens 100 streams a second, each with \texttt{max\_tokens} 2\,048, and closes each at its first token. What does it cost the service per second without cancellation, with it, and with a limit of 10 requests a second per key? Which limit bounds the damage when cancellation fails?
+
+\textbf{Part IV --- The contract.} Write the part of the API's documentation that covers cancellation, usage and retries, in five sentences a client developer can act on.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:streaming-and-api-design:1}
+Why do model APIs stream with \omterm{def:inf:streaming-and-api-design:sse}{server-sent events} rather than WebSockets or one long response?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:streaming-and-api-design:2}
+A user closes the tab mid-answer. Trace what should happen from the browser to the GPU, and say what breaks if one hop does not pass it on.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:streaming-and-api-design:3}
+How would you bill a stream that was cancelled after 40 of its 500 tokens, and where would the count come from?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:streaming-and-api-design:4}
+A streaming client shows garbled characters for some languages only. What is the likely bug, and the fix?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:inf:streaming-and-api-design:5}
+Every request on a kept-alive connection takes 40\,ms longer than on a fresh one. What do you suspect, and how do you confirm it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:streaming-and-api-design:6}
+A client retries a generation after a dropped connection. How do you avoid generating and billing it twice?
+\end{interviewq}

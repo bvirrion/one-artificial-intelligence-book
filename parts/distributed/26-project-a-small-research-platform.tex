@@ -1,0 +1,511 @@
+\chapter{Project: A Small Research Platform}\label{ch:dt:project-a-small-research-platform}
+
+A results table has four rows, and the best of them is a run that a colleague launched last night. Its validation loss is 5.2314, better
+than anything the sweep found, and the setting it used is one the sweep already tried. Nobody changed the code. Before anyone believes
+it, the table itself should say what is wrong with it: that this run read a different file under the same name, and that it is one seed.
+This chapter builds the one tool that can say so. It launches a run from a config, queues it with others, starts its ranks, records it,
+survives a kill, compares runs with their uncertainty, and runs any of them again. Each piece was built in an earlier chapter; here they
+become one program, \texttt{lab/researchkit.py}, and one acceptance test that runs on this laptop in under five minutes.
+
+\section{The acceptance test}\label{sec:dt:project-a-small-research-platform:acceptance}
+
+The platform is done when one script, \cref{lst:dt:project-a-small-research-platform:accept1}, prints five passes:
+
+\begin{enumerate}
+\item \textbf{Launch.} Runs created from a config finish, and every rank of each ends with the same weights.
+\item \textbf{Queue.} More processes are asked for than the limit of four, and no more than four ever run at once, by the runs' own
+records.
+\item \textbf{Restart.} A run whose rank 0 is killed mid-run ends with the weights of the same run untouched, and its second attempt
+resumed from the last checkpoint, not from step zero.
+\item \textbf{Reproduce.} A run started again from its record ends with the same bytes, and nothing the record holds has changed.
+\item \textbf{Planted.} A run on data that was changed in place, under the same name, is flagged by the comparison, not ranked as a
+winner.
+\end{enumerate}
+
+The tests of the chapter run the same five checks in a smaller form, and then run them against three platforms broken on purpose: one
+that records no data hash, one whose queue has no limit, one that restarts from step zero. Each broken platform must fail its check. A
+test that passes on a broken platform is not testing it.
+
+\begin{definition}[Research platform]\label{def:dt:project-a-small-research-platform:platform}
+A \emph{research platform}\index{research platform} is the single tool through which a team launches, queues, runs, records, compares
+and reproduces its training runs, so that every number on a results table can be traced to the config, data, code and environment that
+produced it, and checked by running it again.
+\end{definition}
+
+\Cref{fig:dt:project-a-small-research-platform:parts} shows the pieces and the files they leave. Everything runs on one machine: the
+model is a TinyGPT of width 32 on the sample corpus, 60 steps a run, a few seconds each. The numbers are real and say nothing about
+scale; what the chapter tests is the plumbing, which is the same at any size.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,node distance=0.35cm,execute at begin node={\hyphenpenalty=10000},
+  part/.style={draw,rounded corners,fill=omMeth!12,align=center,text width=2.6cm,minimum height=1.1cm},
+  file/.style={draw,fill=omDated!15,align=left,text width=3.7cm,font=\scriptsize\ttfamily},
+  arr/.style={->,thick}]
+\node[part] (create) at (0,0) {\textbf{create}\\ \texttt{lab.configs}, \texttt{lab.tracker}};
+\node[file,text width=1.6cm,align=center,left=0.9cm of create] (cfg) {cfg.json\\ key=value};
+\node[part] (queue) at (3.9,0) {\textbf{Queue}\\ first come, at most 4 processes};
+\node[part] (sup) at (7.8,0) {\textbf{supervise}\\ one process a run, up to 3 attempts};
+\node[part,anchor=north] (ranks) at (7.8,-1.5) {\textbf{ranks 0..3}\\ \texttt{lab.ddp}, \texttt{lab.checkpoint}};
+\node[file,anchor=north] (disk) at (3.2,-1.5) {root/<id>/run.json\\ \quad schema, config, hashes,\\ \quad lock, result\\
+  root/<id>/metrics.jsonl\\ root/<id>/attempts.jsonl\\ root/<id>/ckpt.pt\\ root/<id>/rank<r>.err};
+\node[part,anchor=north] (cmp) at (-1.8,-1.5) {\textbf{compare}\\ \textbf{reproduce}\\ read the records};
+\draw[arr] (cfg) -- (create);
+\draw[arr] (create) -- node[above,font=\scriptsize]{queued} (queue);
+\draw[arr] (queue) -- node[above,font=\scriptsize]{a port} (sup);
+\draw[arr] (sup) -- node[right,font=\scriptsize,align=left]{starts, kills,\\ restarts} (ranks);
+\coordinate (w) at ([yshift=-0.4cm]disk.north east);
+\coordinate (r) at ([yshift=-0.4cm]disk.north west);
+\draw[arr] (ranks.west |- w) -- node[above,font=\scriptsize]{write} (w);
+\draw[arr] ([xshift=1.1cm]create.south) -- ([xshift=1.1cm]create.south |- disk.north);
+\draw[arr] (r) -- node[above,font=\scriptsize]{read} (cmp.east |- r);
+\end{tikzpicture}
+
+\omcaption{The platform's parts, each in \texttt{lab/researchkit.py}, and the files a run leaves under its root. Every
+command after \texttt{create} reads and writes only those files: nothing about a run lives in a process's memory.}\label{fig:dt:project-a-small-research-platform:parts}
+\end{omfigure}
+
+\section{Stage 1: launch from a config}\label{sec:dt:project-a-small-research-platform:launch}
+
+A run is described by one frozen dataclass. Its fields are everything that decides the numbers of a run, and nothing else: no path to
+write to, no name for a dashboard. The last field is a fault to inject, which stage~5 needs; it is part of the config so that a run that
+was killed on purpose says so in its record.
+
+\omcode{code/lab/researchkit.py}{30}{45}{\texttt{lab/researchkit.py}: the schema of its records, the ports it may use, and a run's config,
+with its defaults.}\label{lst:dt:project-a-small-research-platform:config}
+
+Creating a run resolves the config in layers, as in chapter~\ref{ch:dt:configs-and-reproducibility}: the file first, then the overrides
+of the command line, with unknown keys refused. It then starts a record with \texttt{lab.tracker} from
+chapter~\ref{ch:dt:experiment-tracking}, which draws the \omterm{def:dt:experiment-tracking:runid}{run identifier} and hashes the data file and the code, and adds four fields of its
+own: the schema of the record, the \omterm{def:dt:configs-and-reproducibility:hash}{config hash}, a status, and the installed versions of the two libraries that decide the bits, a small
+\omterm{def:dt:configs-and-reproducibility:lockfile}{lockfile}. Nothing runs yet.
+
+\omcode{code/lab/researchkit.py}{62}{84}{\texttt{lab/researchkit.py}: the files whose code decides a run's numbers, the schema check every
+reader calls, and \texttt{create}.}\label{lst:dt:project-a-small-research-platform:create}
+
+The first step is a new file. It writes a config file, launches it from the command line with one override, as a user would, and prints
+what the run left behind.
+
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s01_launch.py}{1}{23}{A new file: a config, one command, and the
+record it leaves.}\label{lst:dt:project-a-small-research-platform:launch}
+\omoutput{code/distributed/26-project-a-small-research-platform/outputs/s01_launch.txt}{A run directory of five files and a record that
+names its config, data, code, versions and result. The identifier is random, so it is not printed.}
+
+The identifier has 12 hex digits, 48 random bits, as in chapter~\ref{ch:dt:experiment-tracking}. The record says the run finished, holds
+\omterm{def:dt:configs-and-reproducibility:hash}{config hash} cb4b3223d09b, and ends with a validation loss of 5.308253. The data hash covers the corpus file and its name; the code hash
+covers 7 files, the platform and the six modules of \texttt{lab} it trains with. The result holds only what the run computed; the machine
+is in the environment section, by its architecture, system and thread count, never by its name.
+
+\section{Stage 2: a queue}\label{sec:dt:project-a-small-research-platform:queue}
+
+A laptop with four cores runs four training processes well and eight badly. The queue holds runs in the order they were submitted and
+starts the first while its ranks fit under the limit; a run that needs more processes than the limit allows is refused at submission,
+since it would wait forever. Each run with more than one rank gets a port from the platform's block, and gives it back when it ends.
+
+\omcode{code/lab/researchkit.py}{165}{195}{\texttt{lab/researchkit.py}: the queue. One \texttt{supervise} process per running run; the
+limit counts ranks, not runs.}\label{lst:dt:project-a-small-research-platform:queuecode}
+
+The step submits seven runs that need nine processes in all, then reads back, from each run's own record of its attempts, when it ran.
+
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s02_queue.py}{1}{32}{A new file: seven runs, nine processes, a limit
+of four, and the largest number running at once, from the records.}\label{lst:dt:project-a-small-research-platform:queuestep}
+\omoutput{code/distributed/26-project-a-small-research-platform/outputs/s02_queue.txt}{All seven finish, and never more than four
+processes run at once.}
+
+The check reads the records rather than trusting the queue's own bookkeeping. A queue that counted wrong would also report wrong, and the
+records are written by the processes that ran. This queue serves runs strictly in order: a run of four ranks at the head waits for all four
+slots, and the one-rank runs behind it wait too, though one slot may be free. That is head-of-line blocking, the price of a simple queue
+that never starves a large run; exercise~2 measures it, and chapter~\ref{ch:dt:scheduling-a-shared-cluster}'s backfilling is the
+repair.
+
+\section{Stage 3: four ranks}\label{sec:dt:project-a-small-research-platform:ranks}
+
+A rank is one process. It reads its run's record, never its arguments, for the config: the record is the only description of the run.
+It builds the model and an optimiser from the run's seed, loads the checkpoint if one exists, joins the other ranks through
+\texttt{lab.ddp} from chapter~\ref{ch:dt:project-ddp-from-scratch}, and trains. All ranks draw the same global batch from the same
+generator and keep their own slice, so that one rank with a batch of 32 and four ranks with 8 each see the same windows.
+
+\omcode{code/lab/researchkit.py}{87}{123}{\texttt{lab/researchkit.py}: one rank of a run. Rank 0 saves, logs, and kills itself if the
+config asks.}\label{lst:dt:project-a-small-research-platform:rank}
+
+Only rank 0 writes the checkpoint. With \omterm{def:dt:data-parallelism:dp}{data parallelism} every rank holds the same weights, so one copy is the whole state; the \omterm{def:dt:distributed-checkpoints:sharded}{sharded
+checkpoints} of chapter~\ref{ch:dt:distributed-checkpoints} are for states no rank holds alone. The step runs one setting twice: on one
+rank with 32 windows a step, and on four ranks with 8.
+
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s03_ranks.py}{1}{15}{A new file: the same global batch on one rank
+and on four.}\label{lst:dt:project-a-small-research-platform:ranks}
+\omoutput{code/distributed/26-project-a-small-research-platform/outputs/s03_ranks.txt}{The same validation loss to six digits, and two
+different fingerprints of the weights.}
+
+Both runs end at a validation loss of 5.250977, and their weights differ: 2f8aca4e4d2c on one rank, cccea4142789 on four. Nothing is
+wrong. The four ranks average four gradients of 8 windows where the single rank computes one gradient of 32, and floating-point sums in
+another order round differently, as chapter~\ref{ch:dt:project-a-fault-tolerant-trainer} showed. The weights are equal to about
+$5 \times 10^{-7}$ (exercise~6), not to the bit. The consequence for the platform is a rule: the \omterm{def:dt:collectives-from-scratch:rank}{world size} is part of the config,
+and a reproduction must use the one recorded. It does, since \texttt{reproduce} starts from the record.
+
+\section{Stage 4: tracking}\label{sec:dt:project-a-small-research-platform:tracking}
+
+Every rank writes to the run's metrics file through \texttt{lab.tracker}, whose lines are appended whole and whose reader skips a torn
+last line. Rank 0 alone logs the loss, every ten steps; at the end every rank logs the fingerprint of its weights, and rank 0 adds the
+validation loss. When the ranks have exited, the supervisor reads those last lines and writes the verdict into the record.
+
+\omcode{code/lab/researchkit.py}{155}{162}{\texttt{lab/researchkit.py}: the end of \texttt{supervise}. The result is what the ranks
+wrote, and whether they agree.}\label{lst:dt:project-a-small-research-platform:verdict}
+
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s04_tracking.py}{1}{15}{A new file: what a four-rank run left in the
+tracker.}\label{lst:dt:project-a-small-research-platform:tracking}
+\omoutput{code/distributed/26-project-a-small-research-platform/outputs/s04_tracking.txt}{Six loss lines from rank 0, one fingerprint
+from each rank, all equal.}
+
+The loss falls from 6.131 at step 10 to 5.255 at step 50 and ends at 5.348, the loss of one batch of 32 windows, which is noisy. All four
+ranks end with weights cccea4142789, and no line was torn. A rank whose fingerprint differed from the others would set
+\texttt{ranks\_agree} to false, and the comparison of stage~6 would flag every row it is in: chapter~\ref{ch:dt:keeping-workers-consistent}'s
+silent divergence, caught at the only moment it costs nothing to check.
+
+\section{Stage 5: surviving a kill}\label{sec:dt:project-a-small-research-platform:kill}
+
+The supervisor is the parent of a run's ranks. It starts them, waits until all have exited or any has failed, and if one failed, kills
+the others, which would otherwise wait for it until their timeout, and starts them all again: a \omterm{def:dt:elastic-and-fault-tolerant-training:gang}{gang restart}, as in
+chapter~\ref{ch:dt:elastic-and-fault-tolerant-training}. The new attempt resumes from the checkpoint. Each attempt adds a line to the
+run's attempts file with its exit codes.
+
+\omcode{code/lab/researchkit.py}{126}{154}{\texttt{lab/researchkit.py}: \texttt{supervise}, up to three attempts, each one a gang of
+ranks.}\label{lst:dt:project-a-small-research-platform:supervise}
+
+The step runs the same four-rank run twice, once untouched and once with rank 0 killed by \texttt{SIGKILL} before step 37. That is a
+\omterm{def:dt:testing-ml-code:fault}{fault-injection test} in the sense of chapter~\ref{ch:dt:testing-ml-code}: the fault is real, a process dies without warning and without
+writing anything, and the test checks the outcome, not the code path.
+
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s05_kill.py}{1}{19}{A new file: one run untouched, one killed at
+step 37, and what each recorded.}\label{lst:dt:project-a-small-research-platform:kill}
+\omoutput{code/distributed/26-project-a-small-research-platform/outputs/s05_kill.txt}{The killed run needed two attempts and ends with
+the same weights as the untouched run.}
+
+The first attempt ended with exit codes $-9$ on all four ranks: rank 0 was killed by the signal, and the supervisor killed the three others.
+The second attempt ended with four zeros, and the weights are cccea4142789, those of the untouched run. The loss lines tell where the second
+attempt began: the first logged steps 10, 20 and 30, the second steps 40, 50 and 60, so it resumed from the checkpoint of step 30 and did
+the seven steps from 30 to 37 twice. Its losses at 40, 50 and 60 are those of the untouched run, as \cref{fig:dt:project-a-small-research-platform:kill}
+draws.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=8.6cm,height=5.6cm,xmin=0,xmax=64,ymin=4.7,ymax=6.4,xlabel={step},ylabel={training loss (rank 0)},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},xtick={0,10,20,30,40,50,60},
+  legend cell align=left,legend style={font=\footnotesize,at={(1.03,0.5)},anchor=west},table/col sep=comma]
+\addplot[black!45,thick] table[x=step,y=loss,restrict expr to domain={\thisrow{attempt}}{0:0}]
+  {figdata/distributed/26-project-a-small-research-platform/kill.csv};
+\addplot[only marks,omDef,mark=*,mark size=2.2pt] table[x=step,y=loss,restrict expr to domain={\thisrow{attempt}}{1:1}]
+  {figdata/distributed/26-project-a-small-research-platform/kill.csv};
+\addplot[only marks,omThm,mark=square*,mark size=2.2pt] table[x=step,y=loss,restrict expr to domain={\thisrow{attempt}}{2:2}]
+  {figdata/distributed/26-project-a-small-research-platform/kill.csv};
+\legend{untouched run,killed run: attempt 1,killed run: attempt 2}
+\draw[omDated,thick,dashed] (axis cs:30,4.7) -- (axis cs:30,6.4) node[pos=0.94,left,font=\scriptsize,text=black]{checkpoint};
+\draw[black,thick,dashdotted] (axis cs:37,4.7) -- (axis cs:37,6.4) node[pos=0.94,right,font=\scriptsize]{killed};
+\draw[omDef,line width=3pt] (axis cs:0,4.78) -- (axis cs:37,4.78);
+\draw[omThm,line width=3pt] (axis cs:30,4.88) -- (axis cs:60,4.88);
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The killed run of \cref{lst:dt:project-a-small-research-platform:kill}, from its own records: the bars at the bottom are its
+two attempts, the first from step 0 to the kill at 37, the second from the checkpoint at 30 to the end; the marks are its logged losses,
+on the line of the untouched run. Data: \texttt{fig\_all.py}, from the outputs of \cref{lst:dt:project-a-small-research-platform:tracking,lst:dt:project-a-small-research-platform:kill}.}\label{fig:dt:project-a-small-research-platform:kill}
+\end{omfigure}
+
+Equal weights alone would not prove that the run resumed. Training here is deterministic, so a supervisor that threw the checkpoint
+away and started again from step zero would also end with cccea4142789, having done 37 steps twice instead of 7; chapter~\ref{ch:dt:project-a-fault-tolerant-trainer}'s acceptance test met
+the same trap. This one therefore checks both: the weights, and that the second attempt's first line comes after the last checkpoint. One of the chapter's tests
+breaks the supervisor in exactly that way and checks that the restart check fails while the weights still agree.
+
+\section{Stage 6: compare, with uncertainty}\label{sec:dt:project-a-small-research-platform:compare}
+
+A sweep is a list of runs. The helper submits three learning rates by three seeds, nine runs, to one queue with a limit of four, and
+returns their identifiers by learning rate.
+
+\omcode{code/distributed/26-project-a-small-research-platform/steps/sweep.py}{1}{13}{The chapter's helper: nine runs under one queue,
+optionally on another data file.}\label{lst:dt:project-a-small-research-platform:sweep}
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s06_sweep.py}{1}{11}{A new file: the nine runs, and the validation
+loss of each.}\label{lst:dt:project-a-small-research-platform:sweeprun}
+\omoutput{code/distributed/26-project-a-small-research-platform/outputs/s06_sweep.txt}{Nine validation losses: the seed moves a run by
+as much as the learning rate does.}
+
+Within each learning rate the seeds spread over 0.02 to 0.04; between the means of two learning rates the gap is about 0.02. A comparison
+that reads one run of each is reading mostly the seed.
+
+\begin{failure}{wrong}{The best of one seed each}\label{brk:dt:project-a-small-research-platform:oneseed}
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s07_compare.py}{1}{22}{A new file: two runs launched on different
+days, one seed each; then the nine runs, unpaired and paired by seed.}\label{lst:dt:project-a-small-research-platform:compare}
+\omoutput{code/distributed/26-project-a-small-research-platform/outputs/s07_compare.txt}{One seed each says lr 0.006 is better; nine runs
+say lr 0.008 is, and pairing by seed says by how much.}
+
+Two runs launched on different days, lr 0.006 with seed 0 and lr 0.008 with seed 1, give 5.2684 against 5.2921: the smaller rate looks
+better by 0.0237. Over three seeds each the order reverses: lr 0.008 has a mean of 5.2660 $\pm$ 0.0131 and lr 0.006 of 5.2856 $\pm$
+0.0118. The table flagged the first comparison, ``one seed'', on both rows, and the flag was right.
+\end{failure}
+
+The unpaired difference, 0.0196 $\pm$ 0.0176, is barely more than one standard error from zero. Pairing by seed gives the same mean
+difference, 0.0196, with a standard error of 0.0034, five times smaller. A seed here fixes both the initial weights and the order of the
+batches, so two runs with the same seed share most of their noise, and their difference cancels it. Pairing is free when the platform
+records the seed of every run. This is the paired comparison of Book~11's chapter on confidence in scores, met here on training runs.
+
+\omcode{code/lab/researchkit.py}{206}{232}{\texttt{lab/researchkit.py}: \texttt{compare}. One row per setting and data, with a mean, a
+standard error over seeds, and four flags.}\label{lst:dt:project-a-small-research-platform:comparecode}
+\omcode{code/lab/researchkit.py}{267}{275}{\texttt{lab/researchkit.py}: \texttt{paired}, the difference over the seeds both lists
+share.}\label{lst:dt:project-a-small-research-platform:paired}
+
+A row groups runs by their config without the seed and by the data they actually read. Two runs of one config on different data are two
+rows, never one mean. The flags are what the table knows to distrust: data that differs from what most runs read, a single seed, ranks
+that disagree, and library versions that differ between runs. \Cref{fig:dt:project-a-small-research-platform:sweep} draws the nine runs
+with their means, and the planted run of stage~8.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.8cm,xmin=0.0033,xmax=0.0087,ymin=5.22,ymax=5.33,xlabel={learning rate},
+  ylabel={validation loss},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  xtick={0.004,0.006,0.008},xticklabels={0.004,0.006,0.008},scaled x ticks=false,scaled y ticks=false,
+  yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2},
+  legend cell align=left,legend style={font=\footnotesize,at={(1.03,0.5)},anchor=west},table/col sep=comma]
+\addplot[only marks,black!50,mark=o,mark size=2pt] table[x expr=\thisrow{lr}-0.00012,y=val]
+  {figdata/distributed/26-project-a-small-research-platform/runs.csv};
+\addplot[only marks,omDef,mark=*,mark size=2.4pt,error bars/.cd,y dir=both,y explicit] table[x=lr,y=mean,y error=se]
+  {figdata/distributed/26-project-a-small-research-platform/means.csv};
+\addplot[only marks,red!70!black,mark=star,mark size=3.5pt,thick] table[x expr=\thisrow{lr}+0.00014,y=val]
+  {figdata/distributed/26-project-a-small-research-platform/planted.csv};
+\legend{one seed,{mean of three, $\pm$ one standard error},planted run}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The sweep of \cref{lst:dt:project-a-small-research-platform:sweeprun}: three seeds a learning rate (circles, shifted left),
+their mean and standard error (dots), and the run of stage~8 on the changed corpus (star, shifted right), lower than every honest run.
+Data: \texttt{fig\_all.py}, from the outputs of \cref{lst:dt:project-a-small-research-platform:sweeprun,lst:dt:project-a-small-research-platform:compare,lst:dt:project-a-small-research-platform:planted}.}\label{fig:dt:project-a-small-research-platform:sweep}
+\end{omfigure}
+
+\section{Stage 7: reproduce}\label{sec:dt:project-a-small-research-platform:reproduce}
+
+Reproducing a run means two questions with two answers. Do the bytes agree: does a new run from the same record end with the same
+weights? And has anything the record holds changed since: the data, the code, the versions, the environment? The first can be answered
+only by running; the second only by comparing the record with what this machine would record now. The platform answers both, and reports
+them separately.
+
+\omcode{code/lab/researchkit.py}{235}{264}{\texttt{lab/researchkit.py}: a report, what a run would record now, and
+\texttt{reproduce}, which starts the run again as a child of the old one.}\label{lst:dt:project-a-small-research-platform:reprocode}
+
+The new run is a child of the old in the record, so that its \omterm{def:dt:experiment-tracking:lineage}{lineage}, as in chapter~\ref{ch:dt:experiment-tracking}, says what it
+reproduces. The step launches a run on a copy of the corpus and reproduces it three times: as it is, after one word of the copy changes,
+and after the copy loses its first line.
+
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s08_reproduce.py}{1}{26}{A new file: a run reproduced, then
+reproduced again after two edits of its data.}\label{lst:dt:project-a-small-research-platform:reproduce}
+\omoutput[1-4]{code/distributed/26-project-a-small-research-platform/outputs/s08_reproduce.txt}{The second reproduction gives the same
+bytes from different data.}
+
+The first reproduction gives the same bytes and finds nothing changed. The third gives different bytes and names the data. The second is
+the one to remember: one word changed, the data hash moved from 6f0cd1117c88 to 524cdd177c3a, and the weights are identical to the bit.
+The two words are one token each, so no position in the file moved, and none of the 60 batches of 8 windows happened to cover that word.
+A reproduction that compared only bytes would have called this run reproduced on data it never ran on. The record's hash is what says
+otherwise.
+
+\begin{failure}{crashes}{A record from an older schema}\label{brk:dt:project-a-small-research-platform:schema}
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s08_reproduce.py}{27}{33}{Added at the end of
+\cref{lst:dt:project-a-small-research-platform:reproduce}: the record rewritten as schema 1, and reproduced.}\label{lst:dt:project-a-small-research-platform:schema}
+\omoutput[1-1,5-5]{code/distributed/26-project-a-small-research-platform/outputs/s08_reproduce.txt}{Only the end of the output: the
+platform refuses the record and says why.}
+
+The first version of this platform did not record the \omterm{def:dt:configs-and-reproducibility:lockfile}{lockfile}: its records had no \texttt{lock} field. A reader written for schema 2
+that met such a record would either crash on a missing key, deep in \texttt{compare}, or worse, fill in a default and compare runs whose
+versions it does not know. Every reader of the platform calls \texttt{check\_schema} first, in
+\cref{lst:dt:project-a-small-research-platform:create}, and the error names the run, both schemas and what to do. Exercise~7 writes the
+migration, and shows that the honest one cannot fill in what was never recorded.
+\end{failure}
+
+\section{Stage 8: the planted result}\label{sec:dt:project-a-small-research-platform:planted}
+
+Now the opening's run. The sweep runs on a copy of the corpus, then someone lowercases that copy in place: same directory, same
+name. One more run lands, at the best learning rate with a new seed.
+
+\begin{failure}{wrong}{A winner on changed data}\label{brk:dt:project-a-small-research-platform:planted}
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s09_planted.py}{1}{23}{A new file: the sweep on a copy of the
+corpus, the copy lowercased in place, and one more run.}\label{lst:dt:project-a-small-research-platform:planted}
+\omoutput{code/distributed/26-project-a-small-research-platform/outputs/s09_planted.txt}{A list of runs crowns the planted run; the
+platform's table flags it.}
+
+Sorted by validation loss, the run list puts lr 0.008 with seed 3 first, at 5.2314, ahead of every honest run. Nothing in its config
+differs from the sweep's: the same learning rate, the same data path. A team that picks winners from a list would adopt it. It is lower
+because lowercase text has fewer distinct characters and is easier to predict, not because the setting is better; on the
+real corpus it would be one more draw near 5.266.
+\end{failure}
+
+The platform's table puts it on a row of its own, because its data hash, c0d39538ab63, is not the 6f0cd1117c88 of the other nine runs,
+and flags it twice: ``other data; one seed''. The comparison never averages runs on different data, and never ranks a single seed
+without saying so. The printing is short:
+
+\omcode{code/lab/researchkit.py}{278}{287}{\texttt{lab/researchkit.py}: the table, with its data column and flags.}\label{lst:dt:project-a-small-research-platform:table}
+
+The data path is not printed, since the hash says more. Two paths can name one file and one path can name two files over time; the hash
+of the contents names exactly what was read. \Cref{fig:dt:project-a-small-research-platform:provenance} follows a row of the table back
+to what made it.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,execute at begin node={\hyphenpenalty=10000},
+  rec/.style={draw,fill=omDated!15,align=left,font=\scriptsize\ttfamily,text width=4.6cm,minimum height=3.8cm},
+  thing/.style={draw,rounded corners,fill=omMeth!12,align=center,text width=4.2cm,minimum height=0.7cm},arr/.style={->,thick}]
+\node[draw,fill=omDef!10,font=\scriptsize\ttfamily,align=left] (row) {lr=0.008 n=1 val 5.2314 data c0d39538ab63 other data; one seed};
+\node[rec,below=0.6cm of row.south west,anchor=north west] (rec) {run.json of its one run\\ config: lr 0.008, seed 3, \dots\\
+  config\_hash\\ data: sha256 of corpus.txt\\ code: sha256 of 7 files\\ lock: torch, numpy\\ environment\\ parent, result};
+\node[thing,anchor=north west] (data) at ([xshift=1.2cm]rec.north east) {the corpus as it was read};
+\node[thing,below=0.2cm of data] (code) {the code of the 7 files};
+\node[thing,below=0.2cm of code] (env) {the versions and the machine};
+\node[thing,below=0.2cm of env] (ck) {its directory: ckpt.pt, metrics.jsonl, attempts.jsonl};
+\draw[arr] ([xshift=0.6cm]row.south west) -- ([xshift=0.6cm]rec.north west);
+\foreach \t in {data,code,env,ck} {\draw[arr] (rec.east |- \t) -- (\t);}
+\end{tikzpicture}
+
+\omcaption{From a row of the table to what produced it: the row names its runs, each run's record holds the hashes of its data and
+code, its versions and environment, and its directory holds its checkpoint and metrics. A row whose hashes differ from its neighbours'
+is flagged before anyone reads its number.}\label{fig:dt:project-a-small-research-platform:provenance}
+\end{omfigure}
+
+\section{The acceptance test, run}\label{sec:dt:project-a-small-research-platform:run}
+
+Each check of \cref{sec:dt:project-a-small-research-platform:acceptance} is a function of the runs' records, and \texttt{accept} creates
+the runs it needs in a fresh root: two runs of two ranks, one of them killed at step 37, and two of one rank, six processes under a limit
+of four; then the reproduction, then the planted run.
+
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s10_acceptance.py}{1}{36}{A new file: three of the five checks,
+each a function of the records.}\label{lst:dt:project-a-small-research-platform:accept1}
+\omcode{code/distributed/26-project-a-small-research-platform/steps/s10_acceptance.py}{37}{72}{The rest of the file: two more checks,
+and \texttt{accept}, which makes the runs and runs the checks.}\label{lst:dt:project-a-small-research-platform:accept2}
+\omoutput{code/distributed/26-project-a-small-research-platform/outputs/s10_acceptance.txt}{Five checks, five passes.}
+
+All five pass: 4 of 4 runs finished with agreeing ranks; 6 processes were asked for and at most 4 ran at once; the killed run resumed
+after step 30 with the untouched run's weights; the reproduction gave the same bytes with 0 fields changed; the planted run was flagged.
+The whole test takes under a minute here, and every step of the chapter together well under five.
+
+The chapter's tests run the same \texttt{accept} with 20 steps, a checkpoint every 5 and a kill at step 12, and then the three broken
+platforms. Without the data hash, every run seems to have read the same file, and the planted run is flagged only as one seed: the planted
+check fails. With no limit on the queue, six processes run at once and the queue check fails. With a supervisor that deletes the
+checkpoint before the second attempt, the run starts again from step zero, ends with the same weights, and the restart check still fails,
+because the second attempt logged step 10. Each mutant is a bug that a real platform could ship, and each would have passed a test that
+only looked at final numbers.
+
+\section{What this does not prove}\label{sec:dt:project-a-small-research-platform:limits}
+
+\begin{itemize}
+\item \textbf{One machine.} The queue limits processes on one laptop, the ports are local, and the files are on one disk. A cluster
+needs the scheduler of chapters~\ref{ch:dt:slurm} or~\ref{ch:dt:kubernetes-for-training} below the queue, a shared store for the
+records, and an \omterm{def:dt:storage:objectstore}{object store} for checkpoints; none of that is tested here.
+\item \textbf{A small model.} TinyGPT of width 32, 60 steps: the numbers are real and say nothing about large runs. A real platform's
+costs and failures are at scale, and so is the cost of its overhead, which the weekend problem measures.
+\item \textbf{Deterministic training.} Equal bytes are a test here because training is deterministic on one CPU with one thread. On GPUs
+with non-deterministic kernels a reproduction agrees only within a tolerance, which must itself be measured, as in
+chapter~\ref{ch:dt:configs-and-reproducibility}.
+\item \textbf{Flags, not judgement.} The table flags other data, one seed, disagreeing ranks and differing versions. It does not know
+whether a change of data was intended, whether the evaluation is the right one, or whether a difference two standard errors from zero
+matters. Those stay with the people who read it.
+\item \textbf{What the record holds.} Code is hashed for seven files; a change elsewhere in the environment that changes the numbers is
+caught only by the bytes, and an environment variable that is not captured is not caught at all.
+\end{itemize}
+
+\begin{omsources}
+\item This book, chapters~\ref{ch:dt:project-a-fault-tolerant-trainer}, \ref{ch:dt:experiment-tracking},
+\ref{ch:dt:configs-and-reproducibility} and~\ref{ch:dt:testing-ml-code}, whose modules the platform reuses; the ledger of
+chapter~\ref{ch:dt:experiment-tracking} for the trackers one can install instead (\cref{dat:dt:experiment-tracking:tools}).
+\item Book~6, the chapters on the run directory and the run log, whose record format \texttt{lab.tracker} extends.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-a-small-research-platform:1}
+Run \texttt{exercises/layers.py}. Two config files with the same keys in a different order, an override, and the same values given
+on the command line alone: which runs share a \omterm{def:dt:configs-and-reproducibility:hash}{config hash}? What happens to a misspelt key, and why must it fail rather than be ignored?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-a-small-research-platform:2}
+Run \texttt{exercises/head\_of\_line.py}: three runs of one rank, one of four, and two more of one, under a limit of four. In what order
+do they start? How many process slots stand idle, and for how long, and what would a scheduler that backfills do with them?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-a-small-research-platform:3}
+Run \texttt{exercises/one\_seed.py}. Of the nine ways to compare lr 0.006 with lr 0.008 using one seed of each, how many get the order
+wrong? How many of the three same-seed comparisons do? What does that say about pairing?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-a-small-research-platform:4}
+Run \texttt{exercises/seeds\_needed.py}. From the spreads of \cref{lst:dt:project-a-small-research-platform:compare}, how many seeds
+does each learning rate need before the difference is two standard errors from zero, unpaired and paired by seed? Derive the rule it
+uses.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-a-small-research-platform:5}
+Run \texttt{exercises/kill\_where.py}: the same run killed at steps 31, 39, 40 and 41, with a checkpoint every 10. How many steps does each
+do twice, and why is a kill at step 40 free? What does this say about where to save, given a failure rate?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-a-small-research-platform:6}
+Run \texttt{exercises/ranks\_digest.py}: one global batch of 32 on one, two and four ranks. Which numbers agree, which differ, and by
+how much? What does the answer imply for a reproduction that changes the \omterm{def:dt:collectives-from-scratch:rank}{world size}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:project-a-small-research-platform:7}
+Run \texttt{exercises/migrate.py}. A record written by schema 1 has no \omterm{def:dt:configs-and-reproducibility:lockfile}{lockfile}. Two migrations to schema 2 are tried: one marks the lock
+as not recorded, the other fills in the versions installed now. What does the comparison say after each, and which is right? Write the
+rule a migration must follow.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:project-a-small-research-platform:8}
+Run \texttt{exercises/edits.py}: five edits to a copy of the corpus, one run after each. Which change the data hash, which the weights,
+and which the validation loss? Explain each from how the batches and the validation windows are drawn, and say what a check of bytes alone
+would conclude.
+\end{exercise}
+
+\section{Problem: The platform's break-even}\label{sec:dt:project-a-small-research-platform:problem}
+
+\begin{problem}[{Weekend problem --- The platform's break-even}]\label{pb:dt:project-a-small-research-platform:1}
+A platform costs every run something, in time and in rules such as three seeds per setting; it saves something each time it stops a
+team from believing a wrong result. The script \texttt{exercises/weekend.py} measures the first on this laptop and evaluates what follows.
+
+\textbf{Part I: the break-even rate.}
+\begin{enumerate}
+\item Measuring one setting costs $T$ without the platform. With it, it costs $k(T + f)$: $k$ seeds, each with a fixed overhead $f$. A
+fraction $p$ of settings carry a silent error, a planted result of some kind; the platform catches a fraction $q$ of them, and each
+error believed costs $R$, in runs. Show that the platform pays when $p > p^\ast = o/(qR)$, with $o = k(1 + f/T) - 1$.
+\item Measure $T$ and $f$ here: a bare training loop in one process against the same run through the platform. Check that both end with
+the same weights. Where does $f$ go?
+\end{enumerate}
+
+\textbf{Part II: at scale.}
+\begin{enumerate}[resume]
+\item Evaluate $o$ and $p^\ast$, with $q = 1$, for this laptop's run, a one-hour run and a one-day run, with $k = 1$ and $k = 3$, and for
+$R$ of 10, 100 and 1\,000 runs.
+\item Which of the two costs, $f$ or $k$, decides whether the platform pays at scale? What value of $p^\ast$ would you defend for a
+team, and from what evidence?
+\end{enumerate}
+
+\textbf{Part III: cheaper rules.}
+\begin{enumerate}[resume]
+\item Pairing by seed cut the standard error five times in stage~6. If a team needs a given standard error, how many seeds does pairing
+save, and what does that do to $o$?
+\item The planted check costs one hash of the data per run. Compare its share of $o$ with the seeds', and say which rule you would keep
+if you could keep only one.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:project-a-small-research-platform:1}
+Design a small \omterm{def:dt:project-a-small-research-platform:platform}{research platform} for a team of ten that trains models on a shared cluster. What does it record about each run, and why?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:project-a-small-research-platform:2}
+You can build only one part of that platform this quarter. Which, and what would you buy or install instead of building?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:project-a-small-research-platform:3}
+A colleague's run tops the results table by a clear margin. What do you check before you believe it?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:project-a-small-research-platform:4}
+How do you test that a training job survives the loss of a process and resumes correctly? Why is equal final loss not enough?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:project-a-small-research-platform:5}
+How would you know that a \omterm{def:dt:project-a-small-research-platform:platform}{research platform} works, and that it is worth what it costs the team?
+\end{interviewq}

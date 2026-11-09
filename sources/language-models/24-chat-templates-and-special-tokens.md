@@ -1,0 +1,43 @@
+# 24. Chat Templates and Special Tokens --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson, 15 pp
+- **Hook.** A one-space difference between the template used in training and the one used in serving. No error anywhere. The model's accuracy on its own task falls, by an amount we measure.
+- **Sections.** Text is not enough; Special tokens; A template; Stopping; Injection; Template bugs, measured.
+- **Defines.** special token; chat template; role token; stop token; reserved token; token injection.
+- **Uses (defined elsewhere).** token, tokeniser (ch. 3); sampling, generate (ch. 11); base model (ch. 13); supervised fine-tuning (B9 ch. 2, forward); system prompt (B9 ch. 4, forward); tool call (B16, forward).
+- **Listing arc.** s01_ids: base tokeniser's 16 reserved ids 512-527, untrained; their logits in base model; s02_tokenizer: ChatTokenizer: encode never produces a special; explicit method does; s03_render: messages to ids; print with names; s04_parse: ids back to messages; round-trip test; s05_task: a small toy dialogue task (repeat a colour, add small numbers) on SMALL size from scratch, 60 s; s06_no_eos: no end token trained: the sampler runs to its limit (hangs if unlimited, staged with a timeout); s07_space_bug: training template with a trailing space, serving without: tokens differ because a leading space belongs to the next piece; s08_measure: task accuracy under correct and wrong template; s09_double_bos: two beginning tokens, a typical library accident; s10_injection: user text containing the literal '<|assistant|>': naive encode turns it into a role token; s11_fix: encode(allow_special=False), test as a property; s12_golden: golden-ids test for a template: the test that would have caught all of these
+- **Staged failures.** hangs: generation never stops without a trained stop token (timeout shows it); wrong: template whitespace mismatch: accuracy falls, no error; wrong: user text becomes a role token (token injection), harmless stand-in task only; wrong: double beginning token: smaller loss of accuracy, measured; crashes: decode of a special id with the frozen Tokenizer: KeyError, the reason ChatTokenizer exists
+- **Figures.** schematic: a message list to ids, roles coloured; chart: task accuracy under each bug; table figure: tokens at the template boundary
+- **Lab components.** lab/chat.py: SPECIALS, ChatTokenizer(Tokenizer) with vocab 528, encode(text) never special, encode_special(name), render(messages) -> ids, parse(ids) -> messages. Written before Book 5's chapters; Books 9, 10, 16 call it
+- **Data.** synthetic toy dialogues
+- **Weekend problem.** Auditing a template: named result, the accuracy cost of each template bug on the toy task, and the golden-ids test. Interview angles: why specials aren't text, what breaks when templates drift, injection defence.
+- **Facts to verify.** Published template formats with official documentation (ChatML, Hugging Face chat templates, at least one other from a primary doc), dated; A public issue or report of template or special-token bugs, only with a source
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | ChatML (OpenAI): ChatGPT models expect a structured format, Chat Markup Language; a document is a sequence of messages, each with a header and contents, wrapped in the special tokens <\|im_start\|> and <\|im_end\|>; the earlier unstructured raw-string format "inherently allows injections from user input containing special-token syntax", compared with SQL injection; ChatML "gives an opportunity to mitigate and eventually solve injections" by telling the model which text comes from the developer, the user or the model; the page is marked as not currently maintained and describes "ChatML v0" | OpenAI, chatml.md in the openai-python repository (release v0.28.0) | https://raw.githubusercontent.com/openai/openai-python/release-v0.28.0/chatml.md | 2026-11-06 | whole page | s10 prose, def:lm:chat:injection, dat:lm:chat:formats |
+| F2 | Hugging Face chat templates: all causal LMs continue a sequence of tokens; the list of role/content messages is converted to tokens, often with control tokens such as <\|user\|>, <\|assistant\|>; different models use different formats even when fine-tuned from the same base (Mistral-7B-Instruct's [INST] ... [/INST] against Zephyr's <\|user\|> ... </s>); "with the wrong control tokens, these models would have drastically worse performance"; add_generation_prompt appends the tokens that start an assistant reply, without which the model may continue the user's message; warning: chat templates already include the necessary special tokens, and adding more (e.g. a tokenizer's own <bos>) "is often incorrect or duplicated, hurting model performance"; set add_special_tokens=False when tokenising a template's text later; training with the template applied ensures it matches the tokens the model was trained on | Hugging Face, Transformers documentation, Chat templates | https://huggingface.co/docs/transformers/main/en/chat_templating | 2026-11-06 | sections "Chat templates", "Using apply_chat_template" (warning box), "add_generation_prompt", "Model training" | s09 prose, brk:lm:chat:double, s05 prose, dat:lm:chat:formats |
+| F3 | Meta Llama 3 prompt format: <\|begin_of_text\|> is equivalent to the BOS token; <\|start_header_id\|>{role}<\|end_header_id\|> enclose the role (system, user, assistant); <\|eot_id\|> signifies the end of the message in a turn, and the model signals the end of its message by generating it; <\|end_of_text\|> is equivalent to EOS; "Newlines (0x0A) are part of the prompt format"; "The model expects the assistant header at the end of the prompt to start completing it" | Meta, Llama 3 model card and prompt formats | https://dev.meta.ai/llama/docs/model-cards-and-prompt-formats/meta-llama-3/ (redirected from llama.com) | 2026-11-06 | "Special tokens used with Llama 3"; prompt examples | s06 prose, s07 prose, dat:lm:chat:formats |
+
+## Not from a source
+
+- Every number about our models comes from the steps' captured outputs and the cached runs: `exercises/harness.py` (`lm24-chat-<spec>-<key>`: main, space, no end; about 60-80 laptop seconds each) and `exercises/mixed_run.py` (`lm24-mixed-<fp>-<key>`, exercise 7), read by `exercises/answers.py`. `harness.py`, `harness_run.py`, `dialogues.py`, `template.py` and lab's `gpt.py`, `chat.py`, `base_model.py` are in the key. `serve.py` (evaluation) is outside it, in the mixed key only.
+- The toy task (repeat a colour, add two digits, optional system message, one or two exchanges) is synthetic, made by a seeded generator; no dataset.
+- The model is SMALL (lab.base_model), trained from scratch with the loss on every position but the padding; Book 9 masks the prompt in supervised fine-tuning, and the chapter says nothing about that choice beyond its own task.
+- `template.naive_encode` stands for the class of tokenisers that read special-token syntax in text; no specific library is named or measured.
+- "Chapter 11's sampler takes a list of stop ids": lab.sampling.generate, chapter 11.
+- `exercises/golden.py`'s ids were produced once from lab.chat's render and checked id by id against the template's rule (begin, role, text, end, ..., open assistant), then frozen; the test never regenerates them.
+
+## What the work changed from the brief
+
+- The brief's hook ("a one-space difference ... accuracy falls") holds and is measured both ways: 0.996 to 0.701 (trained without, served with), 0.961 to 0.781 (trained with, served without).
+- The injection fix does not restore the right answer: with the safe tokeniser the model still answers the real request 0 times in 512 (it copies a colour 0.412 of the time). Reported as such: the tokeniser closes the structural hole; behaviour on hostile text is training's (Book 9).
+- The no-end model learns the task (436 of 512 replies begin with the right answer) and never stops; the staged hang is bounded by the step's own limit of 200 tokens.
+- A missing `<|begin|>` costs less than a duplicated one (0.916 against 0.848); both reported.
+- No public bug report is cited: the Hugging Face documentation's warning about duplicated special tokens (F2) is a primary source for the double-beginning failure, and ChatML's note (F1) for injection.
+- The brief's "table figure: tokens at the template boundary" is s07's output itself; two figures were drawn (the rendered conversation, the accuracy under each bug).
+- Exercise 8 found a blind spot of a single golden case: a template that adds a default system message passes it and changes all 264 test dialogues without one.

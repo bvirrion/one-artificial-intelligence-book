@@ -1,0 +1,452 @@
+\chapter{Many Clusters, Many Teams}\label{ch:dt:many-clusters-many-teams}
+
+A job has waited eleven days in a full cluster while another cluster, an ocean away, sits half idle. Moving the job means moving its
+400 TB of data first. Running it across both clusters at once means an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} with a round trip of 70 milliseconds at every step. A
+team's results change one Monday though nobody on the team changed a line. Another team holds half the machines and uses a quarter of
+them. A dashboard says one team runs four times as many experiments as another. Each of these is a question about many clusters or many
+teams, and each has an answer that looks right and is wrong. This chapter finds the wrong answers by running them.
+
+\section{What we can and cannot run here}\label{sec:dt:many-clusters-many-teams:tiers}
+
+Nothing in this chapter can run at its real size on a laptop: there is one machine, no ocean and no second team. Every result is
+therefore one of three kinds, and each is labelled where it appears. \emph{Simulated} results come from models in a few dozen lines, built
+on \texttt{lab.schedsim} from chapter~17: two clusters and their queues, a package index, a team's log. Their assumptions are printed in
+the code, and the conclusions hold only as far as the assumptions do. \emph{Injected} results come from four real training processes on
+this laptop, with a delay or a bandwidth limit added on purpose to some of their messages: the processes, the sockets and the training are
+real, the ocean is a \texttt{time.sleep}. \emph{Record} results come from published papers and price lists, cited in the ledger.
+
+\section{Two clusters, one queue}\label{sec:dt:many-clusters-many-teams:global}
+
+The model has two clusters of 64 slots, east and west. Each site's jobs come from \texttt{lab.schedsim}'s seeded workload, 600 a site.
+East's jobs ask for 120 per cent of its slots and west's for 50 per cent: one site is overloaded and the other half idle, the situation of
+the opening. First, as most organisations start, each cluster has its own queue.
+
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s01_two.py}{1}{12}{A new file: two clusters, each with its own queue,
+scheduled by \texttt{lab.schedsim}'s greedy policy.}\label{lst:dt:many-clusters-many-teams:two}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s01_two.txt}{Simulated: east's jobs wait 4.7 hours on average, west's
+0.1, while west's slots are busy less than half the time.}
+
+East's mean wait is 4.7 hours, and one job in ten waits more than 11.8; west's slots are busy 47 per cent of the time. The obvious repair
+is one queue for both sites, served by a scheduler that sees all the slots.
+
+\begin{definition}[Global scheduler]\label{def:dt:many-clusters-many-teams:global}
+A \emph{global scheduler}\index{global scheduler} places jobs across several clusters, often in several regions, from one view of their
+free capacity, instead of leaving each cluster to schedule only the jobs submitted to it.
+\end{definition}
+
+The chapter's helper, \texttt{steps/sites.py}, runs both sites in one simulation. Jobs wait in one queue and, in arrival order, each starts
+wherever its placement policy allows and it fits: \texttt{lab.schedsim}'s greedy policy, over two machines. A policy is a function from a
+job to the sites it may run at, in order of preference.
+
+\omcode{code/distributed/25-many-clusters-many-teams/steps/sites.py}{64}{88}{The chapter's helper: one queue over two sites. A job placed
+away from its data first copies it; \texttt{transfer=False} pretends the copy is free and instant.}\label{lst:dt:many-clusters-many-teams:simulate}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s02_global.py}{1}{11}{A new file: the same jobs with two queues, then with one
+global queue that sends a job to any free slot.}\label{lst:dt:many-clusters-many-teams:globalq}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s02_global.txt}{Simulated: the global queue cuts the mean wait over both
+sites from 2.4 hours to 0.4, by sending 233 jobs away from home.}
+
+A behaviour test checks that the helper with every job kept at home reproduces \texttt{lab.schedsim}'s start times on each site exactly, so
+the two simulators agree where they overlap. The global queue cuts the mean wait from 2.4 hours to 0.4 and the 90th percentile from 5.5
+to 0.7. That is the case for a \omterm{def:dt:many-clusters-many-teams:global}{global scheduler}, and it is a real case: Meta's MAST places training jobs and their data across regions,
+and reports that the GPU demand of its most overloaded region for high-priority work fell from 2.63 times the supply to 0.98. Microsoft's
+Singularity schedules training and inference across its fleet and can move a running job between clusters and regions. But the run above
+moved 233 jobs and copied no data, and data is where the global queue's numbers come from.
+
+\section{Data gravity}\label{sec:dt:many-clusters-many-teams:gravity}
+
+A training job reads its data many times, so it runs where the data is or copies it first.
+
+\begin{definition}[Data gravity]\label{def:dt:many-clusters-many-teams:gravity}
+\emph{Data gravity}\index{data gravity} is the tendency of computation to run where its data already is, because moving a large dataset
+costs time on the link and money in egress charges, and both grow with its size.
+\end{definition}
+
+\omcode{code/distributed/25-many-clusters-many-teams/steps/sites.py}{12}{33}{The chapter's helper: the link rate and egress price it
+assumes, a job, and the two costs of moving one.}\label{lst:dt:many-clusters-many-teams:costs}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s03_transfer.py}{1}{10}{A new file: what copying costs, in hours and dollars,
+and how many of the jobs have data that takes longer to copy than the job takes to run.}\label{lst:dt:many-clusters-many-teams:transfer}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s03_transfer.txt}{Simulated, from the stated rate and price: 400 TB takes
+3.7 days to copy at 10 Gb/s and costs \$8\,000; a quarter of the jobs copy for longer than they run.}
+
+The link rate is an assumption: 10 Gb/s for one job's copy, a share of a long-distance link that other traffic also uses. The price is
+the order of the published inter-region prices of the dated box. A job of 400 TB copies for 3.7 days before its first step. In the
+model, larger jobs read more data, its slots times a draw of median 1 TB, so the jobs a global queue most wants to move, the large ones
+that wait longest, are the heaviest to move. For 307 of the 1\,200 jobs the copy takes longer than the run.
+
+\begin{failure}{wrong}{A global queue that ignores data size}\label{brk:dt:many-clusters-many-teams:gravity}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/sites.py}{51}{61}{The chapter's helper: three placement policies. Follow the
+data moves a job only when its copy takes at most a quarter of its run.}\label{lst:dt:many-clusters-many-teams:policies}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s04_placement.py}{1}{14}{A new file: the three policies, paying for every copy,
+averaged over five seeds.}\label{lst:dt:many-clusters-many-teams:placement}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s04_placement.txt}{Simulated: following free slots makes jobs later than
+staying home, and bills \$76\,463; following the data is the fastest and bills \$3\,926.}
+
+Following free slots, the policy that looked best in \cref{lst:dt:many-clusters-many-teams:globalq}, is now worse than no global queue at
+all: jobs finish 5.8 hours late on average against 4.0 for staying home, and each seed bills \$76\,463 in egress on
+average, with 850 hours spent copying. Even its wait, the number a scheduler's dashboard shows, is longer than staying home, because a job copying its data holds its
+slots while it copies and keeps other jobs out. The policy that moves only jobs whose copy is short beside their run gets almost all the
+gain and a twentieth of the bill: 1.4 hours late, \$3\,926.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.6cm,xmin=-5,xmax=110,ymin=0,ymax=7,xlabel={egress, thousands of dollars (mean of five seeds)},
+  ylabel={mean hours late},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  nodes near coords,point meta=explicit symbolic,nodes near coords style={font=\scriptsize,anchor=south west},table/col sep=comma]
+\addplot[only marks,mark=*,omDef] table[x expr=\thisrow{egress}/1000,y=late,meta=policy]
+  {figdata/distributed/25-many-clusters-many-teams/placement.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The three placement policies of \cref{lst:dt:many-clusters-many-teams:placement}, simulated: how late jobs finish, wait and
+copy included, against the egress they pay. Following free slots is both the latest and the dearest. Data: \texttt{fig\_all.py}, from the
+output of \cref{lst:dt:many-clusters-many-teams:placement}.}\label{fig:dt:many-clusters-many-teams:placement}
+\end{omfigure}
+
+\Cref{fig:dt:many-clusters-many-teams:placement} puts the three side by side. MAST's answer to the same problem is to place data and jobs
+together, ahead of time: if the data is already where the capacity will be, nothing waits for a copy. The weekend problem turns the choice
+for one job into a formula, the wait above which moving pays, and finds eleven days for 400 TB.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,node distance=0.4cm,execute at begin node={\hyphenpenalty=10000},
+  site/.style={draw,fill=omDef!10,align=center,text width=3.2cm,minimum height=1.3cm},
+  store/.style={draw,cylinder,shape border rotate=90,aspect=0.25,fill=omDated!15,align=center,text width=2.2cm,minimum height=1cm}]
+\node[site] (e) {\textbf{east}\\ 64 slots, asked for 120\,\%};
+\node[site,right=4.2cm of e] (w) {\textbf{west}\\ 64 slots, asked for 50\,\%};
+\node[store,below=0.5cm of e] (de) {east's data};
+\node[store,below=0.5cm of w] (dw) {west's data};
+\node[draw,rounded corners,fill=omMeth!12,align=center,text width=4.6cm] (q) at ($(e)!0.5!(w)+(0,1.8)$)
+  {\textbf{one global queue}\\ policy: stay, follow free slots, or follow the data};
+\draw[->] (q) -- (e);
+\draw[->] (q) -- (w);
+\draw[<->,thick,omThm] (de.east) -- node[above,align=center,font=\scriptsize]{10 Gb/s for one copy\\ \$0.02 per GB} (dw.west);
+\draw (de) -- (e);
+\draw (dw) -- (w);
+\end{tikzpicture}
+
+\omcaption{The model of \cref{sec:dt:many-clusters-many-teams:global,sec:dt:many-clusters-many-teams:gravity}: two sites, each with its
+own data, one queue above them, and a link between the data that costs time and money to cross.}\label{fig:dt:many-clusters-many-teams:sites}
+\end{omfigure}
+
+\section{A step across an ocean}\label{sec:dt:many-clusters-many-teams:wan}
+
+If moving the job is slow, why not run it on both sites at once, half the ranks on each side? The answer is a measurement. The helper
+\texttt{steps/wan.py} starts four real ranks on this laptop and calls ranks 0 and 1 the east site, ranks 2 and 3 the west. Every message
+from one site to the other first waits a one-way delay, injected by wrapping \texttt{lab.collectives.send}; messages within a site go at
+once. The model is chapter~9's small transformer and its data the sample corpus.
+
+\omcode{code/distributed/25-many-clusters-many-teams/steps/wan.py}{22}{28}{The chapter's helper: the injected delay. A message across
+the ocean waits before it is sent; with \texttt{link}, it also waits its size over that rate.}\label{lst:dt:many-clusters-many-teams:delay}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s05_wan.py}{1}{9}{A new file: synchronous data-parallel training over both
+sites, at one-way delays from 1 to 35 milliseconds.}\label{lst:dt:many-clusters-many-teams:wanstep}
+
+\begin{failure}{wrong}{Synchronous training over a slow link}\label{brk:dt:many-clusters-many-teams:wan}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s05_wan.txt}{Measured on a laptop, the delay injected: at 35 ms one way,
+a step takes more than twenty times longer than with no delay.}
+
+The run works and nothing fails. It is only slow. At 35 milliseconds one way, half the median
+round trip between Azure's East US and North Europe regions, a step takes about 220 milliseconds instead of about 10. The arithmetic is
+exact enough to predict it: the \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} of chapter~2 on four ranks runs six rounds, and in every round some message crosses the
+ocean, so a step pays the delay six times, $6 \times 35 = 210$ milliseconds, on top of its computation. A behaviour test runs the same
+experiment at 20 milliseconds and requires the slowdown to be within a wide tolerance of six crossings. The step of a real model computes
+for longer than ten milliseconds, but a real \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} over hundreds of ranks has more rounds, not fewer.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.6cm,xmin=0,xmax=37,ymin=0,ymax=240,xlabel={injected one-way delay (ms)},ylabel={ms per step},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},legend pos=north west,
+  legend style={font=\scriptsize},legend cell align=left,table/col sep=comma]
+\addplot[only marks,mark=*,omDef] table[x=delay,y=step]{figdata/distributed/25-many-clusters-many-teams/delay.csv};
+\addplot[omThm,thick] table[x=delay,y=six]{figdata/distributed/25-many-clusters-many-teams/delay.csv};
+\legend{{measured (laptop, delay injected)},{no-delay step plus six delays}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Step time of four ranks, two on each side of an injected one-way delay, against the delay: the points are the output of
+\cref{lst:dt:many-clusters-many-teams:wanstep}, the line the no-delay step plus six crossings. Data: \texttt{fig\_all.py}, from that
+output.}\label{fig:dt:many-clusters-many-teams:delay}
+\end{omfigure}
+
+The remedy is the one chapter~9 used for slow links, one level up. Within a site, ranks \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} their gradients at every step, over
+fast links; across the ocean, the sites average their weights only every $H$ steps. This is \omterm{def:dt:reducing-communication:local}{local SGD} with sites in place of ranks.
+
+\omcode{code/distributed/25-many-clusters-many-teams/steps/wan.py}{52}{65}{The chapter's helper: the training step. With \texttt{every}
+above 1, gradients are averaged within the site, and weights across sites every \texttt{every} steps.}\label{lst:dt:many-clusters-many-teams:local}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s06_local.py}{1}{13}{A new file: 128 steps across the same 35 ms, synchronised
+across sites at every step, every 8 steps and every 32.}\label{lst:dt:many-clusters-many-teams:localrun}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s06_local.txt}{Measured on a laptop, the delay injected: averaging across
+sites every 8 steps brings the step close to its no-delay time, for a loss 0.006 higher after 128 steps.}
+
+Every 8 steps, a step costs about 30 milliseconds instead of 220, and the validation loss after 128 steps is 4.699 against 4.693 for the
+fully synchronous run; every 32 steps the step is nearly free and the loss 4.731. These are short runs of a small model, and chapter~9
+measured the cost of $H$ in loss more carefully; what this run adds is the size of the time saved when the slow link is between sites
+rather than between ranks. Exercise~4 cuts the six crossings of a step to one with a two-level \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, and exercise~7 adds a
+bandwidth limit to the delay.
+
+\section{Shared code across teams}\label{sec:dt:many-clusters-many-teams:shared}
+
+Three teams, search, chat and code, use two shared libraries: \texttt{common}, which splits a token stream into training and validation
+parts, and \texttt{evalkit}, which scores a model on the validation part. Every team reports the validation loss of the counting baseline
+of Book~5 on its own third of the sample corpus. The package index is simulated in \texttt{steps/shared.py}: each version of a library is
+its source text, and a resolver picks, for each library, the newest version that every requirement allows. The scores are real
+computations.
+
+\omcode{code/distributed/25-many-clusters-many-teams/steps/shared.py}{25}{31}{The chapter's helper: the index in two weeks, and what each
+team asks for. In week 2, \texttt{common} 1.5 keeps 95 per cent of the tokens for training instead of 90.}\label{lst:dt:many-clusters-many-teams:index}
+
+\begin{failure}{wrong}{An unpinned shared library}\label{brk:dt:many-clusters-many-teams:unpinned}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s07_shared_lib.py}{1}{8}{A new file: every team's score in week 1 and in week
+2, with no change to any team's code.}\label{lst:dt:many-clusters-many-teams:sharedlib}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s07_shared_lib.txt}{Simulated index, real scores: two of three teams see
+their score change in week 2.}
+
+The change to \texttt{common} was reasonable: more data to train on. It changed the validation set of every team that took it, and with
+it the reported loss. The chat team, which asked for any version of \texttt{common} from 1.4 up, sees its loss fall from 3.9554 to 3.8624
+and may well announce an improvement. The code team never named \texttt{common} at all; it arrives through \texttt{evalkit}, whose own
+requirement is only a floor, and its loss moves from 3.7978 to 3.7836. Only the search team, which pinned both libraries to exact
+versions, reports what it reported before. Nothing in any team's history shows a change, because nothing in any team's code changed.
+\end{failure}
+
+The repair at the level of a run is the one of chapter~23: record what was installed, as a \omterm{def:dt:configs-and-reproducibility:lockfile}{lockfile}, and install exactly that to rerun.
+
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s08_pin.py}{1}{22}{A new file: each run writes its resolved versions, read back
+with \texttt{lab.configs.read\_lock}, and the rerun asks for exactly those; then the versions it pinned are withdrawn.}\label{lst:dt:many-clusters-many-teams:pin}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s08_pin.py}{23}{28}{Add to the same file: a \omterm{def:dt:many-clusters-many-teams:monorepo}{monorepo}'s answer, one version of
+each library, at head, and every team's test run against a change before it merges.}\label{lst:dt:many-clusters-many-teams:monorepo}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s08_pin.txt}{Simulated index, real scores: every \omterm{def:dt:configs-and-reproducibility:lockfile}{lockfile} reproduces week 1
+in week 2; a withdrawn version is refused loudly; in a \omterm{def:dt:many-clusters-many-teams:monorepo}{monorepo}, the change fails all three teams' tests before it merges.}
+
+With the \omterm{def:dt:configs-and-reproducibility:lockfile}{lockfile}, all three teams get week 1's numbers in week 2. What is left to break is what the \omterm{def:dt:configs-and-reproducibility:lockfile}{lockfile} does not cover: a pinned
+version can be withdrawn from the index, and then the rerun fails, which is the right way to fail; and the \omterm{def:dt:configs-and-reproducibility:lockfile}{lockfile} pins packages, not
+the data, the machine or the code a team copied in. The \omterm{def:dt:configs-and-reproducibility:lockfile}{lockfile} also has a cost of its own: every team now runs its own versions, and the
+fix that the author of \texttt{common} makes next month reaches no one until each team moves its pin. Large organisations have answered
+that cost the other way round.
+
+\begin{definition}[Monorepo]\label{def:dt:many-clusters-many-teams:monorepo}
+A \emph{monorepo}\index{monorepo} keeps the code of many projects and teams in one version-controlled repository, built from source at one
+version, so that a shared library has exactly one version in use at any time and a change to it is tested against its users before it
+lands.
+\end{definition}
+
+\Cref{lst:dt:many-clusters-many-teams:monorepo} models one: there is one version of each library, the newest, and before the
+change to \texttt{common} merges, every team's test runs against it. All three fail, and the author of the change, not three teams on
+three later Mondays, finds out. Potvin and Levenberg describe Google's single repository as a common source of truth for tens of thousands
+of developers. Its price is the tooling that makes a change's tests across every user affordable, the \omterm{def:dt:testing-ml-code:tier}{test tier} of chapter~24 at the
+scale of a company. The two answers do not compete in one team: pin the run, so that a result can be reproduced; keep shared code at one
+version where the tooling allows, so that a change is seen by everyone it changes.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,node distance=0.5cm,execute at begin node={\hyphenpenalty=10000},
+  lib/.style={draw,fill=omDated!15,align=center,text width=2.6cm,minimum height=0.8cm},
+  team/.style={draw,fill=omDef!10,align=center,text width=2.6cm,minimum height=0.8cm}]
+\node[lib] (c4) {\texttt{common} 1.4\\ split at 90\,\%};
+\node[lib,right=4.4cm of c4] (c5) {\texttt{common} 1.5\\ split at 95\,\%};
+\node[lib,below=1.1cm of $(c4)!0.5!(c5)$] (ek) {\texttt{evalkit} 2.0\\ needs common $\geq$ 1.3};
+\node[team,below=2.9cm of c4] (s) {\textbf{search}\\ common == 1.4};
+\node[team,below=2.9cm of c5] (ch) {\textbf{chat}\\ common $\geq$ 1.4};
+\node[team] (cd) at (s -| ek) {\textbf{code}\\ evalkit only};
+\draw[->] (s) -- (c4);
+\draw[->] (s) -- (ek);
+\draw[->] (cd) -- (ek);
+\draw[->] (ch) -- (ek);
+\draw[->,omThm,thick] (ch) -- (c5);
+\draw[->,omThm,thick] (ek) -- (c5);
+\end{tikzpicture}
+
+\omcaption{The package index of \cref{lst:dt:many-clusters-many-teams:index} in week 2. Red arrows are the requirements that resolve to
+\texttt{common} 1.5: chat's floor, and \texttt{evalkit}'s floor, which the code team inherits without naming it. Only the search team's
+pin holds it at 1.4.}\label{fig:dt:many-clusters-many-teams:shared}
+\end{omfigure}
+
+\section{Quotas and who pays}\label{sec:dt:many-clusters-many-teams:quota}
+
+One cluster of 64 slots now serves three teams. Team a was promised half the cluster; its jobs ask for an eighth of it. Teams b and c ask
+for a little more than a third each. The helper \texttt{steps/teams.py} draws their jobs from \texttt{lab.schedsim}'s workload, with jobs that save every
+half hour.
+
+\begin{definition}[Quota]\label{def:dt:many-clusters-many-teams:quota}
+A \emph{quota}\index{quota} is the amount of a shared resource a team may use, such as slots, accelerators or slot-hours, for a period.
+It is enforced when jobs are admitted or started, and it says nothing about how much of it the team uses.
+\end{definition}
+
+The simplest \omterm{def:dt:many-clusters-many-teams:quota}{quota} is a slice: each team gets its slots and nobody else's.
+
+\omcode{code/distributed/25-many-clusters-many-teams/steps/teams.py}{27}{46}{The chapter's helper: \omterm{def:dt:many-clusters-many-teams:quota}{quotas} that lend. A job within its
+team's \omterm{def:dt:many-clusters-many-teams:quota}{quota} has priority 1; beyond it, it borrows idle slots at priority 0 and is stopped, through \texttt{lab.schedsim}'s
+\omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption}, when an owner needs them.}\label{lst:dt:many-clusters-many-teams:borrow}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s09_quota.py}{1}{15}{A new file: \omterm{def:dt:many-clusters-many-teams:quota}{quotas} as slices, one pool with no \omterm{def:dt:many-clusters-many-teams:quota}{quotas},
+and \omterm{def:dt:many-clusters-many-teams:quota}{quotas} that lend.}\label{lst:dt:many-clusters-many-teams:quotarun}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s09_quota.txt}{Simulated: with slices, team b waits 32 hours on average
+while 73 per cent of team a's slice is idle; \omterm{def:dt:many-clusters-many-teams:quota}{quotas} that lend bring every wait under an hour.}
+
+With slices, team a's jobs barely wait and 73 per cent of its slice sits idle, while team b waits 32.1 hours on average with 3 per cent
+of its slice idle. Hoarding is rational: the Borg paper notes that many users overbuy \omterm{def:dt:many-clusters-many-teams:quota}{quota} because it insulates them against future
+shortages. One pool with no \omterm{def:dt:many-clusters-many-teams:quota}{quotas} gives everyone the same short wait, 0.6 hours, and loses the guarantee team a was promised. \omterm{def:dt:many-clusters-many-teams:quota}{Quotas} that
+lend keep the guarantee and most of the pool's waits: idle slots go to anyone, and a borrowed slot is taken back by \omterm{def:dt:scheduling-a-shared-cluster:preemption}{preemption} when its
+owner needs it. Team a waits 0.1 hours, b and c 0.8; the price is 125 stops and 105 slot-hours of work lost and redone, small because jobs
+save every half hour (exercise~5 makes the saves rarer).
+
+Who pays is the other lever.
+
+\begin{definition}[Chargeback]\label{def:dt:many-clusters-many-teams:chargeback}
+\emph{Chargeback}\index{chargeback} bills each team, from an internal budget, for the shared resources it reserves or uses, at an internal
+price, so that the cost of a choice falls on the team that makes it.
+\end{definition}
+
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s10_chargeback.py}{1}{20}{A new file: the same teams billed for use and for
+held \omterm{def:dt:many-clusters-many-teams:quota}{quota}, then team a's response to a bill for its \omterm{def:dt:many-clusters-many-teams:quota}{quota}.}\label{lst:dt:many-clusters-many-teams:charge}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s10_chargeback.txt}{Simulated, at an assumed \$2 a slot-hour: a bill for
+held \omterm{def:dt:many-clusters-many-teams:quota}{quota} costs team a almost four times its bill for use; it gives back half its slice, and the waits of b and c fall.}
+
+Billed for use, team a pays \$5\,980; billed for the \omterm{def:dt:many-clusters-many-teams:quota}{quota} it holds, \$22\,196. A bill for use changes nothing about hoarding, since the
+slots held idle cost nothing. A bill for held \omterm{def:dt:many-clusters-many-teams:quota}{quota} does: team a keeps 16 slots, enough for its largest job, and b and c get 24 each.
+Their mean waits fall from 32.1 and 20.1 hours to 7.7 and 2.6. Team a pays in a way the bill did not show: with only 16 slots, its jobs of
+16 slots wait for the whole slice to drain, and its mean wait rises from 0.2 to 6.4 hours. A bill is a policy: it changes what each team
+does, and it should be read for what it will make teams do, not only for what it charges. Borg's own answer is a price that rises with
+priority, and \omterm{def:dt:many-clusters-many-teams:quota}{quota} at the lowest priority that every user has without limit, though often without free slots to use it.
+
+\section{Productivity numbers that mislead}\label{sec:dt:many-clusters-many-teams:productivity}
+
+A research platform is judged by the research it enables, and that is hard to count. What is easy to count is launches. The simulated log
+of \texttt{s11} has two teams with the same 40 run-hours a week and the same stream of ideas. One in five ideas lowers the final loss; one
+in four lowers it only early in training and not at the end. A short run sees mostly the early effect. A claim of improvement then waits
+for a week-long full-scale check that tells the truth, one check at a time.
+
+\begin{failure}{wrong}{A productivity number that rewards many short runs}\label{brk:dt:many-clusters-many-teams:productivity}
+\omcode{code/distributed/25-many-clusters-many-teams/steps/s11_productivity.py}{1}{36}{A new file: a quarter of a team's work, twenty
+times, for a team of one-hour runs and a team of four-hour runs repeated three times.}\label{lst:dt:many-clusters-many-teams:productive}
+\omoutput{code/distributed/25-many-clusters-many-teams/outputs/s11_productivity.txt}{Simulated: four times as many runs, twenty times as
+many claims, fewer confirmed improvements.}
+
+By runs a week, the team of short runs is four times as productive: 40 against 9.9. By claimed wins it is twenty times as productive.
+By the number that matters, improvements confirmed at full scale within the quarter, it does worse, 3.0 against 5.2: its short runs
+cannot tell an idea that helps from one that only helps early, so most of its 223 claims are false, and they queue for the checks that
+the true ones need. Its first confirmed win comes sooner, on day 14.5 against 21.7, because it claims so early; a dashboard that reports
+the first win would favour it too. Raising its bar does not help, because the problem is bias, not noise (exercise~6).
+\end{failure}
+
+The software-delivery research of DORA measures delivery by throughput and instability together, such as how often a team deploys and how
+often a deployment fails, and its guide lists setting a metric as a goal as a pitfall, citing Goodhart's law. The same discipline applies
+to a research platform: measure time to a trustworthy result, such as a confirmed improvement or a reproduced number, alongside volume,
+and never only volume.
+
+\section{Build or buy}\label{sec:dt:many-clusters-many-teams:build}
+
+An organisation with one cluster and one team needs none of this chapter. With several clusters it needs a scheduler that sees all of
+them and knows where the data is; with several teams, \omterm{def:dt:many-clusters-many-teams:quota}{quotas} that lend, a bill that rewards giving capacity back, and shared code that
+changes in one place. Public clouds sell the clusters by region and leave the placement to the customer, which is the mismatch MAST was
+built to remove inside Meta. The general-purpose pieces exist in open source: Slurm and Kubernetes, chapters~15 and~16, schedule one
+cluster each, and both can federate several, with less knowledge of data placement than a purpose-built \omterm{def:dt:many-clusters-many-teams:global}{global scheduler}. A platform team
+builds what joins them, the data placement, the \omterm{def:dt:many-clusters-many-teams:quota}{quotas} and the records, and the next chapter builds a small one.
+
+\begin{dated}{2026-11}{Moving data between regions}\label{dat:dt:many-clusters-many-teams:prices}
+Published on-demand prices for data sent from one region to another, per GB unless stated. AWS, from US East (N.~Virginia): \$0.02 to
+Ireland, Frankfurt, Oregon or Tokyo, \$0.01 to Ohio (price list of 3~November 2026). Google Cloud, virtual machine to virtual machine, per
+GiB: \$0.02 within North America, \$0.05 from North America to Europe. Azure: \$0.02 between regions within North America or within
+Europe, \$0.05 from either to another continent. At \$0.02 per GB, 400 TB costs \$8\,000 to move once. Azure publishes the median round
+trip between its regions over 30 days: 71~ms from East US to North Europe, 83~ms to West Europe and 162~ms to Japan East (data of
+30~July 2026); we found no static table of the same kind for the other two. Discounts, committed-use prices and private links change these
+numbers; check each provider's current page.
+\end{dated}
+
+\begin{omsources}
+\item A.~Choudhury et al., ``MAST: Global scheduling of ML training across geo-distributed datacenters at hyperscale'', OSDI, 2024.
+\item D.~Shukla et al., ``Singularity: Planet-scale, preemptive and elastic scheduling of AI workloads'', arXiv:2202.07848, 2022.
+\item A.~Verma, L.~Pedrosa, M.~Korupolu, D.~Oppenheimer, E.~Tune and J.~Wilkes, ``Large-scale cluster management at Google with Borg'',
+EuroSys, 2015.
+\item R.~Potvin and J.~Levenberg, ``Why Google stores billions of lines of code in a single repository'', Communications of the ACM, 2016.
+\item DORA, ``DORA's software delivery performance metrics'', guide, 2026.
+\item AWS price list, Google Cloud VPC pricing, Azure bandwidth pricing, and Azure network round-trip latency statistics, read
+November 2026.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:many-clusters-many-teams:1}
+Run \texttt{exercises/link\_speed.py}. The three policies of \cref{lst:dt:many-clusters-many-teams:placement} at 1, 10 and 100 Gb/s.
+At which rate does following free slots stop being a mistake, and why does following the data move more as the link gets faster?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:many-clusters-many-teams:2}
+Run \texttt{exercises/factor.py}. Following the data moves a job when its copy takes at most a fraction of its run. Which fraction is
+best here, and what happens at either end?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:many-clusters-many-teams:3}
+Run \texttt{exercises/quota\_split.py}. Team a keeps $k$ times the slots it uses, but at least its largest job. How do the three teams'
+waits and the idle share change with $k$, and which $k$ would you choose?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:many-clusters-many-teams:4}
+Run \texttt{exercises/hierarchical.py}. A two-level \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} averages within each site, then swaps the site's mean with a partner
+across the ocean. Predict its step time at 35 ms before running it, then compare.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:many-clusters-many-teams:5}
+Run \texttt{exercises/saves.py}. \omterm{def:dt:many-clusters-many-teams:quota}{Quotas} that lend, with borrowed jobs saving every half hour, every two hours, or never. What does
+lending cost, and who pays it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:many-clusters-many-teams:6}
+Run \texttt{exercises/threshold.py}. The team of short runs raises the bar for a claim, or runs each idea twice. Why does neither give it
+more confirmed improvements, and what would?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:many-clusters-many-teams:7}
+Run \texttt{exercises/bandwidth.py}. A crossing message waits its delay and also its size over 1~MB/s. Which costs more here, the delay or
+the bandwidth, and how does averaging across sites every 8 steps change the answer? What would change for a model of a billion parameters?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:many-clusters-many-teams:8}
+Run \texttt{exercises/home\_first.py}. Who pays for the global queue: east's jobs, or west's? Does starting every home job first protect
+the lending site, and what does?
+\end{exercise}
+
+\section{Problem: Move the job or wait}\label{sec:dt:many-clusters-many-teams:problem}
+
+\begin{problem}[{Weekend problem --- Move the job or wait}]\label{pb:dt:many-clusters-many-teams:1}
+A job waits $W$ days at home. Moving it means copying $D$ bytes at rate $R$ and paying $c$ dollars per GB in egress; a day of delay is
+worth $v$ dollars to the team. The script \texttt{exercises/weekend.py} evaluates what follows.
+
+\textbf{Part I: the break-even wait.}
+\begin{enumerate}
+\item Show that moving pays when $W > W^\ast = D/R + cD/v$, and name each term.
+\item Evaluate $W^\ast$ for 2, 20 and 400 TB at 10 Gb/s, \$0.02 per GB and $v = \$1\,000$ a day.
+\end{enumerate}
+
+\textbf{Part II: data used again.}
+\begin{enumerate}[resume]
+\item The same data is used by $k$ jobs, each of which waits for the copy and all of which share one bill. Show that
+$W^\ast = D/R + cD/(kv)$. Which term does reuse discount, and which not?
+\item Evaluate it for 400 TB with $k$ of 1, 4, 16 and 1\,000, at 10 and at 100 Gb/s. What sets the floor?
+\end{enumerate}
+
+\textbf{Part III: what a day is worth.}
+\begin{enumerate}[resume]
+\item For 400 TB at 10 Gb/s, find the smallest value of a day above which moving pays, for waits of 5, 8, 11 and 14 days.
+\item The opening's job waited eleven days. Should it have moved, and what would you need to know to decide?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:many-clusters-many-teams:1}
+You run training on several clusters in different regions. How would you decide where each job runs?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:many-clusters-many-teams:2}
+Why does large-model training rarely run one synchronous job across regions, and what would you do if you had to?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:many-clusters-many-teams:3}
+Several teams share a library and their results change without any change to their code. How do you prevent it?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:many-clusters-many-teams:4}
+A team holds a large \omterm{def:dt:many-clusters-many-teams:quota}{quota} and uses little of it. What do you do?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:many-clusters-many-teams:5}
+How would you measure whether a research platform makes researchers more productive?
+\end{interviewq}

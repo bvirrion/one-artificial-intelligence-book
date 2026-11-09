@@ -1,0 +1,492 @@
+\chapter{Keeping a Large Run Healthy}\label{ch:dt:keeping-a-large-run-healthy}
+
+Saturday, 03:10. A run that has been training for seven weeks shows a spike in its loss. The last checkpoint was saved twenty minutes ago,
+after the spike began, and the one before it three hours ago. Continue, roll back, or stop and look? Someone has to choose with a stopwatch
+running, because every hour of a thousand machines is an hour of a thousand machines. This chapter is about making that choice well, and
+about the machinery that makes it rare: alerts that fire on what matters and stay quiet otherwise, a \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} a program can follow, drills,
+checkpoints that can be trusted, and a record of what happened. We have no large run. The drills use four real ranks on one laptop with
+injected faults; the questions of a week-long run use a simulator of its telemetry, labelled as such; and what really happens is read from
+a published logbook, not reproduced.
+
+\section{What can go wrong during a run}\label{sec:dt:keeping-a-large-run-healthy:wrong}
+
+Chapter~\ref{ch:dt:failure-modes-at-scale} listed the faults: machines that die, machines that are slow, machines that compute wrong numbers
+and say nothing. Chapter~\ref{ch:dt:observability} built the signals that show them. Here the four ranks of
+chapter~\ref{ch:dt:project-a-fault-tolerant-trainer} run on the mesh of chapter~\ref{ch:dt:collectives-from-scratch}, write a \omterm{def:dt:observability:structured}{structured
+log} line per rank per step with the loss and the gradient norm, save \omterm{def:dt:distributed-checkpoints:sharded}{sharded checkpoints} with the \omterm{def:dt:distributed-checkpoints:marker}{commit marker} of
+chapter~\ref{ch:dt:distributed-checkpoints} every 25 steps, keep the newest two, and stop together at the step after a file named
+\texttt{STOP} appears. Three faults can be switched on.
+
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/watched.py}{79}{99}{The chapter's helper, the inside of a rank's loop:
+the stop flag summed over the ranks, then three faults, a frozen rank, a NaN, and a rank that sends minus six times its
+gradient.}\label{lst:dt:keeping-a-large-run-healthy:worker}
+
+The stop flag is summed over the ranks with a \omterm{def:dt:collectives-from-scratch:collective}{collective} at every step, so that every rank stops at the same step: a rank that read the
+file on its own and stopped would leave the others waiting in the next \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}. A monitor runs in another process and reads
+the log while the run goes on.
+
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s01_log.py}{1}{22}{A new file: four ranks train for 300 steps while a
+monitor reads their log every tenth of a second.}\label{lst:dt:keeping-a-large-run-healthy:log}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s01_log.txt}{Measured on a laptop: the monitor sees every line, a few
+dozen milliseconds after it was written.}
+
+The monitor read all 1\,200 lines, each about 50 milliseconds after it was written, half its poll interval, as it should be. It never reads
+half a line: it keeps only up to the last newline and starts there next time. The lines are whole because each is one \texttt{write} to a
+file opened with \texttt{O\_APPEND}, as chapter~\ref{ch:dt:observability} showed. What the monitor does with the lines is the rest of the
+chapter.
+
+\section{Alerts from symptoms}\label{sec:dt:keeping-a-large-run-healthy:symptoms}
+
+A large run can fail in more ways than anyone can list, and a monitor that checks for each cause will miss the next one. The Google SRE
+book puts the distinction as two questions, ``what's broken, and why?'': the first is the symptom, the second the cause.
+
+\begin{definition}[Symptom alert]\label{def:dt:keeping-a-large-run-healthy:symptom}
+A \emph{symptom alert}\index{symptom alert} fires on what the run's owner cares about, such as a loss that is not a number, a loss that has
+risen, or steps that have stopped, rather than on one of the causes that can produce it.
+\end{definition}
+
+A run of seven weeks cannot be had on a laptop, so its telemetry is simulated: one step every 10 seconds, a loss that falls slowly with
+noise, and harmless spikes, about twenty a week, that recover within a few dozen steps, as the loss of a real run does. Faults are added
+on top: the loss climbs slowly, or jumps, or turns NaN, or the steps stop for an hour. The obvious first alert is a threshold.
+
+\begin{failure}{wrong}{A threshold set on one good run}\label{brk:dt:keeping-a-large-run-healthy:threshold}
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s02_threshold.py}{1}{16}{A new file, simulated: the alert fires when the
+loss rises above its recent level by more than the most it rose in one good hour.}\label{lst:dt:keeping-a-large-run-healthy:threshold}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s02_threshold.txt}{Simulated: about 25 alerts a day on runs with
+nothing wrong.}
+
+The hour gave a threshold of 0.054, and the threshold fired 155 to 183 times a week on five clean weeks. An hour holds 360 steps, a week
+60\,480: the week reaches further into the tail of the noise than the hour ever did, and meets harmless spikes the hour never saw. An alert
+that fires every hour for a week on a healthy run will be muted, and the night the run does go wrong, nobody will look.
+\end{failure}
+
+\begin{definition}[Alert fatigue]\label{def:dt:keeping-a-large-run-healthy:fatigue}
+\emph{Alert fatigue}\index{alert fatigue} is the habit, learnt from alerts that turn out to need nothing, of ignoring, skimming or muting
+alerts, real ones included.
+\end{definition}
+
+The SRE book describes it from experience: ``when pages occur too frequently, employees second-guess, skim, or even ignore incoming
+alerts, sometimes even ignoring a `real' page that's masked by the noise.'' Its rule is that every page should be actionable. The fix here
+has two parts: rules that demand more evidence, and a measure of how long they take to fire.
+
+\begin{definition}[Detection delay]\label{def:dt:keeping-a-large-run-healthy:delay}
+The \emph{detection delay}\index{detection delay} of an alert is the time from the start of a fault to the alert's first firing. A rule
+trades it against false alarms: a lower threshold fires sooner on faults and more often on noise.
+\end{definition}
+
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s03_rules.py}{1}{38}{A new file, simulated: three rules, one for each
+symptom, and the delay of each on a fault.}\label{lst:dt:keeping-a-large-run-healthy:rules}
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s03_rules.py}{39}{50}{The same file, continued: false alarms on ten clean
+weeks, and catches and median delays on ten runs of each fault.}\label{lst:dt:keeping-a-large-run-healthy:rulesmain}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s03_rules.txt}{Simulated: each fault is caught by one rule, and by that
+rule every time.}
+
+The loss rule asks for the rise to hold over a long window of 60 steps and a short one of 5. The long window ignores a spike that lasts a
+dozen steps; the short one stops the alert as soon as the loss has come back; this is the multiwindow alert of the SRE workbook, whose
+guideline is a short window one twelfth of the long. The rule fired once a week on clean runs, caught every climb within a median of
+23.3 minutes and every jump within 3.6. It caught none of the NaN runs: every comparison with NaN is false, so ``the loss has risen by more
+than 0.05'' is never true of a loss that is NaN. A separate rule that asks whether the numbers are finite catches them all within one
+step. And no rule on the loss sees a run whose steps have stopped, because a stopped run writes no loss at all: only the rule on progress
+catches the stall, ten minutes after the last step.
+
+On the real ranks, a rank that freezes stops the others too, inside the next \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, and the log stops. A monitor has to notice
+an absence.
+
+\begin{failure}{hangs}{A monitor waiting on a rank that has stopped}\label{brk:dt:keeping-a-large-run-healthy:waiting}
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s04_progress.py}{1}{30}{A new file: rank~2 freezes at step 100. A monitor
+that compares the ranks once all have written a step, and one that asks how old the newest line is.}\label{lst:dt:keeping-a-large-run-healthy:progress}
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s04_progress.py}{31}{43}{The same file, continued: run both
+monitors.}\label{lst:dt:keeping-a-large-run-healthy:progressmain}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s04_progress.txt}{Measured on a laptop: the first monitor waits with the
+run; the second fires two seconds after the last line and names the rank that is behind.}
+
+The first monitor waits for all four lines of step 100 before comparing them, and the fourth never comes: it has inherited the run's hang,
+and would wait as long. Ranks 0, 1 and 3 wrote step 100 and then waited for rank~2 inside the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}; rank~2 wrote step 99 and
+nothing more. The second monitor asks a question that an absence can answer, how long since anything was written, and fires 2.03 seconds
+after the last line, its limit plus one poll. The rank that is behind is the one to suspect, as chapter~\ref{ch:dt:failure-modes-at-scale}
+found the slow rank from who waited least. This is the \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} of chapter~\ref{ch:dt:elastic-and-fault-tolerant-training}, read from the log
+instead of from a \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} file. A monitor must never wait on the thing it watches.
+\end{failure}
+
+\section{Alert fatigue, measured}\label{sec:dt:keeping-a-large-run-healthy:fatigue}
+
+Every rule has a level, and the level sets both its false alarms and its delay. Sweeping it draws the price of a quicker alert.
+
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s05_roc.py}{1}{20}{A new file, simulated: for five levels, the false
+alarms a week and the median delay to catch a climbing loss, for one window and for two.}\label{lst:dt:keeping-a-large-run-healthy:roc}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s05_roc.txt}{Simulated: at the same delay, two windows give a few
+per cent of the false alarms of one.}
+
+At a delay of about 23 minutes, one window fires 12 times a week on clean runs and two windows 0.4 times: thirty times fewer for the same
+speed. One window can be made quick, 5.7 minutes, at 270 false alarms a week, which is the same as no alert at all, since nobody will read
+them. \Cref{fig:dt:keeping-a-large-run-healthy:roc} draws both curves. Note what the simulator decides for us: the shape of the harmless
+spikes and of the faults. A real run's curves have to be drawn from its own history of alerts and incidents, which is one reason to keep a
+record of both.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.5cm,ymode=log,xmin=0,xmax=85,ymin=0.05,ymax=500,xlabel={median delay to catch a climbing loss, minutes},
+  ylabel={false alarms a week},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend style={font=\small,at={(0.97,0.97)},anchor=north east},table/col sep=comma]
+\addplot[thick,omThm,mark=*,mark size=1.5pt] table[x=delay,y=false]{figdata/distributed/20-keeping-a-large-run-healthy/roc_one.csv};
+\addplot[thick,omDef,mark=square*,mark size=1.5pt] table[x=delay,y=false]{figdata/distributed/20-keeping-a-large-run-healthy/roc_two.csv};
+\legend{one window, two windows (60 and 5 steps)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{False alarms a week against the median delay to catch a loss climbing by 0.0005 a step, for levels from 0.05 to 0.15, on the
+simulated run; a week with no false alarm is drawn at 0.1. Lower and further left is better. Data: \texttt{fig\_all.py}, from the rules of
+\cref{lst:dt:keeping-a-large-run-healthy:threshold,lst:dt:keeping-a-large-run-healthy:rules}.}\label{fig:dt:keeping-a-large-run-healthy:roc}
+\end{omfigure}
+
+\section{A runbook as code}\label{sec:dt:keeping-a-large-run-healthy:runbook}
+
+An alert says that something is wrong. What to do next should not be invented at 03:10 by whoever is awake.
+
+\begin{definition}[Runbook]\label{def:dt:keeping-a-large-run-healthy:runbook}
+A \emph{runbook}\index{runbook} is the procedure written in advance for one alert: the checks to make, in order, and the action each outcome
+calls for. Written as a program, it can be tested, run by a machine, and leave a record of what it checked and what it did.
+\end{definition}
+
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s06_runbook.py}{1}{39}{A new file: the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook}, three checks in order, each
+answer kept in a record.}\label{lst:dt:keeping-a-large-run-healthy:runbook}
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s06_runbook.py}{40}{64}{The same file, continued: the third check, and three
+real runs, each with a fault, to try it on.}\label{lst:dt:keeping-a-large-run-healthy:runbookmain}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s06_runbook.txt}{Three alerts, the checks the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} made, and the
+action it recommends.}
+
+Each answer names a rank and a step. The frozen rank is cordoned and the run restarted from its newest checkpoint, step 100, since a hang
+corrupts nothing. The NaN started on rank~3 at step 130, so the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} rolls back to step 125, the newest checkpoint saved before it.
+The wrong gradients produce no NaN, but at step 110 rank~3's gradient norm is more than three times the others', and the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} rolls back
+to step 100. The third check needs the other ranks: a monitor that reads only rank~0 has no one to compare it with, and exercise~4 shows it
+catching the fault fifteen steps later, through a loss that has risen on every rank, with no way to say which rank caused it.
+\Cref{fig:dt:keeping-a-large-run-healthy:tree} draws the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,node distance=0.55cm and 0.6cm,
+  q/.style={draw,rounded corners,fill=omDef!10,align=center,text width=4.3cm},
+  a/.style={draw,fill=omThm!10,align=center,text width=4.3cm},execute at begin node={\hyphenpenalty=10000}]
+\node[draw,fill=omDated!15,align=center] (alert) {an alert};
+\node[q,below=of alert] (q1) {is one rank behind the others?};
+\node[q,below=of q1] (q2) {is a loss or gradient norm not finite?};
+\node[q,below=of q2] (q3) {is one rank's gradient norm $3\times$ the others'?};
+\node[a,right=of q1] (a1) {cordon that rank; restart from the newest checkpoint};
+\node[a,right=of q2] (a2) {stop; cordon the first rank; roll back to before its step};
+\node[a,right=of q3] (a3) {stop; cordon that rank; roll back to before its step};
+\node[a,below=of q3] (a4) {page a human: roll back or ride it out};
+\draw[->] (alert) -- (q1);
+\draw[->] (q1) -- node[right,font=\scriptsize]{no} (q2);
+\draw[->] (q2) -- node[right,font=\scriptsize]{no} (q3);
+\draw[->] (q3) -- node[right,font=\scriptsize]{no} (a4);
+\draw[->] (q1) -- node[above,font=\scriptsize]{yes} (a1);
+\draw[->] (q2) -- node[above,font=\scriptsize]{yes} (a2);
+\draw[->] (q3) -- node[above,font=\scriptsize]{yes} (a3);
+\end{tikzpicture}
+
+\omcaption{The \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} of \cref{lst:dt:keeping-a-large-run-healthy:runbook} as a decision tree. Each check that names a rank leads to an
+action a program can take; only what no check explains reaches a person.}\label{fig:dt:keeping-a-large-run-healthy:tree}
+\end{omfigure}
+
+\section{A drill}\label{sec:dt:keeping-a-large-run-healthy:drill}
+
+A \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} that has never run is a guess. The drill runs it: inject the fault, let the monitor and the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} act, and check that the run
+which comes out is the run that should have come out.
+
+\begin{failure}{nolearn}{One NaN, every rank}\label{brk:dt:keeping-a-large-run-healthy:nan}
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s07_drill.py}{1}{38}{A new file: rank~3's gradient holds a NaN at step 130,
+first with no monitor, then with one that stops the run, follows the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} and resumes; last, a clean run to compare
+with.}\label{lst:dt:keeping-a-large-run-healthy:drill}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s07_drill.txt}{Measured on a laptop: without a monitor every rank is NaN
+for good; with one, the resumed run's weights are those of a clean run.}
+
+One rank's NaN reached every rank at the next step, because the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} adds it into every rank's gradient and the optimiser
+writes it into every rank's weights. Without a monitor the run went on for its remaining 169 steps computing nothing, the
+\omterm{def:dt:distributed-checkpoints:retention}{retention policy} of chapter~\ref{ch:dt:distributed-checkpoints} deleted every checkpoint from before the fault, and the two it kept hold NaN weights:
+nothing is left to roll back to. With the monitor, the STOP file was written 0.03 seconds after the fault and the ranks stopped together
+a few steps later. The \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} named rank~3 and step 125. The run resumed from step 125 with rank~3's fault gone, as if a spare machine had
+taken its place, and its weights after 300 steps, \texttt{f5ddcd6b4a2e}, are bit for bit those of a run that never had the fault: the
+fingerprint comparison of chapter~\ref{ch:dt:project-a-fault-tolerant-trainer}, now passed by an operation instead of a restart.
+\end{failure}
+
+The drill is what makes the check possible. A real run has no clean twin to compare with, but a drill does, and a drill that ends with
+different weights has found a bug in the recovery, not in the run. The BLOOM chronicles describe the same machinery from the other side:
+a ``kill switch file which when created gracefully exits the training after saving a checkpoint'', invented because only the person who
+started the job could stop it.
+
+\section{Keeping known-good checkpoints}\label{sec:dt:keeping-a-large-run-healthy:knowngood}
+
+The drill's monitor watches for NaN. A fault that makes no NaN gets past it.
+
+\begin{failure}{wrong}{The newest two checkpoints both hold the fault}\label{brk:dt:keeping-a-large-run-healthy:poison}
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s08_poison_ckpt.py}{1}{19}{A new file: from step 110 rank~3 sends minus six
+times its gradient; the run goes to step 300 under the NaN monitor.}\label{lst:dt:keeping-a-large-run-healthy:poison}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s08_poison_ckpt.txt}{Both kept checkpoints have a validation loss in the
+thousands; a clean run's are 4.44 and 4.35.}
+
+No value was ever NaN: the loss went from 5.17 at step 100 to 91.41 at step 150 and 7\,278.89 at step 299, every one a finite number. The
+mean gradient pointed uphill, since $(g_0 + g_1 + g_2 - 6 g_3)/4$ is about $-\tfrac{3}{4}$ of the true one, and the run climbed. Retention
+kept the newest two checkpoints, as it was told: 250 and 275, with validation losses of 3\,180.24 and 4\,948.15. Rolling back to the
+newest checkpoint restores the fault. Any fault found later than two checkpoint intervals after it began leaves retention holding nothing
+but the fault, and \omterm{def:dt:failure-modes-at-scale:sdc}{silent data corruption}, chapter~\ref{ch:dt:failure-modes-at-scale}'s subject, is exactly the fault found late.
+\end{failure}
+
+\begin{definition}[Known-good checkpoint]\label{def:dt:keeping-a-large-run-healthy:knowngood}
+A \emph{known-good checkpoint}\index{known-good checkpoint} is one that has passed a check of the model it holds, such as finite weights and
+a validation loss in line with the checkpoints before it, and that retention keeps until a newer checkpoint has passed the same check.
+\end{definition}
+
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s09_known_good.py}{1}{39}{A new file: a \omterm{def:dt:distributed-checkpoints:retention}{retention policy} that checks each new
+checkpoint and never deletes the newest known good; the fault of \cref{lst:dt:keeping-a-large-run-healthy:poison}
+again.}\label{lst:dt:keeping-a-large-run-healthy:knowngood}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s09_known_good.txt}{Measured on a laptop: the check refuses every
+checkpoint after the fault, and step 100 survives.}
+
+Checkpoints 25 to 100 passed; every checkpoint from 125 on was refused, and step 100 is still there, with its validation loss of 5.13, to
+roll back to. The mark is an object, \texttt{GOOD}, in the checkpoint's own prefix, holding the loss it was checked at, so a restarted
+monitor finds it; and it is written only after the checkpoint's \omterm{def:dt:distributed-checkpoints:marker}{commit marker}, so a good mark never sits on an incomplete
+checkpoint. The check has a price. Here it took about 0.05 seconds against 0.02 for a step, a tenth of the run's time at a checkpoint every
+25 steps (exercise~6); on a large run the validation is minutes against hours between checkpoints, and it can run elsewhere, on a copy,
+off the training's path. It also costs a third checkpoint's storage whenever the newest known good is not among the newest two. The rule
+behind the 0.05 is a choice: too tight and a normal fluctuation refuses a good checkpoint, too loose and a slow drift passes. In the run of
+the drill, the NaN check alone would have been enough. Here only the comparison saves the run.
+
+\section{Rollback or ride it out}\label{sec:dt:keeping-a-large-run-healthy:rollback}
+
+Back to 03:10. The loss has spiked, and the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook}'s checks found nothing: no rank behind, nothing infinite, no rank odd. Spikes like
+this one often recover by themselves; BLOOM's first loss spike went from 2.20 to 5.10 and back within about thirty iterations. Some do not.
+
+\begin{definition}[Rollback]\label{def:dt:keeping-a-large-run-healthy:rollback}
+A \emph{rollback}\index{rollback} resumes a run from an earlier checkpoint, discarding the steps after it, usually with something changed so
+that the run does not repeat them: a machine cordoned, data skipped, or a lower learning rate.
+\end{definition}
+
+Write $p$ for the chance that the spike is real, $T$ for the hours since the last known good, $R$ for the hours a restart costs and $d$ for
+the \omterm{def:dt:keeping-a-large-run-healthy:delay}{detection delay}: how many more hours a real spike takes to show itself beyond doubt. Riding it out loses nothing if the spike is
+harmless and $T + d + R$ if it is real, since the \omterm{def:dt:keeping-a-large-run-healthy:rollback}{rollback} still comes, $d$ hours later and from the same known good. Rolling back now
+loses $T + R$ for certain. Stopping to look costs $L$ hours of an idle cluster, and then the right choice.
+
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s10_decide.py}{1}{21}{A new file, simulated: the expected hours lost by each
+choice, by formula and by drawing 100\,000 spikes.}\label{lst:dt:keeping-a-large-run-healthy:decide}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s10_decide.txt}{Simulated: continue below a chance of about 0.17,
+roll back above about 0.71, and in between, stop and look.}
+
+Riding out beats rolling back when $p(T + d + R) < T + R$, that is when
+\[
+p < \frac{T + R}{T + R + d},
+\]
+the \omterm{def:dt:keeping-a-large-run-healthy:rollback}{rollback} rule: 0.368 for three hours since the known good, half an hour to restart and six hours to be sure. The \omterm{def:dt:keeping-a-large-run-healthy:delay}{detection delay} sits
+in the denominator: the longer a real fault takes to confirm, the more it costs to wait, and the lower the chance at which one should roll
+back. Stopping to look for an hour wins in the middle, from $p = L/d = 0.17$ up to $1 - L/(T + R) = 0.71$, because an hour of looking is
+cheaper than six of waiting and than three and a half of certain loss. \Cref{fig:dt:keeping-a-large-run-healthy:decide} draws the regions
+against $T$; the weekend problem asks how often to make a checkpoint known good.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.5cm,xmin=0,xmax=12,ymin=0,ymax=1,xlabel={hours since the last known good, $T$},
+  ylabel={chance the spike is real, $p$},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma]
+\addplot[name path=low,thick,omDef] table[x=T,y=low]{figdata/distributed/20-keeping-a-large-run-healthy/decide.csv};
+\addplot[name path=high,thick,omThm] table[x=T,y=high]{figdata/distributed/20-keeping-a-large-run-healthy/decide.csv};
+\path[name path=floor] (axis cs:0,0) -- (axis cs:12,0);
+\path[name path=roof] (axis cs:0,1) -- (axis cs:12,1);
+\addplot[omDef!12] fill between[of=low and floor];
+\addplot[omProp!15] fill between[of=low and high];
+\addplot[omThm!12] fill between[of=high and roof];
+\node[font=\small] at (axis cs:7,0.08) {continue};
+\node[font=\small] at (axis cs:7,0.5) {stop and look};
+\node[font=\small] at (axis cs:2.5,0.9) {roll back};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The cheapest choice at a spike, against the hours since the last known good and the chance the spike is real, for a restart of
+half an hour, a \omterm{def:dt:keeping-a-large-run-healthy:delay}{detection delay} of six hours and an hour to look, from the costs of
+\cref{lst:dt:keeping-a-large-run-healthy:decide}. Below half an hour, looking never pays. Data:
+\texttt{fig\_all.py}.}\label{fig:dt:keeping-a-large-run-healthy:decide}
+\end{omfigure}
+
+The numbers are not known at 03:10, and no formula supplies $p$. What the rule gives is the shape of the answer: the decision depends on
+the time since the last known good, which retention controls in advance, and on the \omterm{def:dt:keeping-a-large-run-healthy:delay}{detection delay}, which the alerts control in
+advance. Both are set on a quiet afternoon, not at 03:10.
+
+\section{Game days}\label{sec:dt:keeping-a-large-run-healthy:gameday}
+
+A drill tests one fault. A \omterm{def:dt:keeping-a-large-run-healthy:gameday}{game day} tests the people and the programs together, on a list of faults they do not see in advance.
+
+\begin{definition}[Game day]\label{def:dt:keeping-a-large-run-healthy:gameday}
+A \emph{game day}\index{game day} is a planned exercise in which faults from a written scenario are injected into a system, or a faithful
+copy of it, and the responders, human or programmed, act as they would in a real incident, so that the response can be timed, scored and
+improved.
+\end{definition}
+
+AWS's Well-Architected framework puts it in one line: \omterm{def:dt:keeping-a-large-run-healthy:gameday}{game days} ``simulate events in production-like environments to test systems,
+processes, and team responses'', so as ``to perform the same actions the team would perform as if the event actually occurred''.
+
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s11_game_day.py}{1}{34}{A new file, simulated: a scenario of six cases, each
+played on a simulated week, and the responder of \cref{lst:dt:keeping-a-large-run-healthy:rules} scored on its action and its
+delay.}\label{lst:dt:keeping-a-large-run-healthy:gameday}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s11_game_day.txt}{Simulated: 47 of 60; one case found a
+gap.}
+
+The responder took the right action in five cases and lost a few points to delay. It did nothing about a machine that made every step 30
+per cent slower: none of the three rules looks at the step time, because a slow run is not broken. Yet a slow machine costs 30 per cent of
+a thousand machines for as long as it stays, and the BLOOM chronicles record exactly this, a throughput that fell from 149 to 140 TFLOPs and
+``remained there'' until one slow GPU was found. Finding that gap on a \omterm{def:dt:keeping-a-large-run-healthy:gameday}{game day} costs nothing; exercise~8 closes it. A \omterm{def:dt:keeping-a-large-run-healthy:gameday}{game day}'s score is
+less important than its list of what nobody had thought of.
+
+\section{Handover}\label{sec:dt:keeping-a-large-run-healthy:handover}
+
+A run of two months outlives many shifts. Whoever takes over at 08:00 must know, without asking, what happened in the night: which alerts
+fired, what the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} did, which ranks are cordoned, which checkpoint is the newest known good, and what is still open. The \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook}'s
+records already hold most of it, typed and in order, which is a reason to keep them. The SRE book asks the person handing over an incident
+to keep ``a living incident document'' and to be explicit, ``You're now the incident commander, okay?'', and not to leave until the other
+has said yes. A handover that happens by default, because one person went to sleep, is how the BLOOM chronicles' first evaluation hang ran
+through a weekend night with nobody watching.
+
+\section{What logbooks show}\label{sec:dt:keeping-a-large-run-healthy:logbooks}
+
+Two large runs have public logbooks: BigScience's chronicles of the training of BLOOM-176B, and the OPT-175B logbook in Meta's metaseq
+repository, which the OPT paper summarises. Their incidents are a record, not something we can reproduce, so we read and code them.
+
+\omcode{code/distributed/20-keeping-a-large-run-healthy/steps/s12_logbook.py}{1}{25}{A new file, a record: the incidents of the BLOOM
+chronicles, coded by hand, one row per dated entry, every row in this chapter's source ledger.}\label{lst:dt:keeping-a-large-run-healthy:logbook}
+\omoutput{code/distributed/20-keeping-a-large-run-healthy/outputs/s12_logbook.txt}{Record: eleven incidents in four months; the hangs cost
+the most hours stated.}
+
+Of eleven dated incidents, three are hardware and three are hangs, and the hangs account for 35 of the 42.3 hours the chronicles count as
+lost. A GPU that died cost 7.3 hours once, because it died two iterations before a save, and ``at most 3 hours'' each time after that, once
+checkpoints came every 100 iterations and the job restarted itself. A hang cost 18 hours, then 6, then 11, because nothing fired: ``no
+timeouts from NCCL or distributed, just gpus spinning at 100\%'', and nobody awake. The lesson of the chronicles is this chapter's first
+failure turned round: what costs most is not what breaks, but what nobody notices breaking. \Cref{fig:dt:keeping-a-large-run-healthy:logbook}
+counts the incidents by kind.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=4.8cm,ybar,bar width=14pt,ymin=0,ymax=4,ytick={0,1,2,3,4},xlabel={kind of incident},ylabel={incidents},
+  symbolic x coords={hardware,hang,software,facility,training,tooling},xtick=data,tick label style={font=\small},
+  label style={font=\small},nodes near coords,nodes near coords style={font=\small},table/col sep=comma]
+\addplot[fill=omDef!40,draw=omDef] table[x=kind,y=count]{figdata/distributed/20-keeping-a-large-run-healthy/logbook.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The eleven dated incidents of the BLOOM-176B chronicles, March to May 2022, by kind; the kinds are ours. A record, coded by hand
+from the published chronicles, not a run. Data: \texttt{fig\_all.py}, from the table of
+\cref{lst:dt:keeping-a-large-run-healthy:logbook}.}\label{fig:dt:keeping-a-large-run-healthy:logbook}
+\end{omfigure}
+
+The OPT paper gives totals rather than entries: hardware failures caused at least 35 manual restarts and the cycling of over 100 hosts in
+two months, and the authors estimate more than 70 automatic restarts besides. During a manual restart, diagnostics found the bad nodes,
+which were ``cordoned off'', and training resumed from the last saved checkpoint: the \omterm{def:dt:keeping-a-large-run-healthy:runbook}{runbook} of
+\cref{fig:dt:keeping-a-large-run-healthy:tree}, run by hand. When the loss diverged, they lowered the learning rate and restarted from an
+earlier checkpoint: a \omterm{def:dt:keeping-a-large-run-healthy:rollback}{rollback}, with something changed. What their losses meant for the model is the subject of Book~6, chapter~25; what they meant for the people on call is this one's.
+
+\begin{dated}{2026-11}{Two published logbooks}\label{dat:dt:keeping-a-large-run-healthy:logbooks}
+BigScience's chronicles of the BLOOM-176B training (March to July 2022) record a GPU crash that cost 7.3 hours, checkpoints every 100
+iterations so that a lost GPU cost ``at most 3 hours'', a loss spike that recovered in about 30 iterations, a 5~per cent throughput drop
+traced to one GPU, and three hangs at evaluation that cost about 18, 6 and 11 hours. The OPT paper (2022) reports at least 35 manual
+restarts and over 100 hosts cycled in two months of training OPT-175B, and an estimated 70 or more automatic restarts.
+\end{dated}
+
+\begin{omsources}
+\item B.~Beyer, C.~Jones, J.~Petoff and N.~R.~Murphy (eds.), \emph{Site Reliability Engineering}, O'Reilly, 2016: chapter~6, ``Monitoring
+Distributed Systems'' (R.~Ewaschuk), and chapter~14, ``Managing Incidents'' (A.~Stribblehill).
+\item B.~Beyer, N.~R.~Murphy, D.~K.~Rensin, K.~Kawahara and S.~Thorne (eds.), \emph{The Site Reliability Workbook}, O'Reilly, 2018:
+chapter~5, ``Alerting on SLOs''.
+\item AWS Well-Architected Framework, Reliability pillar, ``REL12-BP05 Conduct game days regularly''.
+\item BigScience, ``The final training'', chronicles of the BLOOM-176B training, \texttt{train/tr11-176B-ml/chronicles.md} in the
+\texttt{bigscience} repository (Apache License 2.0).
+\item S.~Zhang et al., ``OPT: Open Pre-trained Transformer Language Models'', arXiv:2205.01068, 2022, and the OPT chronicles in the
+\texttt{metaseq} repository.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:keeping-a-large-run-healthy:1}
+Run \texttt{exercises/jump\_delay.py}. Show that the two-window rule of \cref{lst:dt:keeping-a-large-run-healthy:rules} fires on a jump of
+height $h$ after about $3/h$ steps, and explain why the simulated delays are a little longer.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:keeping-a-large-run-healthy:2}
+Run \texttt{exercises/nan\_compare.py}. Why does ``the loss has risen by more than 0.05'' never fire on a NaN loss? Rewrite the rule so that
+it does, and say what the rewritten rule means in words.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:keeping-a-large-run-healthy:3}
+Run \texttt{exercises/retention.py}. A checkpoint every $c$ steps, the newest $k$ kept, a fault found $d$ steps after it began: how many
+must be kept so that one from before the fault survives, whatever step the fault began at?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:keeping-a-large-run-healthy:4}
+Run \texttt{exercises/rank0\_only.py}: the fault of \cref{lst:dt:keeping-a-large-run-healthy:poison} watched by a monitor that reads every
+rank and by one that reads rank~0 only. When does each notice, and what can each say about the cause?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:keeping-a-large-run-healthy:5}
+Run \texttt{exercises/rollback\_rule.py}. How does the \omterm{def:dt:keeping-a-large-run-healthy:rollback}{rollback} threshold move as the \omterm{def:dt:keeping-a-large-run-healthy:delay}{detection delay} goes from half an hour to a day, and
+why does the expected loss at $p = 0.5$ stop growing?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:keeping-a-large-run-healthy:6}
+Run \texttt{exercises/check\_cost.py}. What share of the run does a known-good check cost when it runs inside the save, here and on a run
+of 106-second steps with a checkpoint every 100? How would you take it off the training's path?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:keeping-a-large-run-healthy:7}
+Run \texttt{exercises/reset\_time.py}. A jump lasts 200 steps and then goes. For short windows of 1, 5, 15 and 60 steps, compare the false
+alarms, the delay to fire and the reset time, how long the alert goes on firing after the fault has gone. What does the short window buy?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:keeping-a-large-run-healthy:8}
+Run \texttt{exercises/slow\_rule.py}, a rule on the step time for the \omterm{def:dt:keeping-a-large-run-healthy:gameday}{game day}'s gap. Does it catch the slow machine, how fast, and at what
+cost in false alarms? What does it do on the stall, and why is that harmless?
+\end{exercise}
+
+\section{Problem: Rollback or ride it out}\label{sec:dt:keeping-a-large-run-healthy:problem}
+
+\begin{problem}[{Weekend problem --- Rollback or ride it out}]\label{pb:dt:keeping-a-large-run-healthy:1}
+A spike appears in a long run. It is real with probability $p$; the last known good is $T$ hours old; a restart costs $R$ hours; a real
+spike shows itself beyond doubt $d$ hours later. The script \texttt{exercises/weekend.py} evaluates what follows.
+
+\textbf{Part I: the rule.}
+\begin{enumerate}
+\item Show that riding it out costs $p(T + d + R)$ in expectation and rolling back $T + R$, and derive the \omterm{def:dt:keeping-a-large-run-healthy:rollback}{rollback} rule: roll back when
+$p > (T + R)/(T + R + d)$.
+\item Evaluate the threshold for $T = 3$, $R = 0.5$ and $d$ of 2, 6 and 12 hours.
+\end{enumerate}
+
+\textbf{Part II: the price of delay.}
+\begin{enumerate}[resume]
+\item At $p = 0.3$, what does riding it out cost for each of the three delays? Above which delay should one roll back at once?
+\item Explain why a faster alert lowers the expected loss even for spikes that turn out harmless.
+\end{enumerate}
+
+\textbf{Part III: how often to make a known good.}
+\begin{enumerate}[resume]
+\item A checkpoint is checked every $K$ hours at a cost of $v$ hours of the run each time, and a run of $L$ hours meets $n$ real spikes, each
+rolled back to the last known good, on average $K/2$ hours old. Show that the hours lost are $vL/K + n(K/2 + R)$ and that the best $K$ is
+$\sqrt{2vL/n}$.
+\item Evaluate it for $v$ of ten minutes, a run of 60 days and 10 real spikes. What is lost at $K = 2$ and at $K = 24$?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:keeping-a-large-run-healthy:1}
+You are asked to design the alerts for a two-month training run on a thousand GPUs. Which alerts page a person, which do not, and how do
+you keep the pages rare?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:keeping-a-large-run-healthy:2}
+It is 03:10 and the loss has spiked. Walk through what you check and what you decide.
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:keeping-a-large-run-healthy:3}
+How do you make sure that the checkpoint you roll back to does not already hold the problem?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:keeping-a-large-run-healthy:4}
+What would you automate in the response to faults of a large run, and what would you leave to a person?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:keeping-a-large-run-healthy:5}
+The on-call engineer gets twenty alerts a day and has muted most of them. What do you do?
+\end{interviewq}

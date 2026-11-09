@@ -1,0 +1,380 @@
+\chapter{Scheduling and Fairness}\label{ch:inf:scheduling-and-fairness}
+
+One customer of a shared server sends long prompts. Every other customer's first token now comes later, and a dashboard that counts requests per customer shows nothing wrong, because the long prompts are not more numerous, only heavier. Chapter~9's scheduler admits whoever came first; this chapter decides whom to admit, and in which unit to count what each customer got. It counts in tokens, as fair queueing in networks learned to count in bits, then adds priorities and what they starve, preemption and what it costs, prefills cut into chunks, and rate limits at the door. Every policy runs on the same generated traces, in the simulator and on the engine.
+
+\section{First come, first served}
+
+Chapter~9's engine keeps one queue: a request that arrives waits behind every request that arrived before it, whoever sent it.
+
+\begin{definition}[Tenant, noisy neighbour]\label{def:inf:scheduling:tenant}
+A \emph{tenant}\index{tenant} is a customer, application or team whose requests a shared server serves under one account. A \emph{noisy neighbour}\index{noisy neighbour} is a tenant whose load degrades the service of the others on the same server, without any error on either side.
+\end{definition}
+
+Two generated \omterm{def:inf:scheduling:tenant}{tenants} on BASE: A sends 60 requests a second with prompts of 96 tokens and 8 to 16 tokens of output, B 20 a second with 8 to 24 of each, both from \texttt{lab.trace}'s seeded generators. First B alone, then both, on chapter~9's engine with 8 slots:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s01_two_tenants.py}{1}{25}{A new file: two generated \omterm{def:inf:scheduling:tenant}{tenants} on the engine of chapter 9, first come first served, B alone and then A and B together, with each \omterm{def:inf:scheduling:tenant}{tenant}'s TTFT and gaps between tokens.}\label{lst:inf:scheduling:two}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s01_two_tenants.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: with A on the server, B's first tokens come several times later and its tokens come three times slower.}
+
+B asks for the same 13,509 tokens in both runs. With A beside it, its 90th-percentile TTFT and its gaps between tokens grow several times over, and nothing in B's own traffic explains it. Two things happen, and they need two different cures. B's requests wait in a queue behind A's, which is a question of whom the scheduler admits; and every one of A's prefills of a hundred tokens runs between two decode steps of B's running requests, which is a question of how the engine fills a step. The first half of the chapter is about the queue, the second about the step.
+
+\section{One customer against everyone}
+
+The obvious cure for the queue is to take \omterm{def:inf:scheduling:tenant}{tenants} in turn: one request from A, one from B, and so on, among the \omterm{def:inf:scheduling:tenant}{tenants} with a request waiting. On a trace where both \omterm{def:inf:scheduling:tenant}{tenants} ask for more than the engine can give, so that both always have a request waiting, the rest of the chapter uses the simulator with chapter~9's fit of the engine, held fixed so that every policy sees the same costs and the numbers are exact:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s02_request_fair.py}{1}{27}{A new file: chapter 9's constants fixed, a generated trace of the two \omterm{def:inf:scheduling:tenant}{tenants}, and round robin by request, which picks the next \omterm{def:inf:scheduling:tenant}{tenant} with a request waiting.}\label{lst:inf:scheduling:rr}
+\omcode{code/inference/11-scheduling-and-fairness/steps/s02_request_fair.py}{30}{48}{The rest of the file: each \omterm{def:inf:scheduling:tenant}{tenant}'s share of the requests admitted and of the tokens processed, at 60 requests a second each, first come first served and round robin.}\label{lst:inf:scheduling:rr2}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s02_request_fair.txt}{Exact: round robin gives each \omterm{def:inf:scheduling:tenant}{tenant} half of the requests, and A three quarters of the tokens.}
+
+\begin{failure}{wrong}{Fairness counted in requests}\label{brk:inf:scheduling:requests}
+Round robin does what it promises: each \omterm{def:inf:scheduling:tenant}{tenant} gets 50\,\% of the requests admitted while both wait. A's prompts are six times as long as B's, so A gets 77\,\% of the tokens processed, as much as under first come first served, and B's TTFT is worse. A dashboard of requests per \omterm{def:inf:scheduling:tenant}{tenant} reports an even split. Networks met this in 1989: Demers, Keshav and Shenker noted that round robin over packets gives ``a source using long packets'' more bandwidth than one using short ones, and counted in bits instead (\cref{pap:inf:scheduling:vtc} gives the line from their work to this chapter's).
+\end{failure}
+
+\section{Fairness in tokens}
+
+Counting in tokens raises the question of which tokens. A prompt token and an output token do not cost the engine the same: a prompt token is one row of a prefill that processes all of them at once, an output token a row of a decode step that reads every weight for a handful of rows. Chapter~9's fit gives both prices on this laptop, and a weighted count adds a third column to the table:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s03_counter.py}{8}{8}{Add the weights under the constants of the previous listing: an output token counts twice a prompt token.}\label{lst:inf:scheduling:weights}
+\omcode{code/inference/11-scheduling-and-fairness/steps/s03_counter.py}{31}{52}{Replace the table and the end of the file: each \omterm{def:inf:scheduling:tenant}{tenant}'s share of requests, tokens and weighted service, and what each kind of token costs the engine.}\label{lst:inf:scheduling:counter}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s03_counter.txt}{Exact: on this engine an output token costs five prompt tokens; in weighted service A still gets 71\,\%.}
+
+The engine's own ratio is 5.1, and the weights 1 and 2 are a price, not a measurement: Sheng and others take them from the ratio of a public API's prices for output and input tokens (\cref{pap:inf:scheduling:vtc}). The weights decide what fair means. A \omterm{def:inf:scheduling:tenant}{tenant} charged by the engine's cost here would pay five times as much for an output token, and the right weights are whatever the provider sells and is willing to defend; the scheduler only has to count with them.
+
+\begin{definition}[Token-weighted fair queueing]\label{def:inf:scheduling:twfq}
+\emph{Token-weighted fair queueing}\index{token-weighted fair queueing} admits requests so that \omterm{def:inf:scheduling:tenant}{tenants} that have work waiting receive equal service, measured as $w_p$ times the prompt tokens processed plus $w_q$ times the output tokens written, over every interval in which they are all waiting. A \omterm{def:inf:scheduling:tenant}{tenant} that asks for less than its share gets all it asks for, and the others divide the rest.
+\end{definition}
+
+Sheng and others give a scheduler for it, the \omterm{def:inf:scheduling:vtc}{virtual token counter}, and prove its bound (\cref{pap:inf:scheduling:vtc}).
+
+\begin{definition}[Virtual token counter]\label{def:inf:scheduling:vtc}
+A \emph{virtual token counter}\index{virtual token counter} scheduler keeps a counter $c_u$ per \omterm{def:inf:scheduling:tenant}{tenant}, starting at 0. It admits the earliest waiting request of the \omterm{def:inf:scheduling:tenant}{tenant} whose counter is smallest, adds $w_p$ times its prompt to the counter at admission and $w_q$ for every token it writes. When a request arrives from a \omterm{def:inf:scheduling:tenant}{tenant} with nothing waiting, the counter is lifted to $\max(c_u, \min_{v \in Q} c_v)$ over the \omterm{def:inf:scheduling:tenant}{tenants} $v$ with requests waiting, or to the counter of the last \omterm{def:inf:scheduling:tenant}{tenant} to leave the queue if it is empty.
+\end{definition}
+
+\Cref{lst:inf:scheduling:vtc} is that definition as a scheduler, with the three hooks that \texttt{lab.servesim} and the engine call: \texttt{arrive} when a request joins the queue, \texttt{choose} to pick whom to admit, \texttt{charge} at admission and for every token.
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s04_vtc.py}{31}{50}{Add the scheduler after RoundRobin: a counter per \omterm{def:inf:scheduling:tenant}{tenant}, lifted when a \omterm{def:inf:scheduling:tenant}{tenant} returns from idle, the smallest counter admitted first, and every token charged.}\label{lst:inf:scheduling:vtc}
+\omcode{code/inference/11-scheduling-and-fairness/steps/s04_vtc.py}{68}{72}{Replace the end of the file: two loads of B, each through the three policies.}\label{lst:inf:scheduling:vtcrun}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s04_vtc.txt}{Exact: when B asks for less than half, VTC gives it all it asks; when both ask for more, each gets half of the weighted service.}
+
+At 60 requests a second B asks for less than half of what the engine gives, and VTC serves it at once: its 90th-percentile TTFT falls from 5.4 seconds to 88\,ms while A's queue absorbs the overload. At 100 a second both ask for more, and the weighted service splits 50 to 50, exactly the definition; B then gets 71\,\% of the requests, because its requests are smaller. Neither of the other two policies gives either property.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xlabel={time (s)},ylabel={A's share of the service},ymin=0.4,ymax=0.8,xmin=0,xmax=24,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,-0.3)},anchor=north,legend columns=3},legend cell align=left]
+\addplot[omProp,thick,mark=*,mark size=1.2pt] table[x=second,y=fcfs]{figdata/inference/11-scheduling-and-fairness/share.csv};
+\addlegendentry{first come}
+\addplot[ocRed,thick,mark=square*,mark size=1.2pt] table[x=second,y=rr]{figdata/inference/11-scheduling-and-fairness/share.csv};
+\addlegendentry{round robin}
+\addplot[omDef,thick,mark=triangle*,mark size=1.5pt] table[x=second,y=vtc]{figdata/inference/11-scheduling-and-fairness/share.csv};
+\addlegendentry{VTC}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot \omterm{def:inf:scheduling:tenant}{tenant} A's share of the weighted service second by second, with both \omterm{def:inf:scheduling:tenant}{tenants} asking for more than the engine gives (A at 60 and B at 100 requests a second): first come first served follows the arrivals, round robin by request gives A 71\,\%, VTC holds it at one half. Exact, from the simulator with chapter 9's constants. Data: \texttt{fig\_scheduling.py}.}\label{fig:inf:scheduling:share}
+\end{omfigure}
+
+On the engine, with the trace of \cref{lst:inf:scheduling:two} and both policies, beside the simulator's prediction for the same trace; the listing replaces the imports of \cref{lst:inf:scheduling:vtc}'s file and its end:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s05_vtc_engine.py}{1}{7}{Replace the imports of the previous file: the model and the engine as well.}\label{lst:inf:scheduling:engineimports}
+\omcode{code/inference/11-scheduling-and-fairness/steps/s05_vtc_engine.py}{70}{84}{Replace the end of the file: the trace of \cref{lst:inf:scheduling:two} under first come first served and under VTC, each on the engine and in the simulator.}\label{lst:inf:scheduling:engine}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s05_vtc_engine.txt}{Measured on the laptop's Core Ultra 7 155H, one thread, for the engine rows: VTC lowers B's tail TTFT, and leaves the gaps between tokens where they were.}
+
+In this run VTC lowers B's TTFT at the 90th and 99th percentiles, most at the 99th, and the simulator's figures for B under VTC are of the same size as the engine's. It does worse on first come first served, where it predicts a longer queue than the engine had: the simulator, fitted on another day under other load, is pessimistic here where chapter~9 found it optimistic near capacity, and only the direction of the effect should be read from it. What VTC does not change is the gap between B's tokens, about the same under both policies: it chooses whom to admit, and once a prefill of A's is admitted it still runs between two of B's decode steps. That is the second half of the chapter.
+
+How much load can A put on the server before B notices, under each policy? B stays at 20 requests a second:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s06_isolation.py}{68}{76}{Replace the end of the file of \cref{lst:inf:scheduling:vtc}: A's rate from 10 to 100 requests a second against B's 20, and B's 90th-percentile TTFT under each policy.}\label{lst:inf:scheduling:isolation}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s06_isolation.txt}{Exact: under first come first served B's TTFT follows A's load into seconds; under either fair policy it stays at 40\,ms or less.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.6cm,ymode=log,xlabel={A's rate (requests per second)},ylabel={B's TTFT p90 (ms)},xmin=0,xmax=100,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.03,0.97)},anchor=north west},legend cell align=left]
+\addplot[omProp,thick,mark=*,mark size=1.2pt] table[x=rate_a,y=fcfs]{figdata/inference/11-scheduling-and-fairness/isolation.csv};
+\addlegendentry{first come}
+\addplot[ocRed,thick,mark=square*,mark size=1.2pt] table[x=rate_a,y=rr]{figdata/inference/11-scheduling-and-fairness/isolation.csv};
+\addlegendentry{round robin}
+\addplot[omDef,thick,mark=triangle*,mark size=1.5pt] table[x=rate_a,y=vtc]{figdata/inference/11-scheduling-and-fairness/isolation.csv};
+\addlegendentry{VTC}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot B's 90th-percentile TTFT against A's request rate, B fixed at 20 requests a second: once A alone fills the engine, near 60 a second, first come first served passes A's queue on to B, and both fair policies keep B at 40\,ms or less. Exact, from the simulator with chapter 9's constants. Data: \texttt{fig\_scheduling.py}.}\label{fig:inf:scheduling:isolation}
+\end{omfigure}
+
+Round robin isolates B as well as VTC does here, because B asks for little: whenever B has a request waiting it is next, under either rule. The difference between them is what \cref{lst:inf:scheduling:rr} showed, the split when both \omterm{def:inf:scheduling:tenant}{tenants} want more.
+
+The counter lift looks like a detail. Remove it, and let B be idle for ten seconds while A runs alone, then busy:
+
+\begin{failure}{wrong}{A fair scheduler with no counter lift}\label{brk:inf:scheduling:lift}
+\omcode{code/inference/11-scheduling-and-fairness/steps/s07_idle_credit.py}{68}{83}{Replace the end of the file of \cref{lst:inf:scheduling:vtc}: A busy for 30 seconds, B idle for 10 and then sending 150 requests a second, through VTC with and without the lift; A's share second by second, and A's longest wait between admissions.}\label{lst:inf:scheduling:idle}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s07_idle_credit.txt}{Exact: without the lift, A gets nothing for 12.6 seconds after B returns.}
+Without the lift B comes back with a counter of 0 against A's ten seconds of service, and VTC admits only B until B has caught up: A, which did nothing wrong, gets no admission for 12.6 seconds. With the lift B's counter starts at A's, and the split is 50 to 50 from the first second. Idle time is not credit; a scheduler that banks it lets any \omterm{def:inf:scheduling:tenant}{tenant} save up and then take the whole server.
+\end{failure}
+
+\section{Priorities and starvation}
+
+Fairness treats \omterm{def:inf:scheduling:tenant}{tenants} as equals. Many servers also have requests that matter more: a user waiting at a chat window against a batch job that summarises documents overnight.
+
+\begin{definition}[Priority class, starvation]\label{def:inf:scheduling:priority}
+A \emph{priority class}\index{priority class} is a set of requests that a scheduler serves before those of every lower class, whatever their arrival times. \emph{Starvation}\index{starvation} is a request waiting without bound while the scheduler keeps serving others.
+\end{definition}
+
+Make B's requests interactive and A's batch, with A at 20 batch requests a second, and raise B's load:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s08_priority.py}{68}{83}{Replace the end of the file of \cref{lst:inf:scheduling:vtc}: strict priority for B's requests, and both classes' TTFT quantiles as B's load rises, against first come first served.}\label{lst:inf:scheduling:priority}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s08_priority.txt}{Exact: strict priority holds B's 90th percentile near 60\,ms and sends A's into seconds.}
+
+At 100 interactive requests a second, the engine is past its capacity and first come first served spreads the queue over both classes, near 2 seconds each at the 90th percentile; strict priority gives B 63\,ms and A 7.3 seconds. That is the contract working: the batch class takes what the interactive class leaves. The danger is what happens when the interactive class leaves nothing.
+
+\begin{failure}{hangs}{Strict priority starves the batch class}\label{brk:inf:scheduling:starve}
+\omcode{code/inference/11-scheduling-and-fairness/steps/s09_starvation.py}{75}{77}{Replace the end of the file of \cref{lst:inf:scheduling:priority}: ten minutes of interactive load at 120 requests a second and batch at 20, under a test that gives the run 30 seconds of clock.}\label{lst:inf:scheduling:starve}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s09_starvation.txt}{Exact: the run does not finish, and the oldest request has waited since the first second.}
+The interactive load alone fills the engine, so a batch request is admitted only in the rare moment when no interactive one waits. Of the 627 batch requests that arrive in the first 30 seconds, 12 are admitted, and the queue grows for as long as the interactive load lasts. Nothing crashes: in a real server the batch job's client times out hours later, and the queue's age is the only signal. The fixes give the low class a floor: a weight in a fair scheduler instead of an absolute priority, so that the batch class gets, say, a fifth of the service whenever it has work (\cref{exo:inf:scheduling:5}), or aging, which raises a request's priority with the time it has waited.
+\end{failure}
+
+Priority is also a way to cut the mean. If the scheduler knew every request's output length, admitting the shortest first would let short requests out early, the classical result for a single server.
+
+\begin{definition}[Shortest-job-first scheduling]\label{def:inf:scheduling:sjf}
+\emph{Shortest-job-first scheduling}\index{shortest-job-first scheduling} admits the waiting request whose predicted service is smallest. For language models the service is mostly the output length, which is not known at admission and has to be predicted.
+\end{definition}
+
+One \omterm{def:inf:scheduling:tenant}{tenant} at 40 requests a second, outputs of 8 to 104 tokens, an oracle that knows each length and predictors whose error is a factor $\exp(\mathcal{N}(0, \sigma))$:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s15_sjf.py}{68}{90}{Replace the end of the file of \cref{lst:inf:scheduling:vtc}: shortest job first by predicted output length, with an oracle and with predictors of growing error, against first come first served.}\label{lst:inf:scheduling:sjf}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s15_sjf.txt}{Exact: the oracle cuts the median by a third and multiplies the longest wait by eight; prediction error trades some of each.}
+
+The oracle takes the median end-to-end time from 333 to 208\,ms and the longest wait from 0.8 to 6.6 seconds: long requests are starved whenever short ones keep arriving. A noisy predictor gives back a little of the median, and in exchange the long requests' 90th-percentile wait falls from 2.1 seconds to 0.9 at $\sigma = 0.5$, because errors shuffle some long requests forward. The tail of the whole distribution grows all the same: at $\sigma = 1$ the 99th percentile is 3.5 seconds, 3.6 times first come first served. Shortest job first is a priority rule, and it starves like one; \cref{exo:inf:scheduling:7} adds aging to it.
+
+\section{Preemption}
+
+A scheduler that admits well can still be stuck with what it admitted: a long request holds a slot and its KV memory while short ones wait, and chapter~10's pool can run out while every request is running.
+
+\begin{definition}[Request preemption, preemption by recomputation]\label{def:inf:scheduling:preempt}
+\emph{Request preemption}\index{request preemption} pauses a running request to give its slot or memory to another, and resumes it later; it is distinct from the preemption of training jobs in a cluster (Book~8, chapter~17). The paused request's \omterm{def:inf:the-kv-cache:cache}{KV cache} is either swapped, copied out to other memory and back, or dropped. \emph{Preemption by recomputation}\index{preemption by recomputation} drops it and rebuilds it on resumption by a prefill of the prompt and every token already written.
+\end{definition}
+
+The two costs, on BASE, at three lengths, beside the formula for each: bytes over the copy rate chapter~10 measured, twice, for the swap; chapter~9's prefill line for the recomputation:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s10_preempt_cost.py}{1}{38}{A new file: the median time to copy a request's keys and values out of its cache and back, and to rebuild them by a prefill, at 16, 64 and 112 tokens, against the formulas.}\label{lst:inf:scheduling:cost}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s10_preempt_cost.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the copy costs microseconds, the prefill milliseconds.}
+
+On a CPU both copies stay in the same memory, and swapping is two orders of magnitude cheaper than recomputing; the formulas get the order of magnitude right and the prefill line, fitted under other load, overstates a lone prefill. A GPU changes the comparison, because a swap crosses the PCIe link to host memory while a recomputation runs on the GPU's own arithmetic. For chapter~10's model of a 6.7-billion-parameter model in 16-bit, with 524\,288 bytes of keys and values per token, and the A100's PCIe Gen4 link, listed at 64\,GB/s and taken as 32\,GB/s in each direction (\cref{dat:inf:scheduling:gpu}), a swap out and back costs $2 \times 524\,288 / 32 \times 10^{9} = 33\,\mu$s per token; a recomputation costs $2 \times 6.7 \times 10^{9} / 312 \times 10^{12} = 43\,\mu$s per token at the peak rate, and twice that at a more usual half of it. Both grow linearly with the length, so neither wins by length alone: swapping saves arithmetic and needs host memory and link time, recomputation needs neither and loads the GPU when it is busiest. \Cref{exo:inf:scheduling:6} works the case through.
+
+\begin{dated}{2026-11}{The A100's host link}\label{dat:inf:scheduling:gpu}
+NVIDIA's A100 datasheet (accessed 2026-11-07) lists, under interconnect, PCIe Gen4 at 64\,GB/s and NVLink at 600\,GB/s, for the 80\,GB SXM and PCIe parts; the datasheet does not say whether the PCIe figure counts both directions, and this chapter assumes it does.
+\end{dated}
+
+FastServe (Wu and others, arXiv 2305.05920, abstract read) goes further and preempts at the granularity of each output token, with a multi-level feedback queue whose entry level depends on the prompt's length and with intermediate state moved between GPU and host memory; its abstract reports up to 31.4 times the throughput of vLLM at the same mean latency, a figure this chapter does not test.
+
+\begin{dated}{2026-11}{What vLLM does when its \omterm{def:inf:the-kv-cache:cache}{KV cache} runs out}\label{dat:inf:scheduling:vllm}
+vLLM's documentation, optimization and tuning page (accessed 2026-11-07): in vLLM V1 the default preemption mode is \texttt{RECOMPUTE} rather than \texttt{SWAP}, preempted requests are recomputed when \omterm{def:inf:the-kv-cache:cache}{KV cache} space is available again, and the log reports each preemption; \omterm{def:inf:scheduling:chunked}{chunked prefill} is enabled by default whenever possible, the scheduler then batches pending decodes before prefills, and smaller values of \texttt{max\_num\_batched\_tokens}, such as 2048, give better \omterm{def:inf:anatomy-of-a-request:numbers}{inter-token latency}.
+\end{dated}
+
+Recomputation has a trap of its own when the request samples. A request that has streamed 20 tokens is preempted; the server resumes it.
+
+\begin{failure}{wrong}{Recomputing a sampled request with a new seed}\label{brk:inf:scheduling:seed}
+\omcode{code/inference/11-scheduling-and-fairness/steps/s11_resume.py}{1}{40}{A new file: a request sampled at temperature 0.8, preempted after 20 tokens, then resumed three ways: from the prompt with a new seed, from the prompt and the tokens sent with a new seed, and from both with the generator saved at preemption.}\label{lst:inf:scheduling:resume}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s11_resume.txt}{Exact: a restart contradicts all 20 tokens the client has; only the saved generator gives the run that was never preempted.}
+Restarting from the prompt with a fresh seed samples another text, and all 20 tokens the client already shows differ from the new ones: the stream the user reads splices two answers. Recomputing from the prompt and the tokens sent keeps the text consistent, but a new seed continues it differently from the run that was never preempted, which breaks any promise of reproducible sampling for a seed. The fix is to treat the sampler's state as part of the request: save the generator with the tokens at preemption, and restore both. The keys and values are recomputed; the random numbers must not be.
+\end{failure}
+
+\section{Chunked prefill}
+
+The gap between B's tokens in \cref{lst:inf:scheduling:engine} is the cost of the step, not of the queue. When a long prompt is admitted, the engine runs its prefill, and every running request waits for it before its next token. On the engine, with seven requests decoding and a prompt of 112 tokens arriving:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s12_prefill_stall.py}{1}{37}{A new file: seven running requests and a long prompt; the time of one turn of the loop with no prefill, with the whole prompt, and with one chunk of 64, 32 or 16 of its tokens.}\label{lst:inf:scheduling:stall}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s12_prefill_stall.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the whole prompt multiplies the running requests' gap several times, and even a small chunk at least doubles it.}
+
+\begin{definition}[Chunked prefill]\label{def:inf:scheduling:chunked}
+\emph{Chunked prefill}\index{chunked prefill} splits a prompt's prefill into pieces of at most a fixed number of tokens and runs one piece per iteration, in the same step as the running requests' decode, so that no iteration does more than a bounded amount of prefill work. The prompt's first token comes after its last piece.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.5cm,y=0.42cm,font=\scriptsize]
+\node[anchor=west,font=\small\bfseries] at (0,7.6) {whole prefill};
+\foreach \r in {0,...,3} {\foreach \i/\x in {0/0,1/1.2} {\draw[fill=omDef!25] (\x,5.6-\r*0.9) rectangle ++(1,0.7);}
+  \draw[fill=omDef!25] (9.6,5.6-\r*0.9) rectangle ++(1,0.7); \draw[fill=omDef!25] (10.8,5.6-\r*0.9) rectangle ++(1,0.7);}
+\draw[fill=ocRed!35] (2.4,2.9) rectangle ++(7,3.4); \node[align=center] at (5.9,4.6) {prefill of the\\ long prompt};
+\draw[<->,thick,ocRed] (2.2,2.4) -- (9.6,2.4) node[midway,below] {the running requests' gap};
+\node[anchor=west,font=\small\bfseries] at (14,7.6) {chunked};
+\foreach \i in {0,...,5} {\foreach \r in {0,...,3} {\draw[fill=omDef!25] (14+\i*1.9,5.6-\r*0.9) rectangle ++(1,0.7);}
+  \ifnum\i<4 \draw[fill=ocRed!35] (15+\i*1.9,2.9) rectangle ++(0.75,3.4); \fi}
+\draw[<->,thick,omDef] (15,2.4) -- (15.9,2.4) node[midway,below] {gap};
+\node[anchor=west] at (14,0.7) {one piece of the prompt per iteration};
+\node[anchor=west] at (0,0.7) {four running requests, one token each per iteration};
+\end{tikzpicture}
+
+\omcaption{Compare a long prompt admitted whole, whose prefill holds every running request between two tokens, with the same prompt cut into four pieces, one per iteration: each gap grows by one piece, and the prompt's first token comes after its last piece. A schematic, not to scale.}\label{fig:inf:scheduling:chunked}
+\end{omfigure}
+
+The engine of \cref{lst:inf:scheduling:stall} runs the piece as a second forward pass in the same iteration, which is why even a chunk of 16 at least doubles the gap: the fixed cost of a pass is paid twice, and below 64 tokens it is most of the time. A fused engine puts the piece's rows into the decode step itself, and \texttt{lab.servesim}'s \texttt{chunk} argument models that: the step costs its usual price plus the prompt tokens it carries. On the trace of \cref{lst:inf:scheduling:two}, with the chunk as the budget of prompt tokens per step:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s13_chunked.py}{68}{77}{Replace the end of the file of \cref{lst:inf:scheduling:vtc}: the trace of \cref{lst:inf:scheduling:two} in the simulator with the whole prefill and with chunks of 128 down to 8 prompt tokens per step.}\label{lst:inf:scheduling:chunk}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s13_chunked.txt}{Exact: smaller chunks cut the 99th-percentile gap between tokens; below 32 tokens the prompts can no longer get through and TTFT explodes.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.6cm,xmode=log,log basis x=2,ymode=log,xlabel={prompt tokens per step},ylabel={ms},
+  xtick={4,8,16,32,64,128,256},xticklabels={4,8,16,32,64,128,256},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,legend style={font=\small,at={(0.97,0.97)},anchor=north east},legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=chunk,y=itl99]{figdata/inference/11-scheduling-and-fairness/chunk.csv};
+\addlegendentry{gap between tokens, p99}
+\addplot[ocRed,thick,mark=square*,mark size=1.2pt] table[x=chunk,y=ttft90_a]{figdata/inference/11-scheduling-and-fairness/chunk.csv};
+\addlegendentry{A's TTFT, p90}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the 99th-percentile gap between tokens and A's 90th-percentile TTFT against the prefill chunk on the trace of \cref{lst:inf:scheduling:two}: the gap falls with the chunk, and below about 32 tokens per step the prompts arrive faster than the steps can take them. Exact, from the simulator with chapter 9's constants. Data: \texttt{fig\_scheduling.py}.}\label{fig:inf:scheduling:chunk}
+\end{omfigure}
+
+With the whole prefill between steps, the 99th-percentile gap is 20.1\,ms; with 64 prompt tokens per step it is 7.6\,ms and TTFT is better too, because pieces of several prompts share a step and its fixed cost. Below 32 the budget no longer carries the prompt tokens that arrive, 6,184 a second from both \omterm{def:inf:scheduling:tenant}{tenants}: at 16 the prompts queue and the 90th-percentile TTFT reaches 3.7 seconds. The chunk is a dial between the two latencies, and its right value depends on the prompts a server sees and on its targets. Agrawal and others introduced the scheme as stall-free batching in Sarathi-Serve (arXiv 2403.02310, abstract read), which reports 2.6 times the serving capacity of vLLM for Mistral-7B on one A100; the dated box on vLLM gives that engine's default.
+
+\section{Rate limits}
+
+The last line of defence is at the door. A scheduler divides what the server has; a rate limit decides what a \omterm{def:inf:scheduling:tenant}{tenant} may ask for in the first place, and refuses the rest with a reason the client can act on.
+
+\begin{definition}[Token bucket]\label{def:inf:scheduling:bucket}
+A \emph{token bucket}\index{token bucket} holds up to $S$ tokens and refills at $R$ tokens per second. A request that costs $n$ tokens is accepted if the bucket holds $n$, which are then removed, and refused otherwise. Over any interval of length $T$ a \omterm{def:inf:scheduling:tenant}{tenant} gets at most $S + RT$ tokens accepted, and a \omterm{def:inf:scheduling:tenant}{tenant} that has been quiet can send a burst of $S$ at once.
+\end{definition}
+
+The bucket comes from network traffic shaping; RFC~2697 specifies a meter of two such buckets that marks packets green, yellow or red, and a server's bucket counts tokens of text instead of bytes. Each \omterm{def:inf:scheduling:tenant}{tenant} gets the same limit, charged at arrival for the prompt and the output it will write; the simulator knows the output, and a real server has to charge the request's maximum or settle the charge later:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s14_token_bucket.py}{68}{97}{Replace the end of the file of \cref{lst:inf:scheduling:vtc}: a \omterm{def:inf:scheduling:bucket}{token bucket} per \omterm{def:inf:scheduling:tenant}{tenant}, refilled at the limit and as large as one second of it, refusing with a retry time, and B's TTFT behind it.}\label{lst:inf:scheduling:bucket}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s14_token_bucket.txt}{Exact: a limit below what A asks refuses A's excess and gives B back its latency; B, below every limit, is never refused.}
+
+A asks for 6,590 tokens a second. A limit of 4\,000 refuses 448 of its 1219 requests and B's 90th-percentile TTFT falls from 136 to 15\,ms, without any change to the scheduler. The price is A's: refused requests come back with a time to retry, and a client that retries sooner is refused again until the bucket has refilled. A limit protects the server's other \omterm{def:inf:scheduling:tenant}{tenants} from one that sends too much; it cannot share out the capacity of a server that is busy for other reasons, which is the scheduler's work.
+
+\begin{dated}{2026-11}{How two public APIs count their rate limits}\label{dat:inf:scheduling:limits}
+OpenAI's rate limit guide (accessed 2026-11-07) measures limits in requests and tokens per minute and per day, counts toward the token limit the larger of a request's \texttt{max\_tokens} and its estimated tokens, and refuses with HTTP 429 and a \texttt{Retry-After} header. Anthropic's rate limit page (accessed 2026-11-07) measures requests, input tokens and output tokens per minute separately, applies a \omterm{def:inf:scheduling:bucket}{token bucket} that refills continuously, counts only uncached input tokens toward the input limit and the output tokens actually written toward the output limit, and refuses with HTTP 429 and a \texttt{retry-after} header; its standard tiers allow five times as many input tokens as output tokens per minute.
+\end{dated}
+
+The two documented choices are the two answers to the question the simulator could ignore: charging \texttt{max\_tokens} at admission refuses early and overcharges short answers, while counting output as it is written charges exactly and finds out late.
+
+\section{One table}
+
+Every policy of the chapter, on one trace with A at 60 and B at 40 requests a second, and on a second seed of the same trace:
+
+\omcode{code/inference/11-scheduling-and-fairness/steps/s16_table.py}{68}{93}{Replace the end of the file of \cref{lst:inf:scheduling:vtc}: strict priority from \cref{lst:inf:scheduling:priority}, A's share of the weighted service, and the four policies on two seeds of one trace.}\label{lst:inf:scheduling:table}
+\omoutput{code/inference/11-scheduling-and-fairness/outputs/s16_table.txt}{Exact: on both seeds, the three isolating policies give B what it asks for and differ only in B's tail; first come first served lets A's queue reach B.}
+
+B asks for less than half of the engine, so every policy that isolates it gives it what it asks, and A's share is the same 75\,\% under all three: what is left. They differ in B's tail, 42 and 38\,ms under strict priority, 57 and 72 under VTC, 254 and 323 under round robin, which leaves B behind one of A's requests at each turn. The order is the same on both seeds, and the values move by about a quarter between them, which is the size of the claims the table supports. Chapter~15 sizes the fleet that keeps these queues short, and chapter~16 puts a fair scheduler and \omterm{def:inf:scheduling:chunked}{chunked prefill} into the C++ and Rust engine.
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here.} On generated \omterm{def:inf:scheduling:tenant}{two-tenant} traces through the simulator with chapter~9's fixed constants: round robin by request gives each \omterm{def:inf:scheduling:tenant}{tenant} half the requests and A 77\,\% of the tokens; VTC holds the weighted split at 50\,\% when both \omterm{def:inf:scheduling:tenant}{tenants} ask for more, and serves a \omterm{def:inf:scheduling:tenant}{tenant} asking for less in 88\,ms where first come first served takes 5.4 seconds; without the counter lift, a returning \omterm{def:inf:scheduling:tenant}{tenant} locks the other out for 12.6 seconds; strict priority starves the batch class under an interactive load that fills the engine; shortest job first cuts the median by a third and multiplies the longest wait by eight; chunks of 64 prompt tokens cut the 99th-percentile gap between tokens from 20.1 to 7.6\,ms; a \omterm{def:inf:scheduling:bucket}{token bucket} of 4\,000 tokens a second takes B's 90th-percentile TTFT from 136 to 15\,ms. A sampled request resumed with its saved generator equals the run never preempted, token for token.
+\item \textbf{Measured, and only on this laptop.} The \omterm{def:inf:scheduling:tenant}{noisy neighbour} on the engine, VTC's cut of B's tail TTFT on the engine, the copy and the prefill a preemption costs, and the stall a whole prefill puts between two decode steps.
+\item \textbf{A model, not a measurement.} The GPU costs of swapping and recomputing, from public constants.
+\item \textbf{Not measured here.} Any GPU, any real \omterm{def:inf:scheduling:tenant}{tenant}'s traffic, and the published speedups of Sarathi-Serve and FastServe.
+\end{itemize}
+
+\begin{paperfile}{Sheng, Cao, Li, Zhu, Li, Zhuo, Gonzalez and Stoica, 2024, Fairness in Serving Large Language Models}\label{pap:inf:scheduling:vtc}
+\sfield{The problem} Serving systems of the time limited each client by requests per minute, which leaves capacity idle when other clients are quiet and is not fair when requests differ in length. Fair queueing from networks, which counts service in bits and protects a light source from a heavy one, had not been carried over to a server whose cost per request depends on two lengths, one of them unknown at admission, and which batches requests whose service overlaps in time.
+\sfield{The key idea} Count each client's service in weighted tokens, $w_p$ per prompt token and $w_q$ per output token, and admit from the client with the least counted service, the \omterm{def:inf:scheduling:vtc}{virtual token counter}. A client returning from idle has its counter lifted to the smallest counter of the clients waiting, so that idle time is not credit.
+\sfield{The derivation} For two clients that are backlogged over an interval, the difference in service is at most $2\max(w_p L_{\mathrm{input}}, w_q M)$, where $L_{\mathrm{input}}$ is the longest prompt and $M$ the most tokens a running batch can hold; and no work-conserving scheduler can guarantee a bound smaller by more than a factor of 2. A client that asks for less than its share is never served less than a backlogged one. The paper uses $w_p = 1$ and $w_q = 2$, the ratio of one API's prices, and extends the counter to other cost functions of the two lengths.
+\sfield{What actually mattered} A scheduler of a few lines, with a provable bound, that isolates a light client from a heavy one while keeping the server busy, which a rate limit does not; and the separation of what fair means, the weights, from how to achieve it, the counter.
+\sfield{What superseded it} Nothing in this chapter's scope; production engines combine fair admission with priorities, preemption and \omterm{def:inf:scheduling:chunked}{chunked prefill}, and the weights follow pricing, as the rate limits of the dated box do.
+\sfield{A small reproduction} This chapter: the counter and its lift on generated \omterm{def:inf:scheduling:tenant}{tenants} through the simulator, the 50 to 50 split when both are backlogged, the staged failure without the lift, and the effect on the engine; \cref{exo:inf:scheduling:4} checks the bound.
+\end{paperfile}
+
+\begin{omsources}
+\item Y.~Sheng, S.~Cao, D.~Li, B.~Zhu, Z.~Li, D.~Zhuo, J.~E.~Gonzalez and I.~Stoica, ``Fairness in serving large language models'', arXiv 2401.00588 v2, 2024, read in full.
+\item A.~Demers, S.~Keshav and S.~Shenker, ``Analysis and simulation of a fair queueing algorithm'', SIGCOMM 1989, abstract and parts of sections 1 and 2 read.
+\item A.~Agrawal, N.~Kedia, A.~Panwar and others, ``Taming throughput-latency tradeoff in LLM inference with Sarathi-Serve'', arXiv 2403.02310, abstract only.
+\item B.~Wu, Y.~Zhong, Z.~Zhang and others, ``Fast distributed inference serving for large language models'', arXiv 2305.05920, abstract only.
+\item J.~Heinanen and R.~Guerin, ``A single rate three color marker'', RFC~2697, 1999.
+\item vLLM documentation, optimization and tuning; OpenAI, rate limits; Anthropic, rate limits; NVIDIA A100 datasheet; all accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:scheduling:1}
+With $w_p = 1$ and $w_q = 2$, what does VTC charge for one of A's requests with the mean lengths of \cref{lst:inf:scheduling:two}, and for one of B's? When both \omterm{def:inf:scheduling:tenant}{tenants} are backlogged, how many of B's requests does VTC admit per request of A's? Compare with \cref{lst:inf:scheduling:vtc}'s output at 100 requests a second, and explain the difference.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:scheduling:2}
+A \omterm{def:inf:scheduling:bucket}{token bucket} of size $S$ and rate $R$ starts full. From the definition, give an upper bound on the tokens it accepts over 20 seconds, and so a lower bound on the share of A's tokens that \cref{lst:inf:scheduling:bucket} refuses at a limit of 4\,000 tokens a second. Compare with the share of A's requests refused.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:scheduling:3}
+In \cref{lst:inf:scheduling:stall}, the whole prompt of 112 tokens adds one long gap to every running request; chunks of 16 add seven shorter ones. From the measured times, how much longer does each running request's whole stream take in each case, and how much later does the long prompt's first token come with chunks of 16 than whole? Which number does a user of the running requests notice?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:scheduling:4}
+Check the bound of \cref{pap:inf:scheduling:vtc} on \cref{lst:inf:scheduling:vtc}'s trace at 100 requests a second. What are $L_{\mathrm{input}}$ and $M$ for this engine of 8 slots of 128 positions, and what is the bound? Over every interval between two admissions in the period where both \omterm{def:inf:scheduling:tenant}{tenants} wait, compute the difference of the weighted service the two received, and compare its largest value with the bound.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:scheduling:5}
+Fix the \omterm{def:inf:scheduling:priority}{starvation} of \cref{lst:inf:scheduling:starve} with weights: a VTC whose counters grow by the charge divided by a \omterm{def:inf:scheduling:tenant}{tenant}'s weight, with weight 4 for B and 1 for A. Run the first 60 seconds of the starving trace under strict priority and under this VTC. What is the longest wait of a batch request, what share of the weighted service does A get, and what happens to B's TTFT? What does a weight of 1 for both give?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:scheduling:6}
+For the 6.7-billion-parameter model of this chapter's GPU estimate, a request of 2\,000 tokens is preempted. Compute the time to swap its keys and values out and back over the link, and to recompute them at 50\,\% of the peak rate. How much host memory does swapping 100 such requests take? Give one situation in which each choice is the better one.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:scheduling:7}
+Add aging to the shortest-job-first scheduler of \cref{lst:inf:scheduling:sjf}: admit the request with the smallest predicted length minus $\alpha$ times its wait in milliseconds. For the oracle and for $\sigma = 1$, sweep $\alpha$ and report the median end-to-end time and the longest wait. Which $\alpha$ keeps the longest wait under that of first come first served, and what is left of the gain in the median?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:scheduling:8}
+Run \cref{lst:inf:scheduling:engine} on the engine with A at 40, 60 and 80 requests a second, twice each. Plot B's 90th-percentile TTFT under both policies against the simulator's curves of \cref{fig:inf:scheduling:isolation}. Where does the simulator agree with the engine, where does it not, and which term of chapter~9's \omterm{def:inf:continuous-batching:service}{service-time model} would you change first?
+\end{exercise}
+
+\section{Problem: A fairness contract}
+
+\begin{problem}[{Weekend problem --- A fairness contract}]\label{pb:inf:scheduling:1}
+We go from two \omterm{def:inf:scheduling:tenant}{tenants}' rates and lengths to a named result: each \omterm{def:inf:scheduling:tenant}{tenant}'s guaranteed weighted service per second under VTC and its worst-case delay, checked against a run on the engine. \texttt{pb\_contract.py} does each step.
+
+\medskip\noindent\textbf{Part I --- What the engine sells.}
+\begin{enumerate}
+\item With chapter~9's constants, how long does the engine take to serve one of A's requests and one of B's, of the mean lengths, when 8 slots are always full? Express the engine's capacity in weighted tokens per second for a mix of only A's requests and for one of only B's.
+\item Why is there no single capacity in weighted tokens, and what does that mean for a contract written in them?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- What each \omterm{def:inf:scheduling:tenant}{tenant} is guaranteed.}
+\begin{enumerate}[resume]
+\item With A at 60 and B at 100 requests a second, both backlogged, what weighted service per second does VTC give each? Check it against \cref{lst:inf:scheduling:vtc}.
+\item With B at 20 a second, which \omterm{def:inf:scheduling:tenant}{tenant} is limited by its own demand, and what does the other get? Write the general rule for two \omterm{def:inf:scheduling:tenant}{tenants}.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The worst-case delay.}
+\begin{enumerate}[resume]
+\item A request of B arrives when B has nothing waiting and A is backlogged. Using the lift, how far can B's counter be from the smallest counter, and so how much service can the engine give A before B's request is admitted? Convert it to a time.
+\item Add the wait for a slot to free and for B's own prefill. What is the worst-case TTFT that VTC can promise B, and which of its terms would \omterm{def:inf:scheduling:chunked}{chunked prefill} change?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result, against a run.}
+\begin{enumerate}[resume]
+\item State each \omterm{def:inf:scheduling:tenant}{tenant}'s guaranteed service and B's worst-case TTFT for the two loads, with what they assume.
+\item Run both loads on the engine under VTC. Do the measured shares and B's longest TTFT stay inside the contract? Where they do not, which assumption failed?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:scheduling:1}
+One customer sends very long prompts and every other customer's latency rises. What is happening, and what would you change?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:scheduling:2}
+Why would a fair scheduler count input and output tokens with different weights, and who should choose the weights?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:scheduling:3}
+A fair scheduler gives a \omterm{def:inf:scheduling:tenant}{tenant} that was idle all morning the whole server for a minute. What is missing?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:scheduling:4}
+A running request must be preempted. What are the options for its \omterm{def:inf:the-kv-cache:cache}{KV cache}, what does each cost, and what must be saved for a sampled request?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:scheduling:5}
+What is \omterm{def:inf:scheduling:chunked}{chunked prefill}, and what does the chunk size trade?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:scheduling:6}
+Interactive and batch traffic share a server. How do you keep the interactive latency low without starving the batch jobs?
+\end{interviewq}

@@ -1,0 +1,310 @@
+\chapter{Training the First GPT}\label{ch:lm:training-the-first-gpt}
+
+Cut each target window where its input window starts, instead of one \omterm{def:lm:tokenisers:token}{token} later, a slip of a few characters in one line, and train. In a hundred steps the training loss falls from 6.24 to 0.04, a \omterm{def:lm:from-n-grams-to-language-models:perplexity}{perplexity} of 1.04 on text the model has barely begun to read. The causality test of chapter~7 passes. Asked to continue \emph{The ocean}, the model writes \emph{anananan} until it is stopped. It has learnt to predict the \omterm{def:lm:tokenisers:token}{token} it was just given.
+
+Chapters~7 to 9 trained their models with \texttt{lab.trainer.train} and looked only at the model. This chapter looks at the loop: how a batch is cut, what the loss is computed on, which numbers to check before trusting a run, and the silent mistakes that a training loop allows. The model is the lab's \texttt{GPT} of chapter~8 with two blocks, $d = 64$, two heads and learned positions, on the sample.
+
+\section{Windows and shifted targets}
+
+A \omterm{def:lm:from-n-grams-to-language-models:model}{language model} learns from a long sequence of \omterm{def:lm:tokenisers:token}{token} ids, cut into windows. \texttt{lab.trainer.split} keeps the first 90\,\% for training and the rest for validation, and \texttt{windows} cuts a batch of windows at given starts.
+
+\omcode{code/language-models/10-training-the-first-gpt/steps/s01_windows.py}{1}{12}{A new file: split the sample, draw four starts, cut four windows, and decode the first.}\label{lst:lm:train:windows}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s01_windows.txt}{263\,478 \omterm{def:lm:tokenisers:token}{tokens}, 237\,130 to train on. A batch of four windows of 32 \omterm{def:lm:tokenisers:token}{tokens}, and the first one as text.}
+
+\begin{definition}[Block size, context window]\label{def:lm:train:block}
+The \emph{block size}\index{block size} $T_{\max}$ of a model is the longest sequence it accepts, set when it is built: the length of its mask and of its position table. Its \emph{context window}\index{context window} is the span of \omterm{def:lm:tokenisers:token}{tokens} it can condition one prediction on, at most $T_{\max}$. In training, the windows are usually cut at the block size.
+\end{definition}
+
+The targets are the same window moved one \omterm{def:lm:tokenisers:token}{token} to the left. Position $t$ reads \omterm{def:lm:tokenisers:token}{tokens} 0 to $t$ and is scored on \omterm{def:lm:tokenisers:token}{token} $t + 1$.
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s02_targets.py}{6-13}{Delete the count, and print the first eight inputs and targets of the first window side by side.}\label{lst:lm:train:targets}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s02_targets.txt}{Each target is the next input: \texttt{x[1:]} equals \texttt{y[:-1]}.}
+
+\begin{definition}[Shifted targets]\label{def:lm:train:shifted}
+In \omterm{def:lm:tokenisers:token}{next-token} training, the \emph{shifted targets}\index{shifted targets} of a window $x_0, \dots, x_{T-1}$ are $y_t = x_{t+1}$: the window cut one \omterm{def:lm:tokenisers:token}{token} further on. One window of $T$ inputs gives $T$ predictions, each scored on the \omterm{def:lm:tokenisers:token}{token} that follows it.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=1.15cm,y=1cm,font=\small]
+\foreach \i/\w in {0/{\textvisiblespace t},1/ur,2/n,3/{\textvisiblespace as},4/{\textvisiblespace the},5/{\textvisiblespace b},6/u,7/d,8/{\textvisiblespace g}}{
+  \node[draw=gray!60,minimum width=1.05cm,minimum height=0.6cm,fill=omDef!8] (d\i) at (\i,0) {\texttt{\w}};}
+\node[anchor=east] at (-0.7,0) {text};
+\foreach \i in {0,...,7}{
+  \node[draw=omDef,minimum width=1.05cm,minimum height=0.55cm] (x\i) at (\i,-1.2) {$x_{\i}$};
+  \pgfmathtruncatemacro{\j}{\i+1}
+  \node[draw=omThm,minimum width=1.05cm,minimum height=0.55cm] (y\i) at (\j,-2.4) {$y_{\i}$};
+  \draw[gray,->] (x\i.south) -- (y\i.north west);}
+\node[anchor=east] at (-0.7,-1.2) {input $x$};
+\node[anchor=east] at (-0.7,-2.4) {target $y$};
+\end{tikzpicture}
+
+\omcaption{The first window of \cref{lst:lm:train:windows}, cut twice: the inputs from its start, the targets from one \omterm{def:lm:tokenisers:token}{token} further on. The model's output at $x_t$ is scored on $y_t = x_{t+1}$, the \omterm{def:lm:tokenisers:token}{token} after it, so the window has as many targets as inputs. Shown with $T = 8$; the runs use $T = 32$.}\label{fig:lm:train:shift}
+\end{omfigure}
+
+\section{The loss, shapes and all}
+
+The model returns one row of logits per position: a tensor of shape $(B, T, n_v)$. The targets have shape $(B, T)$. The obvious call fails.
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s03_shape_crash.py}{2-2,4-4,9-15}{From \cref{lst:lm:train:windows}: change the imports, and replace the end: build the model, run it on the batch, and call \texttt{cross\_entropy} on the shapes it returns.}\label{lst:lm:train:crash}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s03_shape_crash.txt}{\texttt{RuntimeError}: it expected targets of shape $(4, 512)$.}
+
+\begin{failure}{crashes}{Logits of shape $(B, T, n_v)$ in \texttt{cross\_entropy}}\label{brk:lm:train:shape}
+PyTorch's \texttt{cross\_entropy} takes the classes in the \emph{second} dimension: an input of shape $(N, C)$, or $(N, C, d_1, \dots)$ with targets of shape $(N, d_1, \dots)$. Given $(4, 32, 512)$, it reads 32 classes at 512 positions, and asks for targets of shape $(4, 512)$. The message names a shape that appears nowhere in our code. The fix is to flatten both, logits to $(BT, n_v)$ and targets to $(BT)$, or to move the classes to the second dimension with \texttt{transpose(1, 2)}, as chapter~9 did. The dangerous case is the one that doesn't crash: if $T$ were equal to $n_v$, the call would run and compute a meaningless number. \Cref{exo:lm:train:1} builds it.
+\end{failure}
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s04_loss.py}{15-16}{Replace the call: flatten logits and targets, and print the loss.}\label{lst:lm:train:loss}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s04_loss.txt}{128 rows, one per position of the batch, and a loss of 6.2453.}
+
+\section{The first number to check}
+
+An untrained model knows nothing about the next \omterm{def:lm:tokenisers:token}{token}, so its best guess is uniform, and its loss should be $\ln n_v = \ln 512 = 6.238$. The lab's model starts its weights at a standard deviation of 0.02, so its logits are all close to zero and its first loss is close to that value. \texttt{lab/invariants.py} holds the test; here it is as it stands.
+
+\omcode{code/lab/invariants.py}{16}{23}{\texttt{lab/invariants.py}: the first-loss test, on random \omterm{def:lm:tokenisers:token}{tokens}.}\label{lst:lm:train:firstcode}
+
+We run it, then break the initialisation of the head and run it again.
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s05_first_loss.py}{1-2,7-7,19-23}{Add the imports, and replace the end: compare the loss with $\ln 512$, test it, then draw the head's weights at size 1 and test again.}\label{lst:lm:train:first}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s05_first_loss.txt}{6.2453 against $\ln 512 = 6.2383$, and the test passes. With the head's weights drawn at size 1, the loss is 24.9 on the batch, and the test fails at 23.8 on its random \omterm{def:lm:tokenisers:token}{tokens}.}
+
+The lab's model starts 0.007 above the uniform loss. With weights of size 1 in the head, the logits are of size $\sqrt{d} = 8$, the softmax is confident at random, and the loss is four times the uniform one. A run that starts there spends its first hundreds of steps undoing the initialisation, and may never recover all of it. The test costs one forward pass, and it catches more than a bad initialisation: a loss summed instead of averaged, a wrong \omterm{def:lm:tokenisers:token}{vocabulary} size, or logits passed through a softmax twice all move the first number away from $\ln n_v$.
+
+\section{The loop}
+
+The loop is short. Draw a batch of starts, cut the windows, compute the logits and the loss, clear the old gradients, compute the new ones, and take a step. This is \texttt{lab.trainer.train} without its records, and we check that the two take exactly the same steps.
+
+\omcode{code/language-models/10-training-the-first-gpt/steps/s06_loop.py}{1}{36}{A new file: the training loop, three thousand steps with two blocks, and a check against the lab's trainer.}\label{lst:lm:train:loop}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s06_loop.txt}{3.15 on validation after 3\,000 steps, and after 50 steps the same weights as \texttt{lab.trainer.train}, bit for bit.}
+
+Two blocks score 3.15, worse than one block's 3.11 in chapter~9. At 3\,000 steps, with the lab's small initial weights, the second block hasn't paid yet; \cref{lst:lm:train:gap} trains longer. The comparison with the lab's trainer is exact because both draw their starts from a generator seeded with 1 and the model from the same weights: no step depends on anything else.
+
+Now the slip of the opening. We replace \texttt{windows} by one that cuts the targets at the same place as the inputs, and train for 100 steps.
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s07_no_shift.py}{1-13,38-41}{From \cref{lst:lm:train:loop}: replace the imports, add a \texttt{windows} that doesn't shift, and replace the end: 100 steps, the causality test, and a sample.}\label{lst:lm:train:noshift}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s07_no_shift.txt}{The training loss falls to 0.04. Validation rises to 10.15. The model is causal, and it repeats its last \omterm{def:lm:tokenisers:token}{token}.}
+
+\begin{failure}{wrong}{Predicting the current token}\label{brk:lm:train:noshift}
+With $y_t = x_t$, the answer is in the input at the same position, and the residual path of chapter~8 carries it straight to the head: the model learns to copy, and the training loss falls to 0.04 in 100 steps. The model is causal, since it reads nothing from the future, so \texttt{assert\_causal} passes. The sampler appends the predicted \omterm{def:lm:tokenisers:token}{token} and asks again, and the model predicts the \omterm{def:lm:tokenisers:token}{token} it was just given: \emph{anananan}. Here the validation loss gives it away, 10.15 and rising, because \texttt{evaluate} cuts its own windows with the lab's correct function. An evaluation that shared the faulty function would show 0.04 as well. The test that finds it doesn't depend on any evaluation: train on random \omterm{def:lm:tokenisers:token}{tokens}, where there is no next \omterm{def:lm:tokenisers:token}{token} to learn, and check that the model hasn't learnt to copy.
+\end{failure}
+
+\texttt{lab/invariants.py} holds that test.
+
+\omcode{code/lab/invariants.py}{26}{37}{\texttt{lab/invariants.py}: the shift test. The training function is the argument.}\label{lst:lm:train:shiftcode}
+
+We run it on our loop with each \texttt{windows}.
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s08_shift_test.py}{3-5,8-8,15-16,34-44}{Change the imports, keep both cutting functions under their own names, pass one to the loop, and replace the end: the shift test on each.}\label{lst:lm:train:shift}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s08_shift_test.txt}{The shifted loop passes; the unshifted one is caught, at a loss of 0.028 on $x \to x$.}
+
+One more check comes before any long run. A model that can learn at all can memorise one batch: 1\,024 targets against 167\,168 parameters. Book~3 used this test on its networks; here it is on ours.
+
+\omcode{code/language-models/10-training-the-first-gpt/steps/s09_overfit.py}{1}{24}{A new file: 300 steps on one fixed batch, then the lab's test.}\label{lst:lm:train:overfit}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s09_overfit.txt}{From 6.250 to 0.009 in 300 steps, and the test passes.}
+
+The test catches a loop that doesn't learn: a rate far too small, a gradient that doesn't reach the weights, a loss that doesn't depend on them. It doesn't catch a loop that learns the wrong thing: \cref{exo:lm:train:4} shows that the unshifted targets pass it easily.
+
+\section{Measuring honestly}
+
+The loss printed by the loop is measured on the 256 windows of \texttt{evaluate}, always the same, drawn once with a fixed seed. A fresh random draw at each evaluation would give a different number each time, for the same model. We train the model of \cref{lst:lm:train:loop} and measure it both ways, and on every window of validation.
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s10_evaluate.py}{5-5,26-40,45-51}{From \cref{lst:lm:train:loop}: change the imports, add a loss on random windows and a loss on every window, and replace the end: train, then measure five times at random, twice on the fixed windows, and once on everything.}\label{lst:lm:train:evaluate}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s10_evaluate.txt}{Five random draws spread over 0.032; the fixed windows give 3.146 twice; every window of validation gives 3.153.}
+
+Five random draws of 256 windows spread over 0.032, more than the difference between the schemes of chapter~9. With fixed windows, two models compared on the same targets differ only by what the models do, which is what a comparison needs. Fixed windows don't remove the error of the estimate: 3.146 on them against 3.153 on everything. Chapter~6's ladder was measured on every window, and that is the number to put against it.
+
+The second column, the loss at the last position, is there for generation. The sampler of \cref{lst:lm:train:noshift} runs the model on the context and reads only the last row of logits; the other rows are thrown away. We measure the loss at each position on every window.
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s11_last_position.py}{27-28,30-30,38-43}{From \cref{lst:lm:train:evaluate}: replace both losses by the loss of every target, and replace the end: the loss by position, and the standard error of one position on 256 windows.}\label{lst:lm:train:last}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s11_last_position.txt}{After the first four positions the loss is flat, 3.09 to 3.14. Position 0 scores 4.08 and position 31 3.08. One position on 256 windows has a standard error of 0.123.}
+
+\begin{definition}[Last-position loss]\label{def:lm:train:last}
+The \emph{last-position loss}\index{last-position loss} of a model with \omterm{def:lm:train:block}{context window} $T$ is its mean loss on the prediction made with a full window, the target at position $T - 1$. It is the loss of the predictions a sampler uses once the context is full.
+\end{definition}
+
+Position 0 has one \omterm{def:lm:tokenisers:token}{token} of context, the \omterm{def:lm:from-n-grams-to-language-models:model}{bigram}'s setting, and scores 4.08, worse than the \omterm{def:lm:from-n-grams-to-language-models:model}{bigram}'s 3.69. Only one target in 32 trains it, and we think the model has simply learnt it less well. After four positions the loss is flat: beyond a few \omterm{def:lm:tokenisers:token}{tokens}, more context buys this model little, as the counting models of chapter~6 found beyond six. On every window, the last position scores 3.08, a little below the mean of 3.153.
+
+The log's last-position column said 3.28 for the same model. It is a mean over only 256 targets, with a standard error of 0.12, so it can tell a \omterm{def:lm:causal-self-attention:leak}{leak} from a model, a gap of several nats as in chapter~7, but it can't rank two models 0.1 apart. In chapter~9, every scheme's loss rose over the last positions of the same 256 windows; on every window of validation the rise is gone. When a decision depends on the last position, measure it on every window.
+
+\section{Learning rate, by experiment}
+
+The rate of $3 \times 10^{-3}$ that every run so far has used was chosen by the experiment Book~3 taught: train briefly at rates a factor of ten apart, and keep the one that falls fastest without blowing up. We do it again for this model, with \texttt{lab.trainer.train}'s records.
+
+\omcode{code/language-models/10-training-the-first-gpt/steps/s12_lr.py}{1}{12}{A new file: 1\,000 steps at four rates, the validation loss every 100 steps.}\label{lst:lm:train:lr}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s12_lr.txt}{At 0.3 the loss stops at 5.3; at 0.03 it stops near 5.0; $3 \times 10^{-3}$ is fastest; $3 \times 10^{-4}$ is slower.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12.5cm,height=6cm,xmin=0,xmax=1000,ymin=3.4,ymax=6.4,xlabel={step},ylabel={validation loss},
+  grid=major,grid style={gray!25},tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,draw=none,fill=none,at={(0.5,1.03)},anchor=south},legend columns=4,legend cell align=left]
+\addplot[omThm,thick,mark=square*,mark size=1.4pt] table[x=step,y=a]{figdata/language-models/10-training-the-first-gpt/lr.csv};\addlegendentry{$3 \times 10^{-1}$}
+\addplot[gray,thick,mark=o,mark size=1.6pt] table[x=step,y=b]{figdata/language-models/10-training-the-first-gpt/lr.csv};\addlegendentry{$3 \times 10^{-2}$}
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=step,y=c]{figdata/language-models/10-training-the-first-gpt/lr.csv};\addlegendentry{$3 \times 10^{-3}$}
+\addplot[black,thick,dashed,mark=triangle*,mark size=2pt] table[x=step,y=d]{figdata/language-models/10-training-the-first-gpt/lr.csv};\addlegendentry{$3 \times 10^{-4}$}
+\addplot[gray,densely dotted,thick,domain=0:1000] {5.257};
+\node[font=\small,gray,anchor=south] at (axis cs:600,5.42) {unigram, chapter~6};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Validation loss for four learning rates, 1\,000 steps each, one seed. The two large rates stall, the largest at about the unigram's loss: the model has learnt the frequency of each \omterm{def:lm:tokenisers:token}{token} and nothing about context. Data: \texttt{fig\_training.py}, from \cref{lst:lm:train:lr}.}\label{fig:lm:train:lr}
+\end{omfigure}
+
+\begin{failure}{nolearn}{A rate of 0.3}\label{brk:lm:train:lr}
+At 0.3 nothing crashes and no \texttt{nan} appears. The loss falls from 6.25 to 5.3 in 200 steps and stays there for the remaining 800: the unigram's 5.257. The first steps are so large that the attention and feed-forward weights are thrown far from where a gradient can bring them back, and what is left to learn is what the biases can hold, the frequency of each \omterm{def:lm:tokenisers:token}{token}. A run at 0.03 does the same a little lower. To detect it, compare the plateau with chapter~6's ladder: a loss parked at the unigram means the context isn't being used. The test is the short sweep of \cref{lst:lm:train:lr}, before the long run.
+\end{failure}
+
+At $3 \times 10^{-4}$ the loss is still falling at 1\,000 steps, 0.14 behind. Over 3\,000 steps it might catch up; the sweep says only that it is slower at the start, which is what a short sweep can say. \Cref{exo:lm:train:6} runs the continuous version, the range test.
+
+\section{When the corpus runs out}
+
+Each step reads 32 windows of 32 \omterm{def:lm:tokenisers:token}{tokens}, 1\,024 \omterm{def:lm:tokenisers:token}{tokens}. The sample's training text has 237\,130, so 3\,000 steps are 13 passes over it. We train for 6\,000 steps and measure the loss on the fixed windows of both halves.
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s13_gap.py}{5-5,19-21,31-31}{From \cref{lst:lm:train:loop}: change the imports, print the loss on training windows and the epochs, and replace the end: 6\,000 steps.}\label{lst:lm:train:gap}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s13_gap.txt}{Validation falls to 3.05 by 21.6 epochs and stays there; training goes on falling, to 2.75.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12.5cm,height=6cm,xmin=0,xmax=26,ymin=2.6,ymax=4.2,xlabel={epochs of the sample's training text},ylabel={loss},
+  grid=major,grid style={gray!25},tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,draw=none,fill=white,at={(0.97,0.97)},anchor=north east},legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=epochs,y=train]{figdata/language-models/10-training-the-first-gpt/gap.csv};\addlegendentry{training windows}
+\addplot[omThm,thick,mark=square*,mark size=1.4pt] table[x=epochs,y=val]{figdata/language-models/10-training-the-first-gpt/gap.csv};\addlegendentry{validation windows}
+\addplot[gray,densely dotted,thick,domain=0:26] {3.011};\addlegendentry{back-off, chapter~6}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Loss on fixed training and validation windows over 6\,000 steps, 26 epochs of the sample. The gap opens from the start and widens to 0.30. Validation stops improving after about 21 epochs, at 3.05, still above back-off. The first point, 6.25 at step 0, is off the scale. Data: \texttt{fig\_training.py}, from \cref{lst:lm:train:gap}.}\label{fig:lm:train:gap}
+\end{omfigure}
+
+The gap between the two curves is what the model has learnt about the training text that doesn't carry over: 0.01 at two epochs, 0.20 at 13, 0.30 at 26. Validation stops improving at 21.6 epochs, at 3.05. It doesn't rise yet, so the extra steps cost time, not quality. Two blocks reach one block's 3.11 only at 3\,500 steps, and the best of them, 3.05, is still above back-off's 3.011 on every window. The sample has run out before the model has: it can fit more, and it is fitting the wrong thing. Chapter~13 moves to the base corpus, with about 16 times as much training text, for this reason, and \cref{exo:lm:train:8} halves the text to watch the limit move.
+
+\section{Two quiet mistakes}
+
+The first: leave out \texttt{opt.zero\_grad()}.
+
+\omcodes{code/language-models/10-training-the-first-gpt/steps/s14_zero_grad.py}{5-5,19-22,28-29}{From \cref{lst:lm:train:loop}: change the imports, delete the call to \texttt{zero\_grad}, and delete the comparison at the end.}\label{lst:lm:train:zerograd}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s14_zero_grad.txt}{The loss rises from 6.25 to 22 by step 1\,000 and to 109 by step 3\,000.}
+
+\begin{failure}{nolearn}{No \texttt{zero\_grad}}\label{brk:lm:train:zerograd}
+PyTorch's \texttt{backward} adds the new gradient to whatever \texttt{.grad} holds; clearing it is the loop's job. Without the call, the gradient used at step $t$ is the sum of every gradient so far. We read the log this way. After a few hundred steps the sum is dominated by the early gradients, which pointed where the untrained model needed to go, and Adam, which divides by the gradient's running size, keeps taking steps of about the learning rate in those directions. The weights grow without limit, the logits with them, and the loss climbs: 22 at step 1\,000, 109 at 3\,000. We didn't measure the weights' size; \cref{exo:lm:train:7} writes the update. A loss that rises steadily from the start is the sign.
+\end{failure}
+
+The second: build a model for 64 \omterm{def:lm:tokenisers:token}{tokens} and train it with the lab's trainer, whose \texttt{block\_size} argument defaults to 32.
+
+\omcode{code/language-models/10-training-the-first-gpt/steps/s15_default_block.py}{1}{14}{A new file: a model built for 64 \omterm{def:lm:tokenisers:token}{tokens}, trained 500 steps with the default \texttt{block\_size} and then with the model's own; how far each row of the position table moved.}\label{lst:lm:train:block}
+\omoutput{code/language-models/10-training-the-first-gpt/outputs/s15_default_block.txt}{With the default, rows 32 to 63 move by 0.0012 at most; with \texttt{block\_size=64}, by up to 0.26.}
+
+\begin{failure}{wrong}{The trainer's block size, not the model's}\label{brk:lm:train:block}
+\texttt{lab.trainer.train} cuts windows of its own \texttt{block\_size} argument and never looks at the model's. A model built for 64 \omterm{def:lm:tokenisers:token}{tokens} and trained with the default sees only windows of 32: positions 32 to 63 never get a gradient, and their rows of the position table move only by AdamW's weight decay, which shrinks every weight by a factor $1 - \eta\lambda$ per step: 0.0012 at most here. The run looks normal, its loss falls, and the model fails only when it is given a long input, as chapter~9's untrained rows did. To detect it, pass \texttt{block\_size=model.cfg.block\_size} always, or check after a short run that the last row of the position table has moved.
+\end{failure}
+
+The lab's trainer is frozen as it stands, so this chapter can't change its default. The rule from here on is the one above: every call passes the model's \omterm{def:lm:train:block}{block size}.
+
+\begin{omsources}
+\item PyTorch 2.14 documentation, \texttt{torch.nn.functional.cross\_entropy}, \texttt{Tensor.backward}, \texttt{Optimizer.zero\_grad} and \texttt{torch.optim.AdamW}, docs.pytorch.org.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:lm:train:1}
+\Cref{brk:lm:train:shape} said that \texttt{cross\_entropy} on logits of shape $(B, T, n_v)$ runs without error when $T = n_v$. Build the case with $T = n_v = 16$ and compare the result with the flattened call. Which positions and classes does the wrong call compare? Script: \texttt{exercises/shape\_trap.py}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:train:2}
+How many \omterm{def:lm:tokenisers:token}{tokens} does one step of our runs process? How many epochs of the sample's training text are 3\,000 steps, and 6\,000? How many steps would one epoch of the base corpus of chapter~13, about 3.7 million training \omterm{def:lm:tokenisers:token}{tokens}, take at these settings?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:train:3}
+A model's head has a bias, set before training to the logarithms of the \omterm{def:lm:tokenisers:token}{tokens}' frequencies in the training text. What first loss should it give on text? On the random \omterm{def:lm:tokenisers:token}{tokens} of \texttt{assert\_first\_loss}? Would the test pass?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:train:4}
+Run \texttt{assert\_overfits\_batch} on the lab's settings, at a rate of $10^{-5}$, with targets that are not shifted, and with the batch's targets shuffled between windows. Which faults does the test catch? Script: \texttt{exercises/overfit\_cases.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:train:5}
+Measure the spread of a random-window evaluation for $n = 64$, 256 and 1\,024 windows, with 20 draws each. Does it shrink as $1/\sqrt{n}$? How many windows would make the spread 0.005? Script: \texttt{exercises/eval\_windows.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:train:6}
+Run a learning-rate range test: raise the rate from $10^{-5}$ to 1 over 300 steps and print the loss. Where does it fall fastest, and where does it blow up? Compare with \cref{lst:lm:train:lr}. Script: \texttt{exercises/lr\_range.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:train:7}
+Without \texttt{zero\_grad}, the gradient used at step $t$ is the sum $G_t = \sum_{s \le t} g_s$ of all gradients so far. Write Adam's update with $G_t$ in place of $g_t$, and explain the shape of \cref{lst:lm:train:zerograd}'s log. What would plain gradient descent do instead?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:train:8}
+Train for 6\,000 steps on the first half of the training text only. At which epoch does validation stop improving now, and at what loss? What does the result say about where the sample's runs are limited? Script: \texttt{exercises/half\_data.py}.
+\end{exercise}
+
+\section{Problem: The First-Run Checklist}
+
+\begin{problem}[{Weekend problem --- The First-Run Checklist}]\label{pb:lm:train:1}
+From a run log to a named result: the checks a training run must pass before its loss means anything, each with its expected value and stated as a test. Use the outputs of this chapter.
+
+\medskip\noindent\textbf{Part I --- The first loss}
+\begin{enumerate}[resume]
+\item Derive the loss of a model that gives every \omterm{def:lm:tokenisers:token}{token} the same probability, for $n_v = 512$.
+\item Logits drawn with a standard deviation $\sigma$ give a first loss above $\ln n_v$. Explain why, and estimate it for small $\sigma$ from the expansion of $\ln \sum e^{z}$.
+\item The test of \cref{lst:lm:train:firstcode} uses random \omterm{def:lm:tokenisers:token}{tokens}, not text. Why?
+\item Its margin is 0.25. What first loss did the broken head of \cref{lst:lm:train:first} give, and how far is that outside it?
+\item A model whose head bias is set to the log-frequencies of the \omterm{def:lm:tokenisers:token}{tokens} starts at the unigram's loss. Which number of chapter~6 is that, and should the test then fail?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The shift}
+\begin{enumerate}[resume]
+\item In \cref{lst:lm:train:noshift}, the training loss falls to 0.04 while the validation loss rises to 10.15. Explain both numbers.
+\item Suppose the evaluation had used the same faulty \texttt{windows}. What would the log have shown?
+\item Why does the causality test pass on the model of \cref{lst:lm:train:noshift}?
+\item State \texttt{assert\_shifted} as a property of the training function, and say why random \omterm{def:lm:tokenisers:token}{tokens} make it sharp.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Overfitting one batch}
+\begin{enumerate}[resume]
+\item How many targets does one batch hold, and how many parameters does the model have? Why is a loss near zero reachable?
+\item The bound in the test is 0.5 after 300 steps. What did the model reach in \cref{lst:lm:train:overfit}?
+\item Which faults does the test catch, and which does it miss? Use \cref{exo:lm:train:4}.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The loss to report}
+\begin{enumerate}[resume]
+\item From \cref{lst:lm:train:evaluate}, what spread do five random draws of 256 windows give, and what does it say about comparing two runs that differ by 0.02?
+\item Why is the loss on every window of validation the number to compare with chapter~6's ladder?
+\item Using \cref{lst:lm:train:last}, by how much does the last position's loss differ from the mean, and which of the two matters for generating text?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part V --- The named result}
+\begin{enumerate}[resume]
+\item From \cref{lst:lm:train:lr}, which rates are usable? State the check that would have caught the worst one in its first 100 steps.
+\item From \cref{lst:lm:train:gap}, at which epoch does validation stop improving? State a stopping rule.
+\item Write the checklist: for each check, the expected value, the tolerance, and the fault it catches. Include the \omterm{def:lm:train:block}{block size} of \cref{lst:lm:train:block}.
+\item Which of the checks are in \texttt{lab/invariants.py}, and which would you add?
+\item In one paragraph: which single number would you look at first in a new run, and why?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, research}]\label{iq:lm:train:1}
+You start a training run. What is the first number you check, and what should it be?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, applied}]\label{iq:lm:train:2}
+How are the inputs and targets of a decoder-only \omterm{def:lm:from-n-grams-to-language-models:model}{language model} built from a sequence of \omterm{def:lm:tokenisers:token}{tokens}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, evals}]\label{iq:lm:train:3}
+Why evaluate on fixed windows rather than on a fresh random sample each time?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:lm:train:4}
+The training loss reaches almost zero within a few hundred steps on a large corpus. How do you tell overfitting from a \omterm{def:lm:causal-self-attention:leak}{leak}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:lm:train:5}
+What happens if you forget to call \texttt{zero\_grad} in a PyTorch training loop with Adam?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{pretraining, research}]\label{iq:lm:train:6}
+A model built for 2\,048 \omterm{def:lm:tokenisers:token}{tokens} behaves badly on long inputs, although training went well. What would you check in the training code?
+\end{interviewq}

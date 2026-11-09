@@ -1,0 +1,363 @@
+\chapter{Continuous Batching}\label{ch:inf:continuous-batching}
+
+A batch of eight sequences holds seven finished ones hostage for the eighth. The textbook fix lets a new sequence take a finished one's place at the next step, and a run on this laptop shows it gains, in Python. Then the same arithmetic with the C++ model of chapter~8 shows no gain in throughput at all, and the reason decides what a CPU can tell you about a GPU. Part~II begins here: from one request made fast to many requests served at once, and to the honest way of measuring a server under load.
+
+\section{Many requests at once}
+
+Chapter~8 ended on a measurement: PyTorch's step for one sequence costs about as much as its step for eight. A server that runs one sequence at a time wastes that. Before scheduling anything, measure the step's cost against the number of sequences in it.
+
+\begin{definition}[Batch slot]\label{def:inf:continuous-batching:slot}
+A \emph{batch slot}\index{batch slot} is one row of a server's decoding batch, with its own \omterm{def:inf:the-kv-cache:cache}{KV cache}: the server can hold as many sequences in flight as it has slots. A slot is \emph{busy} while its sequence still has tokens to write, and \emph{held} from the moment a sequence is admitted to the moment the slot is handed back.
+\end{definition}
+
+\texttt{lab/pyengine.py} is the chapter's engine: a fixed number of slots, a \omterm{def:inf:the-kv-cache:cache}{KV cache} per slot with its own position, and a decode step over any subset of the slots. Its \texttt{decode} timed against the batch:
+
+\omcode{code/inference/09-continuous-batching/steps/s01_batch_cost.py}{1}{30}{A new file: the best of twenty decode steps of BASE at 1 to 64 busy slots, and a straight line through them.}\label{lst:inf:continuous-batching:cost}
+\omoutput{code/inference/09-continuous-batching/outputs/s01_batch_cost.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: 64 rows cost four times one row.}
+
+The step for 64 rows costs about four times the step for one, so the time per token falls sixteenfold. A straight line through the points has an intercept $t_a$, the cost of a step with no rows in it, and a slope $t_b$, the cost of each row; here $t_a$ is some 25 times $t_b$. The fit is rough at the small end, where one row costs less than the line says and two to eight cost about the same, and \cref{exo:inf:continuous-batching:3} asks why that matters for what follows. Now the same step in C++, the model of chapter~8 called once per row:
+
+\omcode{code/inference/09-continuous-batching/steps/s02_batch_cost_cpp.sh}{1}{36}{A new file: B caches stepped one after another in C++ at \texttt{-O3 -march=haswell -ffast-math}, timed, and fitted the same way.}\label{lst:inf:continuous-batching:cpp}
+\omoutput{code/inference/09-continuous-batching/outputs/s02_batch_cost_cpp.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the C++ step grows in proportion to the batch, with no fixed cost.}
+
+The C++ step has no intercept: $t_a$ comes out a few hundredths of a millisecond below zero, which is zero within the noise, and every row costs what one sequence alone costs. PyTorch's $t_a$ is chapter~8's \omterm{def:inf:fast-model:overhead}{framework overhead}, paid once per step however many rows share it; C++ has none to share. At 64 rows PyTorch's time per token even falls below C++'s, because one matrix product over 64 rows reads each weight once where the C++ loop reads it 64 times. Everything in this chapter that comes from batching on this laptop goes through those two numbers, $t_a$ and $t_b$.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=6cm,xlabel={busy slots $B$},ylabel={decode step (ms)},xmode=log,ymode=log,log basis x=2,
+  xtick={1,2,4,8,16,32,64},xticklabels={1,2,4,8,16,32,64},tick label style={font=\small},label style={font=\small},
+  ytick={0.1,0.2,0.5,1,2,5},yticklabels={0.1,0.2,0.5,1,2,5},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.03,0.97)},anchor=north west},legend cell align=left]
+\addplot[omDef,thick,mark=*] table[x=batch,y=torch_ms]{figdata/inference/09-continuous-batching/measured_steps.csv};
+\addlegendentry{PyTorch}
+\addplot[omProp,thick,mark=square*] table[x=batch,y=cpp_ms]{figdata/inference/09-continuous-batching/measured_steps.csv};
+\addlegendentry{C++}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Compare the best decode step of PyTorch, one matrix product per layer, and of the C++ engine, one sequence after another, against the number of busy slots, on log scales: the C++ line has slope one, the PyTorch curve is nearly flat to 16 rows and crosses below C++ between 16 and 32. A separate run from \cref{lst:inf:continuous-batching:cost,lst:inf:continuous-batching:cpp}, so the digits differ. Measured on the laptop's Core Ultra 7 155H, one thread. Data: \texttt{bench\_batching.py}.}\label{fig:inf:continuous-batching:steps}
+\end{omfigure}
+
+\begin{definition}[Service-time model]\label{def:inf:continuous-batching:service}
+A \emph{service-time model}\index{service-time model} gives the time of each unit of a server's work from a few measured constants. Here: a decode step over $B$ busy slots holding $C$ tokens of context in all takes $t_a + t_b B + c_{\mathrm{ctx}} C$, and a prefill of $n$ prompt tokens takes $t_a + p\,n$. \texttt{lab.servesim.Cost} holds the four constants, and \texttt{fit\_cost} fits them by least squares.
+\end{definition}
+
+\section{Static batches}
+
+The simplest way to use slots is to fill them all, run until every sequence in them is done, and only then take the next ones.
+
+\begin{definition}[Static batching]\label{def:inf:continuous-batching:static}
+\emph{Static batching}\index{static batching} admits a group of waiting requests into the slots at once and admits nothing more until every sequence of the group has finished. The scheduler acts once per batch; a sequence that finishes early holds its slot until the batch ends.
+\end{definition}
+
+\texttt{lab.servesim.StaticBatch} is that rule in three lines: admit up to the number of slots when nothing is running, and nobody otherwise. Eight requests arrive at once, seven short and one of 100 tokens, and a ninth with them:
+
+\omcode{code/inference/09-continuous-batching/steps/s03_static.py}{1}{18}{A new file: nine requests at time 0 into eight slots, a static batch, and what each slot does while the longest sequence runs.}\label{lst:inf:continuous-batching:static}
+\omoutput{code/inference/09-continuous-batching/outputs/s03_static.txt}{Exact: seven slots idle for 70 to 91 of the batch's 99 decode steps, and the ninth request waits for all of them.}
+
+The batch runs 99 decode steps, as long as its longest sequence needs after its first token, and then 9 more for the ninth request alone, 108 in all. Of the 864 slot-steps those steps offered, 216 wrote a token. The engine does not compute the finished rows, so the idle slots cost no arithmetic here; the waste is elsewhere. The ninth request waited for 100 tokens of another request before writing its first, and each of PyTorch's steps cost nearly the same with one busy row as with eight, so most of the batch's late steps paid $t_a$ for one token.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.52cm,y=0.42cm,font=\scriptsize]
+\newcommand{\cbReq}[5]{\fill[#5] (#2,-#1) rectangle ++(#3,-0.85); \node at (#2+#3/2,-#1-0.42) {#4};}
+\newcommand{\cbIdle}[3]{\fill[pattern=north east lines,pattern color=gray!70] (#2,-#1) rectangle ++(#3,-0.85);}
+\node[anchor=west,font=\small\bfseries] at (-0.2,1.1) {Static batching};
+\foreach \s/\x/\n/\l/\c in {0/0/3/A/omDef!35,1/0/8/B/omProp!35,2/0/5/C/omDef!20,3/0/4/D/omProp!20,
+  0/8/4/E/omDef!35,1/8/6/F/omProp!35,2/8/3/G/omDef!20,3/8/5/H/omProp!20} {\cbReq{\s}{\x}{\n}{\l}{\c}}
+\foreach \s/\x/\n in {0/3/5,2/5/3,3/4/4,0/12/2,2/11/3,3/13/1} {\cbIdle{\s}{\x}{\n}}
+\draw[gray] (0,0) grid[step=1] (14,-4);
+\draw[thick,ocRed] (8,-4.3) -- (8,0.3) node[above] {next batch};
+\node[anchor=west,font=\small\bfseries] at (-0.2,-5.4) {Continuous batching};
+\begin{scope}[yshift=-2.8cm]
+\foreach \s/\x/\n/\l/\c in {0/0/3/A/omDef!35,0/3/4/E/omDef!35,1/0/8/B/omProp!35,1/8/5/H/omProp!20,
+  2/0/5/C/omDef!20,2/5/3/G/omDef!20,3/0/4/D/omProp!20,3/4/6/F/omProp!35} {\cbReq{\s}{\x}{\n}{\l}{\c}}
+\foreach \s/\x/\n in {0/7/7,2/8/6,3/10/4,1/13/1} {\cbIdle{\s}{\x}{\n}}
+\draw[gray] (0,0) grid[step=1] (14,-4);
+\end{scope}
+\foreach \s in {0,1,2,3} {\node[anchor=east] at (-0.2,-\s-0.42) {slot \s};}
+\begin{scope}[yshift=-2.8cm]\foreach \s in {0,1,2,3} {\node[anchor=east] at (-0.2,-\s-0.42) {slot \s};}\end{scope}
+\draw[->] (0,-11.1) -- (14.4,-11.1) node[right] {iterations};
+\end{tikzpicture}
+
+\omcaption{Four slots and eight requests, A to D waiting at the start and E to H soon after, with lengths 3, 8, 5, 4, 4, 6, 3 and 5 tokens. Hatched cells are slots that hold no running sequence. \omterm{def:inf:continuous-batching:static}{Static batching} runs A to D until B, the longest, ends, and only then admits E to H; \omterm{def:inf:continuous-batching:continuous}{continuous batching} admits E into A's slot the step after A ends, F into D's, and so on, and the last request ends a step earlier with every one of E to H started sooner.}\label{fig:inf:continuous-batching:grid}
+\end{omfigure}
+
+Batching rows of unequal length has a second trap, older than any scheduler. The rows of one tensor share one sequence dimension, so prompts of different lengths must be padded to the longest, and \texttt{lab/gpt.py} has no mask for padding.
+
+\omcode{code/inference/09-continuous-batching/steps/s04_padding.py}{1}{25}{A new file: four prompts of 2 to 22 tokens decoded alone, then in one batch padded on the right with token 0, then in PyEngine's slots.}\label{lst:inf:continuous-batching:padding}
+\omoutput{code/inference/09-continuous-batching/outputs/s04_padding.txt}{Exact: the padded batch writes plausible text, and only the longest prompt's tokens are the ones it writes alone.}
+
+\begin{failure}{wrong}{Right-padding a batch with learned positions}\label{brk:inf:continuous-batching:padding}
+Padded on the right, every row of the batch continues from the same position, the end of the longest prompt. A short prompt then sees its own tokens, a run of padding tokens it attends to as if they were text, and its first new token at a position it would not have reached alone; the learned positions of BASE place it later in the text than it is. Nothing fails. The text reads as text: \texttt{the \$\textbackslash{}sigma\^{}2\$ is the}, two of 24 tokens right for the two-token prompt, and none for two of the others; only the longest prompt, which has no padding, matches. A padding mask (Book~3, chapter~19) would hide the pad tokens and still leave the positions wrong. The only test that finds it is parity: the same request batched and alone, token for token. \texttt{lab.pyengine} gives each slot its own position and lets each row attend only to its own positions, and passes: 24 of 24 for every prompt.
+\end{failure}
+
+\section{Testing under load, honestly}
+
+To compare schedulers the server needs load, and how the load is made decides what the measurement can see. The obvious load generator is a user: send a request, wait for the answer, send the next.
+
+\begin{definition}[Closed-loop and open-loop load tests]\label{def:inf:continuous-batching:loops}
+A \emph{closed-loop load test}\index{closed-loop load test} has a fixed number of clients, each of which sends its next request only after its last one has been answered, perhaps after a pause. An \emph{open-loop load test}\index{open-loop load test} sends each request at its own scheduled time, from a list or a random process, whether or not earlier requests have been answered, and measures each latency from that scheduled time.
+\end{definition}
+
+A server that answers one request at a time, and that stops once for two seconds, five seconds into a fifteen-second test: a garbage collection, a page of swap, a noisy neighbour.
+
+\omcode{code/inference/09-continuous-batching/steps/s05_closed_loop.py}{1}{32}{A new file: a one-request-at-a-time server with a single stall of 2 s, and one closed-loop client for 15 s.}\label{lst:inf:continuous-batching:closed}
+\omoutput{code/inference/09-continuous-batching/outputs/s05_closed_loop.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the stall is one request in 319.}
+
+\begin{failure}{wrong}{A closed-loop client hides the stall}\label{brk:inf:continuous-batching:closed}
+The 99th percentile is 65\,ms, close to the median: by that report, the server is fine. The stall is in the maximum and nowhere else, because during those two seconds the only client was waiting for its answer and sent nothing. Real users do not wait for each other: in two seconds of a real service, hundreds of requests arrive and each waits. The load generator slowed down exactly when the server did, and left out exactly the requests that would have shown it.
+\end{failure}
+
+\begin{definition}[Coordinated omission]\label{def:inf:continuous-batching:omission}
+\emph{Coordinated omission}\index{coordinated omission} is the error of a load test whose client sends fewer requests while the server is slow: the requests it omits are the ones that would have been slowest, so the latencies it records are too good, most of all in the tail. The term is Gil Tene's.
+\end{definition}
+
+The open loop sends at the times a Poisson process (Book~1, chapter~17) gives, at 70\,\% of what the server can do alone, and charges each request from when it was due:
+
+\omcodes{code/inference/09-continuous-batching/steps/s06_open_loop.py}{7-7,28-42}{In the file of \cref{lst:inf:continuous-batching:closed}, import \texttt{poisson\_trace}, and replace the client by an open loop at 70\,\% of the best time alone, and a count of requests more than ten times later than that time.}\label{lst:inf:continuous-batching:open}
+\omoutput{code/inference/09-continuous-batching/outputs/s06_open_loop.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the same server and the same stall, now in the 99th percentile and in four requests in ten.}
+
+The same server, the same stall: the 99th percentile is now the stall itself, and some four requests in ten are more than ten times late, since the queue that built up in two seconds takes seconds more to drain at 70\,\% load. The median rose too: a server at 70\,\% of its capacity makes requests queue behind each other even without a stall, and the closed loop, which never sent a request while another was in flight, could not show that either. Every load test in the rest of the book is open-loop, made from a trace of arrival times, and \texttt{lab.trace} generates those traces from seeded generators; none is a recording of real traffic. \Cref{exo:inf:continuous-batching:6} corrects the closed loop's numbers after the fact, which works only if the intended rate is known.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=6cm,xlabel={requests per second},ylabel={99th percentile latency (ms)},ymode=log,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.97,0.5)},anchor=east},legend cell align=left]
+\addplot[omDef,thick,mark=*] table[x=rate,y=open_p99_ms]{figdata/inference/09-continuous-batching/measured_loops.csv};
+\addlegendentry{open loop}
+\addplot[omProp,thick,mark=square*] table[x=rate,y=closed_p99_ms]{figdata/inference/09-continuous-batching/measured_loops.csv};
+\addlegendentry{closed loop}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The 99th \omterm{def:inf:anatomy-of-a-request:percentile}{percentile latency} that each client reports from the same server, one request at a time with one stall of 2\,s in 15\,s, at four loads. The closed loop's user pauses between requests to reach each rate; the open loop sends at the same mean rate by the clock. At the lowest load the closed loop sent only about 60 requests, so its 99th percentile lies between the stalled request and the rest. Measured on the laptop's Core Ultra 7 155H, one thread. Data: \texttt{bench\_batching.py}.}\label{fig:inf:continuous-batching:loops}
+\end{omfigure}
+
+With an honest load, a scheduler can be judged by more than its throughput.
+
+\begin{definition}[Goodput and utilisation]\label{def:inf:continuous-batching:goodput}
+\emph{Goodput}\index{goodput} is the rate of requests completed within their latency targets, here a \omterm{def:inf:anatomy-of-a-request:numbers}{time to first token} and a mean \omterm{def:inf:anatomy-of-a-request:numbers}{inter-token latency}, per second. \emph{Utilisation}\index{utilisation} is the share of a resource's capacity in use over a period: here the mean number of busy slots over the number of slots, or the share of time the server is computing.
+\end{definition}
+
+Throughput counts every token, including those that arrived too late to be of use; \omterm{def:inf:continuous-batching:goodput}{goodput} counts only the requests that met the target. A server pushed past its capacity keeps its throughput and loses its \omterm{def:inf:continuous-batching:goodput}{goodput}, as the next runs show.
+
+\omcode{code/inference/09-continuous-batching/steps/s07_static_load.py}{1}{15}{A new file: \omterm{def:inf:continuous-batching:static}{static batching} in eight slots under Poisson arrivals at 15, 30 and 45 requests per second, 15\,s each, prompts of 8 to 24 tokens and outputs of 16 to 96.}\label{lst:inf:continuous-batching:staticload}
+\omoutput{code/inference/09-continuous-batching/outputs/s07_static_load.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: at 45 requests per second the static server falls behind and its queue grows for the whole run.}
+
+At 15 requests per second the static server keeps up, and the first token still waits about a tenth of a second for the batch in progress to finish. At 45 it cannot: tokens per second stop growing, the queue grows for the whole run, and the \omterm{def:inf:anatomy-of-a-request:numbers}{time to first token} is in seconds. The busy slots tell why: about five of eight on average, with requests waiting.
+
+\section{A model of one step}
+
+Before changing the scheduler, the chapter needs one more tool. Every comparison so far ran for 15 seconds of real time per point, and each is one sample of a noisy machine. \texttt{lab/servesim.py} runs the same scheduling loop on a virtual clock, with the \omterm{def:inf:continuous-batching:service}{service-time model} in place of the model: a run of a minute of traffic takes a fraction of a second, and gives the same answer every time.
+
+\section{Continuous batching}
+
+\begin{definition}[Continuous batching, iteration-level scheduling]\label{def:inf:continuous-batching:continuous}
+\emph{Iteration-level scheduling}\index{iteration-level scheduling} makes the scheduling decision before every decode step, not once per batch. \emph{Continuous batching}\index{continuous batching} is the batching it allows: a sequence that has finished leaves its slot at once, and a waiting request takes the slot before the next step, so the batch changes membership at every step.
+\end{definition}
+
+In \texttt{lab.servesim.Continuous} the rule is one line, admit as many waiting requests as there are free slots, and PyEngine runs it with no other change:
+
+\omcodes{code/inference/09-continuous-batching/steps/s08_continuous.py}{3-3,12-12}{In the file of \cref{lst:inf:continuous-batching:staticload}, import \texttt{Continuous} in place of \texttt{StaticBatch}, and use it.}\label{lst:inf:continuous-batching:continuous}
+\omoutput{code/inference/09-continuous-batching/outputs/s08_continuous.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the same loads; the first token in milliseconds where it was in tenths of seconds, and the 45 per second that the static server could not carry.}
+
+The \omterm{def:inf:anatomy-of-a-request:numbers}{time to first token} is now a prefill and a short wait for the current step, a few milliseconds, at the loads the static server carried; and at 45 requests per second the continuous server keeps up, with seven of its eight slots busy. Now the \omterm{def:inf:continuous-batching:goodput}{goodput}, with a target of 250\,ms to the first token:
+
+\omcode{code/inference/09-continuous-batching/steps/s09_compare.py}{1}{17}{A new file: both schedulers on the same four traces, with the \omterm{def:inf:continuous-batching:goodput}{goodput} under a target of 250\,ms to the first token.}\label{lst:inf:continuous-batching:compare}
+\omoutput{code/inference/09-continuous-batching/outputs/s09_compare.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: past its capacity each server's \omterm{def:inf:continuous-batching:goodput}{goodput} collapses, and the continuous one collapses later.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=6.2cm,xlabel={offered requests per second},ylabel={goodput (requests per second)},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,-0.3)},anchor=north,legend columns=2,/tikz/every even column/.append style={column sep=0.5cm}},legend cell align=left,ymin=0]
+\addplot[omDef,thick,mark=*] table[x=rate,y=continuous_run]{figdata/inference/09-continuous-batching/measured_goodput.csv};
+\addlegendentry{continuous, run}
+\addplot[omDef,dashed,mark=o] table[x=rate,y=continuous_sim]{figdata/inference/09-continuous-batching/measured_goodput.csv};
+\addlegendentry{continuous, simulated}
+\addplot[omProp,thick,mark=square*] table[x=rate,y=static_run]{figdata/inference/09-continuous-batching/measured_goodput.csv};
+\addlegendentry{static, run}
+\addplot[omProp,dashed,mark=square] table[x=rate,y=static_sim]{figdata/inference/09-continuous-batching/measured_goodput.csv};
+\addlegendentry{static, simulated}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Requests per second that get their first token within 250\,ms, against the offered rate, eight slots, outputs of 16 to 96 tokens; each run point is one run of 15\,s, each simulated point the same trace in \texttt{lab.servesim} with constants fitted from a separate run. The simulation agrees below capacity and puts each cliff about 10 requests per second early. Measured on the laptop's Core Ultra 7 155H, one thread. Data: \texttt{bench\_batching.py}.}\label{fig:inf:continuous-batching:goodput}
+\end{omfigure}
+
+Below capacity both servers deliver what is offered, and \omterm{def:inf:continuous-batching:goodput}{goodput} equals the arrival rate. The static server's \omterm{def:inf:continuous-batching:goodput}{goodput} falls first, because its first tokens wait for whole batches; the continuous server holds on until it is itself short of steps. Past that point both collapse to nearly nothing: a queue that grows for the whole run puts almost every request past any target. That cliff is the usual shape of \omterm{def:inf:continuous-batching:goodput}{goodput} against load, and the reason a server must refuse work rather than queue it, a matter for chapter~16.
+
+\begin{failure}{hangs}{A slot that is never handed back}\label{brk:inf:continuous-batching:leak}
+\omcode{code/inference/09-continuous-batching/steps/s15_slot_leak.py}{1}{19}{A new file: an engine whose \texttt{release} forgets the slot of a finished request, run with a timeout of 5\,s.}\label{lst:inf:continuous-batching:leak}
+\omoutput{code/inference/09-continuous-batching/outputs/s15_slot_leak.txt}{The first four requests finish; then nothing is admitted, and only the timeout ends the run.}
+\omterm{def:inf:continuous-batching:continuous}{Continuous batching} hands slots back at every step, so a mistake there is paid at every step. The leaky engine finishes its first four requests and then holds four slots for no one: the scheduler sees no running sequence and asks to admit four, the engine has no free slot to give, and the loop waits forever, using no compute, with the queue growing. Nothing crashes and no error is logged; a server like that looks idle on every dashboard that measures computation. In a real engine the leak is rarely total: one slot in a thousand lost on a rare path, a cancelled request or an error in the middle of a step, and the capacity drains away over hours. The guards are a timeout on every run, a count of held against busy slots, and a test that the number of free slots returns to its start after every trace.
+\end{failure}
+
+\section{Why the gain}
+
+Where did the gain come from? Not from computing less: PyEngine never computes finished rows, under either scheduler. \texttt{lab.servesim} answers in a way a run cannot, by changing $t_a$ alone.
+
+\omcode{code/inference/09-continuous-batching/steps/s10_why_gain.py}{1}{22}{A new file: about 400 requests waiting at once, so that the server runs at its ceiling, simulated under both schedulers for $t_a$ from 0 to 77 times $t_b$.}\label{lst:inf:continuous-batching:why}
+\omoutput{code/inference/09-continuous-batching/outputs/s10_why_gain.txt}{Exact for this model: with no fixed cost per step, \omterm{def:inf:continuous-batching:continuous}{continuous batching} gains nothing in throughput; the gain grows with $t_a / t_b$ towards a limit set by the idle slot-steps.}
+
+\begin{failure}{wrong}{Reading a framework's batching gain as a hardware gain}\label{brk:inf:continuous-batching:hardware}
+On this laptop, in PyTorch, \omterm{def:inf:continuous-batching:continuous}{continuous batching} raised the ceiling by about a third, and that is easy to report as what \omterm{def:inf:continuous-batching:continuous}{continuous batching} does for a server. The table says what it was: the gain is the fixed cost per step, shared by more rows. With $t_a = 0$, the C++ model's case, each token costs $t_b$ whoever else is in the step, and \omterm{def:inf:continuous-batching:continuous}{continuous batching} gains nothing at the ceiling, though it still cuts the \omterm{def:inf:anatomy-of-a-request:numbers}{time to first token}, since nobody waits for a batch to finish. PyTorch's ratio here is between 7, fitted from a loaded run below, and 25, from the best steps of \cref{lst:inf:continuous-batching:cost}, which predicts a gain of 1.2 to 1.4; \cref{lst:inf:continuous-batching:staticload,lst:inf:continuous-batching:continuous} measured about 1.36 at 45 requests per second, and other runs measure less. The gain cannot pass $1 / (1 - 0.34)$, about 1.5, whatever $t_a$ is: at most every idle slot-step becomes a working one. So the PyTorch result is a fact about PyTorch's overhead, not about a CPU, and certainly not about a GPU, where $t_a$ has another cause. Every \emph{because} in a batching result has to go through $t_a$ and $t_b$, and say where each came from.
+\end{failure}
+
+A simulator is only worth what it reproduces. \Cref{lst:inf:continuous-batching:sim} fits the four constants from the engine's own steps in a run of 10\,s, not from the best-of-twenty steps of \cref{lst:inf:continuous-batching:cost}, and simulates the traces of \cref{lst:inf:continuous-batching:compare}.
+
+\omcode{code/inference/09-continuous-batching/steps/s11_simulator.py}{1}{22}{A new file: the \omterm{def:inf:continuous-batching:service}{service-time model} fitted from every step of one run, then each trace run for real and simulated, side by side.}\label{lst:inf:continuous-batching:sim}
+\omoutput{code/inference/09-continuous-batching/outputs/s11_simulator.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: throughput within 7\,\% everywhere; latencies close at the lowest load and far apart near capacity.}
+
+The constants fitted from a loaded run differ from the best-of-twenty fit: $t_b$ is three times larger, because the average step under load, with the loop's own bookkeeping and an interrupted cache, is slower than the best one. A simulator fed with best cases is optimistic by construction; feed it what the engine does. With those constants the throughput agrees within 7\,\% at every load, the latencies within a fifth at the lowest load, and badly near capacity. That is not the simulator's fault alone. Near capacity a queue amplifies every error in the service time: a step a few per cent slower, or a minute of other work on the machine, changes the waiting time by a large factor, and two real runs of the same trace differ as much as the run and the simulation. Use the simulator to find where the cliff is and how the schedulers compare, which it gets right; read tail latencies at the cliff from it, or from one run, with care.
+
+\section{Prompts join a running batch}
+
+A request that joins takes a prefill, and during the prefill no running sequence writes a token. At BASE's prompts of 8 to 24 tokens the prefill costs about one decode step, and nobody notices. \Cref{exo:inf:continuous-batching:7} gives the joining requests prompts of 1,536 tokens: every running sequence then waits over a tenth of a second between two of its tokens each time a request joins, and the 99th percentile \omterm{def:inf:anatomy-of-a-request:numbers}{inter-token latency} is set by other people's prompts. Chapter~11 splits a long prefill into chunks, and chapter~13 moves prefill to other machines.
+
+The queue itself obeys a law that needs no model of the service. With $\lambda$ requests per second arriving and each spending a mean time $W$ in the system, the mean number in the system is
+\[
+L = \lambda W,
+\]
+Little's law (Book~8, chapter~10), whatever the arrival process, the service or the scheduler, provided the system is stable over the period. It holds for the queue alone, with the time waited, and for the slots alone. On a run's records:
+
+\omcode{code/inference/09-continuous-batching/steps/s12_littles_law.py}{1}{17}{A new file: one run at 30 requests per second, the number in the system and in the queue sampled every millisecond, against arrival rate times mean time.}\label{lst:inf:continuous-batching:little}
+\omoutput{code/inference/09-continuous-batching/outputs/s12_littles_law.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the two sides agree to the third decimal.}
+
+The law is how capacity is sized without a simulator. A target of 200\,ms in the system at 30 requests per second needs room for about six sequences in flight on average, and more slots than that for the variation; with fewer, the queue takes up the difference. \Cref{exo:inf:continuous-batching:1} does the arithmetic.
+
+\section{What the hardware changes}
+
+The laptop has given two cases: PyTorch, where $t_a / t_b$ is about 25 for the wrong reason, overhead, and C++, where it is zero. An accelerator (Book~7, chapter~3) gives a third, for a better reason. A decode step must read every weight from the accelerator's memory, whatever the batch; the arithmetic per row is small next to that read. So $t_a$ is the time to read the weights and $t_b$ the time of one row's arithmetic. From public figures, in the dated box, a model of 6.7 billion parameters in 16-bit on one A100 gives a ratio over 150:
+
+\omcode{code/inference/09-continuous-batching/steps/s13_public_constants.py}{1}{21}{A new file: the \omterm{def:inf:continuous-batching:service}{service-time model} of a 6.7-billion-parameter model on one A100 from its published bandwidth and peak, and both schedulers on a generated chat mix with the KV memory as the limit.}\label{lst:inf:continuous-batching:gpu}
+\omoutput{code/inference/09-continuous-batching/outputs/s13_public_constants.txt}{Not reproduced, a model from public constants: \omterm{def:inf:continuous-batching:continuous}{continuous batching} doubles the ceiling, and more slots raise it further while memory lasts.}
+
+\begin{dated}{2026-11}{The constants behind the simulated A100}\label{dat:inf:continuous-batching:gpu}
+NVIDIA's A100 datasheet, accessed 2026-11-07, gives 312 TFLOPS of dense FP16 Tensor Core arithmetic (624 with sparsity) for every A100, 80\,GB of HBM2e for the 80\,GB models, and 2,039\,GB/s of memory bandwidth for the A100 80GB SXM. The LLaMA paper's table of models gives the 6.7-billion-parameter model a width of 4096, 32 heads and 32 layers. The simulation assumes both peaks are reached, which no engine does, and ignores everything but the weights, the \omterm{def:inf:the-kv-cache:cache}{KV cache} and the arithmetic; its numbers are a bound and a ratio, not a forecast.
+\end{dated}
+
+With a fixed cost per step 150 times a row's, \omterm{def:inf:continuous-batching:continuous}{continuous batching} doubles the ceiling on a mix with lognormal lengths, more than on this chapter's uniform lengths, and the slots, up to what the memory holds, are worth more still. That is why every serving engine for accelerators batches continuously, and why the first constraint it meets is the KV memory, the subject of chapter~10. On this laptop the same gain appears only through PyTorch's overhead; the C++ engine of chapter~16 will show the other side.
+
+The generated chat trace that the later chapters share closes the chapter: multi-turn sessions over three system prompts, on BASE's shape with a block of 2048, untrained since only the timing matters.
+
+\omcode{code/inference/09-continuous-batching/steps/s14_trace.py}{1}{20}{A new file: a generated chat trace of 40\,s, described, and replayed open-loop into eight continuous slots on a 2048-token model.}\label{lst:inf:continuous-batching:trace}
+\omoutput{code/inference/09-continuous-batching/outputs/s14_trace.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: prompts of hundreds of tokens, more than half of their blocks seen before, and every request within its targets at this rate.}
+
+Prompts are now hundreds of tokens, and more than half of their 16-token blocks are a system prompt or an earlier turn of the same session that some request has already sent: work that a server recomputes at every turn, unless it keeps it, the subject of chapter~12. The trace is generated by \texttt{lab.trace.chat\_trace} with round parameters; it is fitted to no real traffic.
+
+\begin{paperfile}{Yu, Jeong, Kim, Kim and Chun, 2022, Orca: A Distributed Serving System for Transformer-Based Generative Models}\label{pap:inf:continuous-batching:orca}
+\sfield{The problem} Serving systems of the time scheduled at the granularity of requests: the engine kept a batch fixed until every request in it finished. For a generative model, whose requests need different numbers of iterations, that means computation for requests that have already finished, finished requests not returned until the batch ends, and new requests made to wait for the whole batch: early-finished and late-joining requests.
+\sfield{The key idea} \omterm{def:inf:continuous-batching:continuous}{Iteration-level scheduling}: the scheduler hands the engine one iteration at a time, choosing the batch anew before each, so requests leave and join between iterations. To make any such batch runnable, selective batching flattens the tokens of all requests into one tensor for the operations that do not care which request a token belongs to, the linear layers, layer norms and GELU, and splits them per request for attention, which does.
+\sfield{The derivation} The scheduler, Algorithm 1, admits requests first come first served, up to a maximum batch size, and reserves for each the KV memory of its maximum number of tokens at admission, so that no running request can run out; the operator sets the number of KV slots from the GPU's memory. The evaluation synthesises its traces because, the paper says, no public trace of generative requests existed: inputs uniform from 32 to 512 tokens, outputs uniform from 1 to 128, never stopped early, arrivals by a Poisson process. On GPT-3 175B over 16 A100 GPUs it reports 36.9 times FasterTransformer's throughput at the same median normalised latency; that figure is not reproduced here.
+\sfield{What actually mattered} The iteration as the unit of scheduling, which every serving engine for language models now uses. The evaluation's honesty about its trace mattered too: synthetic lengths and Poisson arrivals, stated, as in this chapter.
+\sfield{What superseded it} Reserving the maximum length at admission wastes most of the memory it reserves; paged KV memory, in chapter~10, allocates as the sequence grows. Selective batching's per-request attention was replaced by attention kernels that take sequences of different lengths in one call.
+\sfield{A small reproduction} \Cref{lst:inf:continuous-batching:continuous,lst:inf:continuous-batching:compare}: iteration-level admission in PyEngine, and the \omterm{def:inf:continuous-batching:goodput}{goodput} it adds over request-level batching on this laptop, with \cref{lst:inf:continuous-batching:why} saying how much of it is PyTorch's overhead.
+\end{paperfile}
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here.} A static batch of the chapter's eight requests leaves three quarters of its slot-steps idle and makes a ninth request wait for 100 tokens of another; a right-padded batch writes the alone-tokens only for its longest prompt, PyEngine's per-slot positions for all; the simulator's gain from \omterm{def:inf:continuous-batching:continuous}{continuous batching} is 1 at $t_a = 0$ and grows with $t_a / t_b$ to a limit of about 1.5 for these lengths; a leaked slot stalls the engine with nothing computing.
+\item \textbf{Measured, and only on this laptop.} PyTorch's decode step costs about four times as much at 64 rows as at one, the C++ step about seventy times; a closed loop reports a 99th percentile of tens of milliseconds where an open loop reports the 2\,s stall; \omterm{def:inf:continuous-batching:continuous}{continuous batching} keeps the first token within milliseconds where \omterm{def:inf:continuous-batching:static}{static batching} takes tenths of seconds, and carries a load the static server cannot; Little's law holds on the records to the third decimal.
+\item \textbf{Not measured here.} Any accelerator: the A100 numbers are a model from public constants. Real traffic: every trace is generated.
+\end{itemize}
+
+\begin{omsources}
+\item G.-I.~Yu, J.~S.~Jeong, G.-W.~Kim, S.~Kim and B.-G.~Chun, ``Orca: a distributed serving system for transformer-based generative models'', OSDI 2022, read in full.
+\item J.~D.~C.~Little, ``A proof for the queuing formula: $L = \lambda W$'', \emph{Operations Research} 9(3), 1961, record only.
+\item G.~Tene, ``Coordinated Omission'', mechanical-sympathy mailing list, 3 August 2013; and the talk ``How NOT to measure latency'', QCon San Francisco 2012.
+\item NVIDIA A100 Tensor Core GPU datasheet, accessed 2026-11-07.
+\item H.~Touvron and others, ``LLaMA: open and efficient foundation language models'', 2023, arXiv 2302.13971, table 2.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:continuous-batching:1}
+A server must keep the mean time in the system under 200\,ms at 30 requests per second. How many requests are in the system on average? If each request spends three quarters of its time decoding in a slot, how many slots are busy on average, and why should the server have more?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:continuous-batching:2}
+For the eight requests of \cref{lst:inf:continuous-batching:static}, compute by hand the decode steps of the batch, the slot-steps used and the idle ones. How many decode steps would \omterm{def:inf:continuous-batching:continuous}{continuous batching} take for the same eight requests, and for the ninth?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:continuous-batching:3}
+From the best-of-twenty times of \cref{lst:inf:continuous-batching:cost} at 1 and 64 rows, compute $t_a$ and $t_b$ by hand, and the tokens per second at 1, 8 and 64 rows by the line and by the table. Where is the line most wrong, and which loads in this chapter live there?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:continuous-batching:4}
+Simulate the ceiling of both schedulers for $t_a / t_b$ from 0 to 1000, for the chapter's uniform output lengths and for a lognormal chat mix. Derive the limit of the gain from the idle slot-steps, and check it against both.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:continuous-batching:5}
+Simulate the \omterm{def:inf:continuous-batching:goodput}{goodput} of \omterm{def:inf:continuous-batching:continuous}{continuous batching} against the number of slots, from 1 to 64, at 45 and 90 requests per second, with PyTorch's constants and with C++'s. Why do more slots help one and not the other?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:continuous-batching:6}
+Run a closed-loop client that means to send a request every interval, at half the server's capacity, against the stalled server. Correct its latencies for \omterm{def:inf:continuous-batching:omission}{coordinated omission} by adding, for every latency longer than the interval, the requests that would have been sent during it, and compare the corrected percentiles with an open loop's at the same rate. What does the correction need to know?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:continuous-batching:7}
+Simulate \omterm{def:inf:continuous-batching:continuous}{continuous batching} on a block of 2048 with joining prompts of 16, 256, 1024 and 1536 tokens. How do the 50th and 99th percentile \omterm{def:inf:anatomy-of-a-request:numbers}{inter-token latencies} of the running sequences change, and why? Propose a scheduling rule that bounds the 99th, and say what it costs the joining requests.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:continuous-batching:8}
+Time PyEngine's decode step on BASE's shape with a block of 2048 at 1, 4 and 8 rows and contexts from 64 to 2000 tokens. Fit the \omterm{def:inf:continuous-batching:service}{service-time model} with and without the context term $c_{\mathrm{ctx}}$, and compare their errors. At what context does attention cost as much as the rest of the step?
+\end{exercise}
+
+\section{Problem: Capacity from one measurement}
+
+\begin{problem}[{Weekend problem --- Capacity from one measurement}]\label{pb:inf:continuous-batching:1}
+We go from one calibration run to a named result: the highest arrival rate this laptop's PyEngine can carry with the 90th percentile \omterm{def:inf:anatomy-of-a-request:numbers}{time to first token} within 250\,ms, predicted before it is measured. \texttt{pb\_capacity.py} does each step.
+
+\medskip\noindent\textbf{Part I --- The constants.}
+\begin{enumerate}
+\item Fit $t_a$, $t_b$ and $p$ from every step of one run of 10\,s at 30 requests per second, on a trace seed not used later. Why from a run and not from best-of timings?
+\item With every slot busy, how many requests per second can eight slots finish, given outputs of 56 tokens and prompts of 16 on average? Write the formula and evaluate it.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The prediction.}
+\begin{enumerate}[resume]
+\item Find by bisection the highest rate at which the simulated 90th percentile \omterm{def:inf:anatomy-of-a-request:numbers}{time to first token} stays within 250\,ms on three trace seeds. How far below the ceiling of question 2 is it, and why must it be below?
+\item By Little's law, how many requests are in the system at that rate, if each spends its mean end-to-end time there?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The check.}
+\begin{enumerate}[resume]
+\item Run the engine at the predicted rate, a quarter below it and a quarter above it, 20\,s each. Does the prediction hold? Which of the three runs meet the target?
+\item Name two reasons the run and the prediction can disagree, and say which of them a second run would remove.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item State the capacity as a range, with what it assumes: the lengths, the target, the machine and its load, the number of slots.
+\item What would you change to raise it, and which of those changes the simulator could evaluate before any code is written?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:continuous-batching:1}
+Why does \omterm{def:inf:continuous-batching:continuous}{continuous batching} raise a GPU server's throughput, and what does it do for latency?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:continuous-batching:2}
+Your load test reports a 99th percentile of 50\,ms, and users complain of multi-second stalls. What might be wrong with the test?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:continuous-batching:3}
+On a CPU, batching gives you a large speed-up in PyTorch and none in your C++ engine. Explain both.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:continuous-batching:4}
+What is \omterm{def:inf:continuous-batching:goodput}{goodput}, and why would you report it instead of throughput?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:inf:continuous-batching:5}
+A service handles 40 requests per second at a mean of 2.5\,s each. How many are in flight, and how would you size the slots?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, research}]\label{iq:inf:continuous-batching:6}
+When is \omterm{def:inf:continuous-batching:static}{static batching} the right choice?
+\end{interviewq}

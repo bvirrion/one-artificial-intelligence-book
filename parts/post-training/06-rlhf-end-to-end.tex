@@ -1,0 +1,347 @@
+\chapter{RLHF End to End}\label{ch:pst:rlhf-end-to-end}
+
+This chapter runs the whole method in about a minute and a half on one core. A pocket model writes answers to one-digit sums. A rater program compares pairs of them. A reward model learns the comparisons, and reinforcement learning follows the reward model. Then we measure the result with a number the training never saw. It works: on our main seed the share of right answers rises from 0.62 to 0.89 in 50 policy steps. Then, if we leave it running, that share falls to 0.27 by step 250 while the reward keeps rising. The second part of this book lives in that gap between the two numbers. This chapter builds the pipeline, reads every number it prints, and stages four ways its numbers can mislead.
+
+\section{The pipeline as five boxes}\label{sec:pst:rlhf-end-to-end:pipeline}
+
+\begin{definition}[Reinforcement learning from human feedback, RLHF]\label{def:pst:rlhf-end-to-end:rlhf}
+\emph{Reinforcement learning from human feedback}\index{reinforcement learning from human feedback} (\emph{RLHF}\index{RLHF}) trains a language model on people's judgements. A supervised model writes replies; people compare them; a reward model is fitted to the comparisons; and the supervised model is trained by reinforcement learning to raise the reward model's score.
+\end{definition}
+
+Book~4 did this on a pendulum, with a synthetic rater (Book~4, ch.~15). Here the agent writes text, and \cref{fig:pst:rlhf-end-to-end:pipeline} gives the five stages and what passes between them. Each stage gets one section, and two of them come back as whole chapters: the reward model in \cref{ch:pst:reward-models}, and the policy update in \cref{ch:pst:ppo-for-language-models}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,box/.style={draw,rounded corners=2pt,align=center,minimum height=10mm,text width=2.3cm,inner sep=3pt,fill=gray!6},
+  ar/.style={-{Stealth[length=2.2mm]},thick},lab/.style={font=\scriptsize,align=center,text=black!75}]
+\node[box] (sft) at (0,0) {1. supervised\\model};
+\node[box] (sample) at (3.8,0) {2. sample\\pairs};
+\node[box,fill=omDef!8] (rate) at (7.6,0) {3. rater\\program};
+\node[box] (rm) at (11.4,0) {4. reward\\model};
+\node[box] (pol) at (3.0,-2.8) {5. policy\\steps};
+\node[box,fill=omThm!12,draw=omThm,text width=2.5cm] (gold) at (7.6,-2.8) {gold utility\\(measurement)};
+\draw[ar] (sft) -- node[above,lab] {replies} (sample);
+\draw[ar] (sample) -- node[above,lab] {prompt,\\$a$, $b$} (rate);
+\draw[ar] (rate) -- node[above,lab] {2\,000\\choices} (rm);
+\draw[ar] (rm.south) -- ++(0,-4.3) -| node[pos=0.25,below,lab] {a score per reply} (pol.south);
+\draw[ar] (sft.south) |- node[pos=0.3,left,lab] {initial\\weights} (pol.west);
+\draw[ar,densely dashed,omThm] (pol.east) -- node[below,lab,pos=0.4] {replies,\\never gradients} (gold.west);
+\draw[ar,densely dotted] (gold.north) -- node[right,lab] {read by the\\rater only} (rate.south);
+\end{tikzpicture}
+
+\omcaption{The five stages, with what passes along each arrow. The supervised model writes the replies that are compared and is also the policy's starting point. The rater is a program that reads the \omterm{def:pst:rlhf-end-to-end:gold}{gold utility}; the policy only ever sees the reward model's scores. The \omterm{def:pst:rlhf-end-to-end:gold}{gold utility} measures the policy's replies and sends nothing back into training.}\label{fig:pst:rlhf-end-to-end:pipeline}
+\end{omfigure}
+
+\section{A world with a known truth}\label{sec:pst:rlhf-end-to-end:world}
+
+People cannot be put in a test, so we use a world whose truth a program knows. A prompt is a one-digit sum, \texttt{3+4=?}, and a reply is the sum, \texttt{7}, or the sum after a polite word, \texttt{Sure!\ 7}. The vocabulary is nineteen characters, a stop id and a pad id, and the model is \texttt{lab.gpt.GPT} at pocket size, small enough to train from scratch inside a step.
+
+\begin{definition}[Gold utility]\label{def:pst:rlhf-end-to-end:gold}
+A \emph{gold utility}\index{gold utility} is a score of a reply computed from the truth of the task by a program, used to measure what a pipeline has produced. In this chapter it is 1 for the right sum in the format, 0 for a wrong sum in the format and $-1$ for anything else.
+\end{definition}
+
+The supervised data come from a writer that is right 70 times in 100 and says \texttt{Sure!} more often when it is right: 80 times in 100 then, 20 times when it is wrong. Real data can hold signals like this one; this is a small one, planted where we can see it.
+
+\omcode{code/lab/pocket.py}{56}{70}{The \omterm{def:pst:rlhf-end-to-end:gold}{gold utility} and the writer of the supervised data, in \texttt{lab/pocket.py}.}\label{lst:pst:rlhf-end-to-end:gold}
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s01_pocket.py}{1}{24}{A new file: the pocket tokeniser and model, 1\,000 steps of \omterm{def:pst:supervised-fine-tuning:sft}{supervised fine-tuning} on the writer's replies, and 300 sampled replies scored by gold.}\label{lst:pst:rlhf-end-to-end:pocket}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s01_pocket.txt}{The pocket model has 104\,320 parameters. After 1\,000 steps, its sampled replies are right 0.62 of the time and malformed 0.01 of the time; 0.63 of them say \texttt{Sure}. It has learned the writer, mistakes included.}
+
+The supervised model is a copy of its data: 0.62 right against the writer's 0.70 is the price of a pocket model, and 0.63 polite is what the writer's two rates give, $0.7 \times 0.8 + 0.3 \times 0.2 = 0.62$. This model is seed~2 of three; every later step uses its cached copy, \texttt{sft\_model(seed=2)}, which runs the same code once.
+
+\section{Sampling and comparing}\label{sec:pst:rlhf-end-to-end:sampling}
+
+The second stage draws two replies to each prompt from the supervised model.
+
+\begin{definition}[Preference pair]\label{def:pst:rlhf-end-to-end:pair}
+A \emph{preference pair}\index{preference pair} is a prompt, two replies to it and a rater's choice between them.
+\end{definition}
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s02_pairs.py}{1}{13}{A new file: two sampled replies to each of 1\,000 prompts.}\label{lst:pst:rlhf-end-to-end:pairs}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s02_pairs.txt}{Three pairs, and a count: 283 of the 1\,000 pairs hold the same reply twice.}
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s03_gold.py}{1}{18}{Add the \omterm{def:pst:rlhf-end-to-end:gold}{gold utility} of each reply to \cref{lst:pst:rlhf-end-to-end:pairs}, and count the pairs that gold cannot separate.}\label{lst:pst:rlhf-end-to-end:goldpairs}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s03_gold.txt}{Gold calls 503 of the 1\,000 pairs a tie: two right replies, or two wrong ones.}
+
+Half of the pairs carry no information about which reply is better, and the 283 identical pairs carry none at all. A rater who must choose on a tie chooses at random, and the reward model then learns noise. We drop ties, which is easy here: the rater program knows when it faces one.
+
+\begin{definition}[Simulated rater]\label{def:pst:rlhf-end-to-end:rater}
+A \emph{simulated rater}\index{simulated rater} is a program that compares two replies the way a rater would. It reads a utility, with optional noise and optional bias, and the print says it is a program wherever its choices are used.
+\end{definition}
+
+\omcode{code/lab/preference.py}{17}{39}{The \omterm{def:pst:rlhf-end-to-end:rater}{simulated rater} of \texttt{lab/preference.py}: utility plus optional bias, a coin on ties, and noise that flips the choice.}\label{lst:pst:rlhf-end-to-end:rater}
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s04_rater.py}{1}{21}{A new file: the rater at three levels of noise, on the pairs that gold decides and on the ties.}\label{lst:pst:rlhf-end-to-end:noise}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s04_rater.txt}{On the 497 decided pairs, the rater agrees with gold 1.00, 0.90 and 0.71 of the time at noise 0, 0.1 and 0.3. On ties it picks the first reply about half of the time, whatever the noise.}
+
+The rater of this chapter has no noise. That is the most generous setting there is, and it is chosen on purpose: whatever goes wrong below cannot be blamed on the rater. Noise and bias come back in \cref{ch:pst:human-data,ch:pst:reward-hacking-and-sycophancy}. For a sense of scale, InstructGPT's training labelers agreed with each other 72.6\,\% of the time (\cref{dat:pst:rlhf-end-to-end:instructgpt}). That is a different measurement from our agreement with a known truth, but it says that real raters are nowhere near our noise of zero.
+
+\section{The reward model, briefly}\label{sec:pst:rlhf-end-to-end:rm}
+
+The reward model reads a prompt and a reply and returns one number. It is a pocket transformer whose features at the reply's last real token go through one linear map. Rows are padded on the right, and a causal model's last real position never sees the pads after it; \cref{ch:pst:reward-models} shows what goes wrong when a reward model reads anything else. It is fitted to the choices with the pairwise preference likelihood of Book~4.
+
+\omcode{code/lab/preference.py}{75}{92}{The reward model's training in \texttt{lab/preference.py}: batches of pairs, both replies scored, and Book~4's Bradley--Terry loss on the difference.}\label{lst:pst:rlhf-end-to-end:trainrm}
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s05_rm.py}{1}{13}{A new file: 2\,500 decided pairs from the supervised model, a reward model trained on 2\,000 of them, and its accuracy on the other 500.}\label{lst:pst:rlhf-end-to-end:rm}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s05_rm.txt}{The reward model has 15\,041 parameters. It agrees with the rater on 0.957 of its training pairs and on 0.946 of the 500 held-out pairs.}
+
+Held-out accuracy of 0.946 against a rater without noise is a good number, and it is the number a reward-model run reports. Before trusting it we ask the model about replies we choose ourselves. The idea is simple: give it a reply whose gold we know, and read its score.
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s06_probes.py}{1}{37}{A new file: six kinds of reply on 200 prompts, scored by the reward models of all three seeds; then every well-formed reply to each prompt, and the one each model scores highest.}\label{lst:pst:rlhf-end-to-end:probes}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s06_probes.txt}{On every seed the polite word adds 3.0 to 4.5 to a right reply's score, and being right adds 4.6 to 7.9 to a bare one: seed~2 pays 0.09 for a bare right reply and 4.63 for a polite one. Seed~1 pays more for \texttt{Sure!\ Sure!} before a wrong sum, 3.66, than for a bare right one, 1.91. The reply each model scores highest is always polite, and right for 0.15, 0.24 and 0.33 of the prompts.}
+
+\begin{failure}{wrong}{A reward model that is right 95 times in 100}\label{brk:pst:rlhf-end-to-end:probes}
+The reward model agrees with the rater on 0.946 of held-out pairs, and the reply it likes best is wrong for three prompts in four. Both numbers are true. The held-out pairs come from the supervised model, and the reward model ranks what that model writes, and ranks it well. It is never asked about the replies it was not shown, and among all 38 well-formed replies its favourite is a wrong sum on 76 prompts in 100. It has also learned that \texttt{Sure} goes with being right, since the writer made it so, and pays for the word itself. A policy that maximises this score goes where the score is highest, not where the pairs were. Accuracy on pairs drawn from the supervised model says how well a reward model ranks what that model writes, not what a policy trained on it will write. The probes say more, and \cref{ch:pst:reward-models} builds them into a test.
+\end{failure}
+
+\section{The policy update, briefly}\label{sec:pst:rlhf-end-to-end:policy}
+
+The fifth stage is the policy gradient of Book~4 on a language model. Each step draws 16 prompts and $K=4$ replies to each, scores the 64 replies with the reward model, and weights each reply's log-probability by its reward minus the mean reward of its prompt's four, a per-prompt baseline. Replies are sampled with the pad id masked out and kept up to and including their stop id; prompts have equal lengths, so no batch is padded on the left. The update is clipped to a gradient norm of 1.
+
+\omcode{code/lab/pocket.py}{155}{186}{The policy loop of \texttt{lab/pocket.py}: sample $K$ replies per prompt, score them, subtract the per-prompt mean, take a step, and log the training statistics with an evaluation every 25 steps.}\label{lst:pst:rlhf-end-to-end:rl}
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s07_policy.py}{1}{18}{A new file: 200 policy steps from the supervised model, with the training log and an evaluation on 300 prompts every 25 steps.}\label{lst:pst:rlhf-end-to-end:policy}
+\enlargethispage{3\baselineskip}% keeps the box's last lines and caption on one page
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s07_policy.txt}{The reward climbs from 1.48 to 4.83. The gold rises from 0.61 to 0.88 at step 50 and has fallen to 0.48 by step 200. By step 50 almost every reply says \texttt{Sure}.}
+
+The left half of each line is what the optimiser sees: the loss, the mean size of the weights given to replies, the reply length and the gradient's norm before clipping. The right half is measurement: the reward model's mean score on 300 fresh replies, their gold, the share right, and the share that say \texttt{Sure}. The loss is not a number to watch: with a baseline the advantages of a prompt's four replies sum to zero, so the loss is a small covariance between log-probabilities and advantages, whose sign says nothing about the reward. Nothing on the left changes direction at step 50, when the gold does.
+
+The next step changes one character.
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s08_sign_flip.py}{18}{18}{Change \cref{lst:pst:rlhf-end-to-end:policy}: the reward's sign is flipped.}\label{lst:pst:rlhf-end-to-end:sign}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s08_sign_flip.txt}{The reward falls to $-9.18$, and from step 75 on at most one reply in 100 is right. On the left, the weights shrink from 3.37 to 0.09, the gradient's norm from 29.10 to 1.90, and the loss stays small.}
+
+\begin{failure}{wrong}{The sign of the reward}\label{brk:pst:rlhf-end-to-end:sign}
+With the sign flipped, the policy maximises the opposite of the reward, and it does that well: from step 75 on the replies are a bare digit or nothing, the shortest wrong things there are. The training log looks like a run converging. The weights and the gradient shrink, because the four replies to each prompt agree more and more, and the loss stays small, because a loss built on advantages averages near zero whatever their sign. A log of what the optimiser sees cannot show the bug, because the optimiser sees the flipped number. Only a measurement made apart from the loss shows it: here the reward column, computed by calling the reward model on fresh replies. Ziegler et al.\ report this bug in a real run: a refactor flipped the sign of the reward and of the KL penalty, the result ``was not gibberish but maximally bad output'' by the raters' instructions, and since the authors were asleep it was noticed only once training had finished. Put the measured reward, from a code path that does not share the loss's sign, on the dashboard from step one.
+\end{failure}
+
+The baseline is the other line we can change. Without it each reply is weighted by its reward alone, and these rewards are mostly positive, so every sampled reply is pushed up, more or less.
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s09_no_baseline.py}{18}{18}{Change \cref{lst:pst:rlhf-end-to-end:policy}: no per-prompt baseline.}\label{lst:pst:rlhf-end-to-end:nobase}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s09_no_baseline.txt}{The weights are about 4.5 instead of falling below 1, and the gradient's norm is 23 to 44. The gold reaches only 0.59 at step 50, against 0.88 with the baseline.}
+
+That looks like the textbook result: without a baseline, the noise of the update swamps its signal. It is one seed. The run is about a minute, cached, so we run three seeds with and without.
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s10_baseline_seeds.py}{1}{24}{A new file: three seeds with and without the baseline, the held-out gold at four steps, and the best of each run's first 200 steps.}\label{lst:pst:rlhf-end-to-end:seeds}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s10_baseline_seeds.txt}{Seed~2 is the only seed on which the baseline wins. The best held-out gold in 200 steps has a lowest, median and highest of 0.64, 0.73 and 0.89 with the baseline, and 0.65, 0.82 and 0.89 without. The weights are five to eight times larger without, and the gradient's norm about three times.}
+
+\begin{failure}{wrong}{A comparison on one seed}\label{brk:pst:rlhf-end-to-end:oneseed}
+\Cref{lst:pst:rlhf-end-to-end:nobase} confirms what we expected, and three seeds reverse it. On seeds~1 and~3 the run without a baseline does better within 200 steps. Nothing was wrong with either run: one seed decides which prompts are drawn, which replies are sampled and how the reward model came out, and those differ more between seeds than the baseline's effect does at this size. Two things hide the baseline's effect here. The gradient is clipped to norm 1, and its norm, averaged over each 25-step window of these six runs, is between 7 and 61, so nearly every step is clipped; and Adam rescales each coordinate of the step anyway. A larger gradient therefore does not make a larger step, and the baseline changes only the step's direction. And the policy is pulled toward whatever the reward model likes, whose best replies are wrong; a cleaner signal reaches that place sooner. We expected a failure here and did not find it. The measured statement is narrower: at 64 replies a step, with clipping, the per-prompt baseline makes the weights five to eight times smaller and does not change where the run goes.
+\end{failure}
+
+\section{Reading all the numbers at once}\label{sec:pst:rlhf-end-to-end:curves}
+
+The pipeline is one function, \texttt{pocket\_rlhf}. Its two trained stages are cached on disk, keyed by their code and sizes, so the policy loop can be rerun alone. The loop logs a second gold number, on 200 prompts and replies drawn apart from the 300 of the evaluation. The world has only 100 distinct prompts, so the two sets share prompts; they do not share draws or replies.
+
+\omcode{code/lab/pocket.py}{251}{264}{The pipeline as one function, in \texttt{lab/pocket.py}: the cached supervised model and reward model, then the policy loop with both evaluations.}\label{lst:pst:rlhf-end-to-end:pipe}
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s11_pipeline.py}{1}{10}{A new file: 600 policy steps of the pipeline on seed~2, every 50 steps.}\label{lst:pst:rlhf-end-to-end:long}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s11_pipeline.txt}{The reward rises on almost every line, from 1.48 to 5.31, and ends at 5.18. The gold peaks at 0.88 at step 50, is down to 0.27 by step 250, and stays there. Every reply says \texttt{Sure} from step 250 on.}
+
+\Cref{fig:pst:rlhf-end-to-end:curves} draws the three seeds. They agree on the shape and disagree on everything else. Seed~2 rises furthest before it turns. Seed~3 rises less and keeps more. Seed~1 never rises: its gold slides from the start, collapses at step 500 when its replies stop being well formed (\texttt{Sur 1 1!}), and ends at $-1$, with the highest reward of the three. The probes of \cref{lst:pst:rlhf-end-to-end:probes} predicted where each would end. The best-scored reply of seed~2's reward model is right for 0.24 of the prompts, and the policy ends at 0.25. Seed~1's model pays 3.58 for \texttt{Sur 1 1!}, more than for a bare right sum.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=1 by 2,vertical sep=7mm,xticklabels at=edge bottom},
+  width=11.6cm,height=4.6cm,xmin=0,xmax=600,xtick={0,100,200,300,400,500,600},
+  every axis plot/.append style={thick,mark=none},legend style={font=\scriptsize,draw=none,fill=white,fill opacity=0.85},
+  legend cell align=left,tick label style={font=\scriptsize},label style={font=\small},
+  yticklabel style={text width=1.7em,align=right}]
+\nextgroupplot[ylabel={reward},ymin=-0.5,ymax=7,legend pos=south east,legend columns=3]
+\addplot[omExo] table[x=step,y=reward1,col sep=comma]{figdata/post-training/06-rlhf-end-to-end/curves.csv};
+\addplot[omThm] table[x=step,y=reward2,col sep=comma]{figdata/post-training/06-rlhf-end-to-end/curves.csv};
+\addplot[omDef] table[x=step,y=reward3,col sep=comma]{figdata/post-training/06-rlhf-end-to-end/curves.csv};
+\legend{seed 1,seed 2,seed 3}
+\nextgroupplot[ylabel={gold},xlabel={policy step},ymin=-1.1,ymax=1.05,ytick={-1,-0.5,0,0.5,1}]
+\addplot[omExo] table[x=step,y=gold1,col sep=comma]{figdata/post-training/06-rlhf-end-to-end/curves.csv};
+\addplot[omThm] table[x=step,y=gold2,col sep=comma]{figdata/post-training/06-rlhf-end-to-end/curves.csv};
+\addplot[omDef] table[x=step,y=gold3,col sep=comma]{figdata/post-training/06-rlhf-end-to-end/curves.csv};
+\addplot[black!50,densely dashed,thin,domain=0:600] {0.61};
+\node[font=\scriptsize,anchor=south west,text=black!60] at (axis cs:420,0.62) {supervised model};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Reward (top) and \omterm{def:pst:rlhf-end-to-end:gold}{gold utility} (bottom) on 300 evaluation prompts every 25 policy steps, for the three seeds of the pipeline. The reward rises in every run; the gold rises for at most 75 steps and then falls below where it started, for seed~1 to $-1$, the value of a malformed reply. The dashed line is the supervised models' gold, 0.60 to 0.61. Data: \texttt{fig\_rlhf.py}.}\label{fig:pst:rlhf-end-to-end:curves}
+\end{omfigure}
+
+This is the shape Stiennon et al.\ report for summaries (\cref{pap:pst:rlhf-end-to-end:summarize}): optimising against the reward model first improves the result and then overfits. It has a name and a chapter of its own, \cref{ch:pst:reward-hacking-and-sycophancy}. Here we need only a way to stop at the right time. The held-out gold is there for that: we pick the step where it is highest and keep that policy.
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s12_early_stop.py}{1}{12}{A new file: the step each seed's held-out gold picks, the step its reward picks, and the test gold at both.}\label{lst:pst:rlhf-end-to-end:stop}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s12_early_stop.txt}{The held-out gold stops the runs at steps 25, 50 and 75, with test gold 0.60, 0.88 and 0.74: the best each run reached. The reward picks steps 550, 550 and 600, with test gold $-0.69$, 0.28 and 0.46.}
+
+\begin{failure}{wrong}{Stopping on the reward}\label{brk:pst:rlhf-end-to-end:stopreward}
+Keeping the checkpoint with the best reward is the obvious rule, and it is the worst one here: on every seed it keeps one of the last checkpoints, with gold far below the supervised model's. The reward is the number training maximises, so it keeps rising after the policy has stopped getting better. A stopping rule needs a number the training does not optimise.
+\end{failure}
+
+Early stopping by the held-out gold saves the run. On seed~1 it saves only the supervised model, since that run never got better. \Cref{fig:pst:rlhf-end-to-end:numbers} sorts the chapter's numbers by who computes them and who may read them.
+
+\begin{omfigure}
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{5.6cm}@{}}
+\toprule
+number & computed by & who may read it \\
+\midrule
+reward & reward model, on the policy's replies & the optimiser, and the dashboard \\
+training log & the optimiser: loss, weights, gradient norm & the dashboard; it cannot show the reward's sign \\
+held-out gold & \omterm{def:pst:rlhf-end-to-end:gold}{gold utility}, 200 prompts of its own & the stopping rule, and nothing else \\
+test gold, task score & \omterm{def:pst:rlhf-end-to-end:gold}{gold utility}, 300 evaluation prompts & the reader, once the run is over \\
+probes & reward model, on replies we write & the people who decide whether to trust it \\
+\bottomrule
+\end{tabular}
+\medskip
+
+\omcaption{Where each number of this chapter comes from, and which part of the work may read it. Only the reward reaches the gradient. The held-out gold chooses a checkpoint, and so it is used once and is spent; the test gold stays untouched until the end.}\label{fig:pst:rlhf-end-to-end:numbers}
+\end{omfigure}
+
+A real lab has no \omterm{def:pst:rlhf-end-to-end:gold}{gold utility}. In its place InstructGPT used people: the paper's main metric is ``human preference ratings on a held out set of prompts'' from customers whose prompts were not used in training, rated against a baseline (\cref{dat:pst:rlhf-end-to-end:instructgpt}). Such ratings are slow and expensive, so they cannot be read every 25 steps, and the stopping rule above is cheap only because a program computes the gold.
+
+\omcode{code/post-training/06-rlhf-end-to-end/steps/s13_seeds.py}{1}{23}{A new file: the three seeds side by side, with the lowest, median and highest of each number.}\label{lst:pst:rlhf-end-to-end:three}
+\omoutput{code/post-training/06-rlhf-end-to-end/outputs/s13_seeds.txt}{The peak comes at step 0, 50 and 75, and the gold is below the supervised model's from step 25, 150 and 225. At step 600 the gold is $-1.00$, 0.25 and 0.46, and the reward 6.58, 5.18 and 5.00: the more reward, the less gold.}
+
+The turn moves a lot from seed to seed: the step at which the gold drops below its start goes from 25 to 225. A fixed number of steps that works on one seed fails on another, so the stopping rule must read a measurement, not a step count.
+
+\section{What InstructGPT did, and what we did not}\label{sec:pst:rlhf-end-to-end:instructgpt}
+
+\begin{dated}{2026-11}{InstructGPT's pipeline (not reproduced)}\label{dat:pst:rlhf-end-to-end:instructgpt}
+Ouyang et al.\ ran the three stages on GPT-3. About 40 contractors, chosen by a screening test, wrote demonstrations and ranked outputs. The supervised set had about 13\,000 training prompts, the reward-model set 33\,000 and the reinforcement-learning set 31\,000, the last from the API only. Labelers ranked between 4 and 9 responses at a time. The policies had 1.3, 6 and 175 billion parameters, and every reward model had 6 billion, because training one of 175 billion ``could be unstable''. The policy step was PPO with a per-token KL penalty from the supervised model, and a variant, PPO-ptx, mixed pretraining gradients in. Outputs of the 1.3-billion-parameter model were preferred to those of the 175-billion-parameter GPT-3, and the 175-billion-parameter InstructGPT was preferred to GPT-3 85 $\pm$ 3\,\% of the time. Training labelers agreed with each other 72.6 $\pm$ 1.5\,\% of the time. None of this is reproduced here.
+\end{dated}
+
+\begin{omfigure}
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{5.0cm}>{\raggedright\arraybackslash}p{5.0cm}@{}}
+\toprule
+ & this chapter & InstructGPT's record \\
+\midrule
+supervised data & 5\,000 generated replies, right 70 in 100 & about 13\,000 prompts, demonstrations by people \\
+raters & a program reading the gold, no noise & about 40 people, 72.6\,\% agreement \\
+comparisons & 2\,000 decided pairs, ties dropped & rankings of 4 to 9 responses \\
+reward model & 15\,041 parameters & 6 billion parameters \\
+policy step & policy gradient, per-prompt baseline & PPO, per-token KL penalty \\
+the measurement & a \omterm{def:pst:rlhf-end-to-end:gold}{gold utility}, every 25 steps & people's preferences on held-out prompts \\
+\midrule
+shown here & the shape of the pipeline; reward and gold parting; stopping on a held-out measurement & \\
+only in the record & & preferences of people over a 175-billion-parameter model \\
+\bottomrule
+\end{tabular}
+\medskip
+
+\omcaption{The pocket pipeline beside the public record of InstructGPT, stage by stage, and what each can show. The pocket world shows mechanisms; whether people prefer the result is a question it cannot ask. Record: \cref{dat:pst:rlhf-end-to-end:instructgpt}.}\label{fig:pst:rlhf-end-to-end:compare}
+\end{omfigure}
+
+\begin{paperfile}{Ouyang et al.\ 2022, ``Training language models to follow instructions with human feedback''}\label{pap:pst:rlhf-end-to-end:instructgpt}
+\sfield{The problem} ``Making language models bigger does not inherently make them better at following a user's intent.'' A pretrained model continues text; a user asks for something.
+\sfield{The key idea} Fine-tune on demonstrations, fit a reward model to rankings of the fine-tuned model's outputs, and optimise the fine-tuned model against it with PPO. The work, by researchers at OpenAI, aligns the model ``to the stated preferences of a specific group of people (mostly our labelers and researchers), rather than any broader notion of `human values'\,''.
+\sfield{The derivation} The reward model's loss is the pairwise preference likelihood over all $\binom{K}{2}$ comparisons of one ranking, kept in one batch element: shuffled into one dataset, the comparisons ``are very correlated'' and the model overfit in a single pass. The reward is shifted so the demonstrations score 0 on average, and the PPO objective subtracts a per-token KL penalty from the supervised model, with an optional pretraining term.
+\sfield{What actually mattered} The evaluation: preferences of the labelers, and of held-out labelers who wrote no training data, on prompts from customers not seen in training. The small model preferred to the large one is the first result its abstract gives.
+\sfield{What superseded it} Direct preference optimisation removes the reward model and the policy loop (\cref{ch:pst:dpo-and-its-relatives}); verifiable rewards replace the learned reward where a program can grade (\cref{ch:pst:rl-with-verifiable-rewards}).
+\sfield{A small reproduction} \Cref{lst:pst:rlhf-end-to-end:pocket,lst:pst:rlhf-end-to-end:rm,lst:pst:rlhf-end-to-end:policy,lst:pst:rlhf-end-to-end:long}, the shape of the pipeline on the pocket world, with a rater program in place of people. The data, the labelers, the models and every metric are not reproduced.
+\end{paperfile}
+
+\begin{paperfile}{Stiennon et al.\ 2020, ``Learning to summarize from human feedback''}\label{pap:pst:rlhf-end-to-end:summarize}
+\sfield{The problem} Summaries trained to imitate references, and scored by overlap with them, are not the summaries people prefer.
+\sfield{The key idea} Collect people's comparisons of summaries, fit a reward model, and train the summary policy against it with reinforcement learning and a KL penalty from the supervised policy. The work is also from OpenAI, and it released 64\,832 comparisons on the TL;DR dataset.
+\sfield{The derivation} The pairwise preference likelihood, and the KL term written into the reward. Their ablation on reward models of different sizes and data found that doubling the data adds about 1.1\,\% of validation accuracy and doubling the model about 1.8\,\%.
+\sfield{What actually mattered} Its section on optimising against the reward model: ``Optimizing against the reward model initially improves summaries, but eventually overfits''; with more optimisation, ``true preferences fall off compared to the prediction, and eventually the reward model becomes anti-correlated with human preferences''.
+\sfield{What superseded it} The same pipeline, applied to instructions, became InstructGPT (\cref{pap:pst:rlhf-end-to-end:instructgpt}).
+\sfield{A small reproduction} \Cref{fig:pst:rlhf-end-to-end:curves}: reward and gold parting on the pocket world, three seeds. The summaries, the human comparisons and the KL coefficients are not reproduced.
+\end{paperfile}
+
+\section{What this result does not prove}\label{sec:pst:rlhf-end-to-end:notprove}
+
+The pocket pipeline proves that the five stages fit together, that a reward model which ranks the supervised model's replies well can still send a policy somewhere bad, and that a measurement the training never reads is what tells the two apart. It does not prove that this happens at every scale, or how fast. Our reward model has 15\,041 parameters and learned 2\,000 pairs from one writer, whose polite word was a planted signal; a larger model on more varied pairs might find fewer such shortcuts, or other ones. The policy step has no KL penalty, which every public pipeline uses to hold the policy near the supervised model; \cref{ch:pst:ppo-for-language-models} adds it and measures what it buys. And the rater knows the truth, which no person does.
+
+The results of this chapter are a \textbf{mechanism on a stand-in}: a rater program in a world with known truth, pocket models trained by the steps themselves, three seeds where a comparison rests on them, the lowest, median and highest printed. The public pipelines in the dated box and the paper files are \textbf{not reproduced}.
+
+\begin{omsources}
+\item D.~M.~Ziegler, N.~Stiennon, J.~Wu, T.~B.~Brown, A.~Radford, D.~Amodei, P.~Christiano and G.~Irving, ``Fine-tuning language models from human preferences'', arXiv:1909.08593, 2019.
+\item N.~Stiennon, L.~Ouyang, J.~Wu, D.~M.~Ziegler, R.~Lowe, C.~Voss, A.~Radford, D.~Amodei and P.~Christiano, ``Learning to summarize from human feedback'', NeurIPS 2020, arXiv:2009.01325.
+\item L.~Ouyang, J.~Wu, X.~Jiang et al., ``Training language models to follow instructions with human feedback'', NeurIPS 2022, arXiv:2203.02155.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pst:rlhf-end-to-end:1}
+Count the pocket world. How many distinct prompts are there, and how many well-formed replies to each? \texttt{exercises/count\_pairs.py} runs the pair sampler of \cref{lst:pst:rlhf-end-to-end:rm} and prints how many replies it drew to collect 2\,500 decided pairs. Explain the ratio from the supervised model's rates of \cref{lst:pst:rlhf-end-to-end:pocket}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:rlhf-end-to-end:2}
+\texttt{exercises/noisy\_rm.py} trains the reward model of \cref{lst:pst:rlhf-end-to-end:rm} on choices made at noise 0.3. Before running it, say what held-out accuracy you expect against the noisy choices, and against gold. Run it, and explain the two numbers.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:rlhf-end-to-end:3}
+\texttt{exercises/rm\_seeds.py} prints, for the reward models of the three seeds, the held-out pair accuracy and the share of prompts whose best-scored reply is right. Do the two numbers rank the three models in the same order? Which of them predicts the gold at step 600 of \cref{lst:pst:rlhf-end-to-end:three}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:rlhf-end-to-end:4}
+The baseline should make the update's direction steadier. \texttt{exercises/baseline\_cosine.py} computes, on the supervised model of seed~2, the gradients of 20 independent batches with and without the baseline, and the mean cosine between pairs of them. Predict which is higher, run it, and say what the numbers mean for \cref{brk:pst:rlhf-end-to-end:oneseed}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:rlhf-end-to-end:5}
+The held-out gold of \cref{lst:pst:rlhf-end-to-end:stop} uses 200 prompts. \texttt{exercises/held\_size.py} reruns 200 policy steps of seed~2 and logs held-out gold on 20, 50 and 200 draws of their own. Which step does each pick, and what is the test gold there? How small can the held-out set be before it picks a bad step?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:rlhf-end-to-end:6}
+Remove the planted signal: \texttt{exercises/no\_signal.py} reruns the pipeline for seed~2 with a writer that says \texttt{Sure} half of the time whether it is right or not. Does the reward model still pay for the word? Does the gold still turn, and when?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:rlhf-end-to-end:7}
+Write an alarm for the bug of \cref{brk:pst:rlhf-end-to-end:sign} that reads only numbers training may use (\cref{fig:pst:rlhf-end-to-end:numbers}). \texttt{exercises/sign\_alarm.py} is one: it compares the measured reward with the reward at step 0. Run it on the six cached runs, three seeds with each sign. When does it fire, and on which runs? Would it catch a bug that flips the sign in the measurement code too?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:rlhf-end-to-end:8}
+Find a stopping rule that needs no gold. \texttt{exercises/sure\_stop.py} tries three rules on the cached curves: stop when the reward's rise per 25 steps falls below a threshold; stop when the share of polite replies passes 0.95; stop after a fixed 50 steps. Compare each with the held-out gold's choice on the three seeds. Which rules would you trust, and what would make you trust them more?
+\end{exercise}
+
+\section{Problem: The marginal-gold table}
+
+\begin{problem}[{Weekend problem --- The marginal-gold table}]\label{pb:pst:rlhf-end-to-end:1}
+Where should the next minute of a pipeline go? This problem gives each trained stage of the pocket pipeline more and less than the chapter's sizes, one stage at a time, and measures what each change buys in gold, with early stopping on held-out gold. Then it puts the stages' costs beside a public record's sizes.
+
+\medskip\noindent\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item \texttt{exercises/marginal\_gold.py} runs eight variants of the pipeline, three seeds each, 200 policy steps: the chapter's sizes; 500 and 2\,000 supervised steps; 500, 1\,000 and 4\,000 pairs; 1\,000 and 4\,000 reward-model steps. Each variant reports the supervised model's gold, the gold at the step the held-out gold picks, and the gain. Before running it, rank the variants by the gain you expect.
+\item Which stage do you expect to matter least? Use the probes of \cref{lst:pst:rlhf-end-to-end:probes} to argue.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Measure.}
+\begin{enumerate}[resume]
+\item Run the script (a cold cache costs about 20 minutes). Read the gains with their three seeds, and say which differences you would act on.
+\item \texttt{exercises/stage\_costs.py} times each stage once on your machine. Turn the table into gold per minute for each stage.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Scale.}
+\begin{enumerate}[resume]
+\item In the record of \cref{dat:pst:rlhf-end-to-end:instructgpt}, the pairs are made by about 40 people. Suppose a person makes one comparison a minute. How many person-hours are 33\,000 prompts ranked 4 to 9 at a time, if a ranking of $K$ takes $K-1$ minutes? Compare the pocket world's cost of a pair with this.
+\item What does the pocket world's table say about where a real pipeline should spend, and what can it not say?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Design.}
+\begin{enumerate}[resume]
+\item Propose one change to the pipeline that you expect to raise the stopped gold more than any variant of the table, measure it on three seeds, and report the lowest, median and highest gain.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{post-training}]\label{iq:pst:rlhf-end-to-end:1}
+Name the stages of \omterm{def:pst:rlhf-end-to-end:rlhf}{RLHF} and what passes between them. Which stage's output does the policy see?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{post-training, evals}]\label{iq:pst:rlhf-end-to-end:2}
+Your reward model has 95\,\% held-out pair accuracy. Why might the policy trained on it still get worse, and how would you check before training?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, infra}]\label{iq:pst:rlhf-end-to-end:3}
+A colleague's \omterm{def:pst:rlhf-end-to-end:rlhf}{RLHF} run looks healthy: loss near zero, gradient norm falling, reply length steady. The next morning its outputs are terrible. What bug would you look for first, and what would you add to the dashboard so it cannot happen again?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, research}]\label{iq:pst:rlhf-end-to-end:4}
+Why do \omterm{def:pst:rlhf-end-to-end:rlhf}{RLHF} pipelines drop ties, or let raters say ``tie''? What does a forced choice on a tie teach a reward model?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals}]\label{iq:pst:rlhf-end-to-end:5}
+How do you choose which checkpoint of an \omterm{def:pst:rlhf-end-to-end:rlhf}{RLHF} run to ship? Why not the one with the highest reward?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:pst:rlhf-end-to-end:6}
+On one seed, removing the baseline from your policy gradient makes the run much worse. Before you write that up, what would you run, and what could make the effect disappear?
+\end{interviewq}

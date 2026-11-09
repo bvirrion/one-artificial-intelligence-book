@@ -1,0 +1,263 @@
+\chapter{On-Device Inference}\label{ch:inf:on-device-inference}
+
+Limit a process to a few mebibytes of data and BASE no longer loads, though its weights are smaller than the limit. Map the weights' file instead of reading it and the model loads in a twentieth of a millisecond, then pays at its first token, and pays more if the file has to come from the disk. On a phone these are the trades that decide whether a model runs at all: a budget of memory the operating system enforces by killing the app, a file that the system can read in and drop again, and a processor that slows down when it gets warm. This chapter measures the first two on the laptop at the scale of the book's models, and takes the third from a public study, because a laptop core plugged into the mains is not a phone in a pocket, and the chapter says so where it matters.
+
+\section{A phone's budget on a laptop}\label{sec:inf:on-device-inference:budget}
+
+\begin{definition}[On-device inference]\label{def:inf:on-device-inference:on-device}
+\emph{On-device inference}\index{on-device inference} runs a model on the user's own device, a phone, a laptop, a watch or a car, rather than on a server: within the device's memory, compute and power, sharing them with everything else the device runs, with no network in the path of a token.
+\end{definition}
+
+A phone does not give an app its whole memory. The operating system keeps some for itself and for other apps, and an app that asks for too much is refused an allocation or ended. Linux lets a process set such a limit on itself: \texttt{setrlimit} with \texttt{RLIMIT\_DATA} bounds the process's data segment and heap and, since Linux 4.7, its private memory from \texttt{mmap}, and an allocation past it fails, as its manual page says. \Cref{lst:inf:on-device-inference:status,lst:inf:on-device-inference:limit} load BASE with chapter~8's C++ model under four limits, each in a fresh process:
+
+\omcode{code/inference/22-on-device-inference/steps/s01_limit.cpp}{1}{17}{A new file: chapter 8's model from the engine's header, and the process's own memory as the kernel reports it.}\label{lst:inf:on-device-inference:status}
+\omcode{code/inference/22-on-device-inference/steps/s01_limit.cpp}{19}{44}{The rest of the file: a limit on the process's data, a load and 16 tokens under it, and a fresh process for each of four limits.}\label{lst:inf:on-device-inference:limit}
+
+\begin{failure}{crashes}{A model under the limit that does not load}\label{brk:inf:on-device-inference:limit}
+\omoutput{code/inference/22-on-device-inference/outputs/s01_limit.txt}{Exact: with 5\,MiB the model loads and runs in 4.4\,MiB of anonymous memory; with 4\,MiB the allocation fails while loading.}
+BASE's weights are 3.6\,MiB, under a limit of 4\,MiB, and the model does not load. The weights are not what the process holds: it also holds the cache of keys and values, the step's buffers and whatever the C++ runtime and the C library allocated before the first line of \texttt{main}. The allocation that fails is one of the model's arrays, and \texttt{std::bad\_alloc} is the C++ form of the refusal; a phone's memory killer gives no exception at all, it ends the app. Nothing here is a bug in the model. The budget was checked against the size of a file, and the process's size is a different number, which is predicted below.
+\end{failure}
+
+\begin{definition}[Resident set size]\label{def:inf:on-device-inference:rss}
+The \emph{resident set size}\index{resident set size} of a process is the memory of its pages that are in physical memory now. Linux reports it in \texttt{/proc/self/status} as the sum of anonymous memory, pages that belong to the process alone, such as its heap; file-backed memory, pages of files it has mapped, which the kernel can drop and read again; and shared memory.
+\end{definition}
+
+The budget can be predicted. \Cref{lst:inf:on-device-inference:budget} adds up weights and the keys and values of one full sequence for BASE, for an untrained model of BASE's shape and width 512, and for chapter~10's 6.7-billion-parameter model at a context of 4\,096. It also writes the two small models' files again, aligned for the next section.
+
+\omcode{code/inference/22-on-device-inference/steps/s02_budget.py}{1}{11}{A new file: the bytes of weights and of keys and values from a model's size and widths.}\label{lst:inf:on-device-inference:budget}
+\omcode{code/inference/22-on-device-inference/steps/s02_budget.py}{14}{36}{The rest of the file: an aligned copy of an exported file, the two small models written that way, and the budget of five models.}\label{lst:inf:on-device-inference:copy}
+\omoutput{code/inference/22-on-device-inference/outputs/s02_budget.txt}{Exact: BASE needs 4.10\,MiB before the runtime; a 6.7B model at 4 bits needs 5.12\,GiB at 4\,096 tokens, two fifths of it keys and values.}
+
+For BASE the prediction is 4.10\,MiB and the process held 4.4: the difference, about 0.3\,MiB, is the runtime. At the scale of a phone's models the proportions change. A model of 6.7 billion parameters in 16 bits needs 12.48\,GiB for its weights and does not fit a phone of 8\,GB at all; at 4 bits its weights are 3.12\,GiB, and one sequence of 4\,096 tokens adds 2\,GiB of keys and values in 16 bits, as much as two thirds of the weights. On a server the weights are shared by every request and the cache is the variable part (chapter~10); on a phone there is one user, and the cache of one long conversation is a large part of the budget.
+
+\section{Loading: read against map}\label{sec:inf:on-device-inference:load}
+
+Chapter~8's loader reads the file into vectors the process owns: every byte is copied from the page cache into anonymous memory before the first token. The alternative is to map the file. The kernel reserves an address range for it and reads nothing; the first access to each page faults, and the kernel reads that page from the page cache, or from the disk if it is not there, and maps it.
+
+\begin{definition}[Memory-mapped weights]\label{def:inf:on-device-inference:mmap}
+\emph{Memory-mapped weights}\index{memory-mapped weights} are weights used in place from a file mapped into the process's address space with \texttt{mmap}, rather than copied into its own memory. Their pages are file-backed: read on first touch, shared with any other process that maps the same file, and droppable by the kernel under memory pressure, to be read again when touched.
+\end{definition}
+
+\Cref{fig:inf:on-device-inference:pages} draws where the weights live each way.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,box/.style={draw=black!60,rounded corners=2pt,align=center,minimum height=7mm,
+  inner sep=3pt},arr/.style={-{Stealth[length=2mm]},thick,black!60}]
+\node[box,fill=black!8,minimum width=2.2cm] (disk) at (0,0) {file on disk};
+\node[box,fill=ocBlue!15,minimum width=2.4cm] (cache) at (4,0) {page cache\\(kernel)};
+\node[box,fill=ocRed!15,minimum width=3.4cm] (anon) at (10.2,0.9) {read: a copy the app owns\\anonymous, counted in full};
+\node[box,fill=omProp!20,minimum width=3.4cm] (map) at (10.2,-0.9) {map: the cache's own pages\\file-backed, droppable};
+\draw[arr] (disk) -- node[below,font=\scriptsize]{cold read} (cache);
+\draw[arr] (cache.east) -- ++(0.5,0) |- node[above,pos=0.72,font=\scriptsize]{copied at load} (anon.west);
+\draw[arr,dashed] (cache.east) ++(0.5,0) |- node[below,pos=0.7,font=\scriptsize]{faulted in when touched} (map.west);
+\end{tikzpicture}
+
+\omcaption{Follow the weights from the file to the model: read, they are copied out of the page cache into the app's anonymous memory when it loads; mapped, the app uses the page cache's own pages, brought in when a step first touches them. A schematic.}\label{fig:inf:on-device-inference:pages}
+\end{omfigure}
+
+Mapping has a condition that reading does not: the arrays in the file must sit where the processor can load them, since nothing copies them to a fresh, aligned buffer. Chapter~8's format puts its first array at byte 30 after the magic and the header, so not one of its 53 arrays starts on a multiple of four bytes (\cref{exo:inf:on-device-inference:2}); a float read from there is not even legal C++. \Cref{lst:inf:on-device-inference:copy}'s copy inserts two bytes so that they start at 32. \Cref{lst:inf:on-device-inference:span,lst:inf:on-device-inference:map,lst:inf:on-device-inference:row} change chapter~8's model so that its arrays are pointers into bytes, owned when read and mapped when not, and time the two ways:
+
+\omcodes{code/inference/22-on-device-inference/steps/s03_map.cpp}{1-7,15-15,21-29,32-33,39-40,43-44,46-50}{In the file of \cref{lst:inf:fast-model:forward4}, chapter 8's model, change the header, add the system includes, replace the vectors of the model with spans into bytes it does not copy, and change the reader to walk bytes in memory.}\label{lst:inf:on-device-inference:span}
+\omcodes{code/inference/22-on-device-inference/steps/s03_map.cpp}{54-72,78-78,94-94,103-103,170-181}{Replace the loader: map the file, or read all of it into memory the model owns, then skip the two bytes of padding; change the matrix product to take a span, and add the process's memory and a clock.}\label{lst:inf:on-device-inference:map}
+\omcodes{code/inference/22-on-device-inference/steps/s03_map.cpp}{183-214}{Replace the main: in a fresh process for each case, drop the file from the page cache or not, then time the load, the first token and the next 31, and report memory after the load and after the tokens.}\label{lst:inf:on-device-inference:row}
+
+\begin{failure}{wrong}{The memory of a mapped model, read after loading}\label{brk:inf:on-device-inference:rss}
+\omoutput{code/inference/22-on-device-inference/outputs/s03_map.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: read, the width-512 model is 50.6\,MiB of anonymous memory once loaded; mapped, it is 0.2 anonymous and 2.7 file-backed, until its tokens bring 52.4\,MiB of the file in.}
+A test that loads the model, reads the \omterm{def:inf:on-device-inference:rss}{resident set size} and reports it as the model's memory reports about 3\,MiB for the mapped width-512 model, the C library and the program's own code, and none of its 50\,MiB of weights: no page of them has been touched yet. The first token touches every weight, and the file-backed memory rises to 52.4\,MiB. The opposite mistake is as easy: after the tokens, the resident set is 54.6\,MiB, and a test that compares it with a budget of anonymous memory charges the model for pages the kernel can drop and read again. What a phone's memory killer counts is the phone's own rule, to be read for each system; what the test must report is both numbers, anonymous and file-backed, measured after the model has run.
+\end{failure}
+
+The times move as the memory does. Read, the width-512 model takes about 30\,ms to load from the page cache, and its first token costs what every later token costs. Mapped, the load takes under a tenth of a millisecond, and the first token is a little slower, since it faults in the pages it touches. \Cref{fig:inf:on-device-inference:load} draws the medians of five runs. The interesting column is \texttt{cold}: the file dropped from the page cache, so that its pages come from the disk. Read cold, the load takes about 15\,ms longer. Mapped cold, the cost is split: the loader's reads of the header and of the digest at the file's two ends already fault, the kernel reads ahead around them, and the first token pays for the rest. The disk's time is about the same either way; mapping moves part of it from the load, which a user waits for once, to the first token, which a benchmark that loads a warm file never sees. On the laptop, a cold read goes through WSL2's virtual disk to a host that may itself have cached the file, so these cold times are a lower bound.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,ybar,bar width=0.45cm,ylabel={time (ms)},
+  symbolic x coords={read warm,read cold,map warm,map cold},xtick=data,ymin=0,ymax=55,enlarge x limits=0.18,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=2,
+  /tikz/every even column/.append style={column sep=6pt}},legend cell align=left]
+\addplot[fill=ocBlue!50,draw=ocBlue] table[x=case,y=load]{figdata/inference/22-on-device-inference/measured_load.csv};
+\addlegendentry{load}
+\addplot[fill=ocRed!50,draw=ocRed] table[x=case,y=first]{figdata/inference/22-on-device-inference/measured_load.csv};
+\addlegendentry{first token}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the load and first-token times of \cref{lst:inf:on-device-inference:row} for the width-512 model, read or mapped, from a warm or a cold page cache, the median of five runs. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_ondevice.py}).}\label{fig:inf:on-device-inference:load}
+\end{omfigure}
+
+A program that maps its weights can ask for them early: \texttt{madvise} with \texttt{MADV\_WILLNEED} starts reading the range in the background, so that the first token finds more of it in memory (\cref{exo:inf:on-device-inference:5}). The choice between the two ways is then a choice of what to pay for. Mapping costs nothing for a model that is never used, shares one copy of the weights between processes, and lets the system reclaim the weights under pressure instead of ending the app, at the price of a first token that depends on the state of the page cache. Reading makes the app's memory its own, counted against it in full, and the first token predictable.
+
+\section{Size, speed and bits}
+
+Chapter~3 measured what bits cost in loss; on a device the question runs the other way: given a number of bytes, which model is best. \Cref{lst:inf:on-device-inference:bits} quantises BASE and SMALL to six widths, with one scale per row as in chapter~3, and chooses for five budgets:
+
+\omcode{code/inference/22-on-device-inference/steps/s04_bits.py}{1}{31}{A new file: BASE and SMALL at six widths with their bytes and their loss on chapter 3's text, and the best that fits a budget.}\label{lst:inf:on-device-inference:bits}
+\omoutput{code/inference/22-on-device-inference/outputs/s04_bits.txt}{Exact: below 500\,KiB the smaller model at 8 bits beats the larger at 3, 2.872 against 3.063.}
+
+At 8 bits both models lose nothing measurable, so a model's 8-bit size is its real size. BASE at 4 bits, 500\,KiB, costs 0.089 and is the best choice from 500\,KiB up. Below that, the only BASE that fits is the 3-bit one, which has lost 0.64 and is worse than SMALL at 8 bits, a model five times smaller at a width that costs it nothing. \Cref{fig:inf:on-device-inference:bits} shows the two curves crossing. The general lesson is not the crossing point, which is BASE's and SMALL's, but its existence: \omterm{def:inf:quantisation:quantisation}{quantisation} is cheap down to some width and then very expensive, and below that width a smaller model, trained at that size or distilled from the larger (Book~9, chapter~27), is the better use of the bytes. \Cref{exo:inf:on-device-inference:4} finds every budget at which the choice changes.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=10.5cm,height=5.6cm,xlabel={weights (KiB)},ylabel={validation loss},xmin=60,xmax=5000,
+  ymin=2.3,ymax=3.9,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=2,
+  /tikz/every even column/.append style={column sep=6pt}},legend cell align=left,
+  nodes near coords,point meta=explicit symbolic,every node near coord/.append style={font=\scriptsize,anchor=south}]
+\addplot[ocBlue,thick,mark=*,mark size=1.4pt] table[x=kib,y=loss,meta=bits,
+  restrict expr to domain={\thisrow{base}}{1:1}]{figdata/inference/22-on-device-inference/bits.csv};
+\addlegendentry{BASE}
+\addplot[ocRed,thick,mark=square*,mark size=1.4pt] table[x=kib,y=loss,meta=bits,
+  restrict expr to domain={\thisrow{base}}{0:0}]{figdata/inference/22-on-device-inference/bits.csv};
+\addlegendentry{SMALL}
+\end{semilogxaxis}
+\end{tikzpicture}
+
+\omcaption{Plot the validation loss of BASE and SMALL against the bytes of their weights at 32, 8, 6, 5, 4 and 3 bits, each point labelled with its bits, one scale per row. Exact, on chapter 3's text (\texttt{fig\_ondevice.py}).}\label{fig:inf:on-device-inference:bits}
+\end{omfigure}
+
+The cache needs the same arithmetic. \Cref{lst:inf:on-device-inference:context} asks how long a context fits beside 4-bit weights of 6.7 billion parameters, with half a gibibyte for the runtime, an assumed figure, for keys and values in 16 or 8 bits and for all heads or a quarter of them, as grouped-query attention keeps (chapter~10):
+
+\omcode{code/inference/22-on-device-inference/steps/s05_context.py}{1}{21}{A new file: the keys and values of a token, and the longest context that fits a budget beside the weights and the runtime.}\label{lst:inf:on-device-inference:context}
+\omoutput{code/inference/22-on-device-inference/outputs/s05_context.txt}{Exact: in 4\,GiB the model holds 778 tokens of context with every head in 16 bits, and 6\,227 with a quarter of the heads in 8 bits.}
+
+In 4\,GiB, which is what a phone of 8\,GB might leave one app, the full cache in 16 bits allows 778 tokens, less than a page of conversation; a quarter of the heads in 8 bits allows 6\,227, eight times as many. The architecture's choice of key and value heads, made at training time, decides the context a phone can hold more than any later setting does, which is why a model built for devices is designed with its cache in mind; one public report on an on-device model lists the sharing of its cache among its changes (\cref{dat:inf:on-device-inference:runtimes}). Dropping the oldest tokens when the cache is full (chapter~2) is the fallback, with what it loses.
+
+\section{Sustained load}
+
+\begin{definition}[Sustained throughput]\label{def:inf:on-device-inference:sustained}
+The \emph{sustained throughput}\index{sustained throughput} of a device on a workload is the rate it keeps once its temperature, clock frequency and power have settled under that load, as opposed to the rate of its first seconds.
+\end{definition}
+
+\begin{definition}[Thermal throttling]\label{def:inf:on-device-inference:throttling}
+\emph{Thermal throttling}\index{thermal throttling} is a device's lowering of its processors' clock frequency or power when their temperature passes a limit, so that a sustained load runs slower than the same load started cold.
+\end{definition}
+
+A phone is cooled passively and has a battery; a laptop on the mains has a fan. \Cref{lst:inf:on-device-inference:sustained} generates with BASE on one core for 60 seconds without a pause, counting tokens in each five seconds, and asks the system what it knows about its temperature:
+
+\omcode{code/inference/22-on-device-inference/steps/s06_sustained.cpp}{1}{32}{A new file: BASE generating on one core for 60 s, the tokens a second of each 5 s, and the thermal zones and cooling devices the system shows.}\label{lst:inf:on-device-inference:sustained}
+\omoutput{code/inference/22-on-device-inference/outputs/s06_sustained.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: no fall that the run's own variation does not explain, and no thermal zone visible to the program.}
+
+The laptop shows no thermal zone at all: under WSL2 the Linux kernel sees cooling devices but no temperature, and no clock frequency either, so the program cannot tell throttling from anything else that changes its speed. Its rate moves between windows by a few percent, as other programs on the machine come and go. One core of a laptop is the wrong instrument here, and \cref{fig:inf:on-device-inference:sustained} is drawn to show what the method looks like, not what a phone does.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5cm,xlabel={seconds of generation},ylabel={tokens a second},xmin=0,xmax=60,ymin=0,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[ocBlue,thick,mark=*,mark size=1.2pt,const plot mark right] table[x=end,y=rate]{figdata/inference/22-on-device-inference/measured_sustained.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the tokens a second of \cref{lst:inf:on-device-inference:sustained} in each window of five seconds over 60 s of generation, one run. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_ondevice.py}).}\label{fig:inf:on-device-inference:sustained}
+\end{omfigure}
+
+The phones' record comes from a study that ran models on four phones and two embedded boards with instruments on their power and temperature.
+
+\begin{paperfile}{Laskaridis et al., 2024, MELTing point: Mobile Evaluation of Language Transformers}\label{pap:inf:on-device-inference:melt}
+\sfield{The problem} Measure how language models actually run on consumer devices, end to end and component by component, including the energy and temperature that a benchmark on a server never sees.
+\sfield{The key idea} An automated harness that deploys models through several frameworks, MLC-LLM, llama.cpp and an iOS app built on llama.cpp, onto a Galaxy S23 and a Pixel 6a with 8\,GB each, an iPhone 14 Pro with 6\,GB and an iPhone SE with 4\,GB, and two Jetson Orin boards, drives them with recorded conversations, and records throughput, memory, power and temperature with external instruments.
+\sfield{The derivation} An empirical one: the same prompts on every device and framework, with prefill and generation timed separately and power sampled through each run.
+\sfield{What actually mattered} That generation on a phone is largely memory-bound; that \omterm{def:inf:quantisation:quantisation}{quantisation} is what makes the models fit, at a cost in accuracy that is not negligible; and that continuous use is out of reach for now. A 3-billion-parameter model at 4 bits on the iPhone 14 Pro lost speed from the start of a 50-prompt run, with two further drops around the 20th and 32nd prompts, which the authors attribute, as a hypothesis, to the device changing its power and frequency modes; the phone drew up to 13.8\,W averaged and reached 47.9\,\textdegree{}C, which they call uncomfortable, while the Jetson Orin AGX at 50\,W ran much more smoothly. A 1.1-billion-parameter model at 4 bits ran at 13.61 tokens a second on the Galaxy S23's processor.
+\sfield{What superseded it} Newer phones, frameworks and models, and vendors' own on-device models trained for them; the method of measuring sustained runs with power and temperature recorded has not been superseded.
+\sfield{A small reproduction} \Cref{lst:inf:on-device-inference:sustained} is the method on one laptop core: a run long enough to settle, reported by window. It reproduces none of the paper's numbers, and on this machine it cannot see a temperature at all.
+\end{paperfile}
+
+A speed measured over the first five seconds and reported as the device's speed is the failure the study documents: on the phone, the first seconds are the fastest the run will be. \Cref{exo:inf:on-device-inference:7} quantifies it with an invented throttling curve, and the problem uses the study's memory-bound finding as its model of speed.
+
+\section{Runtimes}
+
+A product does not ship chapter~8's 170 lines. It ships a runtime that loads a model exported from a training framework, runs it on whatever the device has, a processor, a graphics processor or a neural accelerator, and keeps up with the device's operating system. \Cref{dat:inf:on-device-inference:runtimes} records what three of them say they are, and one vendor's own on-device model.
+
+\begin{dated}{2026-11}{Three on-device runtimes and one on-device model}\label{dat:inf:on-device-inference:runtimes}
+ExecuTorch's overview (read) calls it an end-to-end solution for \omterm{def:inf:on-device-inference:on-device}{on-device inference} across mobile and edge devices, including wearables, embedded devices and microcontrollers, using PyTorch~2's compiler and export to run PyTorch models on the device, with a smaller memory size than PyTorch Mobile. LiteRT's page (read) calls it Google's cross-platform inference runtime for edge devices, on Android, iOS, the Web, Linux, macOS and Windows, with models exported and quantised from PyTorch, TensorFlow and JAX into the \texttt{.tflite} format and accelerated on processors, graphics processors and neural accelerators. llama.cpp's repository (read) describes a plain C/C++ implementation without dependencies, with integer \omterm{def:inf:quantisation:quantisation}{quantisation} from 1.5 to 8 bits and Apple silicon as a first-class target. Apple's 2025 report on its foundation models (abstract read) describes a 3-billion-parameter on-device model with 2-bit \omterm{def:inf:quantisation:qat}{quantisation-aware training} and sharing of the key and value cache.
+\end{dated}
+
+They differ in what they commit to. An export-based runtime fixes the model's graph when it is exported and optimises it for a target; a hand-written engine such as llama.cpp implements a family of architectures directly and loads weights in its own format; a vendor's runtime reaches the vendor's accelerators first. All three make the choices of this chapter for the developer: how weights are stored and loaded, which widths of \omterm{def:inf:quantisation:quantisation}{quantisation} exist, how the cache is bounded. Reading what a runtime does with them, before measuring it, saves measuring the wrong thing.
+
+\section{What the chapter measured}
+
+\textbf{Exact.} A model that does not load under a limit larger than its weights; the budget of weights and keys and values from a model's size; loss against bytes for two models and six widths, and the budget below which the smaller model wins; the longest context that fits a budget for four cache layouts.
+
+\textbf{Measured on the laptop.} Loading by reading against mapping, warm and cold, with the time moved from the load to the first token and the memory moved from anonymous to file-backed; 60 seconds of generation on one core, which shows no throttling and no thermal zone.
+
+\textbf{Not measured here.} Any phone: its memory killer, its flash storage, its temperature and its accelerators. Those come from the study and the documentation above, and from the reader's own device.
+
+\begin{omsources}
+\item S.~Laskaridis, K.~Katevas, L.~Minto and H.~Haddadi, \emph{MELTing point: Mobile Evaluation of Language Transformers}, arXiv 2403.12844, MobiCom 2024, read, accessed 2026-11-07.
+\item E.~Li and others, \emph{Apple Intelligence Foundation Language Models: Tech Report 2025}, arXiv 2507.13575, abstract read, accessed 2026-11-07.
+\item The Linux man-pages project, \emph{getrlimit(2)}, \emph{proc\_pid\_status(5)} and \emph{posix\_fadvise(2)}, read, accessed 2026-11-07.
+\item ExecuTorch, LiteRT and llama.cpp documentation, read, accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:on-device-inference:1}
+\texttt{exercises/ex1\_budget.py} applies \cref{lst:inf:on-device-inference:budget}'s budget to SMALL, to a model of width 256 and to a 1-billion-parameter model at 4 bits with contexts of 2\,048 and 8\,192. Run it. Which of them fit a limit of 1\,MiB, of 16\,MiB and of 1\,GiB once the runtime is counted, and what does the 1B model's longer context cost?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:on-device-inference:2}
+\texttt{exercises/ex2\_alignment.py} lists where each of BASE's arrays starts in chapter~8's file and in \cref{lst:inf:on-device-inference:copy}'s copy. Run it. Why does a file meant to be mapped align its arrays, and to what?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:on-device-inference:3}
+\texttt{exercises/ex3\_context.py} runs \cref{lst:inf:on-device-inference:context} with 3-bit weights and with a runtime of 1\,GiB. Run it. Which assumption moves the longest context most, and why?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:on-device-inference:4}
+\texttt{exercises/ex4\_budgets.py} prints every budget between 100 and 1\,000\,KiB at which \cref{lst:inf:on-device-inference:bits}'s choice changes. Run it. Why does BASE at 3 bits never appear, and what would a model halfway in size between SMALL and BASE have to reach to take part of the range?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:on-device-inference:5}
+\texttt{exercises/ex5\_willneed.py} touches every page of the width-512 file through a map, cold with and without \texttt{MADV\_WILLNEED}, and warm. Run it, more than once. What does the advice change, and when in an app's life would you give it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:on-device-inference:6}
+\texttt{exercises/ex6\_rss.py} reads the width-512 file with NumPy or maps it, and prints the change in anonymous and file-backed memory before and after touching every page. Run it. Which number would a budget of anonymous memory see in each case, and which number would a memory killer that counts every resident page see?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:on-device-inference:7}
+\texttt{exercises/ex7\_throttle.py} uses an invented throttling curve: full speed for a minute, then an exponential fall to 60\,\% with a time constant of two minutes. Run it. How much does a benchmark of five seconds overstate a session of ten minutes, and how would you design a benchmark that reports \omterm{def:inf:on-device-inference:sustained}{sustained throughput} honestly?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:on-device-inference:8}
+\texttt{exercises/ex8\_kv\_vs\_weights.py} finds, for 4-bit models of 1, 3 and 6.7 billion parameters, the context at which one sequence's keys and values weigh as much as the weights. Run it. Why does the point move so little with the model's size, and what does that mean for a phone app that keeps long conversations?
+\end{exercise}
+
+\section{Problem: Fitting a model into a device}
+
+\begin{problem}[{Weekend problem --- Fitting a model into a device}]\label{pb:inf:on-device-inference:1}
+Three imaginary devices give an app 2, 4 and 8\,GiB and have memory bandwidths of 25, 50 and 100\,GB/s, invented round numbers. The app needs 15 tokens a second at a context of 4\,096. Models of 1, 3, 7 and 13 billion parameters keep keys and values for a quarter of their heads in 16 bits, and the runtime takes half a gibibyte. Following the study's finding that generation is memory-bound, assume that a token reads every weight and the whole cache once, at half the device's bandwidth. \texttt{exercises/pb\_fit.py} computes what the parts use; reason through each first.
+
+\textbf{Part I --- Memory.} Which models fit each device at 8, 4 and 3 bits?
+
+\textbf{Part II --- Speed.} Which of those reach 15 tokens a second, and which is the largest model each device can run?
+
+\textbf{Part III --- Quality.} The largest models the table allows are at 3 bits. Using chapter~3's and \cref{lst:inf:on-device-inference:bits}'s measurements, what would you check before shipping a 3-bit model rather than a smaller one at 4 bits?
+
+\textbf{Part IV --- The laptop as a check.} \Cref{lst:inf:on-device-inference:row} reads the width-512 file's 52.8\,MB for each token in about 10.5\,ms on one core. What bandwidth is that, and what does it say about the assumption of half the device's bandwidth?
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:on-device-inference:1}
+Should an on-device runtime read its weights into memory or map the file? What does each cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:on-device-inference:2}
+Your model's weights are 3\,GB and the phone gives your app 4\,GB. Why might it still be killed, and how do you budget?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:on-device-inference:3}
+What limits the speed of a language model on a phone, and how would you measure it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:on-device-inference:4}
+A colleague reports the memory of a memory-mapped model as its \omterm{def:inf:on-device-inference:rss}{resident set size} right after loading. What is wrong?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:on-device-inference:5}
+You have a byte budget for a model on a device. When do you quantise the larger model, and when do you ship a smaller one?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{inference, infra}]\label{iq:inf:on-device-inference:6}
+Design a benchmark that reports how fast an on-device model really is for users.
+\end{interviewq}

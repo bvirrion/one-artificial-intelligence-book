@@ -1,0 +1,333 @@
+\chapter{Project: A Fast Model on a Laptop}\label{ch:inf:fast-model}
+
+Six chapters, six methods: a cache, rounded weights, \omterm{def:inf:pruning-and-sparsity:pruning}{pruning}, a smaller design, speculation and constraints. This project puts them on one model, BASE, on one laptop, one at a time and then together, under one acceptance test. The biggest gain of the lot is in none of the six chapters. It is leaving the framework: one file of C++, 170 lines with no library, runs the same weights more than ten times faster than PyTorch's cached loop at one sequence, and writes the same tokens. The chapter builds that file, proves it equal, and measures what composes with it and what does not.
+
+\section{The goal and the acceptance test}
+
+The goal is the lowest time per token for one sequence on this laptop, for BASE, without making it worse. ``Worse'' has to be written down before any method is tried, or every method will pass.
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s01_acceptance.py}{1}{34}{A new file: the reference, 120 greedy tokens from a fixed prompt with no cache, and the rule each later configuration must pass.}\label{lst:inf:fast-model:acceptance}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s01_acceptance.txt}{The prompt's eight ids, a digest of the 120 reference tokens, and the start of the text.}
+
+The rule has two branches. A method that should not change the output, a cache or a new implementation, must write the reference's 120 tokens exactly; an exact match is cheap to check and catches almost every bug. A method that changes the weights, such as rounding them, may change some tokens, and must then keep the validation loss within 0.01 of BASE's 2.5175. The margin is a choice: 0.01 is many times this chapter's cost of 8 bits and a fifth of the 0.05 by which BASE beats its 5-gram baseline. The prompt and its 120 tokens fill BASE's block of 128 exactly.
+
+\section{A baseline you cannot argue with}
+
+The first row is the plainest loop there is: the whole text through the model at every step, as \texttt{greedy} does. Time it, and print the row.
+
+\omcodes{code/inference/08-project-a-fast-model-on-a-laptop/steps/s02_baseline.py}{1-1,23-43}{In the file of \cref{lst:inf:fast-model:acceptance}, import \texttt{time} and replace \texttt{accept} by a timer, best of three, and a row that prints time, memory, loss, the tokens and the verdict.}\label{lst:inf:fast-model:baseline}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s02_baseline.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the reference row, a few milliseconds per token.}
+
+Every later row is compared with this one, measured the same way in the same process. Then chapter~2's cache.
+
+\omcodes{code/inference/08-project-a-fast-model-on-a-laptop/steps/s03_cached.py}{5-5,44-45}{In the file of \cref{lst:inf:fast-model:baseline}, import \texttt{generate\_cached} and add its row.}\label{lst:inf:fast-model:cached}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s03_cached.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the same 120 tokens at about two and a half times the speed.}
+
+The cache passes the exact branch and is two to three times faster. The two rows of this output are also a measure of noise: the first row was measured again in this run, and it moves by a fifth or more between runs on this laptop. A gain smaller than that needs several runs to believe.
+
+\section{Each method alone}
+
+Chapter~3 found that 8-bit weights cost almost no loss. In PyTorch here the copy holds rounded floats, so it measures the loss of 8 bits and not their speed.
+
+\omcodes{code/inference/08-project-a-fast-model-on-a-laptop/steps/s04_quant.py}{4-7,48-50}{In the file of \cref{lst:inf:fast-model:cached}, import \texttt{full\_loss}, the corpus and \texttt{lab.quant}, and add a row for 8-bit weights with one scale per row.}\label{lst:inf:fast-model:quant}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s04_quant.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: a quarter of the memory, the same tokens, and no speed.}
+
+The 8-bit row passes on both branches, every token the same and a loss within 0.0003, at a quarter of the memory. It is not faster, and could not be: the arithmetic is still float32, on rounded values. Speed from 8 bits needs integer kernels, and chapter~3 measured those in C++: on this processor they were faster or slower than float depending on the compiler's flags.
+
+Chapter~4's \omterm{def:inf:pruning-and-sparsity:structured}{structured pruning} removes whole heads and rows, which makes a smaller dense model; its best outcome is a model the shape of a smaller design. SMALL, 64 wide and 2 blocks, is that model already trained, at 18\,\% of BASE's parameters.
+
+\omcodes{code/inference/08-project-a-fast-model-on-a-laptop/steps/s05_smaller.py}{25-25,32-39,51-54}{In the file of \cref{lst:inf:fast-model:quant}, let the timer and the row take any number of tokens, and add a row for SMALL, which has a block of 64.}\label{lst:inf:fast-model:smaller}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s05_smaller.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: SMALL is about three times faster and fails the acceptance test by 0.41 of loss.}
+
+SMALL fails: 2 of its first 56 tokens match, and its loss is 0.41 higher, forty times the margin. A pruned BASE would land between the two; chapter~4 measured that 30\,\% of its weights cost 0.026 even before any structure was imposed. Two methods are left from the earlier chapters, and neither gives a row. Speculation, in chapter~6, was slower than plain decoding on this laptop at every length, because SMALL costs nearly half a BASE call. \omterm{def:inf:structured-decoding:constrained}{Constrained decoding}, in chapter~7, changes what is written, not how fast, and costs under a tenth of a step with an index. So after five methods, the best passing row is the cache, at 1.1 to 1.6 milliseconds per token.
+
+\section{Weights out of the framework}
+
+Where do those milliseconds go? A step of BASE does about 0.9 million multiply-adds, which a core of this laptop can do in well under a tenth of a millisecond. \Cref{exo:inf:fast-model:4} profiles one cached step: 714 calls into PyTorch's operators per token, each with its dispatch, its checks and its allocation, and only about a third of their time in the matrix products themselves.
+
+\begin{definition}[Framework overhead]\label{def:inf:fast-model:overhead}
+\emph{Framework overhead}\index{framework overhead} is the time a step spends outside its arithmetic: in the interpreter, in dispatching each operator to a kernel, in checking shapes and types, and in allocating results. At one sequence and a small model it can be most of the step; it is paid per call, so a large batch or a large model spreads it thin.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,box/.style={draw,rounded corners=2pt,align=center,minimum height=0.8cm,inner sep=3pt}]
+\node[anchor=west,font=\small\bfseries] at (-0.2,2.2) {PyTorch, one token};
+\node[box,fill=omProp!18] (py) at (1.0,1.2) {Python\\loop};
+\node[box,fill=omProp!18] (mod) at (3.4,1.2) {modules\\\texttt{forward}};
+\node[box,fill=omProp!18] (disp) at (6.0,1.2) {dispatcher,\\checks, allocation};
+\node[box,fill=omDef!12] (k) at (9.9,1.2) {kernel\\arithmetic};
+\draw[->] (py) -- (mod); \draw[->] (mod) -- (disp); \draw[->] (disp) -- node[above,font=\scriptsize,yshift=2pt] {714 times} (k);
+\node[anchor=west,font=\small\bfseries] at (-0.2,-0.1) {C++, one token};
+\node[box,fill=omProp!18] (loop) at (1.0,-1.0) {one\\loop};
+\node[box,fill=omDef!12,minimum width=5.2cm] (arith) at (6.4,-1.0) {arithmetic over the weights and a cache allocated once,\\matrix-vector products, attention, norms};
+\draw[->] (loop) -- (arith);
+\end{tikzpicture}
+
+\omcaption{One token's path. In PyTorch each of the 714 operator calls of a cached BASE step goes from Python through module code and the dispatcher before its kernel runs; in the C++ model the step is one function over the weights and a cache allocated once. The count is from \cref{exo:inf:fast-model:4}'s profile.}\label{fig:inf:fast-model:path}
+\end{omfigure}
+
+To run without the framework, the program needs the weights without the framework: a file it can read with nothing but the language's own input functions.
+
+\begin{definition}[Weight export]\label{def:inf:fast-model:export}
+A \emph{weight export}\index{weight export} writes a model's parameters in a fixed, documented layout, independent of the framework that trained it: here a header of sizes, every array as little-endian float32 in a fixed order, and a digest of the whole.
+\end{definition}
+
+\texttt{lab/export.py} writes it, in a few dozen lines of format and checks. The magic \texttt{OAIW1} and a newline say what the file is; six 32-bit integers say the model's sizes; then the arrays in the order of \texttt{lab.export.order}, each row-major as PyTorch holds it, so that a linear layer's matrix is its output rows one after the other; then the 32-byte SHA-256 of every byte before it. The file is named by the start of that digest. A changed model is a new file, never an overwritten one.
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s06_export.py}{1}{17}{A new file: BASE exported and linked as \texttt{base.oaiw}, its header read back with every check, and where the first arrays and the digest sit.}\label{lst:inf:fast-model:export}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s06_export.txt}{3,771,454 bytes: 30 of header, 942,848 floats, and 32 of digest.}
+
+The first 30 bytes read as the format says: the magic, then 528, 128, 4, 4, 128 and 4, each as four little-endian bytes (\texttt{10 02 00 00} is $2 \times 256 + 16 = 528$). The size is exact, $30 + 4 \times 942\,848 + 32$, so a reader can check a file's length against its header before reading a single weight. The file lives in \texttt{.lab-cache/engine/}, which is never committed; the weights are made again from the cached model whenever they are needed.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,seg/.style={draw,minimum height=0.9cm,inner sep=2pt,align=center}]
+\node[seg,fill=omProp!25,minimum width=1.2cm] (m) at (0.6,0) {magic\\6 B};
+\node[seg,fill=omProp!25,minimum width=1.6cm,anchor=west] (h) at (m.east) {6 int32\\24 B};
+\node[seg,fill=omDef!12,minimum width=1.6cm,anchor=west] (t) at (h.east) {token\\$528 \times 128$};
+\node[seg,fill=omDef!12,minimum width=1.6cm,anchor=west] (p) at (t.east) {position\\$128 \times 128$};
+\node[seg,fill=omDef!20,minimum width=3.0cm,anchor=west] (b) at (p.east) {4 blocks, each:\\norms, Q K V out, ff};
+\node[seg,fill=omDef!12,minimum width=1.4cm,anchor=west] (n) at (b.east) {norm\\$2 \times 128$};
+\node[seg,fill=omDef!12,minimum width=1.6cm,anchor=west] (hd) at (n.east) {head\\$528 \times 128$};
+\node[seg,fill=ocRed!15,minimum width=1.3cm,anchor=west] (s) at (hd.east) {sha256\\32 B};
+\draw[decorate,decoration={brace,mirror,amplitude=4pt}] (t.south west) ++(0,-0.1) -- ($(hd.south east)+(0,-0.1)$) node[midway,below=5pt] {942,848 float32, little-endian, row-major, in \texttt{lab.export.order}};
+\draw[decorate,decoration={brace,amplitude=4pt}] (m.north west) ++(0,0.1) -- ($(hd.north east)+(0,0.1)$) node[midway,above=5pt] {what the digest covers};
+\end{tikzpicture}
+
+\omcaption{The weight file of \texttt{lab/export.py}, not to scale. A reader checks the magic, computes the expected length from the six integers, reads the arrays in order, and compares the last 32 bytes with the digest it was told to expect.}\label{fig:inf:fast-model:file}
+\end{omfigure}
+
+Now read it in C++. The reader is the first part of the model's file: the structures, a reader that refuses a short read, and \texttt{load}.
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s07_loader.cpp}{1}{36}{A new file: the model's arrays as \texttt{std::vector<float>}, and a reader that throws if a read comes back short.}\label{lst:inf:fast-model:loader1}
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s07_loader.cpp}{37}{70}{Add to the file of \cref{lst:inf:fast-model:loader1}: \texttt{load}, which checks the magic, reads every array in the exporter's order, refuses a file longer than its header says, and compares the digest with an expected one if given.}\label{lst:inf:fast-model:loader2}
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s07_loader.cpp}{71}{82}{Add to the file of \cref{lst:inf:fast-model:loader2}: a \texttt{main} that prints the header, the digest and three weights.}\label{lst:inf:fast-model:loader3}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s07_loader.txt}{The same sizes, the digest that names the file, and the first weights of token 0.}
+
+The C++ reader does not compute SHA-256; it reads the digest the file carries and compares it with one it is given. That catches the stale file, the subject of the next failure. A file damaged in the middle would pass it; \texttt{read\_header} in Python recomputes the digest, and a deployment runs it once on every file it ships.
+
+\begin{failure}{wrong}{A stale export after a model change}\label{brk:inf:fast-model:stale}
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s14_stale.sh}{1}{37}{A new file: the model changes, 30\,\% of each matrix's smallest weights set to zero, and is exported, while the engine still opens \texttt{base.oaiw}; then the same engine told the digest it should find.}\label{lst:inf:fast-model:stale}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s14_stale.txt}{The engine serves the old model without a word; told the digest, it refuses.}
+The new model is in its own file, named by its digest, and nobody moved the fixed name. The engine runs, prints 120 fluent tokens, and serves a model that is no longer the one being tested: 2 of its 120 tokens are what the new model would write. Nothing in the engine's output shows it. In a pipeline the exporter and the engine are often run by different jobs, and this is the usual way they drift. The fix is to pass the expected digest with the path, from the step that exported, and to have the loader refuse a mismatch, as it does here with the reason in its message. A fixed name is convenient for a reader; the digest is what makes it safe.
+\end{failure}
+
+\begin{failure}{crashes}{A truncated file}\label{brk:inf:fast-model:truncated}
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s15_truncated.sh}{1}{13}{A new file: the first 2,000,000 bytes of the file, read by the engine, by \texttt{read\_header}, and by a copy of the engine with the read's count no longer checked.}\label{lst:inf:fast-model:truncated}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s15_truncated.txt}{Both checked readers stop with the reason; the unchecked one runs and writes token 0 120 times.}
+An interrupted copy is the commonest damage a weight file meets. The checked reader stops at the first short read and says so, and \texttt{read\_header} compares the length with the header before reading anything. Without the check, \texttt{fread} returns fewer bytes than asked and leaves the rest of each vector at zero: half the model is zeros, the program runs to the end, and every token is 0. The compiler warned about exactly this, since \texttt{fread} is declared with an unused-result warning; the warning is in the output, and a build that treats warnings as errors would have stopped it. A crash with a reason is the good outcome here. The bad one is the program that runs.
+\end{failure}
+
+\section{Leaving Python}
+
+The model itself is short. A matrix-vector product, a layer norm, a cache, and one step that follows \texttt{lab/gpt.py}'s block line by line, for one token at the cache's position.
+
+\omcodes{code/inference/08-project-a-fast-model-on-a-laptop/steps/s08_forward.cpp}{1-1,71-95}{In the file of \cref{lst:inf:fast-model:loader3}, add the matrix-vector product, the layer norm, and a cache of keys and values allocated once for the whole block.}\label{lst:inf:fast-model:forward1}
+
+\omcodes{code/inference/08-project-a-fast-model-on-a-laptop/steps/s08_forward.cpp}{96-122}{Add to the file of \cref{lst:inf:fast-model:forward1}: the first half of \texttt{step}, the embeddings, the first norm, the query, key and value written into the cache, and each head's attention over the positions so far.}\label{lst:inf:fast-model:forward2}
+
+\omcodes{code/inference/08-project-a-fast-model-on-a-laptop/steps/s08_forward.cpp}{123-138}{Add to the file of \cref{lst:inf:fast-model:forward2}: the second half, the output projection, the feed-forward with the exact GELU, the final norm and the head.}\label{lst:inf:fast-model:forward3}
+
+\omcodes{code/inference/08-project-a-fast-model-on-a-laptop/steps/s08_forward.cpp}{139-172}{In the file of \cref{lst:inf:fast-model:forward3}, replace \texttt{main}, now kept out of a header by \texttt{OAI\_NO\_MAIN}: greedy decoding from the prompt of \cref{lst:inf:fast-model:acceptance} to the end of the block, with the logits written to a file if asked and the time if \texttt{OAI\_TIME} is set.}\label{lst:inf:fast-model:forward4}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s08_forward.txt}{The C++ model's first and last six generated tokens.}
+
+Everything above \texttt{main} is also \texttt{lab/engine/forward.hpp}, line for line, with a test that says so; chapters 13, 16 and 23 include it rather than print it again. Two details matter for equality. The GELU is the exact one, with \texttt{erf}, because that is PyTorch's default; the cheaper tanh form would change an activation by up to about $5 \times 10^{-4}$. And the attention divides each score by $\sqrt{d_h}$ in float32, as PyTorch does. Are the tokens PyTorch's?
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s09_parity.sh}{1}{24}{A new file: compile the C++ model, write its logits at all 128 positions, and compare them with PyTorch's for the same text, one call over all positions.}\label{lst:inf:fast-model:parity}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s09_parity.txt}{Every logit within $1.2 \times 10^{-5}$ of PyTorch's, and the same 120 tokens.}
+
+The largest difference in 67,584 logits is $1.2 \times 10^{-5}$, on logits as large as 14.6: float32 rounding, summed in a different order. Float addition is not associative, so two correct programs that add the same numbers in different orders get different last bits; chapter~23 owns that fact, and this chapter needs only its consequence, that parity is a tolerance on logits and an exact match on tokens. Both hold. The parity test has a weakness worth knowing: it compares the C++ model with PyTorch on the same weights, so it catches a wrong program and cannot catch a wrong file.
+
+\begin{failure}{wrong}{Weights written in the wrong order}\label{brk:inf:fast-model:swapped}
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s13_swapped.sh}{1}{31}{A new file: an export that swaps each block's key and value matrices, run by the C++ model, its logits compared with PyTorch's on the same tokens.}\label{lst:inf:fast-model:swapped}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s13_swapped.txt}{The file loads, every shape fits, and the model stutters; parity is off by 15 in a logit.}
+The key and value matrices have the same shape, so a file with the two swapped has the same length, passes every check of the loader, and has a valid digest of its own: the digest says the file is the one that was written, not that it was written right. The model runs and writes a stutter, since attention now matches queries against values and mixes keys. On this model the damage is loud; a larger model, or a swap of two matrices whose roles are closer, can produce text that reads as plausible. The comparison with PyTorch on the same tokens finds it at once, a difference of 15 in a logit, because PyTorch reads the weights by name, not by position. Run it on every exported file, not only on new code.
+\end{failure}
+
+So far the C++ model is compiled at \texttt{-O2}, the default of the book's harness. A compiler's flags decide how it may change the arithmetic.
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s10_flags.sh}{1}{28}{A new file: PyTorch's logits written once, then the same source under four sets of flags, with the time per token and the parity at each.}\label{lst:inf:fast-model:flags}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s10_flags.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: \texttt{-ffast-math} makes the model four to five times faster, and every row keeps PyTorch's tokens.}
+
+At \texttt{-O2} the C++ model is already two to three times faster than PyTorch's cached loop: the overhead is gone. \texttt{-O3} adds loop vectorisation, and \texttt{-march=haswell} the AVX2 and FMA instructions, yet both gain little or nothing, and their order changes from run to run, because the time is in the dot products of \texttt{matvec}, and a dot product summed into one variable cannot be vectorised without adding in another order. GCC keeps the source's order unless told it may change it; Book~7, chapter~2 explains vector registers and how a compiler fills them. \texttt{-ffast-math} tells it, among other things, through \texttt{-fassociative-math}: the compiler then keeps partial sums in vector registers, eight floats at a time, and the step falls under a tenth of a millisecond, more than ten times faster than PyTorch's cached step. The price is a different rounding, twice the largest difference of \texttt{-O2} and still $2.4 \times 10^{-5}$, and the same tokens. \Cref{exo:inf:fast-model:3} writes the eight sums by hand and gets most of the gain without the flag.
+
+The same model in Rust, with the eight sums written in the source, since rustc has no flag like \texttt{-ffast-math} that lets the compiler reorder a float sum:
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s11_forward.rs}{1}{32}{A new file: the model's structures and \texttt{load}, the whole file read at once and checked against the header's length.}\label{lst:inf:fast-model:rust1}
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s11_forward.rs}{33}{59}{Add to the file of \cref{lst:inf:fast-model:rust1}: a dot product in eight running sums, the matrix-vector product, the layer norm, and \texttt{erf}, which Rust's standard library lacks.}\label{lst:inf:fast-model:rust2}
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s11_forward.rs}{60}{93}{Add to the file of \cref{lst:inf:fast-model:rust2}: one step, as in the C++ model.}\label{lst:inf:fast-model:rust3}
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s11_forward.rs}{94}{118}{Add to the file of \cref{lst:inf:fast-model:rust3}: greedy decoding from the same prompt, best of five runs.}\label{lst:inf:fast-model:rust4}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s11_forward.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the same tokens as C++, at under a fifth of a millisecond.}
+
+The tokens are the C++ model's, first six and last six; the time is between the C++ model at \texttt{-O3} and with \texttt{-ffast-math}. \texttt{erf} is an approximation here, accurate to about $1.5 \times 10^{-7}$, and it changes no token. The eight sums give the vectoriser what \texttt{-ffast-math} gave GCC, and the rest of the gap is the attention and the norms, still summed one value at a time.
+
+\section{All together}
+
+What composes with the C++ model? The cache is built in. The 8-bit row needs an integer kernel the engine does not have. Speculation needs a draft that costs little against a target call; in C++ SMALL costs an eighth of a BASE step, not the half it cost in PyTorch, which changes chapter~6's arithmetic, but this engine has no speculative loop and the chapter does not measure one. A smaller model composes trivially and fails the acceptance test. Measure what composes, together.
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s12_all.sh}{1}{17}{A new file: SMALL exported, the C++ model compiled with the fast flags, and a Python program started on the prompt of \cref{lst:inf:fast-model:acceptance}.}\label{lst:inf:fast-model:all1}
+
+\omcode{code/inference/08-project-a-fast-model-on-a-laptop/steps/s12_all.sh}{18}{50}{Add to the file of \cref{lst:inf:fast-model:all1}: five configurations timed in one process, best of three, with each method's gain alone and the gains multiplied.}\label{lst:inf:fast-model:all}
+\omoutput{code/inference/08-project-a-fast-model-on-a-laptop/outputs/s12_all.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the gains multiplied predict about a third of the measured combination.}
+
+\begin{failure}{wrong}{Combining gains by multiplying them}\label{brk:inf:fast-model:multiply}
+The table of \cref{lst:inf:fast-model:all} invites a product: the cache alone gains about 2.4, the C++ model alone about 13 over the cache, SMALL alone about 2.3 in PyTorch, so all three should gain about 73. Measured together they gain about 245, more than three times the product. The product assumes each method removes the same share of time wherever it is applied, and none does. SMALL's gain in PyTorch was capped by the framework's fixed cost per call, which SMALL pays as fully as BASE; once that cost is gone, SMALL's quarter-width matrices and half the blocks are all that remain, and its gain in C++ is about eight. The error can as easily go the other way: a gain that came from removing overhead shrinks when another method has already removed it. Only the measured combination is a result, and the report should hold no other.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[xbar,width=9cm,height=7.2cm,xmode=log,log origin x=infty,xlabel={ms per token, log scale},ytick=data,
+  yticklabels from table={figdata/inference/08-project-a-fast-model-on-a-laptop/measured_rows.csv}{name},
+  y dir=reverse,bar width=7pt,tick label style={font=\small},label style={font=\small},xmin=0.005,xmax=12,
+  grid=major,grid style={gray!25},table/col sep=comma,nodes near coords,nodes near coords style={font=\scriptsize,anchor=west},
+  point meta=explicit symbolic]
+\addplot[fill=omDef!40,draw=omDef] table[y=index,x=ms,meta=ms]{figdata/inference/08-project-a-fast-model-on-a-laptop/measured_rows.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Every configuration of the chapter, BASE unless SMALL is named, ms per token on a log scale, the best of three runs for PyTorch and of five for the compiled programs. The cache and leaving the framework each gain two to three times; the compiler's licence to reorder sums gains four more. Measured on the laptop's Core Ultra 7 155H, one thread. Data: \texttt{bench\_engine.py}.}\label{fig:inf:fast-model:rows}
+\end{omfigure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=6cm,xmode=log,xlabel={ms per token, log scale},ylabel={validation loss},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  ymin=2.45,ymax=3.0,xmin=0.006,xmax=6,legend style={font=\small,at={(0.5,0.55)},anchor=center},
+  legend cell align=left]
+\addplot[only marks,mark=*,mark size=2pt,omDef,restrict expr to domain={\coordindex}{0:2}] table[x=ms,y=val]
+  {figdata/inference/08-project-a-fast-model-on-a-laptop/measured_rows.csv};
+\addlegendentry{PyTorch, BASE}
+\addplot[only marks,mark=square*,mark size=2pt,omProp,restrict expr to domain={\coordindex}{4:8}] table[x=ms,y=val]
+  {figdata/inference/08-project-a-fast-model-on-a-laptop/measured_rows.csv};
+\addlegendentry{C++ and Rust, BASE}
+\addplot[only marks,mark=triangle*,mark size=2.6pt,black,restrict expr to domain={\coordindex}{3:3},forget plot] table[x=ms,y=val]
+  {figdata/inference/08-project-a-fast-model-on-a-laptop/measured_rows.csv};
+\addplot[only marks,mark=triangle*,mark size=2.6pt,black,restrict expr to domain={\coordindex}{9:9}] table[x=ms,y=val]
+  {figdata/inference/08-project-a-fast-model-on-a-laptop/measured_rows.csv};
+\addlegendentry{SMALL, PyTorch and C++}
+\addplot[ocRed,dashed,thick,domain=0.006:6] {2.5275};
+\addlegendentry{acceptance margin}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Each configuration of \cref{fig:inf:fast-model:rows} on loss against time. The dashed line is the acceptance margin, BASE's loss plus 0.01. Only SMALL's two points are above it; everything that leaves the framework sits at BASE's loss. Measured on the laptop's Core Ultra 7 155H, one thread. Data: \texttt{bench\_engine.py}.}\label{fig:inf:fast-model:frontier}
+\end{omfigure}
+
+\section{What did not compose}
+
+The final passing configuration is the C++ model with \texttt{-O3 -march=haswell -ffast-math}: under 0.1\,ms per token against about 3 for the first row, the same 120 tokens, the same loss, 3.8\,MB of weights, half a megabyte of cache, and about 7\,MB of resident memory for the whole process against PyTorch's 240. Of the six chapters' methods, the cache is in it; rounding to 8 bits saves memory and, without an integer kernel, no time; \omterm{def:inf:pruning-and-sparsity:pruning}{pruning} and the smaller design fail the test; speculation and constraints do not apply. The chapter's own method, leaving the framework, gained more than all the others together.
+
+Two limits keep this from being a general lesson. It is one sequence: PyTorch's fixed cost per call is shared by every row of a batch, and \cref{exo:inf:fast-model:5} finds that at a batch of 64 PyTorch's time per token and sequence comes level with the C++ model's at one, below it in one run and above it in another. And it is a small model: \cref{exo:inf:fast-model:8} widens BASE and finds the C++ model's advantage falling from about forty times at a width of 64 to under one and a half at 512, where the weights no longer fit in the processor's caches and both programs wait for memory. Part~II starts from the first limit, since a server's job is many sequences at once.
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here.} The cache and the C++ and Rust models write the reference's 120 tokens; the C++ model's logits are within $1.2 \times 10^{-5}$ of PyTorch's at \texttt{-O2} and $2.4 \times 10^{-5}$ with \texttt{-ffast-math}. 8-bit weights keep every token and cost 0.0003 of loss; SMALL matches 2 of 56 tokens and costs 0.41. A file with keys and values swapped loads and fails parity; a stale file is served silently unless the loader is told its digest; a truncated file stops a checked reader and fills an unchecked one with zeros.
+\item \textbf{Measured, and only on this laptop.} PyTorch's cached loop takes 0.8 to 1.6\,ms per token, the C++ model 0.4\,ms at \texttt{-O2} and under 0.1 with \texttt{-ffast-math}, the Rust model 0.13 to 0.18; the gains multiplied predict a third of the measured combination; the C++ process takes 7\,MB, PyTorch's 240.
+\item \textbf{Not measured here.} Any batch in the C++ model, any accelerator, any model larger than 13 million parameters.
+\end{itemize}
+
+\begin{omsources}
+\item GCC 11.4 manual, ``Options that control optimization'': \texttt{-O3}, \texttt{-ffast-math}, \texttt{-funsafe-math-optimizations}, \texttt{-fassociative-math}, \texttt{-ffp-contract}; accessed 2026-11-07.
+\item The rustc book, ``Codegen options'': \texttt{opt-level}, \texttt{target-cpu}, and \texttt{-O} as an alias for \texttt{opt-level=3}; accessed 2026-11-07.
+\item The Rust standard library documentation, module \texttt{std::simd}, a nightly-only API; accessed 2026-11-07.
+\item PyTorch 2.15 documentation, \texttt{torch.nn.GELU}: the exact form by default, the tanh form on request; accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:fast-model:1}
+From the six integers of the header, compute the length of BASE's file and of SMALL's (64 wide, 2 heads, 2 blocks, a block of 64). Then the length for a model 4096 wide with 32 blocks, a block of 4096 and a vocabulary of 128\,000, and how long reading it takes at 2\,GB per second.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:fast-model:2}
+Count the multiply-adds of one step of BASE at position 64: the four projections, the feed-forward, the head, and the attention. At 0.09\,ms per token, how many billion floating-point operations per second does the C++ model reach, and how many does PyTorch's cached loop reach at 1.1\,ms? What does the gap say about where PyTorch's time goes?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:fast-model:3}
+Write \texttt{matvec}'s dot product as eight running sums added at the end, and compile it at \texttt{-O3 -march=haswell} without \texttt{-ffast-math}. Compare its time with the one-sum version with and without the flag. Do the tokens change? Why might the flag still be faster?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:fast-model:4}
+Profile 50 cached steps of BASE with \texttt{torch.profiler}. How many operator calls does a token take, what share of their own time is in matrix products, and which operators take the most? From the step's time without the profiler, estimate the overhead per call.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:fast-model:5}
+Run PyTorch's cached loop on batches of 1, 4, 16 and 64 copies of the prompt. How does the time per step grow, and at which batch does the time per token and sequence fall below the C++ model's at one sequence? What does that mean for a server?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:fast-model:6}
+Write a C++ program that includes \texttt{lab/engine/forward.hpp} and times each step of a full block separately, best of 50 runs. How does the time grow with the position, and why so little at this size? What is odd about position 0?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:fast-model:7}
+Compile the Rust model with \texttt{-O}, \texttt{-C opt-level=3} and with \texttt{-C target-cpu=haswell} added. What changes, and why does \texttt{-O} equal \texttt{opt-level=3}? What would it take for the Rust model to match the C++ model with \texttt{-ffast-math}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:fast-model:8}
+Export untrained models of BASE's shape 64, 128, 256 and 512 wide, and time each in PyTorch's cached loop and in the C++ model. How does each program's time grow with the parameters? Explain how the C++ model's time per parameter changes from 128 to 256 and 512 with the sizes of the weights and of the processor's caches.
+\end{exercise}
+
+\section{Problem: The laptop report}
+
+\begin{problem}[{Weekend problem --- The laptop report}]\label{pb:inf:fast-model:1}
+We write the report a team would act on: from each configuration's row to a named result, the fastest honest configuration on this machine, with its time per token, its memory and its loss, each with a bound on its noise. \texttt{pb\_report.py} times four configurations in five separate processes each and measures each process's peak memory.
+
+\medskip\noindent\textbf{Part I --- Noise.}
+\begin{enumerate}
+\item For each configuration, give the median of the five processes and the spread, the largest minus the smallest over the median. Which configuration is the noisiest, and why would PyTorch's be noisier than a C++ program's?
+\item The runs of \cref{lst:inf:fast-model:baseline,lst:inf:fast-model:cached,lst:inf:fast-model:quant,lst:inf:fast-model:smaller} measured the no-cache row four times. What range did it span, and what does that say about a gain of 10\,\% claimed from one run?
+\item How many runs would you need before claiming that Rust is slower than the C++ model with \texttt{-ffast-math}, given the spreads you measured?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Memory.}
+\begin{enumerate}[resume]
+\item Account for the C++ process's peak: the weights, the cache, and the rest. Why is PyTorch's process about 30 times larger?
+\item At the full block the cache holds $2 \times 4 \times 128 \times 128$ floats. How large is it, and at what block length would it equal the weights?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Loss.}
+\begin{enumerate}[resume]
+\item The C++ model's logits differ from PyTorch's by at most $2.4 \times 10^{-5}$. Show that a log-softmax changes by at most twice the largest change in a logit, and bound the change in validation loss.
+\item Which configurations need their loss measured, and which inherit BASE's through the exact branch of the acceptance test?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The report.}
+\begin{enumerate}[resume]
+\item Name the fastest honest configuration, with its median time, spread, peak memory and loss bound.
+\item Give its speed-up over the first row and over PyTorch's cached loop, each as a range from the noise.
+\item List what the report must say it did not measure: batch, model size, other machines, and anything else.
+\item A colleague proposes to ship SMALL in C++, at about 0.01\,ms per token. Answer with the acceptance test.
+\item Which numbers in your report are exact, which measured on this laptop, and which assumptions?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:fast-model:1}
+A small model is slow at one sequence in PyTorch on a CPU. What do you measure first, and in what order would you try to make it faster?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:fast-model:2}
+You have rewritten a model's forward pass in C++. How do you prove it is correct, and what tolerance do you accept?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:fast-model:3}
+Why does \texttt{-ffast-math} make a dot product several times faster, and what does it cost? How would you get most of the gain without it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:inf:fast-model:4}
+Design a format for exporting weights to an engine. What goes in the header, and how do you protect against a stale or damaged file?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, research}]\label{iq:inf:fast-model:5}
+Three optimisations give 2.4, 13 and 2.3 times alone. What will they give together, and how do you report it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:fast-model:6}
+When does a hand-written engine beat a framework, and when does the framework win?
+\end{interviewq}

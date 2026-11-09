@@ -1,0 +1,331 @@
+\chapter{Reading a Training Run}\label{ch:pre:reading-a-training-run}
+
+Five runs of the same healthy recipe, differing only in their seed, end with held-out losses from 3.137 to 3.163. Their training losses, logged at every update, jump by 0.1 from one update to the next, and their gradient norms fall after warmup, then nearly double for the rest of the run. Nothing in that is a fault. A reader who has not seen it will take the noise for a regression, the late rise of the norm for an instability, and a real fault, smoothed away, for nothing at all.
+
+This chapter learns what a healthy run looks like, from runs of our own. It builds a log, measures what it costs, and reads each signal in turn: the loss, the gradient norms and the size of each update, the activations, the losses on each domain, and the time an update takes. Then it runs five seeds to get the width of each signal, checks which shapes keep at two other sizes, and packs the tools into the lab. \Cref{ch:pre:when-a-run-goes-wrong} breaks runs on purpose and diagnoses them from these signals.
+
+\begin{remark}[What these runs are]\label{rem:pre:reading-a-training-run:scale}
+The runs of this chapter are G3, the run tier of this book: a GPT of width 64 with 4 heads and 2 blocks, 171\,264 parameters, trained on Book~5's base corpus with the recipe of \cref{ch:pre:optimisers-and-schedules-in-practice}: AdamW at a peak of $8 \times 10^{-3}$ with weight decay 0.1, 100 updates of warmup, a cosine down to a tenth of the peak, a clip at 1.0, and 2\,000 updates of 16 windows of 64 tokens. A run takes a little over a minute. The held-out loss is measured on 65\,536 tokens of the validation text, drawn from every domain. The last sections also train G2 (width 48, 110\,016 parameters) and G5 (width 128, 8 heads and 4 blocks). All the numbers come from these runs on our synthetic corpus, not from a large model.
+\end{remark}
+
+\section{What to log and what it costs}\label{sec:pre:reading-a-training-run:log}
+
+A run's log is the only record of what happened between its start and its end. The first listing writes it in the simplest form that tools can read: one line of JSON per update, holding the update's number and its metrics. Reading it back gives one array per metric, with NaN where a line does not hold the metric, so that metrics logged at different rates, the training loss at every update and the held-out loss every 250, share one index.
+
+\begin{definition}[Run log]\label{def:pre:reading-a-training-run:runlog}
+The \emph{run log}\index{run log} of a training run is the record it writes as it trains: for each update, or each chosen update, its number and the values of its metrics, as plain numbers, in a format other programs can read back.
+\end{definition}
+
+\omcode{code/pretraining/14-reading-a-training-run/steps/s01_jsonl.py}{1}{24}{A new file: the base corpus, the held-out tokens, G3 and the book's recipe.}\label{lst:pre:reading-a-training-run:setup}
+\omcode{code/pretraining/14-reading-a-training-run/steps/s01_jsonl.py}{27}{51}{Add the log, a writer of one JSON line per call, the reader that turns it into arrays, and the schedule.}\label{lst:pre:reading-a-training-run:runlog}
+\omcode{code/pretraining/14-reading-a-training-run/steps/s01_jsonl.py}{54}{90}{Add the training run, which logs the loss and the rate at every update and the held-out loss every 250, and read the log back.}\label{lst:pre:reading-a-training-run:jsonl}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s01_jsonl.txt}{Two thousand lines, about 70 bytes each. Every metric reads back as an array of 2\,000 values; the held-out loss falls from 3.976 at update 250 to 3.144 at the end.}
+
+The log costs 140 kilobytes for 2\,000 updates, and nothing measurable in time, as \cref{sec:pre:reading-a-training-run:time} shows. The metric is written with \texttt{loss.item()}, a Python number. Writing \texttt{loss} itself is the commonest logging bug, and JSON would refuse it, so the bug usually appears in another form: the losses kept in a list, to be averaged or plotted later. The next listing does that in a child process capped at 1\,GiB above what it holds when it starts, keeping each loss as a number, as the tensor, and as a detached tensor, which holds no graph.
+
+\omcode{code/pretraining/14-reading-a-training-run/steps/s02_tensor.py}{1}{15}{A new file: the imports, and the process's memory read from \texttt{/proc}.}
+\omcode{code/pretraining/14-reading-a-training-run/steps/s02_tensor.py}{18}{42}{Add G3 trained in a child process under a memory cap, keeping each update's loss in one of three forms and printing its resident memory.}\label{lst:pre:reading-a-training-run:tensorchild}
+\omcode{code/pretraining/14-reading-a-training-run/steps/s02_tensor.py}{45}{53}{Add the parent, which runs the three forms for 2\,000 updates and the detached tensor for 400, and prints how each child ended.}\label{lst:pre:reading-a-training-run:tensor}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s02_tensor.txt}{On this laptop, numbers keep the child near 390\,MiB. The tensor and the detached tensor grow by about 2\,MiB an update until the cap kills the child; \texttt{malloc\_trim} gives most of it back.}
+
+\begin{failure}{crashes}{A log that keeps the loss tensor}\label{brk:pre:reading-a-training-run:tensor}
+Each update appends its loss tensor to a list. The process grows by about 2\,MiB an update, and the run dies between updates 400 and 600 with an allocation error, far from the line that caused it: PyTorch cannot find 2\,162\,688 bytes, the logits of one batch, $1\,024 \times 528$ numbers of 4 bytes. The usual explanation, that the tensor keeps the update's graph alive, is not what happens here: the graph's saved activations are freed by \texttt{backward()}, and a detached tensor, which has no graph, grows the same. Each kept loss is 4 bytes of storage allocated in the middle of the megabytes of activations the update allocates and frees, and the allocator cannot return those pages to the system while a live 4 bytes sits among them: \texttt{malloc\_trim}, which the C library documents as releasing every whole free page, gives back 786\,MiB of the 1\,135 held at 400 updates. Whatever the mechanism, the rule is the same: log numbers, with \texttt{.item()}, never tensors. The lab's log refuses anything else.
+\end{failure}
+
+\section{The loss}\label{sec:pre:reading-a-training-run:loss}
+
+The training loss of an update is the mean over the 1\,024 targets of one batch, and each batch is a fresh draw of 16 windows. Part of what the logged curve shows is the model, and part is the batch. The next listing measures the second part: it takes the final model, which no longer changes, scores it on 200 fresh batches, and compares the spread with that of the last 200 logged losses.
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s03_noise.py}{80-93}{Change \cref{lst:pre:reading-a-training-run:jsonl}: after the run, the spread of the last 200 logged losses, and of the final model's loss on 200 fresh batches, with two predictions of it.}\label{lst:pre:reading-a-training-run:noise}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s03_noise.txt}{The logged loss spreads by 0.093 at the end of the run, and a model that no longer changes spreads by 0.088 on fresh batches: the noise is the batch. The windows predict it; the tokens, taken as independent, do not.}
+
+Almost all the noise at the end of the run is the batch: a frozen model scored on fresh batches spreads by 0.088, the run's own losses by 0.093. The spread is that of 16 independent windows, $\mathrm{sd}(\text{window})/\sqrt{16} = 0.099$, and not that of 1\,024 independent tokens, which would be 0.059. Tokens in one window share a document, a domain and a subject, so they are easy or hard together. Two consequences follow. A change of 0.05 between two updates means nothing, and so does a change of 0.05 between two runs' last losses. And a batch four times larger halves the noise, while a window four times longer does not.
+
+The usual remedy is to smooth. An exponential moving average replaces each value by $m_t = \beta m_{t-1} + (1 - \beta) x_t$, divided by $1 - \beta^{t+1}$ so that the first values are not pulled towards the zero it starts from. On a trend it lags by $\beta/(1-\beta)$ updates: 9 for $\beta = 0.9$, 99 for 0.99, 999 for 0.999.
+
+\begin{definition}[Smoothed loss]\label{def:pre:reading-a-training-run:smoothed}
+The \emph{smoothed loss}\index{smoothed loss} of a run is its logged training loss averaged over recent updates, by an exponential moving average or a window mean, to separate the trend from the batch-to-batch noise. Its smoothing constant sets how much noise it removes, how late it follows a change, and how small an event it hides.
+\end{definition}
+
+Smoothing removes noise and events alike. The next listing plants an event: one update, at 1\,200, with 40 times its rate, a bug of the kind \cref{ch:pre:when-a-run-goes-wrong} hunts. It trains the run with and without it, and looks at the difference through the raw loss and four smoothings.
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s04_smooth.py}{23-24,64-64,81-111}{Change \cref{lst:pre:reading-a-training-run:noise}: a rate multiplied at chosen updates, the moving average and the window mean, and a run with a spike at update 1\,200 compared with a clean one through five views.}\label{lst:pre:reading-a-training-run:smooth}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s04_smooth.txt}{The raw loss jumps by 2.39 and stays 0.1 above the clean run for 104 updates. An average with $\beta = 0.99$ shows a bump of 0.25, 48 updates late; with 0.999, 0.057, never 0.1 above.}
+
+\begin{failure}{wrong}{A smoothing that hides the spike}\label{brk:pre:reading-a-training-run:smooth}
+A dashboard shows the training loss through a moving average with $\beta = 0.999$, because the raw curve looked too noisy. One update runs at 40 times its rate. The raw loss jumps by 2.4 and the run spends about a hundred updates recovering; the dashboard shows a rise of 0.057 spread over a thousand updates, below the noise of the curve it replaced, and nobody looks. The run ends 0.021 above the clean one, within what a seed moves, so the final number does not show it either. The spike was the only trace of a bug that will fire again. Plot the raw loss under the smoothed one, keep the largest raw loss of each window in the log, and choose the smoothing for the question: 0.9 to see events, 0.99 to see trends.
+\end{failure}
+
+\begin{omfigure}\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5cm,xmin=1185,xmax=1495,ymin=-0.2,ymax=2.5,
+  xlabel={update},ylabel={loss above the clean run},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},
+  legend style={font=\footnotesize,at={(0.97,0.97)},anchor=north east,draw=none},legend cell align=left,
+  ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[omDef,thick] table[x=update,y=raw]{figdata/pretraining/14-reading-a-training-run/spike.csv};
+\addplot[omProp,thick,dashed] table[x=update,y=ema99]{figdata/pretraining/14-reading-a-training-run/spike.csv};
+\addplot[omThm,thick,dotted] table[x=update,y=ema999]{figdata/pretraining/14-reading-a-training-run/spike.csv};
+\legend{raw,{EMA, $\beta = 0.99$},{EMA, $\beta = 0.999$}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The training loss of the spiked run minus that of the clean run, every 10 updates from 1\,192, raw and through two moving averages. The raw loss shows the spike and its hundred-update recovery; $\beta = 0.99$ a late bump; $\beta = 0.999$ almost nothing. Data: \texttt{fig\_reading.py}, from the output of \cref{lst:pre:reading-a-training-run:smooth}.}\label{fig:pre:reading-a-training-run:spike}
+\end{omfigure}
+
+\section{Gradient norms and update ratios}\label{sec:pre:reading-a-training-run:norms}
+
+The loss says how well the model does; the gradient and the update say what the optimiser is doing to it. \Cref{ch:pre:clipping-accumulation-and-batch-size} logged the \omterm{def:pre:clipping-accumulation-and-batch-size:global}{global gradient norm} before the clip, and showed that a norm logged after the clip is flat at the threshold whenever the clip acts: log it before. The next listing logs, at every update, the global norm before the clip, the norm of each part of the model's gradient, and the \emph{update-to-weight ratio} of each part, the size of the update divided by the size of the weights, as Book~3 defined it. The parts are the embeddings, the attention, the feed-forward layers, the layer norms and the head.
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s05_norms.py}{54-63,71-71,81-83,85-88,96-107}{Change \cref{lst:pre:reading-a-training-run:jsonl}: split the parameters into five parts, log each part's gradient norm and update ratio, and summarise them by phase of the run.}\label{lst:pre:reading-a-training-run:norms}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s05_norms.txt}{The norm peaks at 27 in warmup, falls to 0.44 and climbs back to 0.77. The update ratios fall from a few $10^{-2}$ in warmup to about $2 \times 10^{-3}$ at the end, the layer norms' several times below the rest.}
+
+Three shapes are in this table, and each has a reason. The norm is 27 at update 31, early in warmup, while the rate is still small and the untrained model's errors are large; the clip cuts those updates, but only 4\,\% of warmup. It then falls below 0.5 while the loss falls fast, and rises again, to 0.77, as the rate decays: \cref{ch:pre:clipping-accumulation-and-batch-size} found the same rise on G2. A smaller rate leaves the weights in sharper regions of the loss, where gradients are larger, and the noise of each batch's gradient does not shrink with the rate. A rising norm in the second half of a decaying schedule is the healthy shape here, not a warning.
+
+The update ratios follow the rate. AdamW moves each weight by about the rate times a factor of at most one, so a part's ratio is about the rate over the typical size of its weights: high in warmup, when the rate climbs on small weights, and ten times lower at the end, when the rate is a tenth of its peak. The parts differ by the size of their weights, not by how much they learn: the layer norms' gains sit near 1, much larger than a weight of a linear map, so the same step is a smaller ratio. A ratio that does not fall when the rate falls, or one part's ratio leaving the others, is what to watch. Exercise~\ref{exo:pre:reading-a-training-run:4} measures the factor.
+
+\section{Activations}\label{sec:pre:reading-a-training-run:activations}
+
+Weights and gradients are not the only state of a run. The values that flow through the model, the activations, can grow over a run until the arithmetic overflows, or collapse to a constant that carries nothing. PyTorch reads them with forward hooks, functions that a module calls after its \texttt{forward} has computed an output, as Book~3 showed. The next listing adds hooks to the attention, the feed-forward layers and the output of each block, and records the mean, the standard deviation and the largest absolute value of each output, on one update in 100.
+
+\begin{definition}[Activation statistic]\label{def:pre:reading-a-training-run:activation}
+An \emph{activation statistic}\index{activation statistic} is a summary of the values a module outputs during a forward pass, such as their mean, standard deviation or largest absolute value, logged during training to follow the scale of what flows through the model.
+\end{definition}
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s06_activations.py}{54-78,97-98,105-105,116-117,122-122,126-126,129-135}{Change \cref{lst:pre:reading-a-training-run:norms}: hooks that record each watched output's statistics while switched on, on for one update in 100 and off for the evaluation.}\label{lst:pre:reading-a-training-run:activations}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s06_activations.txt}{The first block's feed-forward layer writes most of the stream: its output's spread reaches 4.65 at update 500 and falls to 2.47 by the end, with values up to 28. The attention outputs stay under 0.7.}
+
+The residual stream of this model is written mostly by the first feed-forward layer: its output's standard deviation is 4.65 at update 500, against 0.07 for the first attention, and the stream after the first block, at 4.74, is mostly that. The second block adds little to the spread. The scale rises fast early, then falls back to 2.6 as weight decay and the falling rate act; its largest values, near 28, are about six standard deviations out, which is ordinary for a few outlier dimensions. Nothing grows without bound, and nothing collapses: that is the healthy shape here. The hooks are switched off before the evaluation. Left on, the evaluation's forward passes, on other data, overwrite what the update recorded: a first draft of this listing logged 23 hooked updates instead of 20 for that reason.
+
+\section{Per-domain losses}\label{sec:pre:reading-a-training-run:domains}
+
+The held-out loss is a mean over domains, and a mean can hide a domain that stops improving. Book~5 defined the per-domain loss; the next listing logs it every 250 updates, on the first 16\,384 held-out tokens of each of the six subjects of the base corpus.
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s07_domains.py}{25-28,79-79,85-93}{Change \cref{lst:pre:reading-a-training-run:jsonl}: the held-out tokens of each domain, evaluated with the held-out loss, and a table of their fall.}\label{lst:pre:reading-a-training-run:domains}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s07_domains.txt}{Every domain improves throughout. Biology starts highest and falls least, 0.77 against about 0.9 for the others, and does more of its falling late.}
+
+\begin{omfigure}\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.4cm,xmin=200,xmax=2050,xlabel={update},ylabel={held-out loss},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},
+  legend style={font=\footnotesize,at={(1.02,1)},anchor=north west,draw=none},legend cell align=left,
+  ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=update,y=math]{figdata/pretraining/14-reading-a-training-run/domains.csv};
+\addplot[omProp,thick,mark=square*,mark size=1.2pt] table[x=update,y=physics]{figdata/pretraining/14-reading-a-training-run/domains.csv};
+\addplot[omThm,thick,mark=triangle*,mark size=1.5pt] table[x=update,y=biology]{figdata/pretraining/14-reading-a-training-run/domains.csv};
+\addplot[omMeth,thick,mark=diamond*,mark size=1.5pt] table[x=update,y=chemistry]{figdata/pretraining/14-reading-a-training-run/domains.csv};
+\addplot[gray,thick,mark=o,mark size=1.4pt] table[x=update,y=earth]{figdata/pretraining/14-reading-a-training-run/domains.csv};
+\addplot[black,thick,dashed,mark=x,mark size=1.6pt] table[x=update,y=quant]{figdata/pretraining/14-reading-a-training-run/domains.csv};
+\legend{maths,physics,biology,chemistry,earth,quant}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Held-out loss of each domain of the base corpus every 250 updates of one G3 run. The domains fall together; biology stays highest and falls least. Data: \texttt{fig\_reading.py}, from the output of \cref{lst:pre:reading-a-training-run:domains}.}\label{fig:pre:reading-a-training-run:domains}
+\end{omfigure}
+
+All the domains fall, and they keep nearly the same order, with quantitative finance lowest and biology highest throughout: the mean is not hiding anything here. Biology is the hard one, at 3.45 at the end against 2.94 for quantitative finance, and the only one that does half of its falling after update 1\,000. The useful number is not each domain's level, which depends on its text, but its slope: a domain whose loss stops falling while the others fall has run out of data, as \cref{ch:pre:mixing-shards-and-streams} staged, or is being drowned by the others.
+
+The domains also explain part of the training loss's noise. Each batch draws 16 windows from the whole corpus, so its mix of domains varies, and a batch with three biology windows is harder than one with none. The next listing records each batch's mix by drawing the window starts itself, as \texttt{batch} does, and fits the logged loss of the last 1\,000 updates on a trend and the mix.
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s08_batch_mix.py}{10-10,15-15,26-27,69-72,78-78,86-108}{Change \cref{lst:pre:reading-a-training-run:noise}, dropping its import of \texttt{batch}: draw the windows' starts, record the share of each domain in each batch, and fit the loss on a trend and the mix.}\label{lst:pre:reading-a-training-run:mix}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s08_batch_mix.txt}{The trend explains 0.607 of the loss's variance over the last 1\,000 updates; the batch's mix of domains adds 0.058. A batch of biology costs 0.43 more than one of maths.}
+
+The mix explains 0.058 of the variance, about 15\,\% of what the trend leaves. The rest is which windows within each domain the batch drew. This is the reason to judge a change of the loss by its smoothed value over many batches and not by one batch, and the reason why runs on a stream that groups domains, \cref{ch:pre:mixing-shards-and-streams}'s manifest-order failure, have a loss curve with steps in it.
+
+\section{Time per step}\label{sec:pre:reading-a-training-run:time}
+
+A run's log should also say where its time goes: a step that slows down is a fault as real as a loss that rises, and on a cluster it is often the first sign of one. Book~7 profiles a step down to its kernels; a \omterm{def:pre:reading-a-training-run:runlog}{run log} needs only a few clocks. The next listing times each update, the fetch of its batch, the logging work inside it, and each evaluation.
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s09_time.py}{4-4,105-132,138-148}{Change \cref{lst:pre:reading-a-training-run:activations}: a clock around each update, its batch, its logging work and each evaluation, logged on lines of their own, and a breakdown of the run's time.}\label{lst:pre:reading-a-training-run:time}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s09_time.txt}{Measured on this laptop: an update takes 34.0 ms, of which fetching its batch takes 0.20 ms and the logging work 1.63 ms, 4.8\,\%. An evaluation every 250 updates adds 8.0\,\% to the updates' time.}
+
+The clocks say where to look when a run slows down. The batch is nearly free here, under 1\,\% of the update, because the corpus sits in memory as one tensor; a run that reads \omterm{def:pre:mixing-shards-and-streams:shard}{shards} from storage, as \cref{ch:pre:mixing-shards-and-streams}'s streams do, has a data time that can grow, and a step that waits on its loader shows it there first. The logging work, the norms, the clone of the weights and the ratios, costs under 5\,\%, and the hooks add 1.9 ms on the one update in a hundred where they record. The evaluation is the largest of the three: 8\,\% of the run for one held-out loss every 250 updates, which is why large runs evaluate a fixed, small set and less often than they log. Each clock is a metric like the loss: on every line of the log, it shows a slow machine, a stalling loader or an evaluation that grew, from the update where it starts.
+
+Logging every update is cheap, and logging less can hide what matters. Large runs often guard against a bad update by skipping it: an update whose gradient is not finite, from an overflow in 16-bit arithmetic or a corrupt batch, is dropped and the run goes on. The next listing plants 40 such faults in the second half of a run, at random updates, and logs every 100 updates, as runs that log sparsely do.
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s10_skip.py}{2-2,24-25,64-64,73-80,83-84,89-96}{Change \cref{lst:pre:reading-a-training-run:jsonl}: 40 planted gradient overflows, a guard that skips an update whose norm is not finite and counts it, and a log of every 100 updates.}\label{lst:pre:reading-a-training-run:skip}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s10_skip.txt}{Every logged loss is finite and the run ends at 3.1480, against 3.144 without faults. Only the counter shows that 40 updates were skipped.}
+
+\begin{failure}{wrong}{A sparse log that misses the skipped updates}\label{brk:pre:reading-a-training-run:skip}
+The run skips 40 updates whose gradient overflowed, and its log, written every 100 updates, holds 20 finite losses and a final held-out loss 0.004 from the clean run's. By the log, nothing happened. But a gradient that overflows at random is a hardware fault, a corrupt \omterm{def:pre:mixing-shards-and-streams:shard}{shard} or a numerical instability, and each of these grows: the guard hides it until it fires on every update. The fix costs one number: a counter of skipped updates, and of non-finite values, logged with every line, so that a sparse log carries the sum of what happened between its lines. The same holds for every rare event, a clip, a retry, a slow step: log its count, not its last value.
+\end{failure}
+
+\section{A healthy run's signature}\label{sec:pre:reading-a-training-run:healthy}
+
+Everything so far came from one run. To tell a fault from noise, the reader needs the width of each signal across runs that are all healthy. The next listing trains five seeds with every metric logged, and keeps, for each metric at each update, the lowest, the median and the highest value of the five.
+
+\begin{definition}[Health band]\label{def:pre:reading-a-training-run:band}
+The \emph{health band}\index{health band} of a metric is the range it takes, at each update, across several runs of the same recipe that differ only in their seed. A new run of the recipe is judged against it: how far outside the band it goes, and for how long.
+\end{definition}
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s11_seeds.py}{126-144}{Change \cref{lst:pre:reading-a-training-run:activations}: the moving average, the band across runs, and the largest jump of the norm over its recent median.}\label{lst:pre:reading-a-training-run:band}
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s11_seeds.py}{146-168}{Add five seeds, a table of the band at six updates, and the series that the charts draw.}\label{lst:pre:reading-a-training-run:seeds}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s11_seeds.txt}{From update 250 on, the five seeds' smoothed losses stay within 0.07 of each other, and their held-out losses end 0.026 apart. No norm jumps to more than 1.44 times its recent median after update 200. From update 500 on, the attention's update ratio stays between 1.7 and 2.3 times the rate.}
+
+\begin{omfigure}\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.4cm,xmin=0,xmax=2050,ymin=2.9,ymax=5.0,xlabel={update},ylabel={training loss},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},
+  legend style={font=\footnotesize,at={(0.97,0.97)},anchor=north east,draw=none},legend cell align=left,
+  ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[name path=hi,draw=none,forget plot] table[x=update,y=high]{figdata/pretraining/14-reading-a-training-run/band.csv};
+\addplot[name path=lo,draw=none,forget plot] table[x=update,y=low]{figdata/pretraining/14-reading-a-training-run/band.csv};
+\addplot[omDef!25,forget plot] fill between[of=hi and lo];
+\addplot[omDef,thick] table[x=update,y=median]{figdata/pretraining/14-reading-a-training-run/band.csv};
+\addplot[omProp,only marks,mark=*,mark size=1pt] table[x=update,y=raw]{figdata/pretraining/14-reading-a-training-run/band.csv};
+\legend{{smoothed, median of five seeds},{raw, seed 1}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The \omterm{def:pre:reading-a-training-run:band}{health band} of the training loss: the moving average ($\beta = 0.99$) of five seeds, lowest to highest shaded, median drawn, and the raw loss of seed~1 at every 50th update. The raw points stray far outside a band that is a few hundredths wide. Data: \texttt{fig\_reading.py}, from the output of \cref{lst:pre:reading-a-training-run:seeds}.}\label{fig:pre:reading-a-training-run:band}
+\end{omfigure}
+
+\begin{omfigure}\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.6cm},width=6.6cm,height=4.8cm,
+  xmode=log,xmin=4,xmax=2200,xlabel={update},
+  tick label style={font=\footnotesize},label style={font=\footnotesize},
+  ymajorgrids,grid style={gray!25},table/col sep=comma]
+\nextgroupplot[ylabel={gradient norm, EMA 0.9},ymin=0,ymax=4.5]
+\addplot[name path=nh,draw=none] table[x=update,y=norm_high]{figdata/pretraining/14-reading-a-training-run/norms.csv};
+\addplot[name path=nl,draw=none] table[x=update,y=norm_low]{figdata/pretraining/14-reading-a-training-run/norms.csv};
+\addplot[omDef!25] fill between[of=nh and nl];
+\addplot[omDef,thick] table[x=update,y=norm_median]{figdata/pretraining/14-reading-a-training-run/norms.csv};
+\draw[gray,dashed] (axis cs:100,0) -- (axis cs:100,4.5);
+\nextgroupplot[ylabel={attention update ratio / rate},ymin=0,ymax=30]
+\addplot[name path=rh,draw=none] table[x=update,y=ratio_high]{figdata/pretraining/14-reading-a-training-run/norms.csv};
+\addplot[name path=rl,draw=none] table[x=update,y=ratio_low]{figdata/pretraining/14-reading-a-training-run/norms.csv};
+\addplot[omProp!25] fill between[of=rh and rl];
+\addplot[omProp,thick] table[x=update,y=ratio_median]{figdata/pretraining/14-reading-a-training-run/norms.csv};
+\draw[gray,dashed] (axis cs:100,0) -- (axis cs:100,30);
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{The \omterm{def:pre:reading-a-training-run:band}{health bands} of the gradient norm before the clip (moving average, $\beta = 0.9$) and of the attention's update ratio divided by the rate, five seeds, on a log scale of updates; the dashed line ends warmup. Data: \texttt{fig\_reading.py}, from the output of \cref{lst:pre:reading-a-training-run:seeds}.}\label{fig:pre:reading-a-training-run:norms}
+\end{omfigure}
+
+The band is narrow where it matters. After warmup, the smoothed losses of five seeds stay within a few hundredths of each other, while one raw loss strays by 0.1 at every update: the band of a smoothed metric is far narrower than the noise of the raw one, which is the reason to compare smoothed values with a band and not raw values with each other. The held-out losses end 0.026 apart, the size of effect below which one run of each arm cannot tell two recipes apart, as \cref{ch:pre:optimisers-and-schedules-in-practice} found. The gradient norm has the same shape in every seed: high in warmup, lowest around update 500, then rising. And the attention's update ratio, divided by the rate, stays between 1.7 and 2.3 from update 500 to the end, while the rate falls tenfold: the ratio carries the schedule, and nothing else.
+
+What answers the opening's question, how often the norm spikes for no reason, is the second line: in five healthy seeds, after warmup, no update's norm reached more than 1.44 times the median of the hundred before it, and the five seeds' largest jumps lie between 1.27 and 1.44. Here, a jump of twice the recent norm is not noise.
+
+Bands are measured at one size, and a reader will apply them at another. The next listing reruns the same log at G2 and G5, and G3 again, and prints one row of the same quantities for each.
+
+\omcodes{code/pretraining/14-reading-a-training-run/steps/s12_scale.py}{23-24,94-94,147-161}{Change \cref{lst:pre:reading-a-training-run:seeds}: the model becomes part of the recipe, and G2, G3 and G5 are trained and summarised in one row each.}\label{lst:pre:reading-a-training-run:scale}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s12_scale.txt}{At every size the norm is lowest mid-run and rises by the end, and the update ratio stays between 1.58 and 2.36 times the rate. The levels move: G5's norm is about half of G3's, its last block's activations are six times wider, its largest jump is 4.83, and it ends at 3.6398, worse than G3's 3.1436.}
+
+Two shapes keep across an eightfold range of parameters. The norm falls to its lowest in the middle of the run and rises by a quarter to two fifths as the rate decays, at every size. The update ratio over the rate stays between 1.6 and 2.4 at every size, at both ends of the run: it is a property of AdamW, which moves each weight by about the rate whatever its gradient, more than of the model. These two can be carried to a new size as they are.
+
+The levels do not keep, and one row is not healthy at all. G5's norm is half of the smaller models', its last block's outputs reach a standard deviation of 29 where G3's reach 5, and its largest norm jump, 4.83, would trip the rule of thumb of the last section. Its held-out loss says why: G5, five times G3's parameters on the same 2\,000 updates, ends at 3.6398, half a nat worse than G3. The recipe's peak of $8 \times 10^{-3}$ was chosen on G3 in \cref{ch:pre:optimisers-and-schedules-in-practice}, and it is too hot for G5, whose wider layers take larger steps for the same rate. This is the same finding as that chapter's, from the other side: a recipe tuned at one size is not tuned at another. There the lab's old peak was too low for G3; here G3's peak is too high for G5. \Cref{ch:pre:from-small-to-large} measures which settings carry from one size to the next and how to check them. For reading runs, the lesson is narrower: a band is measured at the size of the run it judges, and a jump that is a fault at G3 may be how a mistuned G5 trains.
+
+\section{The lab's run log}\label{sec:pre:reading-a-training-run:lab}
+
+The chapter's tools become a lab module, \texttt{lab.runlog}, which Book~8's trainer, Book~9's post-training runs and Book~11's agents call. \texttt{RunLog} writes one JSON line per call, works as a context manager, and refuses a metric that is not a plain number, which turns the crash of \cref{brk:pre:reading-a-training-run:tensor} into an error at its cause. \texttt{read\_log} reads a log back as arrays; \texttt{ema} smooths with the bias correction; \texttt{HookStats(model)} watches every block by default; \texttt{band} gives the lowest, median and highest value across runs; \texttt{excursion} measures how far a run leaves a band, in band widths; and \texttt{write\_csv} writes chart data, as this chapter's figure script does. Its tests are in \texttt{code/lab/tests/test\_runlog.py}.
+
+\begin{definition}[Training dashboard]\label{def:pre:reading-a-training-run:dashboard}
+A \emph{training dashboard}\index{training dashboard} is the set of charts and checks through which a run is watched while it trains: each metric of its \omterm{def:pre:reading-a-training-run:runlog}{run log} drawn against the update, beside the \omterm{def:pre:reading-a-training-run:band}{health band} of the recipe, with the excursions outside the band flagged.
+\end{definition}
+
+The last listing uses the module to make the check a dashboard makes, with no chart. It builds the band of five G2 runs of 1\,000 updates, then measures a sixth seed against it, and the same seed with a rate spike at update 601.
+
+\omcode{code/pretraining/14-reading-a-training-run/steps/s13_lab.py}{1}{14}{A new file: the base corpus, G2, the book's peak and a directory for the logs.}
+\omcode{code/pretraining/14-reading-a-training-run/steps/s13_lab.py}{17}{41}{Add G2 for 1\,000 updates of the book's recipe, logged through \texttt{lab.runlog}.}\label{lst:pre:reading-a-training-run:labrun}
+\omcode{code/pretraining/14-reading-a-training-run/steps/s13_lab.py}{44}{55}{Add three smoothed views of a log, the band of five seeds, and the excursions of a sixth seed, healthy and spiked.}\label{lst:pre:reading-a-training-run:lab}
+\omoutput{code/pretraining/14-reading-a-training-run/outputs/s13_lab.txt}{The healthy sixth seed never leaves the smoothed-loss band by more than one width; the spiked one leaves it by 1.86 widths, 22 updates after the spike, and stays out for 352 updates. The healthy seed is already out of the norm band for 46 updates and out of the ratio band for 114.}
+
+The \omterm{def:pre:reading-a-training-run:smoothed}{smoothed loss} does what the dashboard needs. A healthy sixth seed stays within one width of the band of five at every update after warmup, and the spike takes the spiked run 1.86 widths out, for 352 updates. The other two views fail in the opposite way: the healthy seed itself leaves the norm band by 8.54 widths at update 312 and the ratio band by 4.08 at update 545, long before any spike, and the two runs agree on these numbers because they are the same run up to update 600. A band of five smoothed norms is too narrow to judge a sixth, for the reason \cref{exo:pre:reading-a-training-run:7} proves: a sixth exchangeable run falls outside the range of five at a given update one time in three, and an average with $\beta = 0.9$ leaves the norm nearly as noisy as it was.
+
+The spike still shows in the norm and the ratio, as extra updates beyond the band, 117 against 46 and 148 against 114, but only by comparing with the healthy run, which a dashboard does not have. So each metric needs a threshold measured on healthy runs: how far a healthy seed strays from the band of the others, the largest such excursion over a few seeds, and an alarm only beyond it. For the loss here that threshold is about one width; for the norm it is more than eight, and a band that wide is no test at all. The next chapter turns from bands to the run's own recent past, which needs no other seeds and adapts to the size: \texttt{lab.runlog.Watch}, which \cref{ch:pre:when-a-run-goes-wrong} builds from the faults it stages.
+
+\begin{method}[Reading a run]\label{met:pre:reading-a-training-run:reading}
+Log numbers, never tensors, at every update: the training loss, the rate, the gradient norm before the clip, each part's update ratio, and counters of every rare event; every few hundred updates, the held-out loss on the whole and on each domain, and \omterm{def:pre:reading-a-training-run:activation}{activation statistics} with the hooks switched off for the evaluation; the time of each update and each evaluation. Before reading a run, run its recipe on a few seeds and keep the band of each metric. Read the \omterm{def:pre:reading-a-training-run:smoothed}{smoothed loss} against its band, with the raw loss beneath it, and the norm and the update ratio for their shapes: a peak in warmup, a rise as the rate decays, a ratio that follows the rate. Flag an excursion that lasts, not a point outside the band, and set each metric's threshold from how far a healthy seed strays from the band of the others. Measure the band again at each new size, because levels change with size even when shapes keep.
+\end{method}
+
+\begin{omsources}
+\item PyTorch, \texttt{torch.nn.Module.register\_forward\_hook}, in the documentation of version 2.15; the installed version is 2.14.0.
+\item The Linux man-pages project, \texttt{malloc\_trim(3)}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pre:reading-a-training-run:1}
+The log of \cref{lst:pre:reading-a-training-run:jsonl} takes about 70 bytes per update for three metrics. A large \omterm{def:pre:reading-a-training-run:runlog}{run logs} 40 metrics at every update for a million updates, at about 20 bytes per metric. How large is its log? It also logs \omterm{def:pre:reading-a-training-run:activation}{activation statistics}, three numbers for each of 200 modules, every 100 updates: how much does that add? Is either a reason to log less often?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:reading-a-training-run:2}
+Show that a moving average with constant $\beta$ of a series that rises by $a$ per update ends, once its start is forgotten, $a\beta/(1-\beta)$ below the series. In the middle of the run of \cref{lst:pre:reading-a-training-run:jsonl}, the loss falls by about 0.0006 per update. How far above the true trend does an average with $\beta = 0.99$ read, and with 0.999? Compare with the band's width at update 1\,000.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pre:reading-a-training-run:3}
+From the output of \cref{lst:pre:reading-a-training-run:noise}, predict the spread of the logged loss at the end of the run with 64 windows per batch instead of 16, and with windows of 256 tokens instead of 64. Which prediction can you trust, and why? How many updates must a window mean average to show a fall of 0.01 at two standard errors with 16 windows?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:reading-a-training-run:4}
+Run \texttt{exercises/ratio\_rule.py}. It trains G2 and logs, for the first attention's query, the update ratio and the root mean square of its weights. Compute $k = \text{ratio} \times \text{rms}(w) / \text{rate}$ by phase. What is $k$ for AdamW when every gradient keeps its sign, and why is it smaller here? What does that say about G5's ratio in \cref{lst:pre:reading-a-training-run:scale}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:reading-a-training-run:5}
+Run \texttt{exercises/hooks\_eval.py}, which trains G2 twice with the same seed and an evaluation every 100 updates, once with the hooks switched off for the evaluation and once left on. Do the two runs train the same model? What does the second log record, and how would a reader of its dashboard be misled?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pre:reading-a-training-run:6}
+Run \texttt{exercises/buffer.py}, which keeps each update's loss in a list of detached tensors, in a tensor allocated before the loop and filled in place, and in a list of numbers. Which grow? Explain the result with the mechanism of \cref{brk:pre:reading-a-training-run:tensor}. Why might a run want the buffer rather than \texttt{.item()} on a GPU?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:reading-a-training-run:7}
+A band made of $n$ healthy runs is the range of $n$ values at each update. If a new healthy run is exchangeable with them, the probability that it falls outside that range at a given update is $2/(n+1)$. Prove it, then run \texttt{exercises/band\_seeds.py}, which trains ten G2 seeds and counts how often each falls outside the band of $n$ others. Does the count match? What does it say about flagging single updates outside a band of five?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pre:reading-a-training-run:8}
+Run \texttt{exercises/detect.py}: a sixth G2 seed with update 601 at 1, 2, 5, 10, 20 and 40 times its rate, measured from that update on against the band of five seeds. What is the smallest spike that the \omterm{def:pre:reading-a-training-run:smoothed}{smoothed loss} shows by more than a band's width, and the smallest that the norm shows? Which view would you alert on, and with what threshold?
+\end{exercise}
+
+\section{Problem: Read this run}
+
+\begin{problem}[{Weekend problem --- Read this run}]\label{pb:pre:reading-a-training-run:1}
+A colleague hands you the log of a G2 run of 1\,000 updates, with the book's recipe as far as anyone knows, summarised every 100 updates, and the band of five healthy seeds of the recipe beside it. The rate is not in the log. Mean loss is the mean of the 100 training losses; norm and ratio, the attention query's update ratio, are medians.
+\begin{center}\small
+\begin{tabular}{lrrrrrr}
+updates & mean loss & healthy band & norm & healthy band & ratio ($10^{-3}$) & healthy band\\\hline
+1--100 & 5.252 & 4.971--5.228 & 0.406 & 0.428--0.493 & 36 & 34--45\\
+101--200 & 4.542 & 4.110--4.419 & 0.403 & 0.437--0.455 & 17 & 13--20\\
+201--300 & 4.293 & 3.992--4.152 & 0.444 & 0.402--0.433 & 11 & 8.1--18\\
+301--400 & 4.093 & 3.905--4.009 & 0.442 & 0.411--0.434 & 4.6 & 9.5--14\\
+401--500 & 3.968 & 3.836--3.922 & 0.448 & 0.423--0.466 & 2.4 & 8.8--12\\
+501--600 & 3.918 & 3.757--3.844 & 0.467 & 0.439--0.533 & 1.3 & 8.0--11\\
+601--700 & 3.874 & 3.641--3.770 & 0.483 & 0.470--0.593 & 1.5 & 6.2--7.6\\
+701--800 & 3.873 & 3.578--3.716 & 0.521 & 0.514--0.652 & 3.7 & 3.7--5.0\\
+801--900 & 3.897 & 3.521--3.639 & 0.534 & 0.572--0.708 & 7.5 & 2.3--3.2\\
+901--1000 & 3.884 & 3.463--3.594 & 0.511 & 0.612--0.759 & 11 & 1.6--1.9\\
+\end{tabular}
+\end{center}
+\begin{enumerate}
+\item Tabulate the run's mean loss minus the top of its band, row by row. Where does the gap shrink, where does it grow, and what does the run's own loss do after update 600?
+\item For each of the three metrics, list the rows where the run is outside the band, and by how many band widths.
+\item The update ratio of a healthy run follows the rate. What does this run's ratio say about its rate after update 600?
+\item Which single cause explains all three signals? What would you look at next, and what would you ask the colleague?
+\item Write the run's health report in five lines: what is normal, what is not, since when, the likely cause, and the next check.
+\end{enumerate}
+The named result is \emph{the run's health report}: each metric against its band, the first update where it leaves, and one cause that explains every excursion. \texttt{exercises/mystery.py} makes the log.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining, research}]\label{iq:pre:reading-a-training-run:1}
+What do you log in a training run, and how often?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{pretraining}]\label{iq:pre:reading-a-training-run:2}
+Your training loss jumps around by 0.1 from step to step. Is something wrong?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, research}]\label{iq:pre:reading-a-training-run:3}
+What is a healthy update-to-weight ratio?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, research}]\label{iq:pre:reading-a-training-run:4}
+How do you tell noise from a real change in a training curve?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining}]\label{iq:pre:reading-a-training-run:5}
+The gradient norm rises steadily through the second half of a run. Is the run diverging?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{pretraining, research}]\label{iq:pre:reading-a-training-run:6}
+A training process's memory grows slowly until it is killed after a few hours. How do you find out why?
+\end{interviewq}

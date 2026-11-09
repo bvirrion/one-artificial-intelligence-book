@@ -1,0 +1,422 @@
+\chapter{Data Loading at Scale}\label{ch:dt:data-loading-at-scale}
+
+A worker can spend half its time waiting for data while every loss curve looks healthy. Give three loader processes the same stream and the model
+trains on every window three times; nothing complains. Let one rank run out of shards before the others and the job hangs in a \omterm{def:dt:collectives-from-scratch:collective}{collective}. Data
+loading fails silently, so this chapter measures it first, then splits the data so that every window is read once, then sizes the queue and the
+cache in front of a slow store.
+
+\section{Measuring a data stall}\label{sec:dt:data-loading-at-scale:stall}
+
+Book~6 wrote a corpus into shards: files of tokens with a manifest that lists each shard's size and checksum. Here the shards are the starting point,
+and the question is how they reach a training step.
+
+\begin{definition}[Input pipeline]\label{def:dt:data-loading-at-scale:pipeline}
+The \emph{input pipeline}\index{input pipeline} of a training job is everything between stored data and the tensors a training step consumes:
+choosing which records to read, reading them, decoding and transforming them, and assembling them into batches.
+\end{definition}
+
+We write the sample corpus's first nine tenths into 30 shards of about 8\,000 tokens, with \texttt{lab.shards}, in a temporary directory that the step
+removes when it ends. A window is 33 tokens at a fixed offset in one shard: 32 inputs and their 32 next tokens.
+
+\omcode{code/distributed/10-data-loading-at-scale/steps/s01_shards.py}{1}{36}{A new file: the chapter's shards, and every window in them as a (shard, offset) pair.}\label{lst:dt:data-loading-at-scale:shards}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s01_shards.txt}{Real. 30 shards, 7\,521 windows, every checksum correct.}
+
+A window is read through a memory map of its shard file: the operating system brings in the pages that hold it. The training loop now asks the
+pipeline for a batch, and we time the two halves of each step apart.
+
+\begin{definition}[Data stall]\label{def:dt:data-loading-at-scale:stall}
+A \emph{data stall}\index{data stall} is time a training step spends waiting for its input: the pipeline has not yet produced the batch. The
+\emph{stall fraction} is the waiting time divided by the total step time.
+\end{definition}
+
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s02_stall.py}{1-2,5-6,9-11,13-13,18-18,33-57}{Change \cref{lst:dt:data-loading-at-scale:shards}: an \omterm{def:dt:data-loading-at-scale:pipeline}{input pipeline} that reads each batch when the step asks, and a training loop that times the wait apart from the work.}\label{lst:dt:data-loading-at-scale:stall}
+\omcode{code/distributed/10-data-loading-at-scale/steps/s02_stall.py}{60}{69}{Add to \cref{lst:dt:data-loading-at-scale:stall}: 200 steps on the shuffled windows.}\label{lst:dt:data-loading-at-scale:stallrun}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s02_stall.txt}{Timed on the laptop. Even from a local disk in the page cache, a fifth or more of each step is waiting.}
+
+The step trains for about 2.4\,ms and waits about 0.9\,ms, a stall above a quarter, with the shards on a local disk and, after the first read,
+in memory. Each window costs a memory map of its shard file, and eight of them per batch add up. Nothing in the training output shows it: the loss
+reaches 4.985 either way. Mohan and co-authors, measuring real training jobs, found the same blindness at scale and named the cost the \omterm{def:dt:data-loading-at-scale:stall}{data stall}.
+
+Now the storage is slower. A shared file system or an object store answers in milliseconds, not microseconds, and we inject 5\,ms per window.
+
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s03_slow.py}{13-13,26-28,34-34,37-37,70-73}{Change \cref{lst:dt:data-loading-at-scale:stall}: every window read waits 5\,ms more, as a slower storage tier would.}\label{lst:dt:data-loading-at-scale:slow}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s03_slow.txt}{Timed on the laptop. The stall swallows the step; the validation loss does not move.}
+
+Each batch now waits 40\,ms for its eight windows, and the stall rises to over 90\,\%: the step is a computation of about 3\,ms behind a wait of about 44. The
+validation loss is the same to the last bit, because the same windows arrive in the same order. That is the trap: every number a training dashboard
+shows is unchanged, and the run takes more than ten times longer. Time the wait, or you will not see it.
+
+\section{Loader processes}\label{sec:dt:data-loading-at-scale:processes}
+
+PyTorch's \texttt{DataLoader} can read in other processes. With a map-style dataset, which answers ``give me item $i$'', the training process sends
+lists of indices to the loader processes and receives batches back, so the reading overlaps the training.
+
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s04_workers.py}{12-12,35-50,83-84}{Change \cref{lst:dt:data-loading-at-scale:slow}: the same windows as a map-style dataset, read by 0, 1 or 3 loader processes.}\label{lst:dt:data-loading-at-scale:workers}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s04_workers.txt}{Timed on the laptop. Each loader process takes a share of the reading; three are not enough to hide 40\,ms per batch behind a 3\,ms step.}
+
+One loader process does not help: it reads as slowly as the training process did, so the wait barely moves. Three cut it to about 12\,ms. The
+arithmetic is simple: three processes reading 40\,ms batches deliver one every 13.3\,ms on average, against a step of about 3\,ms, so the step still
+waits about 10\,ms. We come back to that count in \cref{sec:dt:data-loading-at-scale:prefetch}; the laptop allows four processes in all, so three
+loader processes are the limit here. On a real node the cap is CPU cores and memory per loader process, and the same count decides how many are
+needed.
+
+A map-style dataset needs to know its length and to reach any item directly. A stream over shards in an object store does neither, and PyTorch's
+other kind, the \texttt{IterableDataset}, only yields items in order. The documentation warns that each loader process gets its own copy of the
+dataset object, and that naive multi-process loading will often result in duplicated data. Here is what that looks like.
+
+\begin{failure}{wrong}{Three loader processes, one stream}\label{brk:dt:data-loading-at-scale:dup}
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s05_dup.py}{12-12,45-45,48-70}{Change \cref{lst:dt:data-loading-at-scale:workers}: a stream of the same windows, and the indices of the windows the training process receives.}\label{lst:dt:data-loading-at-scale:dup}
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s05_dup.py}{78-78,89-89,91-91,94-94,103-107}{Change \cref{lst:dt:data-loading-at-scale:dup}: the training loss of the last 50 steps, and both datasets with three loader processes.}\label{lst:dt:data-loading-at-scale:duprun}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s05_dup.txt}{Real. With the stream, every window arrives three times, and the training loss looks better than the validation loss says.}
+
+The map-style dataset delivers 1\,600 windows in 200 steps, all distinct. The stream delivers 1\,600 windows of which 536 are distinct: each of the
+three loader processes iterates the whole stream from the start, and the loader interleaves their batches. Every window arrives three times in a row.
+
+The run does not fail. Its training loss over the last 50 steps, 5.901, is below its validation loss, 6.265, a gap the correct run does not show
+(5.056 and 4.985): the model has seen each window three times and partly memorised it, while learning from a third of the data. On a dashboard this
+looks like a run that trains well and generalises badly, and the search for the cause starts in the model. A count of distinct windows, one line,
+finds it at once.
+\end{failure}
+
+\section{Who reads which shard}\label{sec:dt:data-loading-at-scale:assignment}
+
+The fix is to tell each copy which part of the stream is its own. \omterm{def:dt:data-parallelism:dp}{Data parallelism} adds a second level: chapter~6's \omterm{def:dt:keeping-workers-consistent:sampler}{distributed sampler} gave each
+rank its own indices, and now each rank has its own loader processes as well.
+
+\begin{definition}[Shard assignment]\label{def:dt:data-loading-at-scale:assignment}
+A \emph{shard assignment}\index{shard assignment} is a function from the shards of a dataset to the readers of a job, the loader processes of all
+ranks, such that every shard has exactly one reader in each epoch. With $P$ ranks of $K$ loader processes, reader $rK + k$ is process $k$ of rank
+$r$, and the simplest assignment gives shard $j$ to reader $j \bmod PK$.
+\end{definition}
+
+Inside a loader process, \texttt{get\_worker\_info()} returns its index and the number of processes; in the training process itself it returns
+\texttt{None}. The rank comes from the job.
+
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s06_split.py}{3-3,6-12,16-17,32-44}{Change \cref{lst:dt:data-loading-at-scale:dup}: each loader process of each rank yields only the shards assigned to it.}\label{lst:dt:data-loading-at-scale:split}
+\omcode{code/distributed/10-data-loading-at-scale/steps/s06_split.py}{47}{60}{Add to \cref{lst:dt:data-loading-at-scale:split}: four ranks of three loader processes, and a count of every window received.}\label{lst:dt:data-loading-at-scale:splitrun}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s06_split.txt}{Real. Every window exactly once; the ranks do not get the same number.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,
+  shard/.style={draw,fill=omDef!20,minimum width=0.62cm,minimum height=0.5cm,inner sep=0pt},
+  proc/.style={draw,rounded corners,fill=omThm!15,minimum width=1.9cm,minimum height=0.55cm,inner sep=2pt},
+  rank/.style={draw,rounded corners,fill=omMeth!12,minimum width=3.2cm,minimum height=0.6cm}]
+\node[draw,fill=gray!10,minimum width=9.4cm,minimum height=0.55cm] (store) at (3.85,2.6) {storage: 8 shard files and a manifest};
+\foreach \j in {0,1,2,3,4,5,6,7} { \node[shard] (s\j) at (1.1*\j,1.5) {\j}; \draw[->,gray] (store.south -| s\j) -- (s\j); }
+\foreach \r/\x/\rk/\k in {0/-0.5/0/0,1/2.0/0/1,2/5.7/1/0,3/8.2/1/1} {
+  \node[proc,align=center] (p\r) at (\x,0) {reader \r\\[-1pt]{\scriptsize rank \rk, process \k}};
+}
+\foreach \j in {0,1,2,3,4,5,6,7} {
+  \pgfmathtruncatemacro{\r}{mod(\j,4)}
+  \draw[->,omThm] (s\j.south) -- (p\r.north);
+}
+\node[rank] (r0) at (0.75,-1.5) {rank 0 trains};
+\node[rank] (r1) at (6.95,-1.5) {rank 1 trains};
+\draw[->,thick] (p0) -- (r0); \draw[->,thick] (p1) -- (r0); \draw[->,thick] (p2) -- (r1); \draw[->,thick] (p3) -- (r1);
+\end{tikzpicture}
+
+\omcaption{A \omterm{def:dt:data-loading-at-scale:assignment}{shard assignment} for two ranks of two loader processes: reader $2r + k$ is
+process $k$ of rank $r$, and shard $j$ goes to reader $j \bmod 4$. Each shard has one reader; drop the rank from the formula and both ranks read
+every shard (\cref{lst:dt:data-loading-at-scale:split}). Schematic.}\label{fig:dt:data-loading-at-scale:assignment}
+\end{omfigure}
+
+Twelve readers share 30 shards, and every window is read exactly once: the count of \cref{lst:dt:data-loading-at-scale:splitrun} finds 7\,521 distinct
+windows, none twice. The test suite repeats the count for other numbers of ranks and processes, and checks a mutant that leaves out the rank: then
+every rank reads all the data, and each window arrives four times.
+
+The ranks do not get the same amount. Thirty shards for twelve readers are two rounds and a half: readers 0 to 5 get three shards, readers 6 to 11
+two, so ranks 0 and 1 get 2\,295 and 2\,166 windows and ranks 2 and 3 get 1\,530. Each loader process also cuts its own batches, so each ends with a
+partial one, and the batch counts, 288, 272, 192 and 192, are not the windows divided by eight (\cref{exo:dt:data-loading-at-scale:1}). Balancing the
+assignment is \cref{exo:dt:data-loading-at-scale:4}. Uneven counts are the next problem.
+
+\section{Running out unevenly}\label{sec:dt:data-loading-at-scale:uneven}
+
+Chapter~3 met uneven inputs: ranks that do not take the same number of steps. \omterm{def:dt:data-loading-at-scale:assignment}{Shard assignment} produces them on its own, whenever the shards
+do not divide evenly.
+
+\begin{failure}{hangs}{A rank runs out of shards}\label{brk:dt:data-loading-at-scale:uneven}
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s07_uneven.py}{1-8,11-12,16-16,51-71}{Change \cref{lst:dt:data-loading-at-scale:split}: four ranks over sockets, one loader process each, training until their own shards run out.}\label{lst:dt:data-loading-at-scale:uneven}
+\omcode{code/distributed/10-data-loading-at-scale/steps/s07_uneven.py}{74}{86}{Add to \cref{lst:dt:data-loading-at-scale:uneven}: start the four ranks and print what each one did.}\label{lst:dt:data-loading-at-scale:unevenrun}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s07_uneven.txt}{Real. Two ranks finish; the other two wait in the next \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} for partners that will never come.}
+
+With one loader process per rank, shard $j$ goes to rank $j \bmod 4$. Ranks 2 and 3 have 1\,785 windows, 224 batches; ranks 0 and 1 have more.
+After 224 steps ranks 2 and 3 leave the loop and go on to the end of training: here a 3\,s save. Ranks 0 and 1 enter the
+\omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of step 225, which needs all four ranks, and wait. Our \omterm{def:dt:collectives-from-scratch:collective}{collectives} have a 2\,s timeout, so the wait ends in an error; without one, ranks 0
+and 1 would wait until something outside the job killed it, while ranks 2 and 3 report success. This is chapter~3's uneven-inputs
+hang, reached through the data: nothing in the training code changed, only the shard count.
+\end{failure}
+
+There are two fixes. Cut every rank to the shortest rank's step count, which drops data, or make the stream endless and let the trainer decide how many
+steps to take, with every rank agreeing in advance. The second keeps every window, and costs one thing: an epoch is no longer the same for every rank.
+
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s08_wrap.py}{1-2,18-18,39-39,48-51,55-55,60-60,62-65,73-77,79-79}{Change \cref{lst:dt:data-loading-at-scale:uneven}: an endless stream, 600 steps agreed in advance, and a check that each epoch reads each window once.}\label{lst:dt:data-loading-at-scale:wrap}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s08_wrap.txt}{Real. The same 600 steps on every rank, so the same weights; the ranks have done different numbers of epochs.}
+
+All four ranks run 600 steps and end with identical weights, as \omterm{def:dt:data-parallelism:dp}{data parallelism} requires. Rank 0 has seen its 2\,040 windows 2.35 times and ranks 2 and 3
+their 1\,785 windows 2.69 times, each window once in each epoch of its rank: the check passes on every rank. An epoch is now a per-rank notion, and
+the job's progress is counted in steps or tokens, which is how large runs count it anyway. The cost is a slight imbalance in how often each window
+is seen, which more and smaller shards shrink.
+
+\section{Prefetching}\label{sec:dt:data-loading-at-scale:prefetch}
+
+Loader processes overlap reading with training. The overlap needs room: a place where finished batches wait until the step takes them.
+
+\begin{definition}[Prefetching]\label{def:dt:data-loading-at-scale:prefetching}
+\emph{Prefetching}\index{prefetching} is fetching input before the step that needs it asks for it, into a bounded buffer: a queue of finished
+batches whose \emph{depth} is the number of batches it can hold.
+\end{definition}
+
+The next step uses one reader thread and a bounded queue, so that the depth is the only thing that changes. The slow tier is now bursty: a batch
+takes 1\,ms to fetch, but one in ten takes 20\,ms more.
+
+\omcode{code/distributed/10-data-loading-at-scale/steps/s09_prefetch.py}{1}{31}{A new file: batches read as before, from a tier that is usually fast and sometimes slow.}\label{lst:dt:data-loading-at-scale:tier}
+\omcode{code/distributed/10-data-loading-at-scale/steps/s09_prefetch.py}{34}{47}{Add to \cref{lst:dt:data-loading-at-scale:tier}: a reader thread that fills a queue of finished batches until told to stop.}\label{lst:dt:data-loading-at-scale:reader}
+\omcode{code/distributed/10-data-loading-at-scale/steps/s09_prefetch.py}{50}{89}{Add to \cref{lst:dt:data-loading-at-scale:reader}: the training loop takes its batches from the queue, at depths from 0 to 16.}\label{lst:dt:data-loading-at-scale:prefetch}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s09_prefetch.txt}{Timed on the laptop. A deeper queue absorbs the bursts; the memory it holds grows with the depth.}
+
+With no queue, the step waits about 4.6\,ms for a fetch that averages 3\,ms, 1\,ms plus a tenth of 20, plus about 0.9\,ms of reading: a stall
+near 60\,\%. A queue of depth 1 halves the wait, because the reader now works while the step trains. Deeper queues help much less, and the stall is
+still about a fifth at depth 16 (\cref{fig:dt:data-loading-at-scale:stall}). Two things limit it. The reader's mean time per batch, about 3.9\,ms, is
+close to the step's: a queue absorbs bursts, but it cannot make a reader faster on average, and a reader almost as slow as the step leaves the queue
+nearly empty most of the time. And the step itself slows from about 3\,ms to about 4\,ms once the reader thread runs: in CPython only one thread
+executes Python bytecode at a time, under the global interpreter lock, so the thread's reading competes with the step's own Python code. The memory held grows with the depth: 2\,112 bytes per batch
+here, megabytes per batch for a real job (\cref{exo:dt:data-loading-at-scale:2}).
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5.5cm,xmin=-0.3,xmax=5.3,ymin=0,
+  xlabel={queue depth (batches)},ylabel={stall (\% of the step)},xtick={0,1,2,3,4,5},xticklabels={0,1,2,4,8,16},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25}]
+\addplot[omThm,thick,mark=*] table[x=position,y=stall]{figdata/distributed/10-data-loading-at-scale/stall.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Stall against queue depth, one reader thread, a tier of 1\,ms per batch with one batch in ten 20\,ms slower
+(\cref{lst:dt:data-loading-at-scale:prefetch}). One run per depth, timed on the laptop; the depths double from 1 on. Data:
+\texttt{fig\_all.py}.}\label{fig:dt:data-loading-at-scale:stall}
+\end{omfigure}
+
+How many readers does a pipeline need? A result from queueing theory answers it without any assumption on the distribution of fetch times.
+
+\begin{definition}[Little's law]\label{def:dt:data-loading-at-scale:little}
+\emph{Little's law}\index{Little's law} states that for a stable system in a steady state, the mean number $L$ of items in the system equals the rate
+$\lambda$ at which items arrive times the mean time $W$ each item spends in the system: $L = \lambda W$.
+\end{definition}
+
+Little proved it in 1961 for stationary processes with finite means. Applied to fetches in flight: if the step consumes one batch every $c$ seconds and
+a fetch takes $W$ seconds, the pipeline must hold $W/c$ fetches in flight to keep up. With $n$ readers each fetching one batch at a time, the
+stall per step is at least $W/n - c$ when that is positive.
+
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s10_little.py}{14-14,34-37,49-49,54-57,86-90}{Change \cref{lst:dt:data-loading-at-scale:prefetch}: $n$ reader threads, each fetch 20\,ms, and the stall predicted by \omterm{def:dt:data-loading-at-scale:little}{Little's law} against the stall measured.}\label{lst:dt:data-loading-at-scale:little}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s10_little.txt}{Timed on the laptop. The prediction holds while readers are few; more reader threads slow the step they feed.}
+
+Each fetch now takes 20\,ms and the step about 3\,ms, so $W/c$ is about 6.8: the pipeline needs six or seven fetches in flight. With one reader the
+prediction is 17.1\,ms of waiting per step and the measurement 17.8, with two 7.0 and 7.8, with three 3.8 and 4.3: the law holds, and the measurement
+is higher by 0.5 to 0.8\,ms, since $W$ leaves out the reading itself. From four readers on, the step itself slows, from 2.9 to 4.6\,ms at six: reader
+threads compete with it for the interpreter lock. Six readers make the wait nearly vanish, but partly by slowing the step that waits. In a real
+loader the readers are processes, which do not share the lock, and the competition moves to CPU cores and memory bandwidth.
+
+\section{Streaming and caching}\label{sec:dt:data-loading-at-scale:streaming}
+
+At scale, the shards rarely sit on the training machine. They sit in an object store (chapter~11), and the loader streams them: it opens a shard,
+reads it front to back, and moves on. Streaming libraries package the two ideas of this chapter, a shard format and a \omterm{def:dt:data-loading-at-scale:assignment}{shard assignment}.
+
+\begin{dated}{2026-11}{One streaming library}\label{dat:dt:data-loading-at-scale:webdataset}
+In November 2026, the latest release of WebDataset on PyPI is 1.0.2, of 19 June 2025. Its shards are tar files, its datasets are standard PyTorch
+\texttt{IterableDataset} objects, and its pipelines assign shards to each loader process and, with \texttt{split\_by\_node}, to each node; for
+multinode training its documentation says the library is usually used with shard resampling. Other libraries make other choices; check the current
+release before relying on any of this.
+\end{dated}
+
+A stream is cheap to read once and expensive to read again. So data loaders put a cache in front of the slow tier, often without deciding to: the
+operating system's page cache keeps recently read file pages in memory. Mohan and co-authors measured that frameworks rely on it, and that it thrashes.
+
+\section{A cache that hits nothing}\label{sec:dt:data-loading-at-scale:cache}
+
+Training reads every window once per epoch, either in the same order every time or in a new shuffled order. The next step simulates a cache in front
+of the slow tier: no timing, only hits and misses, so the numbers are exact. One cache evicts the least recently used item, like a page cache; the other
+keeps the first items it sees and never evicts them.
+
+\omcode{code/distributed/10-data-loading-at-scale/steps/s11_cache.py}{1}{35}{A new file: an LRU cache, and a pinned cache that never evicts.}\label{lst:dt:data-loading-at-scale:caches}
+\omcode{code/distributed/10-data-loading-at-scale/steps/s11_cache.py}{38}{53}{Add to \cref{lst:dt:data-loading-at-scale:caches}: five epochs in the same order or a shuffled one, at 50, 90 and 110\,\% of the data.}\label{lst:dt:data-loading-at-scale:cache}
+
+\begin{failure}{wrong}{A cache of 90 percent that hits nothing}\label{brk:dt:data-loading-at-scale:cache}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s11_cache.txt}{Real, simulated. An LRU cache of 90\,\% hits nothing when the order repeats; the pinned cache hits in proportion to its size.}
+
+The LRU cache holding 90\,\% of the data hits nothing when every epoch reads in the same order. The pinned cache of the same size hits 90\,\%. Under
+a new shuffle every epoch, the LRU cache does better than nothing but far worse than its size: 15.3\,\% at 50\,\% and 67\,\% at 90\,\%. Above
+100\,\% everything fits and every cache hits everything.
+
+The repeated scan is the worst case. After the first epoch the cache holds the last 90\,\% of the items read. The next epoch starts with the first
+items, which are the 10\,\% not in the cache: each miss evicts the least recently used item, which is precisely the next one to be read. Every access
+misses, and every miss evicts the next hit. On a dashboard the cache is full, busy and healthy; only its hit rate, if anyone plots it, shows that it
+serves nothing.
+\end{failure}
+
+\begin{definition}[Sequential flooding]\label{def:dt:data-loading-at-scale:flooding}
+\emph{Sequential flooding}\index{sequential flooding} is the failure of a least-recently-used cache under a repeated scan of more items than it
+holds: each item is evicted just before it is needed again, and every access misses.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=8cm,height=5.8cm,xmin=5,xmax=125,ymin=-3,ymax=103,
+  xlabel={cache size (\% of the data)},ylabel={hit rate, epochs 2 to 5 (\%)},xtick={20,40,60,80,100,120},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left]
+\addplot[omProp,thick,mark=square*] table[x=fraction,y=pinned]{figdata/distributed/10-data-loading-at-scale/cache.csv};
+\addplot[omDef,thick,mark=triangle*] table[x=fraction,y=lrushuffled]{figdata/distributed/10-data-loading-at-scale/cache.csv};
+\addplot[omThm,thick,mark=*] table[x=fraction,y=lrusame]{figdata/distributed/10-data-loading-at-scale/cache.csv};
+\legend{pinned (either order),{LRU, shuffled each epoch},{LRU, same order}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Hit rate of a cache in front of the slow tier against its size, 7\,521 windows read for five epochs. Simulated with the functions of
+\cref{lst:dt:data-loading-at-scale:cache}: the LRU cache hits nothing on a repeated scan until everything fits, and less than its size on shuffled
+reads; the pinned cache hits in proportion. Data: \texttt{fig\_all.py}.}\label{fig:dt:data-loading-at-scale:cache}
+\end{omfigure}
+
+Mohan and co-authors measured the shuffled case on a real page cache: with 35\,\% of a 146\,GiB dataset cacheable, an effective cache would fetch
+65\,\% per epoch from storage, and they observed 85\,\%, attributing the difference to thrashing. Their remedy, in their MinIO cache, is our pinned
+cache: items, once cached, are never replaced, and every epoch after the first gets as many hits as the cache holds items. The lesson generalises:
+under a scan or a uniform shuffle, recency predicts nothing about the next access, so a policy built on recency wastes its memory.
+\Cref{exo:dt:data-loading-at-scale:5} derives the shuffled curve, and \cref{exo:dt:data-loading-at-scale:8} finds an order under which LRU behaves
+well.
+
+\section{Resuming mid-stream}\label{sec:dt:data-loading-at-scale:resume}
+
+Book~6 saved a data cursor with each checkpoint so that a resumed run reads what it would have read, and staged what goes wrong in one process
+without it. With ranks and loader processes, the cursor has more parts. Batches arrive from the loader processes of a rank in turn, and each process
+walks its own shards. So which number must be saved?
+
+\omcodes{code/distributed/10-data-loading-at-scale/steps/s12_resume.py}{12-12,35-35,37-37,43-51}{Change \cref{lst:dt:data-loading-at-scale:split}: a stream that skips the windows each loader process already delivered, and the batches a rank receives.}\label{lst:dt:data-loading-at-scale:skip}
+\omcode{code/distributed/10-data-loading-at-scale/steps/s12_resume.py}{54}{70}{Add to \cref{lst:dt:data-loading-at-scale:skip}: stop after 100 batches, resume with three plans, and count windows never seen and seen twice.}\label{lst:dt:data-loading-at-scale:resume}
+\omoutput{code/distributed/10-data-loading-at-scale/outputs/s12_resume.txt}{Real. Only a count per loader process resumes exactly.}
+
+The job stops after 100 batches on each rank and restarts, and we compare three plans for the data. Starting each stream over sends 800 windows twice,
+the 100 batches of 8 already used. Telling every process to skip the rank's count of 800 skips three times too much: 1\,600 windows are never seen.
+Only a count per loader process, the windows that process delivered, resumes exactly: no window missed, none repeated. So a data cursor at scale is a
+table, one entry per rank and loader process, and it is only meaningful with the assignment that produced it: change the number of loader processes
+on restart and the counts no longer describe anything. Chapter~13 meets that problem when the \omterm{def:dt:collectives-from-scratch:rank}{world size} itself changes. A real loader has one more
+complication: batches in its prefetch queues were fetched but not delivered, and must not be counted.
+
+\section{Where the time goes}\label{sec:dt:data-loading-at-scale:checklist}
+
+\begin{enumerate}
+\item Time the wait for data apart from the step, from the first day. A loss curve does not show a stall.
+\item Count windows, not batches: every window once per epoch, checked across ranks and loader processes. A duplicated stream looks like fast
+learning.
+\item Give each shard one reader, rank and loader process together, and make the stream endless with a step count every rank agrees on.
+\item Size readers with \omterm{def:dt:data-loading-at-scale:little}{Little's law}, $n \ge W/c$, then the queue for the bursts; both cost memory.
+\item Put a cache where the access pattern lets it hit. An LRU cache under repeated scans hits nothing below full size; a cache that never evicts
+hits in proportion.
+\item Save one cursor per loader process, not per rank.
+\end{enumerate}
+
+\begin{omsources}
+\item Mohan, Phanishayee, Raniwala and Chidambaram, ``Analyzing and Mitigating Data Stalls in DNN Training'', PVLDB 14(5), 2021.
+\item Little, ``A Proof for the Queuing Formula: $L = \lambda W$'', Operations Research 9(3), 1961.
+\item PyTorch documentation, \texttt{torch.utils.data}, version 2.14.
+\item WebDataset, project page on PyPI, accessed November 2026.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:data-loading-at-scale:1}
+\Cref{lst:dt:data-loading-at-scale:split} gives the four ranks 2\,295, 2\,166, 1\,530 and 1\,530 windows. How many full batches of 8 does each rank
+get, and how many windows are left over? With a step count every rank can reach, how many windows does an epoch drop, and what fraction of the data
+is that?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:data-loading-at-scale:2}
+A batch in \cref{lst:dt:data-loading-at-scale:prefetch} holds 8 windows of 33 tokens as 64-bit integers. Check the bytes the output prints for a
+queue of depth 16. A real job holds batches of 1\,024 sequences of 4\,097 tokens, four loader processes per rank and the default of 2 batches ahead
+per process. How much memory do the prefetched batches hold per rank, as 64-bit and as 32-bit integers?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:data-loading-at-scale:3}
+A step takes 120\,ms and a batch takes 900\,ms to fetch from an object store, with no bursts. Using \omterm{def:dt:data-loading-at-scale:little}{Little's law}, how many fetches must be in flight,
+and how many loader processes of one fetch each does a rank need? With 64 ranks, how many requests per second does the store serve?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:data-loading-at-scale:4}
+Run \texttt{exercises/balance.py}, which gives the 30 shards to 4 ranks of 3 loader processes in three ways: shard $j$ to reader $j \bmod 12$, shard
+$j$ to rank $j \bmod 4$ first, and window $i$ to reader $i \bmod 12$. Compare the windows per rank and the shards each reader must open. Which would
+you use with shards in an object store, and why?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:data-loading-at-scale:5}
+Run \texttt{exercises/lru\_sweep.py}: an LRU cache from 10 to 100\,\% of the data under a new shuffle every epoch. Mohan and co-authors expected
+35\,\% hits from a 35\,\% cache and measured 15\,\%. Compare with the simulation at 35\,\%, and explain the ratio of hit rate to cache fraction.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:data-loading-at-scale:6}
+Run \texttt{exercises/worker\_rng.py}: a dataset that draws a random crop offset per item from a numpy \texttt{Generator}, with three loader processes.
+Explain the first result from what each loader process receives, and why the fix works. Would \texttt{torch.randint} in \texttt{\_\_getitem\_\_} have
+had the same problem?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:data-loading-at-scale:7}
+Run \texttt{exercises/ahead.py}, which counts the items loader processes have fetched beyond those the training loop has taken, for three settings of
+\texttt{num\_workers} and \texttt{prefetch\_factor}. State the rule, explain it from how the loader hands out indices, and say what it means for a
+burst like that of \cref{lst:dt:data-loading-at-scale:prefetch}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:data-loading-at-scale:8}
+Run \texttt{exercises/zigzag.py}: the LRU cache of \cref{lst:dt:data-loading-at-scale:cache} on a scan that goes forwards one epoch and backwards
+the next. Prove the hit rate it prints for a cache of $C$ of $N$ items, and say what it would take for a loader to read shards this way.
+\end{exercise}
+
+\section{Problem: Sizing the pipeline}
+
+\begin{problem}[{Weekend problem --- Sizing the pipeline}]\label{pb:dt:data-loading-at-scale:1}
+A training step takes $c = 10$\,ms. A batch takes 15\,ms to fetch, and with probability 0.05 a further 200\,ms. Readers fetch one batch at a time into
+a queue of depth $D$ and wait while it is full. \texttt{exercises/pipeline\_sim.py} simulates this with a seeded random generator, in simulated
+time.
+
+\medskip\noindent\textbf{Part I --- Rates.}
+\begin{enumerate}
+\item Compute the mean fetch time $W$. Using \omterm{def:dt:data-loading-at-scale:little}{Little's law}, how many readers are needed for the readers to keep up on average? With fewer, give a
+lower bound on the \omterm{def:dt:data-loading-at-scale:stall}{stall fraction} that no queue depth can beat.
+\item Run the script. Check your bound for 2 readers against the deepest queue.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Bursts.}
+\begin{enumerate}[resume]
+\item With 3 readers, the mean is covered but the stall is not zero. Explain why from what happens during one 200\,ms fetch.
+\item Estimate the depth that keeps the stall below 1\,\%, then find it with the script. Compare with 4 readers.
+\item The script prints the mean number of batches in the queue and the throughput times the mean wait in the queue. Why do they agree, and what
+does it say about memory?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Choosing.}
+\begin{enumerate}[resume]
+\item One more reader costs a process and its memory; one more queue slot costs a batch of memory. For the real job of
+\cref{exo:dt:data-loading-at-scale:2}, which would you buy, and how would the answer change if the bursts lasted 2\,s?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:dt:data-loading-at-scale:1}
+GPU use on a training job is 60\,\%. How do you find out whether data loading is the cause?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:dt:data-loading-at-scale:2}
+After moving to an \texttt{IterableDataset} with four loader processes, the training loss drops faster than before but the validation loss does not.
+What do you suspect, and how do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:data-loading-at-scale:3}
+How would you assign shards to ranks and loader processes so that every sample is read once per epoch, and what happens when the shards do not
+divide evenly?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:data-loading-at-scale:4}
+The dataset is three times the memory of a node and lives in an object store. Where would you put a cache, and what eviction policy would you use?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:dt:data-loading-at-scale:5}
+A run with 64 ranks of 8 loader processes restarts from a checkpoint. What must the checkpoint contain about the data so that no sample is skipped or
+repeated?
+\end{interviewq}

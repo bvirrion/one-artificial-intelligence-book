@@ -1,0 +1,324 @@
+\chapter{Memory Management for KV Caches}\label{ch:inf:memory-management-for-kv-caches}
+
+Chapter~9's engine gave each slot a cache as long as the model's block, whether the request would use ten positions or all of them. Measured on a generated mix of chat lengths, four fifths of that memory holds nothing. This chapter hands out KV memory in small blocks instead, reads attention through a table of them, lets requests that start alike share blocks, and evicts what nobody needs. Each of those steps has a way of going wrong that raises no error and changes the text, and the chapter stages them, because they are the bugs that a serving engine ships.
+
+\section{What a fixed slot wastes}
+
+A request's keys and values grow by one position per token, and nobody knows at admission how many tokens it will write. The simple answer reserves the whole block for every request. On BASE's shape with a block of 2048 positions, and 1000 requests drawn from \texttt{lab.trace}'s chat mix, generated with round parameters and fitted to nothing:
+
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s01_waste.py}{1}{17}{A new file: the KV bytes per token of BASE's shape, the tokens each generated chat request holds at its end, and what a reservation of the whole block wastes.}\label{lst:inf:kv-memory:waste}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s01_waste.txt}{Exact: four fifths of every reserved slot stays empty, and the memory that holds 32 slots holds tokens for 150 requests of the mean length.}
+
+Every token costs $2 \times 4 \times 128 \times 4 = 4\,096$ bytes, a key and a value of width 128 in four layers in 32-bit floats, and a slot of 2048 positions 8\,MiB. The median request ends at 368 tokens, and even the 99th percentile at 1534: a reservation of the block is right for the longest request of a thousand and wrong for all the others. What 256\,MiB can carry is 32 requests if each gets a slot and about 150 if each gets only its own tokens, and on a server whose step cost falls with the batch, as on a GPU, that ratio is throughput.
+
+\section{Pages for keys and values}
+
+Operating systems met the same problem with process memory and answered it with pages (Book~7, chapter~23, covers pages and huge pages on this hardware): hand out memory in fixed-size pieces, and keep a table from the addresses a program uses to the pieces it got.
+
+\begin{definition}[Paged KV cache, KV block, block table]\label{def:inf:kv-memory:paged}
+A \emph{paged KV cache}\index{paged KV cache} stores keys and values in a pool of fixed-size \emph{KV blocks}\index{KV block}, each holding the keys and values of $b$ consecutive positions of one sequence, in every layer. A sequence's \emph{block table}\index{block table} lists its blocks in order: position $i$ is in block $\mathit{table}[\lfloor i/b \rfloor]$, row $i \bmod b$. A sequence takes a new block only when it writes past its last one.
+\end{definition}
+
+The pool is one tensor per keys and values, and the allocator a list of free block numbers:
+
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s02_blocks.py}{1}{34}{A new file: a pool of 10 blocks of 16 tokens on BASE's shape, three requests that take blocks, one that finishes, and a fourth that takes what it freed.}\label{lst:inf:kv-memory:blocks}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s02_blocks.txt}{Exact: a request's blocks need not be contiguous, and freed blocks go straight to the next request.}
+
+Request d gets blocks 2, 1, 0 and 8, in no useful order, and nothing has to be moved to make room: the pool has no \emph{external} fragmentation, free memory split into gaps too small to use, because every gap is exactly one block. What it still wastes is inside the blocks.
+
+\begin{definition}[Internal fragmentation]\label{def:inf:kv-memory:internal}
+\emph{Internal fragmentation}\index{internal fragmentation} is memory allocated to a user that the user does not use: for a \omterm{def:inf:kv-memory:paged}{paged KV cache}, the empty rows of each sequence's last block, fewer than $b$ per sequence.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.55cm,y=0.5cm,font=\scriptsize]
+\node[anchor=west,font=\small\bfseries] at (0,3.2) {request d, positions 0 to 63};
+\foreach \i/\l in {0/0 to 15,1/16 to 31,2/32 to 47,3/48 to 63} {\draw[fill=omDef!20] (4*\i,1.6) rectangle ++(4,1); \node at (4*\i+2,2.1) {\l};}
+\node[anchor=west,font=\small\bfseries] at (17.5,2.1) {block table};
+\foreach \b/\i in {2/0,1/1,0/2,8/3} {\draw (18+\i,0.6) rectangle ++(1,1); \node at (18.5+\i,1.1) {\b};}
+\node[anchor=east,font=\small\bfseries] at (-0.2,-2) {pool};
+\foreach \j in {0,...,9} {\draw[fill=gray!10] (2*\j,-2.6) rectangle ++(1.8,1.2); \node at (2*\j+0.9,-2) {\j};}
+\foreach \j in {3,...,7} {\fill[pattern=north east lines,pattern color=gray!70] (2*\j,-2.6) rectangle ++(1.8,1.2); \node[fill=white,inner sep=1pt] at (2*\j+0.9,-2) {\j};}
+\foreach \b/\i in {2/0,1/1,0/2,8/3} {\draw[->,omDef,thick] (4*\i+2,1.6) to[out=-90,in=90] (2*\b+0.9,-1.4);}
+\node[anchor=west] at (0,-3.4) {hatched: blocks held by requests b and c};
+\end{tikzpicture}
+
+\omcaption{Map the positions of request d of \cref{lst:inf:kv-memory:blocks} to the pool through its \omterm{def:inf:kv-memory:paged}{block table}: four logical blocks of 16 positions, stored in physical blocks 2, 1, 0 and 8 of the pool, between blocks that other requests hold.}\label{fig:inf:kv-memory:table}
+\end{omfigure}
+
+\section{Attention through a block table}
+
+Writing a token now means finding its block and row, and attention has to read a sequence's keys from wherever its blocks are. \texttt{lab/paged.py} holds the chapter's pool, \texttt{BlockPool}, with the allocator of \cref{lst:inf:kv-memory:blocks} and the \omterm{def:inf:kv-memory:sharing}{reference counts} the rest of the chapter adds, and the forward pass through a table:
+
+\omcode{code/lab/paged.py}{111}{135}{lab/paged.py: one forward pass of BASE whose keys and values are written to and read from the pool through the sequence's \omterm{def:inf:kv-memory:paged}{block table}.}\label{lst:inf:kv-memory:forward}
+
+The writes scatter each new key to its block and row; the reads gather the sequence's blocks in table order into one tensor and cut it at the sequence's length, so that the arithmetic after them is exactly the contiguous cache's. Parity with chapter~2's cache, on a pool that hands out its blocks in a scrambled order:
+
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s03_table.py}{1}{19}{A new file: 40 greedy tokens of BASE through a \omterm{def:inf:kv-memory:paged}{block table} whose blocks are out of order, against lab.kv's contiguous cache, logits compared at every step.}\label{lst:inf:kv-memory:parity}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s03_table.txt}{Exact: the same tokens and the same logits, to the last bit.}
+
+The logits are equal to the bit, not merely close: the gather puts the same numbers in the same order before the same products, so nothing in the arithmetic changes. That is the test every paged engine needs, because the failures of this chapter all keep the shapes right and the numbers plausible.
+
+The block size sets the waste. Smaller blocks leave fewer empty rows at the end and need longer tables:
+
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s04_block_size.py}{1}{15}{A new file: for the 1000 generated requests, blocks per request, empty rows in the last block, table bytes, and the waste per request, at block sizes from 1 to 2048 tokens.}\label{lst:inf:kv-memory:blocksize}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s04_block_size.txt}{Exact: the waste grows with the block; the table costs a few hundred bytes at most.}
+
+At 16 tokens a request wastes 7.5 rows on average, close to the $(b - 1)/2$ of a length spread evenly over the rows, 1.7\,\% of the bytes it uses; at 2048, one block per request, the scheme is back to the fixed slot. By bytes alone the smallest block wins: a table entry of 4 bytes against 4\,096 bytes of keys and values per token is nothing. The cost of small blocks is time, in the attention kernel that follows the table, and the PagedAttention paper settled on 16 as large enough for its GPU kernels (\cref{pap:inf:kv-memory:vllm}).
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.6cm,xmode=log,log basis x=2,ymode=log,xlabel={block size (tokens)},ylabel={bytes wasted (\% of bytes used)},
+  xtick={1,4,16,64,256,1024},xticklabels={1,4,16,64,256,1024},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,legend style={font=\small,at={(0.03,0.97)},anchor=north west},legend cell align=left]
+\addplot[omDef,thick,mark=*] table[x=block,y=empty_pct,restrict expr to domain={\coordindex}{1:11}]{figdata/inference/10-memory-management-for-kv-caches/block_size.csv};
+\addlegendentry{empty rows}
+\addplot[omProp,thick,mark=square*] table[x=block,y=table_pct]{figdata/inference/10-memory-management-for-kv-caches/block_size.csv};
+\addlegendentry{block table}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the bytes a generated chat request wastes against the block size, as a share of the bytes it uses: empty rows grow in proportion to the block (at 2048 they reach 368\,\%, the fixed slot), the table falls in inverse proportion and stays under 0.1\,\%. Exact, on 1000 requests of \texttt{lab.trace}'s chat mix. Data: \texttt{fig\_kv\_memory.py}.}\label{fig:inf:kv-memory:blocksize}
+\end{omfigure}
+
+What the blocks buy, at the scale where it matters, is concurrency. This laptop's PyTorch step costs the same per row of context at any batch, so more requests in flight would not make it faster; a GPU's step reads every weight once whatever the batch, so it would. With chapter~9's roofline model of a 6.7-billion-parameter model on an A100, built from public constants (\cref{dat:inf:continuous-batching:gpu}) and not from a GPU:
+
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s05_capacity.py}{1}{18}{A new file: 2000 generated chat requests through chapter 9's simulator with the A100 model's constants, the KV memory the weights leave, given as fixed slots of 2048 positions or as each request's own tokens.}\label{lst:inf:kv-memory:capacity}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s05_capacity.txt}{Exact, and a model: three times as many requests in flight, and the same work done in three quarters of the time.}
+
+Paging puts 193 requests in flight on average where fixed slots put 58, and the simulated server finishes the same 2000 requests 1.3 times faster. The gain in requests is larger than the gain in tokens per second, because the model's attention reads every cached key at every step and that cost grows with the tokens held, not with the number of requests. The simulator also cheats in paging's favour: it reserves each request's final length at admission, which a real server does not know, and the last section of the chapter pays for that knowledge.
+
+\begin{dated}{2026-11}{What the PagedAttention paper measured}\label{dat:inf:kv-memory:vllm}
+Kwon and others, SOSP 2023 (arXiv 2309.06180, accessed 2026-11-07): in the existing systems they profiled, only 20.4\,\% to 38.2\,\% of the \omterm{def:inf:the-kv-cache:cache}{KV cache} memory stored token states; vLLM improved throughput 2 to 4 times over FasterTransformer and Orca at the same latency; its attention kernel ran 20 to 26\,\% slower than FasterTransformer's; and it set its default block size to 16. The vLLM documentation of the same date describes \texttt{--block-size} as the size of a contiguous cache block in tokens, and states no default in its text.
+\end{dated}
+
+The price of the table on this laptop is the gather, which copies the sequence's keys and values into one tensor in every layer at every step:
+
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s06_cost.py}{1}{30}{A new file: the best decode step of an untrained model of BASE's shape with room for 2048 positions, at about 1000 tokens of context, with the contiguous cache and paged at five block sizes.}\label{lst:inf:kv-memory:cost}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s06_cost.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the paged step costs about twice the contiguous one.}
+
+The contiguous cache's attention multiplies a slice of the cache in place; the paged one copies about 4\,MB of keys and values per step first, and pays for it whatever the block size, which in this run changes the time by less than the noise between runs. A GPU kernel reads the blocks where they are, inside the attention, and pays only the table lookups and the shorter contiguous reads, the 20 to 26\,\% of the dated box. \Cref{exo:inf:kv-memory:8} measures how the copy grows with the context.
+
+\section{Sharing a prefix}
+
+Requests often begin alike: every request of one application carries the same system prompt, and every turn of a conversation the turns before it. With blocks, two sequences can point at the same physical block.
+
+\begin{definition}[Prefix sharing, reference count]\label{def:inf:kv-memory:sharing}
+\emph{Prefix sharing}\index{prefix sharing} lets sequences whose first tokens are equal, at the same positions, use the same \omterm{def:inf:kv-memory:paged}{KV blocks} for those tokens. A block's \emph{reference count}\index{reference count} is the number of \omterm{def:inf:kv-memory:paged}{block tables} that list it; the block returns to the pool when its count falls to zero, and not before.
+\end{definition}
+
+Keys depend on positions: BASE adds a learned position to every token before the first layer, so the same 16 tokens at positions 0 to 15 and at 16 to 31 have different keys in every layer. Sharing must match the tokens and where they start, which is why the hashes of \texttt{lab.trace} chain each block to the one before it; \cref{exo:inf:kv-memory:5} shares a block on its tokens alone and shows what that does. Two requests with the same system prompt of 41 tokens, sharing its two full blocks:
+
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s07_prefix_share.py}{1}{34}{A new file: the system prompt computed once, two requests that point at its full blocks and recompute its last 9 tokens with their questions, decoded in turn, and each compared with its prompt computed alone.}\label{lst:inf:kv-memory:share}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s07_prefix_share.txt}{Exact: both requests write what they write alone, from 6 blocks instead of 8.}
+
+Both requests share blocks 0 and 1, whose count is 2, and each has its own copy of the system prompt's last 9 tokens. Recomputing those 9 is a small price; the tempting saving is to share the partial block as well.
+
+\begin{failure}{wrong}{Two requests write into one shared block}\label{brk:inf:kv-memory:midblock}
+\omcodes{code/inference/10-memory-management-for-kv-caches/steps/s08_share_midblock.py}{9-9,15-17,27-27,32-32}{In the file of \cref{lst:inf:kv-memory:share}, replace the pool by one that writes where the table points, and replace the sharing by a fork of the whole system prompt, its partial block too.}\label{lst:inf:kv-memory:midblock}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s08_share_midblock.txt}{Exact: five blocks instead of six, and neither request writes what it writes alone.}
+Block 2 holds positions 32 to 47, of which the system prompt fills 32 to 40. Both requests write their next tokens at positions 41 onwards, into the same rows of the same block: each overwrites the other's keys, and each then attends to a question it was never asked. Nothing fails, the text stays fluent, and it is wrong for both users; only a comparison with the request computed alone finds it.
+\end{failure}
+
+\begin{definition}[Copy-on-write block]\label{def:inf:kv-memory:cow}
+A \emph{copy-on-write block}\index{copy-on-write block} is a shared block that is copied, at the first write into it by any sequence that shares it, into a new block that only the writer holds; the writer's table then points at the copy and the old block's count falls by one.
+\end{definition}
+
+\texttt{BlockPool.prepare} does it before every write:
+
+\omcode{code/lab/paged.py}{97}{108}{lab/paged.py: before positions start to end - 1 are written, the blocks they need are allocated, and every block among them that another table also lists is copied first.}\label{lst:inf:kv-memory:prepare}
+
+\omcodes{code/inference/10-memory-management-for-kv-caches/steps/s09_copy_on_write.py}{9-9,28-28}{In the file of \cref{lst:inf:kv-memory:midblock}, replace the pool by one that copies on write, and add a count of the copies.}\label{lst:inf:kv-memory:cow}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s09_copy_on_write.txt}{Exact: one copy, and both requests write what they write alone again.}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.6cm,y=0.55cm,font=\scriptsize]
+\foreach \y/\name in {0/request A,-2.2/request B} {\node[anchor=east] at (-0.3,\y+0.5) {\name};}
+\draw[fill=omDef!20] (0,0) rectangle ++(3,1) node[midway] {block 0};
+\draw[fill=omDef!20] (3.2,0) rectangle ++(3,1) node[midway] {block 1};
+\draw[fill=omDef!20] (0,-2.2) rectangle ++(3,1) node[midway] {block 0};
+\draw[fill=omDef!20] (3.2,-2.2) rectangle ++(3,1) node[midway] {block 1};
+\draw[fill=omProp!25] (6.4,0) rectangle ++(3,1) node[midway] {block 3};
+\draw[fill=omProp!10] (6.4,-2.2) rectangle ++(3,1) node[midway] {block 2};
+\draw[fill=gray!10] (9.6,0) rectangle ++(3,1) node[midway] {block 5};
+\draw[fill=gray!10] (9.6,-2.2) rectangle ++(3,1) node[midway] {block 4};
+\draw[decorate,decoration={brace,amplitude=4pt}] (0,1.3) -- (6.2,1.3) node[midway,above=4pt] {shared, count 2};
+\draw[->,ocRed,thick] (7.9,-1.15) -- (7.9,-0.05);
+\node[anchor=west,ocRed] at (8.1,-0.6) {copied at A's first write};
+\end{tikzpicture}
+
+\omcaption{Trace the tables of \cref{lst:inf:kv-memory:cow} after both requests have written: the system prompt's full blocks 0 and 1 stay shared; its partial block 2 was shared until A wrote position 41, when A received a copy, block 3, and B kept block 2, by then its own.}\label{fig:inf:kv-memory:cow}
+\end{omfigure}
+
+The copy costs one block of memory and one block's bytes moved, against the 9 tokens of prefill per request that \cref{lst:inf:kv-memory:share} recomputed; which is cheaper depends on the hardware, and either is right. The same mechanism serves parallel sampling and beam search, where many sequences of one request share their prompt and diverge one token at a time: the PagedAttention paper reports block savings of 6.1 to 9.8\,\% for parallel sampling and 37.6 to 55.2\,\% for beam search on one of its datasets (\cref{pap:inf:kv-memory:vllm}).
+
+\section{Counting references}
+
+Sharing makes the release of a block a decision about every table that lists it, and a count that is wrong in either direction is a bug: too low frees a block in use, too high never frees it. The second kind is the common one, because every path that ends a request has to release its blocks, and cancellation is a path that tests rarely take.
+
+\begin{failure}{crashes}{A cancelled request that keeps its blocks}\label{brk:inf:kv-memory:leak}
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s10_refcount_leak.py}{1}{15}{A new file: requests of 50 tokens through a pool of 64 blocks, one in ten cancelled and dropped without releasing its blocks.}\label{lst:inf:kv-memory:leak}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s10_refcount_leak.txt}{Exact: the pool loses four blocks per cancelled request and runs dry where the arithmetic says.}
+Each cancelled request takes 4 blocks with it, so 16 cancellations empty the pool, and the 161st request fails, as predicted before the run. In a server the arithmetic runs the other way: a pool that loses a few blocks an hour is a leak whose rate the count of free blocks shows long before the crash, and a test that runs a trace with cancellations and checks that every block is free at the end finds it in seconds.
+\end{failure}
+
+\section{Eviction}
+
+A finished request's prefix blocks are still worth keeping: the next turn of the same conversation, or the next request with the same system prompt, can use them. \texttt{BlockPool.register} makes a sequence's full blocks findable by the chained hash of their prefix, and a registered block whose count falls to zero is kept, evictable, instead of freed; chapter~12 builds prompt caching on the same hashes.
+
+\begin{definition}[Cache eviction]\label{def:inf:kv-memory:eviction}
+\emph{Cache eviction}\index{cache eviction} chooses which kept block to reuse when the pool has no free block. \emph{Least recently used} eviction takes the block whose last use is oldest. Only a block with a count of zero may be evicted.
+\end{definition}
+
+Whether keeping them pays depends on the traffic and on how many blocks the pool can spare. On a generated chat trace, multi-turn sessions over three shared system prompts, with an LRU cache that holds a given number of blocks:
+
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s11_evict.py}{1}{30}{A new file: 30 minutes of generated chat sessions; each request finds the longest run of its prompt's blocks in an LRU cache, then makes all of them the most recently used, the head of the prompt last.}\label{lst:inf:kv-memory:evict}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s11_evict.txt}{Exact: the hit rate rises with the pool and stops at what the trace repeats.}
+
+At 4\,096 blocks, 256\,MiB at BASE's shape, the cache finds 60.9\,\% of the prompt blocks, nearly all the 61.0\,\% that any cache could find on this trace; at 64 blocks it finds 17.0\,\%, less than the 29.8\,\% of blocks that the three system prompts make up, because one long conversation's prompt pushes them out. A hit counts only if every block before it hits too, because a block's keys depend on the tokens before it, and so the head of each prompt is touched last and evicted last: evicting the head first would leave tail blocks that can never be used. Requests here pass one at a time, so no block is in use when another is evicted; in a server, the blocks of running requests are pinned by their counts, and the cache is what is left.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.6cm,xmode=log,log basis x=2,xlabel={evictable blocks in the pool},ylabel={prompt blocks found (\%)},ymax=72,
+  xtick={16,64,256,1024,4096,16384},xticklabels={16,64,256,1\,024,4\,096,16\,384},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,ymin=0]
+\addplot[omDef,thick,mark=*] table[x=blocks,y=hit_pct]{figdata/inference/10-memory-management-for-kv-caches/hit_rate.csv};
+\addplot[gray,dashed,domain=16:16384] {61.03};
+\node[anchor=south west,font=\small] at (axis cs:16,61.5) {everything the trace repeats};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the share of prompt blocks that an LRU cache finds on 30 minutes of generated chat traffic against the number of blocks it holds: the curve rises with the logarithm of the size and stops at 61\,\%, the share of blocks the trace repeats; at BASE's shape a block of 16 tokens takes 64\,KiB. Exact. Data: \texttt{fig\_kv\_memory.py}.}\label{fig:inf:kv-memory:hit}
+\end{omfigure}
+
+The rule that only a block with a count of zero may go is the one that matters.
+
+\begin{failure}{wrong}{Evicting a block that a running request still reads}\label{brk:inf:kv-memory:evictlive}
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s12_evict_live.py}{1}{31}{A new file: a pool of four blocks whose eviction takes the oldest registered block whatever its count; a request with the system prompt and another with a short prompt decode in turn.}\label{lst:inf:kv-memory:evictlive}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s12_evict_live.txt}{Exact: the first request's own block 0 is handed back to it as new, and its text changes.}
+When the first request needs a fifth block, the pool takes its own block 0, which it registered and still reads, and gives it back as a new block: the table now lists block 0 twice, the keys of positions 0 to 15 are overwritten by those of 48 onwards, and the request goes on attending to them. The second request is unharmed this time, by luck of the order. As with the shared partial block, the output is fluent and wrong, and only parity finds it; with \texttt{BlockPool}'s own rule the same run raises \texttt{MemoryError} instead, which is the right answer and the subject of the next section.
+\end{failure}
+
+\section{When memory runs out}
+
+A paged server admits a request without knowing how long it will grow, so the pool can empty while requests are running, and one of them needs a block that does not exist. There are three answers: refuse the work at admission by reserving room for the worst case; pause a request and move its blocks out, to host memory on a GPU, until room returns; or drop a request's blocks and compute them again later from its prompt and the tokens it has already written. The PagedAttention paper implements both of the last two, evicts all of a sequence's blocks or none, and preempts the latest-arrived request first (\cref{pap:inf:kv-memory:vllm}). On 2000 generated chat requests in 4\,096 blocks, counting decode steps:
+
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s13_full.py}{1}{26}{A new file: 2000 generated requests, all waiting at the start, through 4096 blocks of 16 tokens; a request admitted with some tokens reserved, and preempted, newest first, when it needs a block that is not there.}\label{lst:inf:kv-memory:full}
+\omcode{code/inference/10-memory-management-for-kv-caches/steps/s13_full.py}{27}{47}{The rest of the file: one token per running request per step, a new block when a request writes past its last, and three reservation rules.}\label{lst:inf:kv-memory:full2}
+\omoutput{code/inference/10-memory-management-for-kv-caches/outputs/s13_full.txt}{Exact: reserving the block fits 30 requests; reserving only the prompt fits 118, preempts 1603 times and recomputes 305,690 tokens.}
+
+Reserving the whole block never preempts and runs 30 requests at a time; reserving the true final length, which no server knows, runs 86 and needs a third of the steps. Reserving only the prompt runs 118 at a time, the fewest steps of the three, and pays with 1603 preemptions and 305,690 tokens computed twice, about a third as many tokens as the requests hold in all, as prefill work that the steps do not count. Which rule wins depends on what a prefill token costs against a decode step, on whether host memory can hold the blocks of a paused request, and on what the users of the preempted requests were promised. Chapter~11 makes those choices into a scheduler, with priorities and fairness, and chapter~16 builds the allocator into the C++ engine.
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here.} On 1000 generated chat requests at a block of 2048, a fixed slot is 79\,\% empty and 256\,MiB holds 32 slots or the tokens of 150 requests; paging through a scrambled table gives BASE's tokens and logits to the bit; a block of 16 wastes 1.7\,\% of the bytes used, the table under 0.01\,\%; a shared partial block written in place corrupts both requests, one copy on write repairs them; a leak of 4 blocks per cancellation empties 64 blocks at the 161st request; LRU over 4\,096 blocks finds 60.9\,\% of a generated chat trace's prompt blocks, of 61.0\,\% possible; evicting a live block corrupts a request without an error; reserving only the prompt fits four times the requests of the fixed reservation and recomputes 305,690 tokens.
+\item \textbf{Measured, and only on this laptop.} The paged decode step costs about twice the contiguous one in PyTorch, because the gather copies the context.
+\item \textbf{A model, not a measurement.} The A100 capacity of \cref{lst:inf:kv-memory:capacity}, from public constants.
+\item \textbf{Not measured here.} Any GPU kernel, and real traffic: every trace is generated.
+\end{itemize}
+
+\begin{paperfile}{Kwon, Li, Zhuang, Sheng, Zheng, Yu, Gonzalez, Zhang and Stoica, 2023, Efficient Memory Management for Large Language Model Serving with PagedAttention}\label{pap:inf:kv-memory:vllm}
+\sfield{The problem} Serving systems of the time kept each request's \omterm{def:inf:the-kv-cache:cache}{KV cache} in one contiguous chunk reserved for its maximum length: memory reserved for tokens not yet written, or never written, internal and external fragmentation between chunks of different sizes, and no way to share memory between the sequences of one request. The paper's profile finds 20.4 to 38.2\,\% of the KV memory holding token states in the systems it measured.
+\sfield{The key idea} Borrow virtual memory and paging from operating systems: keys and values in fixed-size blocks anywhere in GPU memory, a \omterm{def:inf:kv-memory:paged}{block table} per sequence, blocks allocated on demand, and PagedAttention, an attention kernel that reads the blocks through the table.
+\sfield{The derivation} Blocks shared by several sequences carry \omterm{def:inf:kv-memory:sharing}{reference counts} and are copied on write, at block granularity, which gives memory sharing for parallel sampling, beam search and shared prefixes. When blocks run out, the scheduler, first come first served, preempts the latest requests, evicting all of a sequence's blocks or none, and either swaps them to CPU memory or recomputes them later from the prompt and the tokens already generated.
+\sfield{What actually mattered} The near-elimination of reserved and fragmented memory, which raised the batch and with it throughput, 2 to 4 times over FasterTransformer and Orca at the same latency, more for long sequences and beam search. The kernel itself is slower, 20 to 26\,\% over FasterTransformer's attention, and the paper argues that only attention pays it. The block-size ablation found 16 to 128 best on one trace and 16 to 32 on another, and the default became 16.
+\sfield{What superseded it} Paged KV memory became the default design of serving engines. \omterm{def:inf:kv-memory:sharing}{Prefix sharing} across requests became automatic prefix caching, and SGLang's RadixAttention keeps cached prefixes in a radix tree and evicts its leaves first (chapter~12).
+\sfield{A small reproduction} This chapter: the pool, the table, parity to the bit with a contiguous cache, copy on write and its staged absence, reference counting and its leak, LRU eviction and its live-block bug, and the preemption trade-off, on BASE and generated traces; the kernel and its speed are not reproduced.
+\end{paperfile}
+
+\begin{omsources}
+\item W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H.~Yu, J.~E.~Gonzalez, H.~Zhang and I.~Stoica, ``Efficient memory management for large language model serving with PagedAttention'', SOSP 2023, arXiv 2309.06180, read in full.
+\item L.~Zheng, L.~Yin, Z.~Xie and others, ``SGLang: efficient execution of structured language model programs'', arXiv 2312.07104, abstract only.
+\item vLLM documentation, engine arguments, accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:kv-memory:1}
+A model has 32 layers of width 4096 and keeps keys and values in 16-bit floats. How many bytes does one token of context take? How many fixed slots of 4096 positions fit in 40\,GB, and how many requests of 438 tokens on average if the memory is paged in blocks of 16?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:kv-memory:2}
+Continue \cref{lst:inf:kv-memory:blocks} by hand: request b finishes, then a request e of 40 tokens arrives. Which blocks does e get, and what does the free list hold afterwards? Could e be admitted if the pool had to give it contiguous blocks?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:kv-memory:3}
+If a request's final length is spread evenly over the rows of its last block, how many rows of a block of $b$ tokens are empty on average? Compare with \cref{lst:inf:kv-memory:blocksize} at 16, 64 and 256, and explain the largest difference.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:kv-memory:4}
+Grouped-query attention (Book~5, chapter~16) keeps fewer key and value heads than query heads. Rerun \cref{lst:inf:kv-memory:capacity} for the same model with 8 key and value heads instead of 32. How many requests are in flight, fixed and paged, and why does the time change by less than the memory?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:kv-memory:5}
+Key a prefix cache by the tokens of each block alone, without the blocks before it, and give two prompts the same 16 tokens at positions 0 to 15 and at 16 to 31. Show that the cache shares the block and that the second request's tokens change. What must the key contain?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:kv-memory:6}
+Requests of the generated chat lengths through a pool of 4\,096 blocks of 16, one in a hundred cancelled and never released. Predict the request at which the pool runs dry from the mean blocks per request, simulate it on 20 seeds, and explain the spread.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:kv-memory:7}
+Rerun \cref{lst:inf:kv-memory:evict} with each prompt's blocks touched head first instead of last, and with first-in first-out eviction, in which a hit does not make a block younger. Compare the hit rates at 64, 256, 1\,024 and 4\,096 blocks, and say why the order of touches matters only for small caches.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:kv-memory:8}
+Time the contiguous and the paged step of \cref{lst:inf:kv-memory:cost} at contexts of 128, 512, 1024 and 2000 tokens, with blocks of 16. Fit the paged step's extra time against the context, and compare its slope with the bytes the gather copies per token and a copy speed you measure on this machine. What would a kernel that reads the blocks in place save?
+\end{exercise}
+
+\section{Problem: Sizing a pool}
+
+\begin{problem}[{Weekend problem --- Sizing a pool}]\label{pb:inf:kv-memory:1}
+We go from a length distribution and a target to a named result: the KV memory a server needs to keep 64 requests of the generated chat mix in flight, under a fixed and a paged scheme, and the block size that minimises it once each block carries a cost of its own. \texttt{pb\_pool.py} does each step.
+
+\medskip\noindent\textbf{Part I --- The fixed scheme.}
+\begin{enumerate}
+\item With BASE's 4\,096 bytes per token and a block size of 2048, how much memory do 64 fixed slots take? How much of it holds tokens at the end of the requests, on the chat mix?
+\item The model's block size is a property of the model, not of the traffic. If the server limited each request to 1\,024 positions, what share of the chat mix would it cut, and how much memory would it save?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The paged scheme.}
+\begin{enumerate}[resume]
+\item Requests are in flight for different lengths of time. With 64 requests in flight at every moment, how many tokens do they hold on average? Use the fact that a request holds its tokens for as long as it decodes, and compute it from the chat lengths.
+\item How much memory must the pool have so that 64 requests fit at the 99th percentile of their total, rather than its mean? Estimate it by drawing 64 requests 10\,000 times.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The block size.}
+\begin{enumerate}[resume]
+\item Each block also carries $c$ bytes of cost of its own: table entry, allocator record, and the share of the kernel's time that one more block costs, expressed in bytes. Write the expected bytes per request as a function of $b$, and find the $b$ that minimises it.
+\item Evaluate it for $c$ of 4, 4\,096 and 65\,536 bytes, and say which value the paper's choice of 16 implies.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item State the memory for 64 requests, fixed and paged, with what it assumes.
+\item What changes in the answer for the 6.7-billion-parameter model of \cref{lst:inf:kv-memory:capacity}, and what does not?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:kv-memory:1}
+Why does a serving engine page its \omterm{def:inf:the-kv-cache:cache}{KV cache}, and what does paging cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:kv-memory:2}
+Two requests share a system prompt. Which of its blocks can they share, and what must a cache key for a block contain?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:kv-memory:3}
+What is copy on write in a \omterm{def:inf:the-kv-cache:cache}{KV cache}, and when does it happen?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:kv-memory:4}
+The pool runs out of blocks while requests are decoding. What are the options, and how do you choose?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:kv-memory:5}
+A serving engine's free block count falls slowly over a day, with no crash. What do you look for?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:kv-memory:6}
+How would you choose the block size of a \omterm{def:inf:kv-memory:paged}{paged KV cache}?
+\end{interviewq}

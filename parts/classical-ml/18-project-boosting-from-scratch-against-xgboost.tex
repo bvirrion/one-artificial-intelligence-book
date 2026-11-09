@@ -1,0 +1,319 @@
+\chapter{Project: Boosting from Scratch against XGBoost}\label{ch:cml:project-boosting-from-scratch-against-xgboost}
+
+This project writes a tree, a forest and a booster in a few hundred lines of NumPy, and holds them to one test: on the same table, with the same settings, our booster's test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} must come within half a point, 0.005, of XGBoost's. It passes, with 0.9141 against 0.9118, and the library is about ten times faster. Then we tune the library honestly, explain single predictions and see how explanations mislead, and race a small neural network, which loses on this table until we rotate its columns.
+
+\section{The goal and the acceptance test}
+
+The table is generated, and the chapter says so each time it matters. It imitates a wine table: eleven chemical measurements, a grade made from a few of them with interactions and noise, and a label, good, for a grade of 6 or more. Five percent of the citric acid readings are erased, as planted, so that missing values are part of the job. The first 4\,000 rows train; the last 2\,000 test.
+
+The acceptance test is written before any model. Given test labels and two vectors of margins, ours and the library's, it computes the gap between their \omterm{def:cml:metrics-and-cross-validation:roc}{AUCs} and passes if it is at most 0.005; it also reports the correlation of the two margins, which says whether the models agree row by row and not only on average. The test must fail for a wrong booster, and \cref{brk:cml:project-boosting-from-scratch-against-xgboost:hessian} checks that it does.
+
+\section{Stage 1: a histogram tree}
+
+\Cref{ch:cml:lightgbm-and-catboost} found splits on histograms. Our tree does the same, so the table is binned once, with quantile edges per column and one more bin for missing values. Bins are stored in one byte each, as the libraries do.
+
+\begin{failure}{crashes}{Bin 256 in a byte}\label{brk:cml:project-boosting-from-scratch-against-xgboost:overflow}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s01_binner.py}{1}{25}{A new file: the generated wine-like table, with missing citric acid as planted.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:table}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s01_binner.py}{26}{50}{The new file continues: the binner, a first draft, with 256 bins and missing values in bin 256.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:binner}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s01_binner.txt}{The table is fine: 37 percent good, 303 values missing. The binner crashes on the first missing value.}
+A byte holds 0 to 255. Up to 255 edges make 256 bins of values, 0 to 255, so the missing code 256 does not fit. NumPy refuses to wrap it to 0, which is the good outcome: a silent wrap would have put every missing value in the bin of the smallest values. The fix keeps one code for the missing bin, and leaves 255 bins for values.
+\end{failure}
+
+\omcodes{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s02_binner_fixed.py}{34-34,42-42,51-52}{Replace two lines of the binner and add two: one bin fewer for values, the missing bin at the last code, and a check that prints both.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:fixed}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s02_binner_fixed.txt}{Values in bins 0 to 254 and missing values in bin 255. Citric acid is the only column with missing values, so it alone uses all 256 codes.}
+
+The tree is the one of \cref{ch:cml:xgboost}, on bins. One \texttt{bincount} builds the histograms of every column at a node. The split search sweeps cumulative sums, and tries the missing bin on each side, as XGBoost learns a default direction. Leaves are Newton steps, $-G/(H + \lambda)$.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s03_tree.py}{1}{34}{A new file: histograms of $g$ and $h$ for all columns at once, the best split with a default direction for missing values, and the rule that sends a row left.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:split}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s03_tree.py}{35}{59}{The new file continues: the tree grows depth-wise, with an optional random subset of columns at each node.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:tree}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s03_tree.py}{60}{78}{The new file continues: prediction, and a tree of depth 2 for the first round of a booster.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:treerun}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s03_tree.txt}{The root cuts the alcohol column, 10, at bin 135 of 255, with the missing values to the right. Four leaves.}
+
+The root asks about alcohol, which the generator weights most. The missing direction is decided at every node even when the column has no missing values; it then changes nothing.
+
+\section{Stage 2: a forest}
+
+A \omterm{def:cml:bagging-and-random-forests:forest}{random forest}, as in \cref{ch:cml:bagging-and-random-forests}, is the same tree grown on a bootstrap sample of the rows with a random subset of columns at each node. To make a leaf the mean label, give every row $g = -y$ and $h = 1$, and set $\lambda = 0$: then $-G/H$ is the mean of $y$ in the leaf.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s04_forest.py}{1}{34}{A new file: our forest of 100 trees of depth 8 with three columns per node, against scikit-learn's with the same settings.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:forest}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s04_forest.txt}{Measured on the author's laptop, one thread. The two forests agree to the third decimal: 0.9141 and 0.9138.}
+
+We give scikit-learn's forest the missing values as $-1$, below every real reading, which a tree can isolate with one cut; ours learns a direction for them at each node. On this table the difference does not show.
+
+\section{Stage 3: a Newton booster}
+
+\begin{definition}[Grid search, random search]\label{def:cml:project-boosting-from-scratch-against-xgboost:search}
+\emph{Grid search}\index{grid search} tries every combination of a few chosen values per \omterm{def:cml:what-learning-is:validation}{hyperparameter}: with $K$ knobs and $v$ values each, $v^K$ settings. \emph{Random search}\index{random search} draws each setting at random from a range per knob, for a fixed budget of settings. Both score each setting by \omterm{def:cml:metrics-and-cross-validation:cv}{cross-validation}, as in \cref{ch:cml:metrics-and-cross-validation}.
+\end{definition}
+
+That definition is for Stage 4. First the booster: start every margin at 0, a probability of one half; at each round compute $g = p - y$ and $h = p(1 - p)$, grow a tree of depth 3 on them, and add 0.3 times its output.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s05_booster.py}{1}{31}{A new file: \omterm{def:cml:xgboost:newton}{Newton boosting} for the log-loss with our tree.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:boost}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s05_booster.txt}{The training log-loss falls from 0.584 after one round to 0.221 after 100.}
+
+Now the acceptance test, with XGBoost at the same settings: 100 rounds, depth 3, $\eta = 0.3$, $\lambda = 1$, a base score of one half, \omterm{def:cml:lightgbm-and-catboost:histogram}{histogram splits}.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s06_acceptance.py}{1}{33}{A new file: our booster and XGBoost at the same settings, and the acceptance test.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:accept}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s06_acceptance.py}{34}{42}{The new file continues: the test run on the 2\,000 untouched rows.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:acceptrun}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s06_acceptance.txt}{Measured on the author's laptop, one thread. Our booster is 0.0023 above the library, within the 0.005 allowed; the margins correlate at 0.984. XGBoost is ten times faster.}
+
+The margins do not match to the digit, as they did in \cref{ch:cml:xgboost}, because the bins differ: ours are quantiles of the training rows, XGBoost's come from its own sketch, so a few cuts land on different rows and later trees drift apart. Correlation 0.984 says the two models rank the rows almost the same. \Cref{fig:cml:project-boosting-from-scratch-against-xgboost:agree} shows both comparisons.
+
+\begin{failure}{nolearn}{A booster with no Hessian}\label{brk:cml:project-boosting-from-scratch-against-xgboost:hessian}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s07_wrong_hessian.py}{1}{14}{A new file: the booster with $h = 1$ for every row, as a first draft that forgot the second derivative.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:hessian}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s07_wrong_hessian.txt}{With $h = 1$ the training loss falls much more slowly: 0.507 after 10 rounds against 0.359. The acceptance test fails, with the gap on the other side.}
+With $h = 1$ every leaf is a shrunk mean residual, as in \cref{ch:cml:adaboost-and-gradient-boosting}, about four times smaller than the Newton step at the start, since $p(1 - p) \le \frac14$. The booster still learns, slowly, and here its test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} is even higher than the library's: fewer effective steps overfit less. That is why the test compares with the library instead of asking for a high score. A booster that is wrong can still score well; the test asks whether it is the algorithm we claim.
+\end{failure}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[name=sc,width=0.44\linewidth,height=5cm,xlabel={our margin},ylabel={XGBoost margin},xmin=-8,xmax=6,ymin=-8,ymax=6,title={400 test rows},title style={font=\small}]
+\addplot[omDef,only marks,mark=*,mark size=0.8pt,opacity=0.6] table[x=ours,y=xgb,col sep=comma]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/scatter.csv};
+\addplot[ocInk,dashed,domain=-8:6] {x};
+\end{axis}
+\begin{axis}[at={(sc.east)},anchor=west,xshift=1.4cm,width=0.44\linewidth,height=5cm,xlabel={round},ylabel={training log-loss},xmin=1,xmax=100,ymin=0.2,ymax=0.7,title={learning curves},title style={font=\small},legend style={font=\footnotesize},legend cell align=left]
+\addplot[omThm,very thick] table[x=round,y=ours,col sep=comma]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/curves.csv};
+\addplot[omDef,thick,dashed] table[x=round,y=xgb,col sep=comma]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/curves.csv};
+\addplot[omExo,thick,dotted] table[x=round,y=draft,col sep=comma]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/curves.csv};
+\legend{ours,XGBoost,$h = 1$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Our booster against XGBoost at the same settings. Left: test margins of 400 random test rows, against the diagonal. Right: training log-loss per round; ours and the library's overlap, and the draft without a Hessian lags far behind.}\label{fig:cml:project-boosting-from-scratch-against-xgboost:agree}
+\end{omfigure}
+
+\section{Stage 4: tune and stop}
+
+The library is fast enough to tune. Four knobs: depth, learning rate, $\lambda$ and the share of rows each tree sees. A grid of two values each makes 16 settings; \omterm{def:cml:project-boosting-from-scratch-against-xgboost:search}{random search} gets the same budget.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s08_search.py}{1}{39}{A new file: 3-fold cross-validated \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} on the 4\,000 training rows for a $2 \times 2 \times 2 \times 2$ grid and for 16 random settings.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:search}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s08_search.txt}{The scores are close, 0.9142 against 0.9148. The grid tried two values of each knob; \omterm{def:cml:project-boosting-from-scratch-against-xgboost:search}{random search} tried 16 of each continuous knob and 5 depths.}
+
+\omterm{def:cml:project-boosting-from-scratch-against-xgboost:search}{Random search} won by six ten-thousandths, which is noise. The useful line is the count. Bergstra and Bengio's argument is that only a few knobs matter on a given table, and different ones on different tables; a grid spends its budget repeating the same few values of the knob that matters, while random draws give every knob as many values as there are trials. Exercise \ref{exo:cml:project-boosting-from-scratch-against-xgboost:3} makes that exact on a function where one knob of four matters.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth,height=4.6cm,xlabel={settings tried},ylabel={best CV AUC so far},xmin=1,xmax=32,ymin=0.905,ymax=0.917,legend pos=south east,legend cell align=left,yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=3},scaled y ticks=false,unbounded coords=jump]
+\addplot[omThm,very thick,const plot] table[x=k,y=grid,col sep=comma]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/search.csv};
+\addplot[omDef,very thick,dashed,const plot] table[x=k,y=random,col sep=comma]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/search.csv};
+\legend{grid (16 settings),random}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The best cross-validated \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} after each setting, for the grid in its natural order and for 32 random settings. The grid's first setting happens to be its best; \omterm{def:cml:project-boosting-from-scratch-against-xgboost:search}{random search} passes it at its seventh setting and stays level. Both end within 0.001.}\label{fig:cml:project-boosting-from-scratch-against-xgboost:search}
+\end{omfigure}
+
+The search fixed 100 rounds. \omterm{def:cml:adaboost-and-gradient-boosting:early}{Early stopping}, as in \cref{ch:cml:xgboost}, chooses the rounds, but it uses validation rows to do so, and those must not be the rows that score the setting. So each fold carves its own validation part from its training rows; the fold's held-out rows only report. At the very end, the model is retrained on all training rows with the mean number of rounds and scored once on the 2\,000 rows that nothing has touched.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s09_stop_in_folds.py}{1}{28}{A new file: \omterm{def:cml:adaboost-and-gradient-boosting:early}{early stopping} inside each fold, then one score on the untouched rows.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:stop}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s09_stop_in_folds.txt}{The folds stop at 93, 101 and 90 rounds. The untouched test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} is 0.9223, against 0.9118 for the library's untuned settings.}
+
+Tuning bought a point of \omterm{def:cml:metrics-and-cross-validation:roc}{AUC}. It is a measurement on rows no choice saw, which is the only kind worth quoting; \cref{ch:cml:data-leakage} showed what happens otherwise.
+
+\section{Stage 5: explain one prediction}
+
+A doctor, a regulator or a customer asks why the model said what it said for one row. A popular answer comes from cooperative game theory.
+
+\begin{definition}[Shapley value]\label{def:cml:project-boosting-from-scratch-against-xgboost:shapley}
+Let $v(S)$ be the worth of each coalition $S$ of $M$ players, with $v(\emptyset)$ the worth of none. The \emph{Shapley value}\index{Shapley value} of player $i$ is its marginal contribution averaged over all orders in which the players could join:
+\[
+\phi_i = \sum_{S \subseteq N \setminus \{i\}} \frac{|S|!\,(M - |S| - 1)!}{M!} \big[ v(S \cup \{i\}) - v(S) \big].
+\]
+The values add up to $v(N) - v(\emptyset)$; a player that never changes any worth gets zero; two players that are interchangeable get the same.
+\end{definition}
+
+\begin{definition}[SHAP values]\label{def:cml:project-boosting-from-scratch-against-xgboost:shap}
+The \emph{SHAP values}\index{SHAP values} of a prediction are the \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shapley}{Shapley values} of the features, with $v(S) = E[f(x) \mid x_S]$, the expected model output when only the features in $S$ are known. They add up to $f(x) - E[f(x)]$. For trees, the expectation is usually computed from the tree itself: at a split on a known feature follow $x$, at a split on an unknown one average both children, weighted by the training rows that went each way, the cover.
+\end{definition}
+
+That second definition is a recipe, and four features make $2^4 = 16$ coalitions, so we can enumerate them.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s10_shapley.py}{1}{30}{A new file: one tree of depth 3 on four columns, and the expected output given a set of known features, from the cover.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:value}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s10_shapley.py}{31}{50}{The new file continues: the \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shapley}{Shapley values} by enumerating every coalition, for row 7.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:shapley}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s10_shapley.txt}{Alcohol pushes row 7 up by 1.37, sulphates down by 0.45, and chlorides, which the tree never asks about, get exactly zero. Base plus the sum equals the margin.}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.7\linewidth,height=4.4cm,xlabel={margin},xmin=-0.8,xmax=1.2,ymin=-0.6,ymax=3.6,ytick={0,1,2,3},yticklabels from table={figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/waterfall.csv}{name},table/col sep=comma,y dir=reverse,yticklabel style={font=\footnotesize},extra x ticks={-0.536,0.4846},extra x tick labels={},extra x tick style={grid=major,grid style={dashed,omExo}}]
+\addplot[omDef,very thick,-{Stealth[length=2.5mm]},quiver={u=\thisrow{du},v=0}] table[x=start,y=k]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/waterfall.csv};
+\addplot[ocInk,only marks,mark=|,mark size=3pt] table[x=start,y=k]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/waterfall.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The waterfall of row 7, from \cref{lst:cml:project-boosting-from-scratch-against-xgboost:shapley}. Each arrow is one feature's \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shapley}{Shapley value}, starting where the previous one ended: from the expected margin, $-0.536$ (left dashed line), to the row's margin, 0.485 (right dashed line). Chlorides add nothing.}\label{fig:cml:project-boosting-from-scratch-against-xgboost:waterfall}
+\end{omfigure}
+
+The usual tool is the \texttt{shap} package, which implements TreeSHAP, the polynomial-time algorithm of Lundberg, Erion and Lee for the same quantity. With the pinned versions it does not get that far.
+
+\begin{failure}{crashes}{Two pinned packages that disagree}\label{brk:cml:project-boosting-from-scratch-against-xgboost:shap}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s11_shap_package.py}{1}{7}{A new file: the package's tree explainer on our one tree.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:shappkg}
+\omoutput[1-3,12-14]{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s11_shap_package.txt}{The explainer cannot read the model's base score, which XGBoost 3.2 stores as a list in brackets.}
+Each package works, and their pinned versions do not work together: \texttt{shap} 0.49.1 expects a number where XGBoost 3.2.0 writes \texttt{[5E-1]}. The lesson is the habit, not the workaround: pin versions, and test the combination you pin. Here XGBoost has TreeSHAP built in, through \texttt{pred\_contribs}, and we use that.
+\end{failure}
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s12_treeshap.py}{1}{13}{A new file: the library's TreeSHAP against our enumeration on 200 rows.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:treeshap}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s12_treeshap.txt}{Our enumeration and the library's TreeSHAP agree to $3 \times 10^{-7}$, single precision. The bias column is the expected margin, and bias plus the values give the margin.}
+
+So the library computes exactly the definition, quickly. What it computes is another matter, and the next two failures are about reading it.
+
+\begin{failure}{wrong}{An explanation read as a discovery}\label{brk:cml:project-boosting-from-scratch-against-xgboost:leak}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s13_leak.py}{1}{22}{A new file: a panel note written after the grade was known is planted as a twelfth column; the top three features by SHAP, without and with it.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:leak}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s13_leak.txt}{The note becomes the most important feature, with 31 percent of the attribution, and the test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} jumps from 0.912 to 0.973.}
+SHAP explains the model, and the model is right to use the note: it carries the label. Read as a statement about wine, the plot says that a tasting note determines quality, the discovery of the year. A large attribution to a column nobody expected is a reason to ask when that column was recorded, the question of \cref{ch:cml:data-leakage}, before it is a finding.
+\end{failure}
+
+\begin{failure}{wrong}{A copy that halves the credit}\label{brk:cml:project-boosting-from-scratch-against-xgboost:copy}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s14_duplicate.py}{1}{18}{A new file: alcohol twice, as a careless join leaves it, with each tree seeing half the columns; the credit, and the effect of raising one copy.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:copy}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s14_duplicate.txt}{With a copy, alcohol's 35 percent splits into 26 and 9. Raising the first copy by one degree moves the probability by 0.163 instead of 0.221.}
+The two copies share alcohol's credit, so a ranking by attribution demotes it; a ranking that showed only the top few features could drop it. And an intervention on one copy, such as a what-if tool that changes one input, moves the prediction by only part of the true effect, because in the world the copies move together and in the what-if they do not. Exercise \ref{exo:cml:project-boosting-from-scratch-against-xgboost:6} shows that without column sampling, the first copy takes all the credit and the second none.
+\end{failure}
+
+The tree's cover gives one value function, $E[f(x) \mid x_S]$ along the tree's own paths. Another, the interventional one, fills the unknown features from a background sample of rows, independently of the known ones; exercise \ref{exo:cml:project-boosting-from-scratch-against-xgboost:7} compares the two. Attribution for networks is the business of Book 17.
+
+\section{Stage 6: when a network loses}
+
+The last question is whether a neural network would do better. Book 3, chapter 7 builds the multilayer perceptron and Book 3, chapter 11 the Adam optimiser. Here they are a black box: two hidden layers of 128 units, inputs standardised, missing values replaced by the training median, 60 passes over the data in minibatches.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s15_network.py}{1}{38}{A new file: the network in PyTorch, with standardised inputs.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:net}
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s15_network.py}{39}{50}{The new file continues: the tuned trees, and both on the test rows.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:netrun}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s15_network.txt}{Measured on the author's laptop, one thread. The trees win, 0.922 against 0.887, in a fiftieth of the time.}
+
+The comparison is not fair: the trees were tuned and the network was not. Book 11, chapter 19 treats fair comparisons and budgets. But the gap is large, and a benchmark of 45 tables by Grinsztajn, Oyallon and Varoquaux found the same on medium-sized tables, and gave reasons. Two of them can be tested here. Trees cut one column at a time, so they need the columns to mean something on their own; a network mixes all columns from its first layer, so a rotation of the columns should not bother it. And a network spends \omterm{def:cml:what-learning-is:capacity}{capacity} on every input, so useless columns should hurt it more.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s16_rotate_and_noise.py}{1}{31}{A new file: the table as generated, after a random rotation of its standardised columns, and with 20 columns of pure noise; three seeds each.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:rotate}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s16_rotate_and_noise.txt}{Rotation costs the trees 0.011 and leaves the network unchanged. Noise costs the network 0.022 and the trees nothing visible.}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.7\linewidth,height=4.6cm,ybar,bar width=10pt,ymin=0.85,ymax=0.935,ylabel={test AUC},xtick=data,xticklabels from table={figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/tables.csv}{name},table/col sep=comma,xticklabel style={font=\footnotesize},enlarge x limits=0.25,legend style={at={(0.5,1.03)},anchor=south},legend columns=2,legend cell align=left,yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2},scaled y ticks=false]
+\addplot[fill=omDef!35,draw=omDef,error bars/.cd,y dir=both,y explicit] table[x=k,y=net,y error plus expr=\thisrow{nethigh}-\thisrow{net},y error minus expr=\thisrow{net}-\thisrow{netlow}]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/tables.csv};
+\addplot[fill=omThm!45,draw=omThm,error bars/.cd,y dir=both,y explicit] table[x=k,y=tree,y error plus expr=\thisrow{treehigh}-\thisrow{tree},y error minus expr=\thisrow{tree}-\thisrow{treelow}]{figdata/classical-ml/18-project-boosting-from-scratch-against-xgboost/tables.csv};
+\legend{network,boosted trees}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} of the network and the trees on the generated table as it is, rotated, and with 20 noise columns, from \cref{lst:cml:project-boosting-from-scratch-against-xgboost:rotate}. Bars are the mean of three seeds and whiskers the lowest and highest. Rotation narrows the gap; noise widens it.}\label{fig:cml:project-boosting-from-scratch-against-xgboost:tables}
+\end{omfigure}
+
+Both predictions hold on this table, though the network stays behind even when rotated: with eleven columns, the trees' advantage of reading each column on its own is only part of their lead. The opposite case is a table whose columns mean little alone. The digits of \cref{ch:cml:logistic-regression-and-softmax} are such a table: one pixel says almost nothing about the digit.
+
+\omcode{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/steps/s17_digits.py}{1}{18}{A new file: the same network and boosted trees on the bundled digits, ten classes, three seeds.}\label{lst:cml:project-boosting-from-scratch-against-xgboost:digits}
+\omoutput{code/classical-ml/18-project-boosting-from-scratch-against-xgboost/outputs/s17_digits.txt}{On pixels the network is ahead, 0.978 against 0.970, a gap larger than its spread over seeds.}
+
+So the result, as these runs showed it: on a table of meaningful columns the boosted trees won by a wide margin; rotating the columns cut their lead, adding useless columns widened it, and on pixels the network won. That is a statement about these tables and these settings, not a law. It agrees with the published benchmarks.
+
+Grinsztajn, Oyallon and Varoquaux (2022) asked why papers kept proposing networks for tables while comparisons kept disagreeing, often with unequal tuning budgets. They fixed a benchmark of 45 medium-sized tables, about 10\,000 training rows each, gave every model a large \omterm{def:cml:project-boosting-from-scratch-against-xgboost:search}{random search}, and then transformed the data to widen or narrow the gap. Tree-based models stayed the best on these tables even without counting their speed, and three findings explained part of it. Networks are biased towards overly smooth functions. MLP-like networks are hurt more by uninformative features. And tabular data are not invariant to rotation, while MLP-like learning procedures are, a property that, by an older result of Ng, makes the sample complexity grow with the number of irrelevant features; rotating the data reversed the ranking in their experiments. \Cref{lst:cml:project-boosting-from-scratch-against-xgboost:rotate} is a small reproduction on one generated table with three seeds, which is no benchmark.
+
+\begin{omsources}
+\item S.~M.~Lundberg and S.-I.~Lee, ``A unified approach to interpreting model predictions'', NIPS 2017, arXiv:1705.07874 (read in full).
+\item S.~M.~Lundberg, G.~G.~Erion and S.-I.~Lee, ``Consistent individualized feature attribution for tree ensembles'', arXiv:1802.03888 (read in full); and S.~M.~Lundberg et al., ``Explainable AI for trees: from local explanations to global understanding'', arXiv:1905.04610 (read in part: the path-dependent and interventional algorithms).
+\item L.~S.~Shapley, ``A value for $n$-person games'', Contributions to the Theory of Games II, 1953 (not read; cited from the two papers above).
+\item J.~Bergstra and Y.~Bengio, ``Random search for hyper-parameter optimization'', JMLR 13, 2012 (read for the argument).
+\item L.~Grinsztajn, E.~Oyallon and G.~Varoquaux, arXiv:2207.08815 (read in full); R.~Shwartz-Ziv and A.~Armon, ``Tabular data: deep learning is not all you need'', arXiv:2106.03253 (abstract and introduction read).
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:cml:project-boosting-from-scratch-against-xgboost:1}
+Run our booster with 8, 16, 64 and 256 bins per column. How much test \omterm{def:cml:metrics-and-cross-validation:roc}{AUC} do the bins cost, and why is the order not exactly monotone?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:cml:project-boosting-from-scratch-against-xgboost:2}
+Score our forest with its first 10, 30 and 100 trees. When does adding trees stop helping, and could it ever hurt?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:cml:project-boosting-from-scratch-against-xgboost:3}
+A score depends on the first of four knobs only, $-(k_1 - 0.37)^2$, each knob in $[0, 1]$. Compare a grid of $\{0.25, 0.75\}^4$ with 16 uniform random settings: how often does \omterm{def:cml:project-boosting-from-scratch-against-xgboost:search}{random search} beat the grid, over 10\,000 trials?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:cml:project-boosting-from-scratch-against-xgboost:4}
+Add \omterm{def:cml:adaboost-and-gradient-boosting:early}{early stopping} to our booster, with 20 rounds of patience on 1\,000 validation rows, and compare the round it chooses with XGBoost's at the same settings.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:cml:project-boosting-from-scratch-against-xgboost:5}
+Build by hand a tree that outputs 1 when $x_0 \ge 0.5$ and $x_1 \ge 0.5$, with covers of 200, 100 and 100 rows below the root. Compute the \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shapley}{Shapley values} of $(1, 1)$, $(1, 0)$ and $(0, 0)$ and check the three properties of the definition.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:cml:project-boosting-from-scratch-against-xgboost:6}
+With alcohol twice and no column sampling, which copy gets the credit? Swap the order of the columns and rerun. What decides it?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:cml:project-boosting-from-scratch-against-xgboost:7}
+For row 7 and the tree of \cref{lst:cml:project-boosting-from-scratch-against-xgboost:value}, compute the \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shapley}{Shapley values} with the interventional value function, using the 4\,000 training rows as background, and compare with the cover-based ones. When would they differ a lot?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:cml:project-boosting-from-scratch-against-xgboost:8}
+Add 0, 10 and 40 noise columns and compare the network and the trees, one seed each. What can you conclude from one seed?
+\end{exercise}
+
+\section{Problem: Explain one prediction}
+
+\begin{problem}[{Weekend problem --- Explain one prediction}]\label{pb:cml:project-boosting-from-scratch-against-xgboost:1}
+One tree of depth 2 is grown on three columns, alcohol, volatile acidity and sulphates, with $\eta = 1$ and a base score of one half; we explain its prediction for row 7. The named result is \emph{one prediction explained}: the expected output for all 8 coalitions, the \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shapley}{Shapley values} as the average over all 6 orders, their sum against the margin, and the orders that, taken alone, mislead. Script: \texttt{exercises/explain\_by\_hand.py}.
+
+\emph{Part I: the tree.}
+\begin{enumerate}
+\item Run the script and draw the tree with its cuts, covers and leaves.
+\item Which leaf does row 7 reach, and what is its margin?
+\item Which of the three features does the tree never ask about? What must its \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shapley}{Shapley value} be?
+\item Compute $v(\emptyset)$ from the covers by hand.
+\item Compute $v(\{\text{alcohol}\})$ by hand.
+\end{enumerate}
+
+\emph{Part II: the coalitions.}
+\begin{enumerate}[resume]
+\item Compute $v(\{\text{sulphates}\})$ by hand. Why is it below $v(\emptyset)$?
+\item Fill the table of all 8 coalitions and check it against the script.
+\item Why are $v(S)$ and $v(S \cup \{\text{volatile acidity}\})$ always equal?
+\item Compute alcohol's \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shapley}{Shapley value} from the coalition formula.
+\item Compute sulphates' and check that the sum equals the margin minus $v(\emptyset)$.
+\end{enumerate}
+
+\emph{Part III: the orders.}
+\begin{enumerate}[resume]
+\item List the six orders and each feature's marginal contribution in each.
+\item How many distinct sets of contributions are there, and why?
+\item Average them and compare with Part II and with the library's \texttt{pred\_contribs}.
+\item Which order, taken alone, makes alcohol look most important? By how much does it exaggerate?
+\item Which order makes it look least important, and by how much does it understate?
+\end{enumerate}
+
+\emph{Part IV: what it says.}
+\begin{enumerate}[resume]
+\item Many tools explain a tree by following the path of the row and crediting each split's change to its feature. Which order does that correspond to here, and what does it report?
+\item Why does the \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shapley}{Shapley value} need all orders, in words a customer could follow?
+\item A colleague says sulphates lower this wine's chances. In what sense is that true, and in what sense not?
+\item What would change if alcohol and sulphates were strongly correlated in the training rows?
+\item State the named result as a check you would put in a test.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:cml:project-boosting-from-scratch-against-xgboost:1}
+\omterm{def:cml:project-boosting-from-scratch-against-xgboost:search}{Grid search} or \omterm{def:cml:project-boosting-from-scratch-against-xgboost:search}{random search} for four \omterm{def:cml:what-learning-is:validation}{hyperparameters} with a budget of 16 fits: which, and why?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:cml:project-boosting-from-scratch-against-xgboost:2}
+How do you use \omterm{def:cml:adaboost-and-gradient-boosting:early}{early stopping} inside \omterm{def:cml:metrics-and-cross-validation:cv}{cross-validation} without leaking?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:cml:project-boosting-from-scratch-against-xgboost:3}
+What do \omterm{def:cml:project-boosting-from-scratch-against-xgboost:shap}{SHAP values} for a tree model compute, and what properties do they have?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:cml:project-boosting-from-scratch-against-xgboost:4}
+A SHAP summary plot shows one feature far above the others, and the team is excited. What do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:cml:project-boosting-from-scratch-against-xgboost:5}
+You reimplemented \omterm{def:cml:adaboost-and-gradient-boosting:gradient}{gradient boosting}. How do you test that it is correct?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:cml:project-boosting-from-scratch-against-xgboost:6}
+Why do boosted trees often beat neural networks on tabular data, and when might they not?
+\end{interviewq}

@@ -1,0 +1,398 @@
+\chapter{Project: DDP from Scratch}\label{ch:dt:project-ddp-from-scratch}
+
+About a hundred and twenty lines of sockets train the same model as one process and as PyTorch's DDP. How close? Close enough to print the difference, on a log
+axis, at every step we record. Then we run it twice and ask for the same bytes. Then we change the order of one sum and run it three times: three
+different sets of weights. This chapter builds \texttt{lab/ddp.py}, the module chapters~3 to 6 have been calling, one function at a time, and ends with the
+test that says when it is right.
+
+\section{The acceptance test}\label{sec:dt:project-ddp-from-scratch:acceptance}
+
+The module is right when five things hold, and the last listing of the chapter checks all five.
+\begin{enumerate}
+\item \emph{Against one process.} Four ranks with 8 windows each train TinyGPT to within $10^{-5}$ of one process with all 32, weight by weight, at
+every recorded step of 600.
+\item \emph{Twice.} Two runs give the same bytes.
+\item \emph{Every rank.} All four ranks end with the same bytes.
+\item \emph{The data.} In a step, the four ranks' windows are the one process's 32, each once.
+\item \emph{A lost peer.} When a rank dies, every other rank raises an error instead of waiting.
+\end{enumerate}
+The model is TinyGPT of width 32, with 37\,376 parameters, on the sample corpus, trained by AdamW at $3 \times 10^{-3}$, as in chapter~14. The topology is a
+star (\cref{fig:dt:project-ddp-from-scratch:star}): every worker holds one connection, to rank 0, and rank 0 does the adding. Chapter~2 measured that a
+star is as fast as a ring on loopback; the ring wins only where links are the limit.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,node distance=1cm]
+\node[draw,thick,circle,minimum size=1.1cm,fill=omDef!15] (r0) at (0,0) {rank 0};
+\foreach \r/\a in {1/150,2/90,3/30} {
+  \node[draw,circle,minimum size=1cm,fill=omMeth!12] (r\r) at (\a:2.4) {rank \r};
+  \draw[thick] (r0) -- (r\r);
+}
+\begin{scope}[xshift=4.3cm,yshift=1.9cm]
+\node[anchor=west,font=\small\bfseries] at (0,0.3) {one step, rank 1's connection};
+\foreach \y/\who/\what/\c in {0/{1 $\to$ 0}/gradient/omMeth,-1.1/{0 $\to$ 1}/mean/omDef} {
+  \node[anchor=east,font=\scriptsize] at (-0.05,\y-0.35) {\who};
+  \fill[\c!45] (0,\y-0.7) rectangle (1.2,\y);
+  \draw (0,\y-0.7) rectangle (1.2,\y);
+  \node[font=\scriptsize] at (0.6,\y-0.35) {length};
+  \fill[\c!15] (1.2,\y-0.7) rectangle (6.6,\y);
+  \draw (1.2,\y-0.7) rectangle (6.6,\y);
+  \node[font=\scriptsize] at (3.9,\y-0.35) {\what: 37\,376 float32 values};
+}
+\draw[|-|] (0,-2.05) -- (1.2,-2.05) node[midway,below,font=\scriptsize] {8 bytes};
+\draw[|-|] (1.2,-2.05) -- (6.6,-2.05) node[midway,below,font=\scriptsize] {149\,504 bytes};
+\end{scope}
+\end{tikzpicture}
+
+\omcaption{The star of \texttt{lab.ddp}, schematic. Left: each worker holds one connection, to rank 0. Right: the two frames one step puts on rank 1's
+connection, each a length and then the bytes; rank 0 receives one such frame from every peer and sends one back to each.}\label{fig:dt:project-ddp-from-scratch:star}
+\end{omfigure}
+
+\section{Stage 1: frames}\label{sec:dt:project-ddp-from-scratch:frames}
+
+TCP carries a stream of bytes, not messages. A sender's \texttt{sendall} of a million bytes may reach the receiver's \texttt{recv} in pieces of any size, so
+a receiver needs to know where a message ends.
+
+\begin{definition}[Message framing]\label{def:dt:project-ddp-from-scratch:framing}
+\emph{Message framing}\index{message framing} is a convention that marks where each message ends in a byte stream. Here every message, a \emph{frame},
+starts with its length in 8 bytes, and the receiver reads exactly that many bytes after it.
+\end{definition}
+
+\omcode{code/distributed/07-project-ddp-from-scratch/steps/s01_frames.py}{1}{33}{A new file: send a frame, read exactly $n$ bytes, receive a frame. Any error of the connection becomes one exception.}\label{lst:dt:project-ddp-from-scratch:frames}
+\omcode{code/distributed/07-project-ddp-from-scratch/steps/s01_frames.py}{34}{57}{Two processes on a socket pair: a million raw bytes, then three frames.}\label{lst:dt:project-ddp-from-scratch:framesdemo}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s01_frames.txt}{Real. One \texttt{recv} does not return a whole message; \texttt{\_read} loops until it has one.}
+
+\texttt{\_read} asks for what is left until it has $n$ bytes. An empty result means the other side closed the connection, and every socket error, a
+timeout included, becomes \texttt{PeerLost}: the trainer will have one exception to catch for any trouble on the wire. The header is \texttt{!q}, a
+signed 8-byte integer in network order, so the empty frame and the frame of a million bytes are read the same way.
+
+\section{Stage 2: joining the group}\label{sec:dt:project-ddp-from-scratch:connect}
+
+Rank 0 listens on a port; every other rank connects to it and sends its rank in 4 bytes, so rank 0 knows each connection by rank, whatever the order in
+which they arrive. A worker that starts before rank 0 listens gets a refused connection and retries, every 10 ms for 5 seconds.
+
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s02_connect.py}{4-4,9-42}{Change \cref{lst:dt:project-ddp-from-scratch:frames}: a group, and \texttt{connect}.}\label{lst:dt:project-ddp-from-scratch:connect}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s02_connect.py}{70-96}{Replace the end of \cref{lst:dt:project-ddp-from-scratch:framesdemo}: four processes join, and each worker greets rank 0.}\label{lst:dt:project-ddp-from-scratch:connectdemo}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s02_connect.txt}{Real. Rank 0 reads its peers in rank order.}
+
+Two settings close \texttt{connect}. \texttt{settimeout} gives every later read and write a deadline, or none when \texttt{timeout} is \texttt{None}.
+\texttt{TCP\_NODELAY} switches off an old rule of TCP.
+
+\begin{definition}[Nagle's algorithm]\label{def:dt:project-ddp-from-scratch:nagle}
+\emph{Nagle's algorithm}\index{Nagle's algorithm} holds back a small segment while earlier data on the connection is unacknowledged, and sends it
+when the acknowledgement comes or enough data has collected. The socket option \texttt{TCP\_NODELAY} turns it off.
+\end{definition}
+
+\begin{failure}{wrong}{Nagle's algorithm on a conversation}\label{brk:dt:project-ddp-from-scratch:nagle}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s03_nodelay.py}{70-94,109-113}{Replace the worker of \cref{lst:dt:project-ddp-from-scratch:connectdemo}: 50 exchanges of 100 bytes, frames in one write or two, with \omterm{def:dt:project-ddp-from-scratch:nagle}{Nagle's algorithm} off or on.}\label{lst:dt:project-ddp-from-scratch:nagle}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s03_nodelay.txt}{Timed on the laptop. A frame sent in two writes, with \omterm{def:dt:project-ddp-from-scratch:nagle}{Nagle's algorithm} on, waits for an acknowledgement each way: 88 ms instead of 0.4.}
+
+With one write per frame the option changes nothing here: each side writes once, then reads, and nothing is held back. Write the header and the payload
+separately and the second write is small, and waits: the first is not yet acknowledged, and the receiver delays its acknowledgement, hoping to send it
+with an answer that cannot come before the payload. Both wait until the receiver's delayed-acknowledgement timer fires, on each side of the exchange:
+88 ms per round trip, more than two hundred times the 0.4 ms without \omterm{def:dt:project-ddp-from-scratch:nagle}{Nagle's algorithm}. The answer is still right; the run is just slow, which is the
+hardest kind of wrong to notice.
+\end{failure}
+
+\texttt{\_send} writes each frame in one \texttt{sendall}, so this code would not meet the stall. It keeps \texttt{TCP\_NODELAY} on anyway: that is what
+the option is for, and the next change to \texttt{\_send} should not have to know this page.
+
+\begin{dated}{2026-11}{Delayed acknowledgements in Linux}\label{dat:dt:project-ddp-from-scratch:delack}
+RFC~1122 lets a receiver delay an acknowledgement by less than half a second. The Linux kernel's \texttt{include/net/tcp.h} sets the shortest delay,
+\texttt{TCP\_DELACK\_MIN}, to \texttt{HZ/25}, 40 ms, and the longest, \texttt{TCP\_DELACK\_MAX}, to \texttt{HZ/5}, 200 ms. The 88 ms above are about two
+of the shortest. Other kernels, and other versions, may wait otherwise.
+\end{dated}
+
+\section{Stage 3: the all-reduce, and its order}\label{sec:dt:project-ddp-from-scratch:allreduce}
+
+Each worker flattens its gradients into one vector and sends it to rank 0. Rank 0 adds them to its own, divides by the \omterm{def:dt:collectives-from-scratch:rank}{world size}, and sends the mean
+back; everyone copies the mean into the gradients. The first version adds the peers' vectors as they arrive: \texttt{selectors} reports whichever socket has
+data, and rank 0 never waits for a slow peer while a fast one is ready. The training run gives each rank its own seed for its windows, and runs three
+times.
+
+\begin{failure}{wrong}{A sum in order of arrival}\label{brk:dt:project-ddp-from-scratch:arrival}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s04_allreduce_first.py}{3-3,78-100}{Change \cref{lst:dt:project-ddp-from-scratch:connect}: an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} that adds the peers' gradients in the order they arrive.}\label{lst:dt:project-ddp-from-scratch:arrival}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s04_allreduce_first.py}{1-1,7-12,103-125,140-145}{Replace the end of \cref{lst:dt:project-ddp-from-scratch:connectdemo}: train TinyGPT for 300 steps at four ranks, three times.}\label{lst:dt:project-ddp-from-scratch:train}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s04_allreduce_first.txt}{Real, on the laptop: a race, so the digits change from one capture to the next. The same loss to three decimals, and three different sets of weights.}
+
+The loss is right to three decimals every time, and the bytes differ every time. Floating-point addition is not associative: $(a + b) + c$ and
+$(a + c) + b$ may differ in the last bit, and the order in which three peers reach rank 0 changes from step to step and from run to run. The six orders
+of one step's three peers give six different means (\cref{exo:dt:project-ddp-from-scratch:4}), and Adam turns a last-bit difference into a visible one
+(\cref{exo:dt:project-ddp-from-scratch:8}). Nothing is wrong with any single run. But a run that cannot be repeated cannot be compared with a run that
+changes one thing, and a \omterm{def:dt:keeping-workers-consistent:desync}{desynchronisation} hides in its noise.
+\end{failure}
+
+\begin{definition}[Rank-order reduction]\label{def:dt:project-ddp-from-scratch:rankorder}
+A \emph{rank-order reduction}\index{rank-order reduction} adds the ranks' contributions in a fixed order, by rank, whatever the order in which they
+arrive, so that its result depends on the inputs alone.
+\end{definition}
+
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s05_rank_order.py}{2-2,80-91}{Change \cref{lst:dt:project-ddp-from-scratch:arrival}: read the peers in rank order.}\label{lst:dt:project-ddp-from-scratch:rankorder}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s05_rank_order.txt}{Real. Three runs, one set of weights.}
+
+This is \texttt{all\_reduce\_mean} as \texttt{lab.ddp} has it. Rank 0 reads rank 1's frame first even when rank 3's is already waiting in the kernel's
+buffer; the cost is a little waiting, and the gain is that the result depends on nothing but the gradients.
+
+\section{Stage 4: one global batch}\label{sec:dt:project-ddp-from-scratch:batch}
+
+Each rank still draws its windows from its own seed. That trains well, but it cannot be checked against one process, which draws 32 windows from one
+generator. Chapter~6 said to give every rank the same seed for what must be equal. A reader who applies that to the data gets this.
+
+\begin{failure}{wrong}{Every rank on the same batch}\label{brk:dt:project-ddp-from-scratch:same}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s06_same_batch.py}{1-1,96-102,119-132,147-151}{Change \cref{lst:dt:project-ddp-from-scratch:train}: one seed for the data on every rank, each drawing its 8 windows; then \texttt{global\_batch}, which draws 32 and keeps a slice.}\label{lst:dt:project-ddp-from-scratch:same}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s06_same_batch.txt}{Real. One seed and eight windows each: four ranks train on 8 windows. Drawn as 32 and sliced, they train on 32.}
+
+With one seed, the four ranks draw the same 8 windows, compute the same gradient and average four copies of it. The run is a batch of 8, done four
+times: its validation loss is 5.017, against 4.640 for the batch of 32, and its training curve falls like any other. It is not even approximately the
+batch-of-8 run: it is that run, bit for bit (\cref{exo:dt:project-ddp-from-scratch:3}). A check of the weights cannot see it, since all ranks agree.
+\end{failure}
+
+\texttt{global\_batch} draws the whole batch of $P \times 8$ starts from the shared generator, as one process with a batch of 32 would, and each rank
+keeps its own slice of 8. The data now differ across ranks, the generator does not, and one process with the same seed sees the same 32 windows.
+
+\section{Stage 5: comparing ranks}\label{sec:dt:project-ddp-from-scratch:compare}
+
+The last two functions of the module are chapter~6's \omterm{def:dt:keeping-workers-consistent:check}{consistency check}: \texttt{digest} hashes the
+name and the bytes of every tensor of the model's state, and \texttt{agree} sends each rank's string to rank 0, which compares. We put back chapter~6's
+schedule stepped on rank 0 only and check every 25 steps.
+
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s07_digest_agree.py}{1-1,11-11,106-125}{Add to \cref{lst:dt:project-ddp-from-scratch:same}: a hash of the weights, and agreement on a string.}\label{lst:dt:project-ddp-from-scratch:digest}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s07_digest_agree.py}{128-128,140-159,174-177}{Change the worker of \cref{lst:dt:project-ddp-from-scratch:same}: \texttt{global\_batch}, a cosine schedule, and a check every 25 steps.}\label{lst:dt:project-ddp-from-scratch:check}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s07_digest_agree.txt}{Real. The broken schedule stops at the first check; the correct one ends with the weights of chapter~6's run.}
+
+Rank 0 raises at step 25; the others lose their connection when it exits. The correct run ends at \texttt{f8ce359f636c}, the hash chapter~6's first run
+printed with \texttt{lab.ddp}: the file we built is that module. The order of the weights inside \texttt{digest} is the sorted order of the names, so two
+models built in different orders still compare by name.
+
+\section{Stage 6: losing a peer}\label{sec:dt:project-ddp-from-scratch:peers}
+
+Three ways for the group to break remain. The first is not about the network at all.
+
+\begin{failure}{crashes}{A parameter with no gradient}\label{brk:dt:project-ddp-from-scratch:none}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s08_none_grad.py}{128-128,141-141,175-184}{Change \cref{lst:dt:project-ddp-from-scratch:check}: a parameter that forward never uses.}\label{lst:dt:project-ddp-from-scratch:none}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s08_none_grad.txt}{Real. The unused parameter has no gradient, and flattening the gradients fails on every rank.}
+
+Autograd leaves \texttt{.grad} at \texttt{None} on a parameter that took no part in the loss, and \texttt{torch.cat} of the gradients fails on it. Every
+rank fails the same way, before anything is sent. Chapter~3's DDP meets the same parameter at its second step and says so in its own words, with
+\texttt{find\_unused\_parameters=True} as the remedy; the module here leaves it to the model to have no such parameter.
+\end{failure}
+
+\begin{definition}[Peer loss]\label{def:dt:project-ddp-from-scratch:peerloss}
+\emph{Peer loss}\index{peer loss} is the failure of a rank, or of its connection, while the group needs it. The other ranks learn of it from a closed
+connection or a timeout, and \texttt{lab.ddp} turns both into \texttt{PeerLost}.
+\end{definition}
+
+Rank 2 now fails at step 10 in two ways: it exits, or it stops answering for longer than the timeout of 2 seconds.
+
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s09_timeout.py}{3-3,129-129,139-139,150-161,186-190}{Change \cref{lst:dt:project-ddp-from-scratch:check}: rank 2 exits or freezes at step 10, and the others catch \texttt{PeerLost}.}\label{lst:dt:project-ddp-from-scratch:timeout}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s09_timeout.txt}{Timed on the laptop. A dead peer is noticed at once; a silent one when the timeout expires.}
+
+A process that exits has its sockets closed by the kernel, and rank 0's next read returns nothing: \texttt{PeerLost} at once. A process that freezes keeps
+its sockets open; rank 0 learns nothing until its deadline. Without a timeout, \texttt{connect}'s default, it would wait for ever. Chapter~13 chooses
+timeouts for a real run; here 2 seconds is enough, since a step takes milliseconds.
+
+\begin{failure}{hangs}{A worker that never connects}\label{brk:dt:project-ddp-from-scratch:accept}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s10_accept.py}{1-1,4-4,7-7,131-131,177-202}{Change the end of \cref{lst:dt:project-ddp-from-scratch:check}: rank 2 is gone before it connects; after 3 seconds rank 0 prints where it is, and stops.}\label{lst:dt:project-ddp-from-scratch:accept}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s10_accept.txt}{Real. Rank 0 waits in \texttt{accept}, which no timeout covers; the step ends it after 3 seconds.}
+
+The timeout of \texttt{connect} is set on the connections it has, after it has them all. While rank 0 waits in \texttt{accept} for a worker that will
+never come, nothing limits the wait, and rank 1, connected, waits with it for its first mean. The step bounds itself with \texttt{faulthandler}, which
+prints rank 0's stack after 3 seconds and ends the process. The frozen module keeps this limit; we print it and name it here. A supervisor that starts the
+ranks, and restarts the group when one does not come up, covers it: chapter~13 builds one, and \cref{exo:dt:project-ddp-from-scratch:6} gives
+\texttt{accept} its own deadline.
+\end{failure}
+
+\section{Against one process}\label{sec:dt:project-ddp-from-scratch:one}
+
+The acceptance run trains for 600 steps, once in one process with all 32 windows and once at four ranks with 8 each, and compares rank 0's weights with the
+one process's at twelve steps. The loop moves into a function that both runs share; the ranks pass it their \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}.
+
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s11_against_one.py}{128-129,138-165}{Change \cref{lst:dt:project-ddp-from-scratch:check}: one training loop for one process and for a rank, keeping the weights at the recorded steps.}\label{lst:dt:project-ddp-from-scratch:one}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s11_against_one.py}{180-190}{Replace the end of \cref{lst:dt:project-ddp-from-scratch:check}: train both ways and compare.}\label{lst:dt:project-ddp-from-scratch:onedemo}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s11_against_one.txt}{Real. The largest difference is set at the first step and never grows; the typical one grows, and spreads to most weights.}
+
+The two runs are not the same: a mean of four means of 8 is not added in the order of one mean of 32. After one step, 2\,\% of the weights differ, and
+the largest difference is already $2.8 \times 10^{-6}$. It never grows: it comes from weights whose gradient is near zero, where Adam's first update,
+about $\eta \, g / (\lvert g \rvert + \epsilon)$, turns a difference in the tenth digit of $g$ into one in the sixth of the update
+(\cref{exo:dt:project-ddp-from-scratch:8}). The root mean square grows instead, from $1.5 \times 10^{-8}$ to $1.2 \times 10^{-7}$, and the share of
+weights that differ from 2 to 71\,\%. The weekend problem fits that growth.
+
+\section{Against DDP}\label{sec:dt:project-ddp-from-scratch:ddp}
+
+PyTorch's DDP over gloo trains the same model on the same windows, with the same loop.
+
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s12_against_ddp.py}{3-3,9-9,140-140,143-143,170-175,196-204}{Change \cref{lst:dt:project-ddp-from-scratch:one,lst:dt:project-ddp-from-scratch:onedemo}: the model wrapped in DDP, and three comparisons.}\label{lst:dt:project-ddp-from-scratch:ddp}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s12_against_ddp.txt}{Real. DDP is no closer to one process than ours, and not equal to ours: each adds in its own order.}
+
+DDP is as far from one process as ours is, $2.3 \times 10^{-6}$ at step 600 against $1.8 \times 10^{-6}$, and $9.5 \times 10^{-7}$ from ours. Gloo's
+\omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} adds in an order of its own, in buckets. None of the three is the right answer and the others wrong: three orders of the same sums, all within
+rounding (\cref{fig:dt:project-ddp-from-scratch:drift}). A test of a distributed trainer against one process must compare with a tolerance; a test of it
+against itself, run twice, compares bytes.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=8.6cm,height=6cm,xmode=log,ymode=log,xmin=0.8,xmax=800,ymin=5e-9,ymax=2e-5,xtick={1,10,100,600},xticklabels={1,10,100,600},
+  xlabel={step},ylabel={difference from one process},tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\scriptsize,at={(1.03,0.5)},anchor=west},legend cell align=left]
+\addplot[omDef,thick,mark=*] table[x=step,y=largest]{figdata/distributed/07-project-ddp-from-scratch/drift.csv};
+\addplot[omDef,thick,dashed,mark=o] table[x=step,y=rms]{figdata/distributed/07-project-ddp-from-scratch/drift.csv};
+\addplot[omThm,only marks,mark=square*] table[x=step,y=largest]{figdata/distributed/07-project-ddp-from-scratch/ddp.csv};
+\addplot[omThm,only marks,mark=square] table[x=step,y=rms]{figdata/distributed/07-project-ddp-from-scratch/ddp.csv};
+\addplot[gray,densely dotted,domain=0.8:800] {1e-5};
+\legend{ours: largest,ours: root mean square,DDP: largest,DDP: root mean square,tolerance $10^{-5}$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Four ranks against one process over 600 steps, in \cref{lst:dt:project-ddp-from-scratch:onedemo,lst:dt:project-ddp-from-scratch:ddp}: the
+largest difference of any weight is set in the first step; the typical difference grows. DDP lies on the same curves. Data: \texttt{fig\_all.py}.}\label{fig:dt:project-ddp-from-scratch:drift}
+\end{omfigure}
+
+The last comparison is time. At width 128 the step is long enough for the communication to matter, and we time 100 steps at two and four ranks.
+
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s13_speed.py}{130-130,147-147,157-157,198-203}{Change \cref{lst:dt:project-ddp-from-scratch:ddp}: width 128, 100 steps, the loop timed.}\label{lst:dt:project-ddp-from-scratch:speed}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s13_speed.txt}{Timed on the laptop, shared with other jobs. Ours is not slower than DDP here; neither is much faster than one process.}
+
+Over six runs at two and four ranks, ours took 0.72 to 1.01 times DDP's time per step, with a median of 0.88. We did not measure why; DDP's hooks and buckets pay off when the
+\omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of one bucket can overlap the backward pass of the next, and a model this small has little to overlap. Neither is much faster than one process,
+on a laptop where other jobs ran at the same time (\cref{fig:dt:project-ddp-from-scratch:time}); chapter~1 took that apart. This chapter claims
+correctness, not speed.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[ybar=5pt,bar width=12pt,width=9cm,height=5cm,ymin=0,ymax=48,xtick={1,2,4},xticklabels={{1 process},{2 ranks},{4 ranks}},
+  ylabel={ms per step},tick label style={font=\small},label style={font=\small},table/col sep=comma,enlarge x limits=0.25,
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,legend columns=2},legend cell align=left,nodes near coords,nodes near coords style={font=\scriptsize}]
+\addplot[fill=omDef!60,draw=omDef] table[x=world,y=ours]{figdata/distributed/07-project-ddp-from-scratch/timing.csv};
+\addplot[fill=omThm!60,draw=omThm] table[x=world,y=ddp]{figdata/distributed/07-project-ddp-from-scratch/timing.csv};
+\legend{ours (at 1: one process),DDP}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Time per step at width 128 and batch 32 on the laptop, in \cref{lst:dt:project-ddp-from-scratch:speed}, one capture. Data: \texttt{fig\_all.py}.}\label{fig:dt:project-ddp-from-scratch:time}
+\end{omfigure}
+
+\section{What this does not prove}\label{sec:dt:project-ddp-from-scratch:limits}
+
+The acceptance script runs the five conditions of the first section and prints one line for each. It keeps each rank's first windows, and a worker that
+dies before its first gradient.
+
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s14_acceptance.py}{3-3,129-130,154-155,169-187}{Change \cref{lst:dt:project-ddp-from-scratch:one}: keep the first windows, report a stopped run, and a worker that dies.}\label{lst:dt:project-ddp-from-scratch:accepttest}
+\omcodes{code/distributed/07-project-ddp-from-scratch/steps/s14_acceptance.py}{202-220}{Replace the end of \cref{lst:dt:project-ddp-from-scratch:onedemo}: the five checks.}\label{lst:dt:project-ddp-from-scratch:checks}
+\omoutput{code/distributed/07-project-ddp-from-scratch/outputs/s14_acceptance.txt}{Real. The five checks pass.}
+
+A check that passes on a correct trainer says little until it fails on wrong ones. \Cref{exo:dt:project-ddp-from-scratch:7} runs them against three
+mutants, as Book~1 tests a test: a sum for the mean fails against one process, the sum in order of arrival fails twice, and every rank on rank 0's slice
+fails against one process and the data check. The chapter's tests compare each function of the last step's file with \texttt{lab/ddp.py}, through
+Python's syntax trees.
+
+What the five checks do not cover is as long. They run on one machine, through loopback, at four ranks and one model: no lost packet, no slow link, no
+rank on another host. They check the weights at twelve steps, not the optimiser's moments, which the next step would expose. They catch a peer that dies
+during a step, not one that never connects. The tolerance of $10^{-5}$ was read off this model; chapter~4's deeper model drifted to 0.08 in 100 steps,
+and a deep model needs its own tolerance, set from unbroken runs as chapter~6 said. And they prove nothing about speed.
+
+\begin{omsources}
+\item J.~Nagle, ``Congestion control in IP/TCP internetworks'', RFC~896, 1984.
+\item R.~Braden (ed.), ``Requirements for Internet hosts --- communication layers'', RFC~1122, 1989, section 4.2.3.2.
+\item Linux man-pages, \texttt{tcp(7)}: \texttt{TCP\_NODELAY}; the Linux kernel, \texttt{include/net/tcp.h}.
+\item Python 3.10 documentation: \texttt{socket}, \texttt{selectors} and \texttt{faulthandler}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-ddp-from-scratch:1}
+Run \texttt{exercises/wire\_bytes.py}. Check its frame size by hand from the parameter count, and say how many bytes cross each connection per step at
+four ranks, and how many rank 0 handles in all. How do these grow with the number of ranks, and what does that say about the star at 64 ranks?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-ddp-from-scratch:2}
+Write the 8 bytes \texttt{\_send} puts before a payload of 300 bytes, and the 4 bytes rank 5 sends when it connects. Why is \texttt{\_read} a loop, and what
+would happen to the next frame if it read once and returned?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:project-ddp-from-scratch:3}
+Run \texttt{exercises/same\_as\_eight.py}, which compares the run of \cref{brk:dt:project-ddp-from-scratch:same} with one process on those 8 windows.
+Explain why the hashes are equal to the bit, not only close.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-ddp-from-scratch:4}
+Run \texttt{exercises/orders.py}, which adds one step's four slice gradients in the six orders rank 0 could meet. How many results differ, and by how
+much? Compare with the difference between the rank-order mean and one process's gradient on all 32 windows, and explain why fixing the order makes runs
+repeatable without making them equal to one process.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-ddp-from-scratch:5}
+From \cref{lst:dt:project-ddp-from-scratch:nagle}, explain the 88 ms: which side waits, for what, and how many times per round trip? Using the dated box,
+predict the time if only one side wrote its frames in two pieces. Why does the stall not appear with one write per frame, even with \omterm{def:dt:project-ddp-from-scratch:nagle}{Nagle's algorithm} on?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:project-ddp-from-scratch:6}
+Run \texttt{exercises/accept\_timeout.py}, a \texttt{connect} whose \texttt{accept} has a deadline. What does rank 1 see, and when? Does the
+deadline carry over to the accepted sockets, and what timeout should they have? Argue whether this belongs in \texttt{connect} or in the supervisor that starts the ranks.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:project-ddp-from-scratch:7}
+Run \texttt{exercises/mutants.py}, which applies the checks of \cref{lst:dt:project-ddp-from-scratch:checks} for 100 steps to the trainer and to three
+mutants. Which check catches each mutant? The sum instead of the mean is caught, but only by a factor of about 160 over the tolerance: why is it not
+caught by far more, with this optimiser? Propose a mutant that none of the four checks catches, and a check that would.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:project-ddp-from-scratch:8}
+Run \texttt{exercises/first\_step.py}, which finds the weight whose first update differs most between one process and four ranks. Using the update
+$\eta \, g / (\lvert g \rvert + \epsilon)$ of AdamW's first step, compute how a difference $\delta$ in $g$ moves the update, at $g$ near $\epsilon$ and at
+$\lvert g \rvert \gg \epsilon$, and check the printed numbers. Why does this difference then stay, instead of growing or being corrected?
+\end{exercise}
+
+\section{Problem: The last bit}
+
+\begin{problem}[{Weekend problem --- The last bit}]\label{pb:dt:project-ddp-from-scratch:1}
+Four ranks and one process start from the same weights and see the same windows, and after one step they differ. This problem follows that difference
+for 600 steps. \texttt{exercises/drift\_law.py} reads the output of \cref{lst:dt:project-ddp-from-scratch:onedemo} and prints the numbers asked for.
+
+\medskip\noindent\textbf{Part I --- One step.}
+\begin{enumerate}
+\item The one process computes $\bar g = \frac{1}{32}\sum_{i=1}^{32} g_i$ in its own order; the ranks compute $\frac14 \sum_r \bar g_r$ with
+$\bar g_r$ the mean of their 8. Bound the difference of the two, in float32, in terms of the unit roundoff $u = 2^{-24}$ and of $\sum_i \lvert g_i \rvert$.
+\item The largest gradient difference printed by \texttt{first\_step.py} is $2.8 \times 10^{-9}$. Compare it with your bound for a gradient entry of
+size $10^{-2}$.
+\item Show that, at the first step, the update of AdamW is $\eta \, g / (\lvert g \rvert + \epsilon)$ before weight decay, and explain how the largest
+weight difference after step 1, $2.8 \times 10^{-6}$, can be a thousand times the largest gradient difference.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The drift law.}
+\begin{enumerate}[resume]
+\item From the output, describe how the largest difference, the root mean square and the share of weights that differ change with the step.
+\item Fit the root mean square from step 100 on by a line $a + b t$, and give $a$ and $b$. This is the drift law of this run: the typical difference
+grows linearly, and the largest one is set at step 1.
+\item Why might the typical difference grow, if every step's rounding is of the same size? Why linearly, here, rather than exponentially as in a chaotic
+system?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The tolerance.}
+\begin{enumerate}[resume]
+\item Extrapolate the line: at what step would the root mean square reach $10^{-6}$, and $10^{-5}$? Say what the extrapolation assumes.
+\item The acceptance test bounds the largest difference by $10^{-5}$. Will it still pass at 6\,000 steps, by the drift law? Name two changes of the run that
+would break the law.
+\item Chapter~4's model of depth 4 drifted to 0.077 in 100 steps. Propose a test against one process that still means something for such a model.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:dt:project-ddp-from-scratch:1}
+Implement an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of a gradient vector for $P$ processes, given only sockets. What does each process send and receive per step?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:dt:project-ddp-from-scratch:2}
+Why would you add the workers' gradients in rank order rather than as they arrive, when arrival order is faster?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:dt:project-ddp-from-scratch:3}
+In a data-parallel trainer, each rank draws its own batch. What goes wrong if they share the seed, and what if they do not?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:dt:project-ddp-from-scratch:4}
+How do you test a distributed trainer against a single process, given that the two will not agree to the bit?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:dt:project-ddp-from-scratch:5}
+Your request-response service on TCP shows round trips of about 40 or 80 ms on an otherwise idle network. What do you suspect, and how do you confirm it?
+\end{interviewq}

@@ -1,0 +1,45 @@
+# 24. KL Divergence and Mutual Information --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson (15 pp)
+- **Hook.** Draw a thousand pairs of letters independently, so that one tells you nothing about the other, then measure how much it tells you: 0.55 bits. The formula is right, and the number is an artefact of having too little data. This chapter is about what these measures say and when to believe them.
+- **Sections.** The cost of the wrong model; A distance that is not one; Which way round; Mutual information; Measured on text; The bias of counting; Compression as modelling; Beyond correlation.
+- **Defines.** KL divergence; Jensen's inequality; conditional entropy; mutual information; data processing inequality.
+- **Uses (defined elsewhere).** entropy, cross-entropy (ch. 23); Monte Carlo (ch. 20); ELBO and variational inference (Book 2 ch. 21 and 25, a pointer); n-gram models and perplexity (Book 5 ch. 1, used as counts with a pointer); InfoNCE (Book 3 ch. 24, a pointer).
+- **Listing arc.** s01 KL as cross-entropy minus entropy, on a coin; s02 KL(p || q) and KL(q || p) differ; s03 non-negative: Jensen's inequality, proof, then 1000 random pairs; s04 q = 0 where p > 0: infinite; the reverse direction is finite; s05 fit one Gaussian to a two-peaked mixture by each direction: one covers both peaks, the other picks one. Used by Book 2 ch. 25; s06 the closed form for Gaussians against a Monte Carlo estimate; s07 triangle inequality fails, so it is not a distance; s08 mutual information as KL between the joint and the product; a table by hand; s09 neighbouring characters by lag, on lower-cased text (trial: 0.824, 0.287, 0.134, 0.032, 0.008, 0.005 bits at lags 1, 2, 3, 5, 10, 50); s10 the bias: independent uniform data give 2.35, 0.55, 0.045, 0.0042 bits at N = 100, 1e3, 1e4, 1e5 (trial), near (K-1)(L-1)/(2N ln 2) until N is too small. The lag 50 value above is likely bias; a shuffled baseline settles it; s11 conditional entropy by order on the same text (trial: 3.45, 2.79, 2.09, 1.56 bits at order 1 to 4), which seems to beat any compressor; s12 hold out text: cross-entropy of smoothed order-k models. In-sample was counting its own answers; print where the held-out curve turns; s13 zlib 2.95, lzma 2.58, bz2 2.36 bits per character (trial): a compressor is a model, and -log2 q summed is an ideal code length; s14 y = x^2 has correlation 0 and positive mutual information; s15 a function of X cannot add information: the data processing inequality, checked, within the bias of s10; Laptop: all in seconds on 300 000 characters
+- **Staged failures.** wrong: KL's arguments swapped; nolearn: infinite KL from a support mismatch; wrong: positive mutual information on independent data; wrong: in-sample entropy mistaken for what is achievable
+- **Figures.** chart: the two Gaussian fits against the mixture; chart: mutual information against lag, with the shuffled baseline; chart: bias against N, measured and predicted, log-log; chart: bits per character by order, in-sample and held-out, with compressors marked
+- **Data.** data/language-models/one_course_sample.txt, read only. Python's zlib, bz2 and lzma.
+- **Weekend problem.** What is the last character worth? Named result: the bits-per-character ladder, the chain rule of entropy applied to the corpus, order by order, with the held-out estimate as an honest bound and the share each extra character of context buys.
+- **Facts to verify.** Kullback and Leibler 1951 (Annals of Mathematical Statistics); Miller 1955 or Paninski 2003 for the bias correction; Hutter Prize current record and rules, in a dated box, if used; Python compression module docs
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Kullback and Leibler's paper "On Information and Sufficiency", Annals of Mathematical Statistics 22(1), March 1951, pp. 79-86 | S. Kullback, R. A. Leibler, Ann. Math. Statist. 22(1) (1951), 79-86, DOI 10.1214/aoms/1177729694; Crossref record | https://api.crossref.org/works/10.1214/aoms/1177729694 | 2026-11-05 | Crossref: title "On Information and Sufficiency", authors S. Kullback and R. A. Leibler, container "The Annals of Mathematical Statistics", volume 22, issue 1, pages 79-86, March 1951. No abstract in the record; the paper itself was not read | KL definition, omsources |
+| F2 | The plug-in (maximum likelihood) entropy estimate has bias -(m-1)/(2N) + o(1/N) nats (Miller 1955, completed by Madow), and the Miller-Madow correction adds (m-1)/(2N) with m the number of non-empty bins; bias-corrected estimates can still be contaminated by bias in some regimes | L. Paninski, "Estimation of Entropy and Mutual Information", Neural Computation 15 (2003), 1191-1253, author's copy | https://sites.stat.columbia.edu/liam/research/pubs/info_est-nc.pdf | 2026-11-05 | Eq. 4.6: "B(H_MLE) = -(m-1)/(2N) + o(N^-1)"; "The MLE with the so-called Miller-Madow bias correction (Miller, 1955), H_MM(p_N) = H_MLE(p_N) + (m^-1)/(2N), where m^ is some estimate of the number of bins with nonzero P-probability (here we take m^ to be the number of bins with nonzero p_N-probability"; abstract: "information estimates in a certain data regime are likely contaminated by bias, even if 'bias-corrected' estimators are used"; header "Neural Computation 15, 1191-1253 (2003)" | The bias of counting, exercise 4, weekend problem Q7, omsources |
+| F3 | scipy.stats.entropy(pk, qk) computes sum pk log(pk/qk); torch.nn.KLDivLoss takes the model's output as `input` in log space and the data as `target`, computes target * (log target - input), and its default reduction "mean" is not the mathematically correct "batchmean" | Docstrings of the installed SciPy 1.15.3 and PyTorch 2.14.0+cpu (`scipy.stats.entropy.__doc__`, `torch.nn.KLDivLoss.__doc__`); online at the projects' documentation sites | https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.entropy.html ; https://docs.pytorch.org/docs/stable/generated/torch.nn.KLDivLoss.html | 2026-11-05 | SciPy: "If qk is not None, then compute the relative entropy D = sum(pk * log(pk / qk)). This quantity is also known as the Kullback-Leibler divergence." PyTorch: "loss_pointwise = target * (target.log() - input)"; "elif reduction == "batchmean":  # mathematically correct"; "this function expects the first argument, input, to be the output of the model (e.g. the neural network) and the second, target, to be the observations in the dataset" | Which way round, interview question 3, omsources |
+| F4 | Shannon 1948 estimates the redundancy of ordinary English, over about eight letters, at roughly 50% | C. E. Shannon, "A Mathematical Theory of Communication", BSTJ 27 (1948); the Harvard-hosted reprint, row F1 of chapter 23 | https://people.math.harvard.edu/~ctm/home/text/others/shannon/entropy/entropy.pdf | 2026-11-05 | "The redundancy of ordinary English, not considering statistical structure over greater distances than about eight letters, is roughly 50%." | weekend problem Q16 and its solution |
+
+## EXCLUDED
+
+- Miller's 1955 note itself (in Quastler, ed., Information Theory in Psychology) was not read: the chapter cites the result through Paninski, who states and completes it.
+- The Hutter Prize and its current record: not used, so not dated or cited.
+- The online documentation pages were not fetched: the facts come from the docstrings of the installed versions, which the omsources line names.
+
+## Not from a source
+
+- The mutual information bias $(K-1)(L-1)/(2N)$ nats is derived in the text from the Miller-Madow entropy bias (F2) applied to $H(X) + H(Y) - H(X, Y)$.
+- Every number is computed from our corpus (`data/language-models/one_course_sample.txt`, CC BY-NC-SA 4.0, One Course, read only), from seeded random draws, or from Python's `zlib`, `bz2` and `lzma`. No dataset is downloaded.
+- The mixture, the 2x2 and 3x3 tables and the three coins are invented.
+
+## What the experiments changed
+
+- The brief's trial numbers were leads only. Lags: 0.8237, 0.2868, 0.1340, 0.0322, 0.0083, 0.0053 (trial 0.824 ... 0.005). Bias at 26 letters: 0.5266 at N = 1 000 as a mean of 20 samples, against the trial's single 0.55; the hook says "about half a bit".
+- The brief's compressor figures (zlib 2.95, lzma 2.58, bz2 2.36) were for compressing a text alone. The chapter compresses the held-out text after the training text, which makes the comparison with the count models fair; bz2 then reaches 2.20 and beats the best count model (2.51). The brief expected the opposite story.
+- The "wrong: KL's arguments swapped" failure became a library trap: scipy.stats.entropy and torch's kl_div, each called data first, compute opposite directions.
+- s06's Monte Carlo at 100 000 draws put the third case 2.35 standard errors from the closed form (heavy-tailed log ratio); the step uses a million draws, and the text says why that case is the noisy one.
+- The reverse fit's switch from covering to picking a peak lies between separations 5.5 and 6 for unit peaks, later than I expected.
+

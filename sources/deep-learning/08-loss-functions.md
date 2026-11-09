@@ -1,0 +1,34 @@
+# 8. Loss Functions --- brief and source ledger
+
+## Brief
+
+- **Data ruling (2026-11-05).** Fashion-MNIST (MIT, fetched at run time, `reference` tests only) and `load_digits`, plus generated seeded images from `lab/images.py`, and the text says when they are generated. EuroSAT stays out: read generated textures in its place, and rerun its probes. Print only a few samples, credit the source and licence next to the figure and in the colophon, and say they are not under the book's own licence.
+- **Kind.** lesson, 15 pp
+- **Hook.** Start a classifier confident and wrong. With cross-entropy it recovers in a few steps; with squared error on the softmax it barely moves. Then a third model prints nan because of how a logarithm was written.
+- **Sections.** The first loss you should expect; Why not squared error; Log-softmax and numerical stability; Reductions and scale; Regression, outliers and likelihoods; Loss against accuracy.
+- **Defines.** saturation; log-softmax; reduction (of a loss).
+- **Uses (defined elsewhere).** entropy, cross-entropy (B1.23: Book 1 owns what they are; this chapter owns the numerics and the training behaviour); maximum likelihood (B1.21); loss function, squared error, Huber loss (B2.6); softmax, logit (B2.7); calibration (B2.27); multilayer perceptron (ch. 7).
+- **Listing arc.** s01 initial loss of an untrained 10-class model, ln 10; a test that asserts it; s02 cross-entropy and squared error on a softmax, for one example, as functions of the logit; s03 their gradients at p near 0: the factor p(1-p) appears, derived and measured; s04 start confident and wrong: training curves of the two losses from a planted bad start; s05 from a normal start: the gap is much smaller, and on Fashion-MNIST squared error also trains (state this; see Hui and Belkin 2020). The argument is about saturation, not about every run; s06 torch.log(torch.softmax(z)) at z=1000: 0, -inf (probe), then nan in the gradient; s07 log-softmax written with the log-sum-exp trick, from scratch, against F.log_softmax in float32; s08 binary case: BCE on sigmoid against BCEWithLogits at large logits; s09 mean against sum: the same model with reduction sum needs a learning rate batch-size times smaller; s10 regression with outliers: squared error, absolute error, Huber; the fitted line; s11 a Gaussian likelihood with a learned variance: squared error as its special case (recall B2.6); s12 loss rises while accuracy holds: overconfidence on a held-out set, with B2.27's reliability pointer
+- **Staged failures.** wrong: softmax applied before F.cross_entropy: trains slower, loss floor above 1.46 for 10 classes (measure the floor: -log(e/(e+9)) at best; check the arithmetic in the run); nolearn: log(softmax) goes nan in float32 at large logits; crashes: float labels or wrong shape in cross_entropy (real message); wrong: class-probability targets: a float target of the wrong shape can be read as probabilities at this version; check and print what really happens; nolearn: reduction sum at the usual learning rate diverges
+- **Figures.** chart: both losses and their gradients against the logit; chart: recovery from a confident wrong start, both losses; chart: fitted lines with outliers for the three regression losses; chart: validation loss and accuracy on one axis pair
+- **Lab components.** none
+- **Data.** Generated points; Fashion-MNIST, or the digits in tests. CPU: under 15 s per step on a 5,000-image subset.
+- **Weekend problem.** The confident model: gradients of the two losses for a sequence of wrong predictions, then the time to recover. Named result: the saturation ratio, the factor by which squared error's gradient falls below cross-entropy's as a function of p, checked against a measured recovery.
+- **Facts to verify.** Hui and Belkin 2020, Evaluation of neural architectures trained with square loss vs cross-entropy: read the claim and the conditions; PyTorch docs: F.cross_entropy input forms at the pinned version, BCEWithLogits' stated numerics; Huber 1964 as the citation; Golik et al. 2013 on cross-entropy against squared error, if used
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Comparably or better with square loss across NLP, ASR and vision; same hyperparameters as the literature; cross-entropy with a slight edge on vision | Hui, Belkin, Evaluation of Neural Architectures Trained with Square Loss vs Cross-Entropy in Classification Tasks | https://arxiv.org/abs/2006.07322 | 2026-11-05 | "comparably or better when trained with the square loss, even after equalizing computational resources"; "appears to have a slight edge on computer vision tasks" | section 8.2 |
+| F2 | CrossEntropyLoss takes unnormalized logits; targets are class indices or probabilities; reductions mean and sum | PyTorch 2.14 documentation | https://docs.pytorch.org/docs/2.14/generated/torch.nn.CrossEntropyLoss.html | 2026-11-05 | "unnormalized logits for each class"; "Probabilities for each class; useful when labels beyond a single class per minibatch item are required."; 'mean': "the weighted mean of the output is taken." | sections 8.3, 8.4 |
+| F3 | BCEWithLogitsLoss is more stable than a sigmoid then BCELoss | PyTorch 2.14 documentation | https://docs.pytorch.org/docs/2.14/generated/torch.nn.BCEWithLogitsLoss.html | 2026-11-05 | "This version is more numerically stable than using a plain Sigmoid followed by a BCELoss" | section 8.3 |
+| F4 | Huber loss formula: half a squared for small a, delta(abs(a) - delta/2) beyond; Huber 1964, Annals of Mathematical Statistics 35(1), 73-101 | Huber, Robust Estimation of a Location Parameter; doi:10.1214/aoms/1177703732 | https://en.wikipedia.org/wiki/Huber_loss | 2026-11-05 | formula as above; the journal details checked against the doi, since the page's citation had them wrong | section 8.5 |
+
+## Changed from the brief
+
+- Squared error on the planted start does not recover slowly: its accuracy is the same at every printed step to 1,000, with test cross-entropy going from 10.695 to 10.672. The hook says "after a thousand steps it has not moved". The scale comes from the weekend problem: about 81,000 steps at z = -12 in the two-class model.
+- Squared error trains from a normal start, on the logits as well as on the softmax. The text says so and cites Hui and Belkin.
+- Softmax twice: accuracy nearly catches up (0.982 against 0.985 at step 3,000), and the loss stays above 1.4612. So accuracy alone misses it. The early gap is at step 100.
+- BCE on a sigmoid gives no nan: it gives a silent gradient of about 2e-10 at z = -50 (printed as zero) and a clamp at 100. That is the failure the section reports, and it is worse than the brief's plain numerics point.
+- The float label crash is its own step. A float target of the logits' shape is read as probabilities, with no error even for negative values, so the probabilities failure is a separate wrong-kind failure.

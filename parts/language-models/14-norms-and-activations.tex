@@ -1,0 +1,280 @@
+\chapter{Norms and Activations}\label{ch:lm:norms-and-activations}
+
+Three small changes to the block have spread through published \omterm{def:lm:from-n-grams-to-language-models:model}{language models} since 2019: a simpler norm, a gated feed-forward network, and a head that reuses the \omterm{def:lm:tokenisers:token}{token} table. Each comes with a paper that measured a gain on its authors' models. Ours is smaller and trains for two minutes, so the question here is not whether the changes are good but whether we can see what they do, against the noise of our own runs. We run each change alone, with three seeds, and compare the gain with the spread between seeds.
+
+\section{Measuring a small change}
+
+Chapter~13 trained the small tier with five seeds and found a standard deviation of 0.003 nats per \omterm{def:lm:tokenisers:token}{token}. Every comparison in this chapter is made against that floor: a change whose gain is smaller than the seeds' spread hasn't been shown to do anything. The runs are cached, like chapter~13's: a kit, \texttt{exercises/variants.py}, builds each variant from the lab's \omterm{def:lm:block:gpt}{GPT}, and \texttt{run(variant, seed)} trains it once with the small recipe in a pinned subprocess.
+
+\omcode{code/language-models/14-norms-and-activations/steps/s01_noise.py}{1}{13}{A new file: the lab's \omterm{def:lm:block:gpt}{GPT} at the small recipe with seeds 1 to 3, through the chapter's cached runs.}\label{lst:lm:norms:noise}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s01_noise.txt}{Seed 1 has the digest chapter~13 printed for the small model, and seeds 2 and 3 its losses: the kit trains the same model the same way. Three seeds spread over 0.0070.}
+
+The range of these three runs, 0.0070, is the chapter's \emph{floor}. It is a cautious one: a mean of three seeds moves less than one run does. But it is measured, on the model and recipe every variant uses, and it says at a glance which differences are worth reading. A variant whose mean is less than a floor from the lab \omterm{def:lm:block:gpt}{GPT}'s 2.9203 has not been told apart from it.
+
+\section{RMSNorm}
+
+LayerNorm subtracts each vector's mean, divides by its standard deviation, then multiplies by a gain and adds a shift. Zhang and Sennrich suggested that the subtraction isn't what makes it work, and dropped it.
+
+\begin{definition}[RMSNorm]\label{def:lm:norms:rmsnorm}
+\emph{RMSNorm}\index{RMSNorm} divides a vector $x \in \mathbb{R}^d$ by its root mean square and multiplies by a learnt gain $g$:
+\[
+\mathrm{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_i x_i^2 + \epsilon}} \odot g .
+\]
+It has no mean subtraction and no shift: $d$ parameters against LayerNorm's $2d$.
+\end{definition}
+
+\omcode{code/lab/modern.py}{11}{20}{\texttt{lab/modern.py}: \omterm{def:lm:norms:rmsnorm}{RMSNorm}, the first part of the module of modern parts that chapters 16, 18 and 20 extend.}\label{lst:lm:norms:rmsclass}
+\omcode{code/language-models/14-norms-and-activations/steps/s02_rmsnorm_formula.py}{1}{16}{A new file: both norms on three vectors, two of them far from mean zero, and \omterm{def:lm:norms:rmsnorm}{RMSNorm} against its formula.}\label{lst:lm:norms:formula}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s02_rmsnorm_formula.txt}{Both outputs have a root mean square of 1. LayerNorm's have mean 0; \omterm{def:lm:norms:rmsnorm}{RMSNorm} keeps each vector's offset. On centred vectors the two agree.}
+
+So \omterm{def:lm:norms:rmsnorm}{RMSNorm} does what LayerNorm does to a vector whose mean is already zero, and on others leaves the mean in, scaled. Whether the mean matters is a question about the model, not the formula: the residual stream's vectors need not be centred, and the next layer can learn to ignore an offset or use it. We swap \omterm{def:lm:norms:rmsnorm}{RMSNorm} in for all five norms of the small model, two per block and the final one, and run three seeds.
+
+\omcode{code/language-models/14-norms-and-activations/steps/s03_rmsnorm.py}{1}{13}{A new file: the lab \omterm{def:lm:block:gpt}{GPT} and its \omterm{def:lm:norms:rmsnorm}{RMSNorm} variant, three seeds each, with the time per step of each run.}\label{lst:lm:norms:rms}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s03_rmsnorm.txt}{On the laptop: \omterm{def:lm:norms:rmsnorm}{RMSNorm}'s three seeds fall among the lab \omterm{def:lm:block:gpt}{GPT}'s, 0.0017 lower on average, with 320 fewer parameters and no shorter step.}
+
+A gain of 0.0017 is a quarter of the floor, and one of \omterm{def:lm:norms:rmsnorm}{RMSNorm}'s three seeds is worse than the matching seed of the lab \omterm{def:lm:block:gpt}{GPT}. On our model the mean subtraction is neither needed nor harmful, which is what Zhang and Sennrich claimed: comparable quality. Their other claim, speed, does not show here. \omterm{def:lm:norms:rmsnorm}{RMSNorm} skips a reduction, but PyTorch's LayerNorm runs as one routine while ours is five separate operations, each reading the whole tensor; exercise~5 times the two alone. A saving in arithmetic is not a saving in time until the code that runs it is written for it.
+
+\section{Gated units}
+
+The feed-forward network of chapter~8 is $W_2\, \mathrm{GELU}(W_1 x)$. Before the gate, the activations.
+
+\omcode{code/language-models/14-norms-and-activations/steps/s04_activations.py}{1}{10}{A new file: ReLU, GELU and SiLU at seven points, with their slopes.}\label{lst:lm:norms:act}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s04_activations.txt}{ReLU is zero with zero slope for every negative input. GELU and SiLU dip slightly below zero and keep a slope there; both pass through zero with slope one half.}
+
+GELU and SiLU are smooth versions of ReLU, and neither zeroes the gradient of a negative input exactly; Book~3 compares them. A gate goes further: it multiplies two linear maps of the same input, one of them through an activation, so that one branch decides how much of the other passes.
+
+\begin{definition}[Gated linear unit, SwiGLU]\label{def:lm:norms:glu}
+A \emph{gated linear unit}\index{gated linear unit} computes $(x W + b) \odot \sigma(x V + c)$, a linear map whose every output is scaled by a gate in $(0, 1)$. \emph{SwiGLU}\index{SwiGLU} uses the SiLU, also called Swish, as the gate's activation and drops the biases; as a feed-forward network it is
+\[
+\mathrm{FFN}_{\mathrm{SwiGLU}}(x) = \bigl(\mathrm{SiLU}(x W_{\mathrm{gate}}) \odot x W_{\mathrm{up}}\bigr) W_{\mathrm{down}} ,
+\]
+three matrices where the GELU network has two.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,x=1cm,y=1cm,
+  op/.style={draw=omDef,thick,rounded corners=2pt,minimum width=2.6cm,minimum height=0.6cm,align=center,fill=white}]
+\node[op] (x) at (0,0) {$x$, width $d$};
+\node[op] (g) at (-1.8,1.4) {$x W_{\mathrm{gate}}$, then SiLU};
+\node[op] (u) at (1.8,1.4) {$x W_{\mathrm{up}}$};
+\node[draw,circle,inner sep=1pt] (m) at (0,2.6) {$\odot$};
+\node[op] (d) at (0,3.8) {$W_{\mathrm{down}}$, back to $d$};
+\draw[->,thick] (x) -- (g);
+\draw[->,thick] (x) -- (u);
+\draw[->,thick] (g) -- (m);
+\draw[->,thick] (u) -- (m);
+\draw[->,thick] (m) -- (d);
+\draw[->,thick] (d) -- (0,4.6) node[above,font=\footnotesize] {output, width $d$};
+\node[anchor=west,font=\footnotesize,align=left] at (3.3,1.4) {two branches, each of\\width $h$: $8d/3$ to match\\the GELU network's weights};
+\node[anchor=east,font=\footnotesize,align=right] at (-0.4,2.6) {elementwise product:\\the gate scales each unit};
+\end{tikzpicture}
+
+\omcaption{\omterm{def:lm:norms:glu}{SwiGLU} as a feed-forward network. Both branches read the same normalised vector; the SiLU branch decides how much of each unit of the other passes. A schematic of \cref{lst:lm:norms:glucls}.}\label{fig:lm:norms:glu}
+\end{omfigure}
+
+\omcode{code/lab/modern.py}{23}{38}{\texttt{lab/modern.py}: \omterm{def:lm:norms:glu}{SwiGLU}, and the hidden width that matches a GELU network's weights.}\label{lst:lm:norms:glucls}
+\omcode{code/language-models/14-norms-and-activations/steps/s05_glu.py}{1}{15}{A new file: the parameters of three feed-forward networks at $d = 64$, and the gate at work on one vector.}\label{lst:lm:norms:glu}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s05_glu.txt}{At hidden width $4d$, \omterm{def:lm:norms:glu}{SwiGLU} has 49\,152 parameters against the GELU network's 33\,088; at 171 it has 32\,832, within 1\,\%.}
+
+At the same hidden width, \omterm{def:lm:norms:glu}{SwiGLU} has half as many weights again. That is the trap the next run walks into.
+
+\omcode{code/language-models/14-norms-and-activations/steps/s06_swiglu_wide.py}{1}{13}{A new file: \omterm{def:lm:norms:glu}{SwiGLU} at hidden width $4d$, three seeds, against the lab \omterm{def:lm:block:gpt}{GPT}'s mean.}\label{lst:lm:norms:wide}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s06_swiglu_wide.txt}{\omterm{def:lm:norms:glu}{SwiGLU} at width $4d$ gains 0.143, twenty floors, with 32\,128 more parameters than the lab \omterm{def:lm:block:gpt}{GPT}.}
+
+\begin{failure}{wrong}{A gain bought with parameters}\label{brk:lm:norms:wide}
+A gain of 0.14 nats, on every seed, would be the largest single change since the residual connection of chapter~8. It is also not a fair one: the wide \omterm{def:lm:norms:glu}{SwiGLU} has 19\,\% more parameters than the network it beats, 203\,392 against 171\,264, all of them in the feed-forward networks. Some of the gain may be the gate and some the extra weights, and this run cannot say how much of each. A comparison of architectures that lets one side grow is partly a comparison of sizes. Print the parameters beside every gain, and match them before claiming anything about the architecture.
+\end{failure}
+
+The fair comparison gives \omterm{def:lm:norms:glu}{SwiGLU} the GELU network's weights: three matrices of width $h$ hold as many as two of width $4d$ when $3 d h = 8 d^2$, so $h = 8d/3$, which is how Shazeer and later the LLaMA paper set it.
+
+\omcode{code/language-models/14-norms-and-activations/steps/s07_swiglu.py}{1}{13}{A new file: both \omterm{def:lm:norms:glu}{SwiGLU} widths, three seeds each, with their gains over the lab \omterm{def:lm:block:gpt}{GPT} and their parameters.}\label{lst:lm:norms:fair}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s07_swiglu.txt}{At width 171, with 512 fewer parameters than the lab \omterm{def:lm:block:gpt}{GPT}, \omterm{def:lm:norms:glu}{SwiGLU} still gains 0.114: four fifths of the wide variant's gain.}
+
+Most of the gain survives at equal weights, so most of it is the gate, not the size: the worst \omterm{def:lm:norms:glu}{SwiGLU} seed, 2.8097, is 0.107 below the best seed of the lab \omterm{def:lm:block:gpt}{GPT}. It is also far larger than the published gain. Shazeer's encoder-decoder gained 0.039 in \omterm{def:lm:from-n-grams-to-language-models:perplexity}{log-perplexity} at equal parameters (see the dated box below); ours gains three times that. Our model is tiny, trained for two minutes on four million \omterm{def:lm:tokenisers:token}{tokens} of 528 symbols, and we have not shown why the gate helps it this much. One guess, untested here, is that two blocks of width 64 are short of non-linearity, and a product of two branches supplies some. What the runs do show is that this gain is not noise.
+
+\section{Weight tying}
+
+The \omterm{def:lm:tokenisers:token}{token} table maps a \omterm{def:lm:tokenisers:token}{token} to a vector of width $d$; the head maps a vector of width $d$ to a score per \omterm{def:lm:tokenisers:token}{token}. Both are $n_v \times d$ matrices, and Press and Wolf, and independently Inan and colleagues, proposed using one for both.
+
+\begin{definition}[Weight tying]\label{def:lm:norms:tying}
+\emph{Weight tying}\index{weight tying} makes a \omterm{def:lm:from-n-grams-to-language-models:model}{language model}'s head use the \omterm{def:lm:tokenisers:token}{token} table's matrix $E \in \mathbb{R}^{n_v \times d}$: the logits are $h E^{\top}$, and the \omterm{def:lm:tokenisers:token}{token} with the highest score is the one whose embedding has the largest dot product with the final hidden vector $h$. One tensor, read twice, trained by the gradients of both uses.
+\end{definition}
+
+\omcode{code/lab/modern.py}{41}{47}{\texttt{lab/modern.py}: tying, with a check on the shapes.}\label{lst:lm:norms:tiefn}
+\omcode{code/language-models/14-norms-and-activations/steps/s08_tying.py}{1}{18}{A new file: tie the small model's head, first with the transpose, then with \texttt{tie\_head}.}\label{lst:lm:norms:tie}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s08_tying.txt}{Assigning the transpose fails: a module's weight must be a parameter, and a transpose is a new tensor. Tied, the small model loses 33\,792 parameters, a fifth of them.}
+
+\begin{failure}{crashes}{Tying by the transpose}\label{brk:lm:norms:transpose}
+The head computes $h W^{\top}$ with $W$ of shape $(n_v, d)$, so its weight already has the \omterm{def:lm:tokenisers:token}{token} table's shape. Thinking of the head as a $d \times n_v$ map, one writes \texttt{head.weight = token.weight.T}, and PyTorch refuses: \texttt{TypeError: cannot assign 'torch.FloatTensor' as parameter 'weight'}. The transpose is a view, not a parameter, and a parameter's place in a module can only hold a parameter. The fix is to assign the same parameter object, after checking that the shapes agree, which is all \texttt{tie\_head} does. A tie that silently copies instead of sharing is the next failure.
+\end{failure}
+
+A tied head starts from the \omterm{def:lm:tokenisers:token}{token} table's initialisation. The lab draws both at a standard deviation of 0.02, so the first loss doesn't move; a table left at PyTorch's own default does.
+
+\omcode{code/language-models/14-norms-and-activations/steps/s09_tying_init.py}{1}{21}{A new file: the first loss on random \omterm{def:lm:tokenisers:token}{tokens}, untied, tied, and tied to a table at PyTorch's default initialisation.}\label{lst:lm:norms:init}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s09_tying_init.txt}{Untied and tied with the lab's initialisation, 6.274 and 6.270, against $\ln n_v = 6.269$. Tied to a table of standard deviation 1, 63.4.}
+
+\begin{failure}{nolearn}{A tied head at the table's default scale}\label{brk:lm:norms:scale}
+\texttt{nn.Embedding} draws its weights from a standard normal, fifty times the lab's 0.02, because a lookup table's scale doesn't matter much on its own. As a head it does: the logits are dot products of a normalised vector with rows of norm about $\sqrt{d} = 8$, and the first loss is 63.4, ten times $\ln n_v$. The model starts out confidently wrong about every \omterm{def:lm:tokenisers:token}{token} and spends its first steps shrinking the table it also reads its inputs from. Chapter~13's first-loss test catches it before the run: this is the test earning its keep.
+\end{failure}
+
+One tensor read twice is saved twice: \texttt{state\_dict} holds both names, pointing at the same storage. What happens when it is loaded?
+
+\omcode{code/language-models/14-norms-and-activations/steps/s10_tying_state.py}{1}{28}{A new file: save a tied model's state, load it into a fresh model, and train both for twenty steps on one batch.}\label{lst:lm:norms:state}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s10_tying_state.txt}{The reloaded model has the same first loss and 33\,792 more parameters. After twenty steps its head and table differ by 0.08, and its loss has moved apart from the tied model's.}
+
+\begin{failure}{wrong}{A tie lost on reloading}\label{brk:lm:norms:reload}
+\texttt{load\_state\_dict} copies values into the tensors a model already has. A fresh \texttt{GPT} has two, so the tied state fills both with the same numbers and the model behaves identically, for now. The first optimiser step updates them separately, and the model is untied from then on, with 33\,792 more parameters than the run that saved it. Nothing fails; the loss on one batch even falls faster, 3.46 against 3.69 after twenty steps, because the untied model has more weights to fit it with. The check is the one that caught the listed blocks of chapter~13: count the parameters of what you loaded, or test \texttt{model.head.weight is model.token.weight}. The fix is to rebuild the tie before loading, so that the copy goes into one tensor.
+\end{failure}
+
+\section{Equal budgets}
+
+One table puts the changes side by side: each variant's mean over three seeds, its own range, its gain over the lab \omterm{def:lm:block:gpt}{GPT}, the gain in floors, its parameters and its median time per step. The times come from runs made one after another with other jobs on the laptop, so a millisecond or two means little.
+
+\omcode{code/language-models/14-norms-and-activations/steps/s11_table.py}{1}{18}{A new file: every variant, three seeds each, with its gain over the lab \omterm{def:lm:block:gpt}{GPT}, the gain in units of the seeds' range, its parameters and its time per step.}\label{lst:lm:norms:table}
+\omoutput{code/language-models/14-norms-and-activations/outputs/s11_table.txt}{On the laptop: \omterm{def:lm:norms:glu}{SwiGLU} gains 16 floors at equal parameters and \omterm{def:lm:norms:rmsnorm}{RMSNorm} a fifth of one; tying loses 1.7. All three together gain 0.033, less than \omterm{def:lm:norms:glu}{SwiGLU} alone.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12.5cm,height=5.4cm,xbar,bar width=9pt,xmin=-0.03,xmax=0.16,ymin=-0.6,ymax=5.6,y dir=reverse,
+  ytick=data,yticklabels from table={figdata/language-models/14-norms-and-activations/gains.csv}{variant},
+  xlabel={gain over the lab GPT, nats per token},xtick={-0.02,0,0.02,0.04,0.06,0.08,0.1,0.12,0.14},
+  xticklabel style={/pgf/number format/fixed},scaled x ticks=false,
+  tick label style={font=\footnotesize},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25}]
+\fill[gray!30] (axis cs:-0.0035,-0.6) rectangle (axis cs:0.0035,5.6);
+\addplot[fill=omDef!70,draw=omDef,error bars/.cd,x dir=both,x explicit,error bar style={black,thick}]
+  table[x=gain,y=row,x error=half_range]{figdata/language-models/14-norms-and-activations/gains.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Each variant's gain, the mean of three seeds, with a bar of half its own range on each side. The grey band is half the floor on each side of zero: a bar inside it is a change we cannot tell from the lab \omterm{def:lm:block:gpt}{GPT}. Data: \texttt{fig\_norms.py}, from \cref{lst:lm:norms:table}.}\label{fig:lm:norms:gains}
+\end{omfigure}
+
+\omterm{def:lm:norms:glu}{SwiGLU} earned its keep at either width. \omterm{def:lm:norms:rmsnorm}{RMSNorm} did nothing we can measure, and was not faster: on this laptop it has no claim but one, that published models use it, which is a reason to keep the lab able to load them, not a measurement. Tying lost 0.012, 1.7 floors, on every seed, and removed a fifth of the parameters; whether a smaller untied model would lose as much, we have not run. The last line is the surprise. The three changes together gain 0.033, a third of what \omterm{def:lm:norms:glu}{SwiGLU} gains alone, while their single gains sum to 0.104. The changes interact, and the table cannot say which pair is responsible: exercise~6 runs the three pairs. The rule we take to chapter~20's modern \omterm{def:lm:block:gpt}{GPT} is to measure each change alone and the combination too, because the sum of the parts is not a prediction.
+
+\begin{dated}{2026-11}{Which public models use which}\label{dat:lm:norms:public}
+The LLaMA paper of 2023 lists its departures from the original transformer: \omterm{def:lm:block:norms}{pre-normalisation} with \omterm{def:lm:norms:rmsnorm}{RMSNorm}, after Zhang and Sennrich, and \omterm{def:lm:norms:glu}{SwiGLU}, after Shazeer, at a hidden width of $\frac{2}{3} 4d$ instead of $4d$. Shazeer's own comparison, at equal parameters and computation on one encoder-decoder task, found a held-out \omterm{def:lm:from-n-grams-to-language-models:perplexity}{log-perplexity} of 1.944 for \omterm{def:lm:norms:glu}{SwiGLU} against 1.983 for GELU after 65\,536 steps; the paper offers no explanation of why gating helps, ``we attribute their success, as all else, to divine benevolence''. Zhang and Sennrich report quality comparable to LayerNorm and running times 7\,\% to 64\,\% shorter on their models. GPT-2 ties its head to its \omterm{def:lm:tokenisers:token}{token} table, as chapter~12's counts showed. As of November 2026 these are the papers' statements; which recent models use which part changes from release to release, and Book~6 measures the parts at larger scale.
+\end{dated}
+
+\begin{paperfile}{Shazeer, 2020, GLU Variants Improve Transformer}\label{pap:lm:norms:shazeer}
+\sfield{The problem} The feed-forward network of the transformer, a ReLU or GELU between two matrices, had not changed since 2017. \omterm{def:lm:norms:glu}{Gated linear units} had helped convolutional \omterm{def:lm:from-n-grams-to-language-models:model}{language models}; would they help here?
+\sfield{The key idea} Replace the first matrix and its activation by a gated unit: two matrices, one through an activation, multiplied elementwise. Five variants differ only in the gate's activation: none, sigmoid, ReLU, GELU and Swish. To keep parameters and computation equal, the hidden width goes from 3\,072 to 2\,048, two thirds.
+\sfield{The derivation} None; an experiment. A T5 encoder-decoder, 12 layers each side, $d = 768$, trained to fill in deleted spans of C4. Table~1 gives held-out \omterm{def:lm:from-n-grams-to-language-models:perplexity}{log-perplexity} after 524\,288 steps, 1.679 for GELU and 1.636 for \omterm{def:lm:norms:glu}{SwiGLU}, and after 65\,536 steps, with the variability of four runs in brackets: 1.983 (0.005) and 1.944 (0.010). Fine-tuned on GLUE, SuperGLUE and SQuAD, a gated variant scores best on most tasks; the paper calls these results noisy and lists the spreads an earlier paper measured.
+\sfield{What actually mattered} The gated feed-forward network at $\frac{2}{3}$ of the width, which the LLaMA paper cites when it adopts \omterm{def:lm:norms:glu}{SwiGLU}. And the method: matched parameters and computation, several runs to measure the spread, the gain read against it, the floor of this chapter.
+\sfield{What superseded it} Nothing in this chapter; Book~6 measures the feed-forward network at larger scale.
+\sfield{A small reproduction} \Cref{lst:lm:norms:fair} reproduces the direction of the gain at matched parameters, on a decoder-only model a thousand times smaller, three seeds per arm. Our gain, 0.114, is three times the paper's 0.039 at 65\,536 steps; how the size of the gain depends on the model, the task and the length of training, the runs do not say.
+\end{paperfile}
+
+\begin{omsources}
+\item B.~Zhang and R.~Sennrich, ``Root mean square layer normalization'', arXiv:1910.07467, 2019.
+\item N.~Shazeer, ``GLU variants improve transformer'', arXiv:2002.05202, 2020.
+\item Y.~N.~Dauphin and colleagues, ``Language modeling with gated convolutional networks'', arXiv:1612.08083, 2017.
+\item O.~Press and L.~Wolf, ``Using the output embedding to improve language models'', arXiv:1608.05859, 2017.
+\item H.~Inan, K.~Khosravi and R.~Socher, ``Tying word vectors and word classifiers: a loss framework for language modeling'', arXiv:1611.01462, 2017.
+\item H.~Touvron and colleagues, ``LLaMA: open and efficient foundation language models'', arXiv:2302.13971, 2023.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:lm:norms:1}
+How many parameters does \omterm{def:lm:norms:rmsnorm}{RMSNorm} save in the small model, and in the \omterm{def:lm:gpt:base}{base model}? Where are they?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:norms:2}
+Compute the \omterm{def:lm:norms:glu}{SwiGLU} hidden width for the \omterm{def:lm:gpt:base}{base model}'s $d = 128$, and its parameters per block against the GELU network's.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:norms:3}
+How many parameters does tying save in the \omterm{def:lm:gpt:base}{base model}, and in GPT-2 small with its \omterm{def:lm:tokenisers:token}{vocabulary} of 50\,257 and $d = 768$? Why does the saving matter less as models grow?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:norms:4}
+With three seeds per arm and the floor of \cref{lst:lm:norms:noise}, how large must a gain be before you call it real? How many seeds would a gain of 0.002 need, if the seeds' standard deviation is chapter~13's 0.003?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:norms:5}
+Time LayerNorm and \omterm{def:lm:norms:rmsnorm}{RMSNorm} alone, forward and backward, on a tensor of the \omterm{def:lm:gpt:base}{base model}'s activations. Is \omterm{def:lm:norms:rmsnorm}{RMSNorm} faster here, and does the difference explain the time per step of \cref{lst:lm:norms:table}? Script: \texttt{exercises/norm\_timing.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:norms:6}
+Is the gain of the variant with all three changes the sum of their gains? Run the three pairs of changes, three seeds each, and find which pair interacts. Script: \texttt{exercises/pairs.py}, about sixteen minutes cold.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:norms:7}
+Every variant uses the same three seeds, and a seed fixes the order of the batches. Compare each variant with the lab \omterm{def:lm:block:gpt}{GPT} seed by seed instead of by means. Does pairing shrink the spread? Script: \texttt{exercises/paired.py}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:norms:8}
+Count the forward \omterm{def:lm:acct:flop}{FLOPs} per \omterm{def:lm:tokenisers:token}{token} of the GELU network and of \omterm{def:lm:norms:glu}{SwiGLU} at widths $4d$ and $8d/3$ for $d = 64$, with chapter~12's rules (a GELU or a SiLU costs one \omterm{def:lm:acct:flop}{FLOP} per element, a product one). Do the counts agree with the times per step of \cref{lst:lm:norms:table}?
+\end{exercise}
+
+\section{Problem: Which Change Earned Its Keep?}
+
+\begin{problem}[{Weekend problem --- Which Change Earned Its Keep?}]\label{pb:lm:norms:1}
+From three changes to a named result: the noise-adjusted gain table, each change's gain over the seeds' spread, with its cost in parameters and time. Use the small tier, $d = 64$, $h = 2$, $N = 2$, $T = 64$, $n_v = 528$, and the runs of this chapter.
+
+\medskip\noindent\textbf{Part I --- The floor}
+\begin{enumerate}[resume]
+\item Give the lab \omterm{def:lm:block:gpt}{GPT}'s three validation losses, their mean and their range.
+\item Chapter~13 measured five seeds. Is the range of three consistent with its standard deviation of 0.003?
+\item Why does the chapter compare means of three seeds, and not one run of each?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- \omterm{def:lm:norms:rmsnorm}{RMSNorm}}
+\begin{enumerate}[resume]
+\item Show that \omterm{def:lm:norms:rmsnorm}{RMSNorm} and LayerNorm agree on a vector of mean zero, if LayerNorm's shift is zero.
+\item How many parameters does the swap remove from the small model?
+\item Give \omterm{def:lm:norms:rmsnorm}{RMSNorm}'s gain and its ratio to the floor. Did it earn its keep here?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- \omterm{def:lm:norms:glu}{SwiGLU}}
+\begin{enumerate}[resume]
+\item Derive the hidden width $8d/3$ from equal weights.
+\item Give the gains of \omterm{def:lm:norms:glu}{SwiGLU} at $4d$ and at $8d/3$, and the parameters of each.
+\item Which part of the wide variant's gain is architecture and which is size? Can the table separate them?
+\item What does \omterm{def:lm:norms:glu}{SwiGLU} cost in time per step, and why?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Tying}
+\begin{enumerate}[resume]
+\item What fraction of the small model's parameters does tying remove, and of the \omterm{def:lm:gpt:base}{base model}'s?
+\item Give tying's gain. Is a change that removes a fifth of the parameters and costs nothing measurable a gain?
+\item Which check catches a tie lost on reloading, and which a tied head at the wrong scale?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part V --- The named result}
+\begin{enumerate}[resume]
+\item Write the noise-adjusted gain table: change, gain, gain over floor, parameters, time per step.
+\item State a rule for ``earned its keep'' that uses the floor, and apply it to each change.
+\item Which change would you keep for the lab's next model, and why?
+\item Would the answers be the same for the \omterm{def:lm:gpt:base}{base model}? What would you need to run to know?
+\item The published comparisons found gains for \omterm{def:lm:norms:glu}{SwiGLU} and \omterm{def:lm:norms:rmsnorm}{RMSNorm}. Do our results contradict them?
+\item Why is ``at least one change will do nothing we can measure'' a result, not a failure?
+\item State the noise-adjusted gain table as a procedure another reader could repeat.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, pretraining}]\label{iq:lm:norms:1}
+What is \omterm{def:lm:norms:rmsnorm}{RMSNorm}, and why might a model use it instead of LayerNorm?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:lm:norms:2}
+Why is \omterm{def:lm:norms:glu}{SwiGLU}'s hidden width usually $8d/3$ rather than $4d$?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:lm:norms:3}
+What is \omterm{def:lm:norms:tying}{weight tying}, what does it save, and when does it matter?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:lm:norms:4}
+An architecture change improves your validation loss by 0.003. How do you decide whether to keep it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:lm:norms:5}
+You load a checkpoint of a model with tied embeddings and training behaves differently from before. What happened?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:lm:norms:6}
+How does the \omterm{def:lm:tokenisers:token}{vocabulary} size change the case for tying?
+\end{interviewq}

@@ -1,0 +1,369 @@
+\chapter{Project: A Small Serving Engine}\label{ch:inf:project-a-small-serving-engine}
+
+Seven chapters built the parts of a server one at a time, each in Python or in a simulator: slots and \omterm{def:inf:continuous-batching:continuous}{continuous batching}, paged blocks, a fair queue, a prefix cache, a router, a fleet. This project puts them into one engine that runs: a worker in C++ that holds the model, the slots and the blocks, and a router in Rust that holds the clients, the \omterm{def:inf:scheduling:tenant}{tenants} and the queue, talking over loopback sockets on the laptop. We set the bar before writing either. Under a generated trace replayed at a stated rate, the engine must stream the tokens the Python model writes, meet chapter~9's targets for 95\,\% of the requests, refuse quickly what it cannot serve during a burst, give back every block, and fail an acceptance test for each of seven planted mistakes. It passes; and on the way, at a third of a millisecond a token, the sockets, the router and even the load generator turn out to cost enough to change what a measurement means.
+
+\section{The goal and the acceptance test}
+
+\begin{definition}[Serving engine]\label{def:inf:project-a-small-serving-engine:engine}
+A \emph{serving engine}\index{serving engine} is the program that turns a model's weights into a service: it accepts requests over a network, schedules them into batches on the hardware, manages the memory their keys and values occupy, streams each request's tokens back as they are made, and refuses work it cannot finish in time.
+\end{definition}
+
+The test comes first, in Python, against an engine that does not exist yet. The model is LATENCY: BASE's shape with a block of 2\,048 and untrained weights from a fixed seed, as in chapter~9, since the timing of a step does not depend on what the weights learned. The load is chapter~9's generated chat trace for 30 seconds, then the same kind of trace at ten times the rate for 10 seconds:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s01_acceptance.py}{1}{33}{A new file: the ports, the promise in numbers, the seven mutants, the model, four planted requests and the load.}\label{lst:inf:project-a-small-serving-engine:accepthead}
+
+Each number of the promise is a choice. A first token within 0.5\,s and a mean gap of at most 20\,ms are chapter~9's targets; 95\,\% of requests must meet both while the trace runs at rate 4, which offers about two requests a second. The burst is there to check that the engine says no when it must, and says it at once: a refusal within 50\,ms, and the requests it does admit still within their targets. The four planted requests are what a generated trace never sends: a prompt whose blocks are another prompt's blocks shifted by one, and the same prompt twice. \texttt{prompt\_tokens} makes each block's ids from its hash, so equal hashes give equal tokens. Then the reference, Python's own tokens for each request:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s01_acceptance.py}{35}{59}{The file continues: Python's greedy tokens for a request, with the gap between its two best logits at each, the rule that compares an answer with them, and the worker's counters.}\label{lst:inf:project-a-small-serving-engine:reference}
+
+Two programs that add the same floats in a different order do not round the same way, so exact equality is the wrong test: where Python's two best logits differ by less than $10^{-3}$, the C++ worker may pick the other one, and everything after that differs legitimately. \texttt{same} accepts a difference only if it first appears at such a near tie. The chat ids above 511 are masked, as every sampler in this book masks them. The checks themselves:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s01_acceptance.py}{62}{84}{The rest of the file: replay the whole load through the router, and six checks by name.}\label{lst:inf:project-a-small-serving-engine:accept}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s01_acceptance.txt}{Exact: 60 requests at the promised rate and 152 in the burst; nothing listens on port 30161 yet.}
+
+Six checks, each with a name so that a mutant can be caught by one of them. \emph{digest}: the worker reports the hash of the weights it loaded, and it must be the model's. \emph{parity}: every token stream matches Python's. \emph{rate}: no refusal and 95\,\% within targets at the promised rate. \emph{open loop}: the load generator sent every request within 50\,ms of its time, or the test measured the generator. \emph{burst}: quick refusals and admitted requests within targets. \emph{blocks}: at the end, every block is free or held by the prefix cache, and nothing runs. The test fails, as it should.
+
+\section{The worker loop}
+
+The worker is one C++ file that includes chapter~8's model: its \texttt{Model}, \texttt{load}, \texttt{layer\_norm}, \texttt{matvec}, a \texttt{Cache} and a \texttt{step} for one token of one sequence, all printed there and not again. What it adds is the batch. First the data:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s02_worker.cpp}{1}{38}{A new file: the worker's headers, a request, a row, and the pool of \omterm{def:inf:kv-memory:paged}{KV blocks} with a \omterm{def:inf:kv-memory:sharing}{reference count} each.}\label{lst:inf:project-a-small-serving-engine:pool}
+
+A \texttt{Row} is one token through one step: which request, at which position, which token, and whether the step must return its logits. A decoding request contributes one row; a prompt contributes many, one per position, and only its last row needs logits. The pool is chapter~10's paged cache with chapter~10's \omterm{def:inf:kv-memory:sharing}{reference counts}: one array for keys and one for values, cut into blocks of 16 positions, a free list, and a \omterm{def:inf:kv-memory:paged}{block table} per request; \texttt{at} finds position $p$ of a request through its table. The arithmetic:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s02_worker.cpp}{40}{73}{The file continues: a matrix product over n rows, and one row's attention through its blocks.}\label{lst:inf:project-a-small-serving-engine:matmul}
+
+\texttt{matmul} computes all $n$ rows' products with one weight matrix, reading each of its rows once for all of them; that is the whole reason a batch is cheaper than its rows one by one (chapter~9). Attention cannot be shared that way: each row attends over its own request's positions, in its own blocks, so its cost grows with its position, a fact that the measurements below keep finding. The step:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s02_worker.cpp}{75}{114}{The file continues: one step over any rows, prompt rows and decode rows mixed, and the logits of the rows that need them.}\label{lst:inf:project-a-small-serving-engine:step}
+
+The order inside a layer matters. Every row's key and value is written into the blocks before any row attends, so that the rows of one prompt, all in the same step, see each other's positions: a prompt is prefilled in one step, or several, and not one token at a time. Then the self-test, which must run with no file and no network so that the harness can capture it:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s02_worker.cpp}{116}{149}{The file continues: greedy choice below id 512, a small made-up model, and the reference, chapter~8's step one token at a time.}\label{lst:inf:project-a-small-serving-engine:tiny}
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s02_worker.cpp}{151}{180}{The rest of the file: three prompts of different lengths in one step, ten decode steps of three rows, compared with one at a time.}\label{lst:inf:project-a-small-serving-engine:selftest}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s02_worker.txt}{Exact: the batch writes the tokens of one sequence at a time.}
+
+The made-up model is two layers of width 32 from a fixed integer generator, so the test is the same on every machine and needs no weights file. The batch step and chapter~8's step agree on every token. Now the loop that keeps the batch full, chapter~9's \omterm{def:inf:continuous-batching:continuous}{continuous batching} with chapter~11's \omterm{def:inf:scheduling:chunked}{chunked prefill}:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s03_worker.cpp}{120}{138}{In the file of \cref{lst:inf:project-a-small-serving-engine:selftest}, add before \texttt{tiny} an engine: its slots, its waiting and running requests, and admission, which reserves every block a request will need.}\label{lst:inf:project-a-small-serving-engine:admit}
+
+Admission takes all the blocks a request will ever need, $\lceil (P + O) / 16 \rceil$ for a prompt of $P$ tokens and an output of $O$, before its first step. A request admitted this way can never run out of memory half-way and need preempting (chapter~11); the price is blocks held empty until the request's last tokens fill them, which \cref{exo:inf:project-a-small-serving-engine:3} measures. Each iteration:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s03_worker.cpp}{139}{170}{The engine continues: admit what fits, a row for each decoding request, prompt rows up to the budget, one step, and the finished requests' blocks given back.}\label{lst:inf:project-a-small-serving-engine:iterate}
+
+Decoding rows come first and prompt rows fill the step up to a budget of 256 rows, so a prompt of 1\,500 tokens takes six steps and the requests already decoding wait one step for each, not one long prefill (\cref{exo:inf:project-a-small-serving-engine:4} moves the budget). The test sends requests of six lengths through two slots and twelve blocks, one more every third iteration:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s03_worker.cpp}{203}{228}{Replace the self-test: six requests of several lengths join a running engine while others finish, and each one's tokens are compared with one at a time.}\label{lst:inf:project-a-small-serving-engine:through}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s03_worker.txt}{Exact: the continuous loop writes the tokens of one sequence at a time, and gives back every block.}
+
+\section{Paged memory and prefixes}
+
+Chapter~12's prefix cache in the worker: each full block of a prompt gets a hash chained from the previous block's, and a block whose hash is known is taken from the cache, with its \omterm{def:inf:kv-memory:sharing}{reference count} raised, instead of being computed again.
+
+\omcodes{code/inference/16-project-a-small-serving-engine/steps/s04_worker.cpp}{21-21,121-158}{In the file of \cref{lst:inf:project-a-small-serving-engine:through}, add a field to \texttt{Seq} for its blocks' hashes, a chained FNV-1a hash, and to the engine a map from hash to block, a flush of the blocks only the cache holds, and an admission that takes cached blocks first.}\label{lst:inf:project-a-small-serving-engine:prefix}
+
+The cache keeps its own reference to each block, so a block survives the request that wrote it; when the free list is short, \texttt{flush} hands back every cached block that no running request holds. That is the simplest eviction there is, everything at once, and it is enough here. A block enters the cache when its last position has been computed:
+
+\omcodes{code/inference/16-project-a-small-serving-engine/steps/s04_worker.cpp}{178-180,244-257}{In the loop over rows, register a prompt block in the cache when it is full; in the self-test, add two prompts that share 32 tokens and a prompt whose blocks are all cached.}\label{lst:inf:project-a-small-serving-engine:share}
+
+\begin{failure}{wrong}{A prompt whose blocks are all cached}\label{brk:inf:project-a-small-serving-engine:allcached}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s04_worker.txt}{Exact: the loop still matches; two shared blocks come from the cache and match; a prompt whose every block is cached does not.}
+The first line now says 8 blocks of 12 are free at the end: the other four are the cache's, and the \emph{blocks} check counts them as given back. The shared prefix works. The third case fails: a prompt of exactly 32 tokens, both of whose blocks are cached, is admitted with all its positions done, so the loop makes no row for it with the last flag, and its first token is chosen from logits that no step computed. A single request with a fresh prompt never shows this: it needs a prompt that ends on a block boundary and was sent before, whole. Chat traces do not make one, since each turn adds a new message after the cached history: in the generated traces of \cref{exo:inf:project-a-small-serving-engine:8}, none of 1\,746 requests is fully cached. It is why the acceptance test plants the same prompt twice.
+\end{failure}
+
+The fix is one line: always leave at least one prompt token to compute, whose step makes the logits of the first output token.
+
+\omcodes{code/inference/16-project-a-small-serving-engine/steps/s05_serve.cpp}{152-152,260-293}{In the file of \cref{lst:inf:project-a-small-serving-engine:share}, cap the hit at one token short of the prompt; then add a server: a socket on loopback, a line out for each token, and a poll loop that accepts connections.}\label{lst:inf:project-a-small-serving-engine:serve}
+
+\begin{definition}[Wire protocol]\label{def:inf:project-a-small-serving-engine:wire}
+A \emph{wire protocol}\index{wire protocol} is the exact form of the bytes two programs exchange over a connection: what a request and an answer look like, how one message ends and the next begins, and what each side does with a message it cannot read.
+\end{definition}
+
+Ours is text, one message per line: a request is \texttt{id output t1 \ldots{} tn}, an answer is \texttt{id token} for each token and \texttt{id end} after the last, or \texttt{id error} for a request the worker cannot take. Text costs less than it seems: a token id below 512 is at most three digits, so with its space or newline it takes under four bytes, about what a 32-bit integer takes, and only the request id that the worker writes on every line makes its answers longer (\cref{exo:inf:project-a-small-serving-engine:1}). And it can be read and typed by hand, which a first engine needs more than bytes. The loop never waits while requests run: \texttt{poll} with a timeout of zero reads whatever has arrived, and then one iteration runs.
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s05_serve.cpp}{294}{330}{The server continues: read each connection's bytes, split them into lines, answer \texttt{stats} at once, and queue each well-formed request.}\label{lst:inf:project-a-small-serving-engine:read}
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s05_serve.cpp}{332}{346}{Replace \texttt{main}: with no argument the self-test, otherwise the weights file and the flags.}\label{lst:inf:project-a-small-serving-engine:main}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s05_serve.txt}{Exact: the fully cached prompt now matches too.}
+
+\begin{failure}{crashes}{Address already in use}\label{brk:inf:project-a-small-serving-engine:inuse}
+A step that starts a server must stop it, however the step ends, or the next one finds the port taken. The script compiles the worker at chapter~8's fast flags, exports BASE's trained weights, starts the worker in the background, and stops that pid and no other on exit; at its end it starts a second worker on the same port on purpose:
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s06_worker_only.sh}{1}{36}{A new file: compile, export, start the worker on port 30160, ask it for 40 tokens over a socket and compare them with Python's, print its log, and start a second one on the same port.}\label{lst:inf:project-a-small-serving-engine:workeronly}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s06_worker_only.txt}{Exact: BASE's 40 tokens over the socket are Python's; the second worker cannot bind the port.}
+The 40 tokens of the trained model come back over the socket equal to Python's. The second worker dies at once with \texttt{bind: Address already in use}, and this is what every later step would print if one of them left its worker running. \texttt{SO\_REUSEADDR}, which the worker sets, does not help: on Linux it lets a socket bind a local address unless an active listening socket is bound to it (source ledger), so it covers connections left from a dead server and not a live one. The steps and \texttt{lab.engine\_ctl} keep the pids they start and stop exactly those; nothing kills by name.
+\end{failure}
+
+\section{The router}
+
+The router stands between the clients and the worker. It is in Rust, with the standard library only: \texttt{std::net} for sockets and one thread per client, which is plain and enough for hundreds of connections. The first version passes requests to the worker under ids of its own and writes the worker's answers to the clients:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s07_router.rs}{1}{32}{A new file: a map from request id to client, a main that runs the self-test with no arguments, and a server that connects to the worker and starts a thread per client.}\label{lst:inf:project-a-small-serving-engine:router1}
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s07_router.rs}{34}{58}{The file continues: a client's thread reads its request and passes it on; one thread reads the worker and writes each line to its client.}\label{lst:inf:project-a-small-serving-engine:router1b}
+
+\begin{failure}{hangs}{One client that does not read}\label{brk:inf:project-a-small-serving-engine:slow}
+The self-test puts a stand-in worker behind the router, which answers each request by repeating its first token, and a client that asks for 20\,000 tokens of 1\,000 characters each and reads none of them; then three ordinary clients ask for three tokens each.
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s07_router.rs}{60}{98}{The rest of the file: the stand-in worker, a client that gives up after 2\,s of silence, and the test.}\label{lst:inf:project-a-small-serving-engine:router1test}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s07_router.txt}{Exact: the three clients get nothing.}
+The slow client's socket buffer fills, \texttt{write\_all} blocks inside \texttt{from\_worker}, and that thread is the only reader of the worker's answers: it waits for one client, holding the lock, and every other client waits with it. On the real engine the worker's own sends then fill its socket to the router and its tokens pile up in memory. One slow reader on a phone would stall a whole service. The ordinary clients' 2\,s timeout is what turns the hang into a printed \texttt{no}.
+\end{failure}
+
+The rule that fixes it: the thread that reads the worker never writes to a client. Each client gets a channel; \texttt{from\_worker} sends into channels, which never block, and each client's own thread writes to its own socket and, if that blocks, holds no one but itself. The second router does this and adds the rest of the router's work: \omterm{def:inf:scheduling:tenant}{tenants}, chapter~11's \omterm{def:inf:scheduling:vtc}{virtual token counter}, and \omterm{def:inf:project-a-small-serving-engine:admission}{admission control}.
+
+\begin{definition}[Admission control]\label{def:inf:project-a-small-serving-engine:admission}
+\emph{Admission control}\index{admission control} decides, when a request arrives, whether a server takes it at all: it refuses at once the requests beyond what the server can finish within its targets, so that those it takes are still served on time and the refused ones can go elsewhere or retry.
+\end{definition}
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s08_router.rs}{1}{23}{Replace the first lines of \cref{lst:inf:project-a-small-serving-engine:router1}: a channel and a condition variable among the imports, the counter's weights, and the router's state.}\label{lst:inf:project-a-small-serving-engine:state}
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s08_router.rs}{25}{48}{Replace \texttt{main} and \texttt{serve}: the slots and the admission limit, and a dispatcher thread beside the reader of the worker.}\label{lst:inf:project-a-small-serving-engine:serve2}
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s08_router.rs}{50}{83}{Replace the client's thread: refuse at once when the worker's slots and the queue are full, otherwise queue the request and write its tokens as they come; and lift a returning \omterm{def:inf:scheduling:tenant}{tenant}'s counter, as in chapter~11.}\label{lst:inf:project-a-small-serving-engine:client2}
+
+The router counts the requests at the worker, \texttt{flight}, and those in its queue. A request arriving when $\mathit{flight} + \mathit{queue} \ge \mathit{slots} + \mathit{limit}$ is answered \texttt{rejected} at once. The limit is how many may wait beyond the worker's slots; the engine runs with eight slots and a limit of zero, a choice made from the runs of \cref{exo:inf:project-a-small-serving-engine:5}: every request that waits in a queue during a burst has used part of its half-second before it starts. With a limit of zero the queue is empty whenever a slot is free, and the counter has nothing to choose between; it matters when a limit lets requests wait, which \cref{exo:inf:project-a-small-serving-engine:7} does.
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s08_router.rs}{85}{123}{Add a dispatcher that sends the waiting request of the least served \omterm{def:inf:scheduling:tenant}{tenant} whenever the worker has a free slot, and replace the reader of the worker: tokens go into channels, never to a socket.}\label{lst:inf:project-a-small-serving-engine:dispatch}
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s08_router.rs}{154}{154}{In the self-test, start the router with 4 slots and a limit of 8.}\label{lst:inf:project-a-small-serving-engine:router2test}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s08_router.txt}{Exact: the three clients get their tokens while the slow one reads nothing.}
+
+The dispatcher never writes to the worker while it holds the lock: the worker's answers need the lock to be delivered, and if the worker's socket to the router were full in both directions, each side would wait for the other. The two files now are \texttt{lab/engine/worker.cpp} and \texttt{lab/engine/router.rs}, line for line, a test says so, and \texttt{lab.engine\_ctl.Engine} compiles them into \texttt{.lab-cache/engine/}, exports the weights there, starts both and stops both by their pids. The later chapters start the engine through it. \Cref{fig:inf:project-a-small-serving-engine:schematic} shows what crosses each socket.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small,box/.style={draw,rounded corners=2pt,align=center,minimum height=2.6cm}]
+\node[box,minimum width=2.4cm,fill=omProp!12] (c) at (0,0) {clients\\[2pt]\scriptsize the load\\[-2pt]\scriptsize generator, one\\[-2pt]\scriptsize connection\\[-2pt]\scriptsize per request};
+\node[box,minimum width=2.8cm,fill=ocBlue!12] (r) at (5.8,0) {router, Rust\\[2pt]\scriptsize port 30161\\[-2pt]\scriptsize a thread per client\\[-2pt]\scriptsize queue, counters,\\[-2pt]\scriptsize admission};
+\node[box,minimum width=4.4cm,fill=omDef!12] (w) at (12.4,0) {};
+\node[anchor=north] at (12.4,1.2) {worker, C++};
+\node[anchor=north,font=\scriptsize] at (12.4,0.75) {port 30160, one thread};
+\foreach \i in {0,...,7} \draw[fill=white] (10.69+0.44*\i,-0.05) rectangle ++(0.34,0.3);
+\node[font=\scriptsize] at (12.4,-0.3) {8 slots, one batch step};
+\foreach \i in {0,...,11} \draw[fill=ocRed!25] (10.64+0.3*\i,-0.8) rectangle ++(0.22,0.22);
+\foreach \i in {2,5,9} \draw[fill=white] (10.64+0.3*\i,-0.8) rectangle ++(0.22,0.22);
+\node[font=\scriptsize] at (12.4,-1.0) {KV blocks of 16, prefix cache};
+\draw[->,thick] ([yshift=0.5cm]c.east) -- node[above,font=\scriptsize,align=center] {tenant output\\[-2pt]$t_1\ldots t_n$} ([yshift=0.5cm]r.west);
+\draw[<-,thick] ([yshift=-0.5cm]c.east) -- node[below,font=\scriptsize,align=center] {a token a line,\\[-2pt]then end,\\[-2pt]or rejected} ([yshift=-0.5cm]r.west);
+\draw[->,thick] ([yshift=0.5cm]r.east) -- node[above,font=\scriptsize,align=center] {id output\\[-2pt]$t_1\ldots t_n$} ([yshift=0.5cm]w.west);
+\draw[<-,thick] ([yshift=-0.5cm]r.east) -- node[below,font=\scriptsize,align=center] {id token,\\[-2pt]id end} ([yshift=-0.5cm]w.west);
+\end{tikzpicture}
+
+\omcaption{Follow a request through the engine: the client sends one line to the router, which queues it or refuses it and passes it to the worker under its own id; the worker admits it into a slot and its blocks, writes one token per batch step, and each token goes back as one line on each hop. Every process is on the laptop, every socket on loopback. A schematic.}\label{fig:inf:project-a-small-serving-engine:schematic}
+\end{omfigure}
+
+\begin{dated}{2026-11}{The same split in two open engines}\label{dat:inf:project-a-small-serving-engine:engines}
+Accessed 2026-11-07. Text Generation Inference's documentation describes a router, a Rust web server that receives client requests, queues and batches them and calls a Python model server over gRPC; the two can run on different machines, and the router's limit on concurrent requests defaults to 128. vLLM's architecture overview describes an API server process that handles HTTP and talks over ZMQ sockets to an engine core process, which schedules, manages the \omterm{def:inf:the-kv-cache:cache}{KV cache} and coordinates one worker process per GPU. Both separate the edge that holds clients from the loop that holds the model, as this chapter's engine does on a smaller scale.
+\end{dated}
+
+\section{Replaying a trace}
+
+The whole path, once: one request of 200 made-up tokens through the router, its tokens timed as the client reads them.
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s09_end_to_end.py}{1}{29}{A new file: start the engine, send one request through the router by hand, and time the connection, the first token and the gaps.}\label{lst:inf:project-a-small-serving-engine:endtoend}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s09_end_to_end.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: a connection in a tenth of a millisecond, a first token in about 20\,ms, then a token every fifth of a millisecond.}
+
+The prefill of 200 tokens is the first token's time; after it each token takes about 0.2\,ms, and the worker's own count of compute, about 37\,ms in all for 101 steps, is most of what the client waited. Then a real load: chapter~9's chat trace at rate 4 for 40 seconds, replayed by \texttt{lab.loadgen.replay}, an open-loop generator on one thread that sends each request at its time on its own connection whatever the engine is doing.
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s10_replay.py}{1}{23}{A new file: the trace, its shape, a replay through the engine, and chapter~9's report on what came back.}\label{lst:inf:project-a-small-serving-engine:replay}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s10_replay.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: no refusal, every request within the targets, and the worker computing a fifth of the time.}
+
+Every request meets both targets. Half of the first tokens come within about 40\,ms, and the slowest 1\,\% wait a few hundred: they are long prompts whose prefill takes several steps of 256 rows, sometimes behind another. Half of the prompts' blocks were seen before, and 1\,200 blocks came from the cache instead of the processor. The worker computed for about a fifth of the replay; the rest of the time it waited for requests. The trace is light for the engine, which is the point of a promise: it is a rate the engine keeps with room, not the most it can do. \Cref{fig:inf:project-a-small-serving-engine:replay} shows the tokens a second and the requests held over the replay.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=4.6cm,xlabel={seconds into the replay},ylabel={tokens a second},xmin=0,xmax=40,
+  ymin=0,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,axis y line*=left]
+\addplot[omDef,thick,const plot mark right] table[x=t,y=tokens_per_s]{figdata/inference/16-project-a-small-serving-engine/measured_replay.csv};\label{plot:inf:project-a-small-serving-engine:tok}
+\end{axis}
+\begin{axis}[width=11cm,height=4.6cm,xmin=0,xmax=40,ymin=0,ymax=8,ylabel={requests held},axis y line*=right,
+  axis x line=none,tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=2,/tikz/every even column/.append style={column sep=6pt}},legend cell align=left]
+\addlegendimage{/pgfplots/refstyle=plot:inf:project-a-small-serving-engine:tok}\addlegendentry{tokens a second}
+\addplot[ocRed,thick,dashed,const plot mark right] table[x=t,y=held]{figdata/inference/16-project-a-small-serving-engine/measured_replay.csv};
+\addlegendentry{requests held, running or waiting}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the replay of \cref{lst:inf:project-a-small-serving-engine:replay} as the worker saw it, every half second: the tokens it wrote a second, and the requests it held. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_engine.py}).}\label{fig:inf:project-a-small-serving-engine:replay}
+\end{omfigure}
+
+How does it compare with chapter~9's engine in Python, which ran the same batch step with PyTorch's operators? The same trace on both, eight slots each, and then the two pieces of work that explain the difference, alone:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s11_python_vs_engine.py}{1}{29}{A new file: a shorter trace on PyEngine and on the engine, and eight long requests through the engine alone.}\label{lst:inf:project-a-small-serving-engine:pyvs}
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s11_python_vs_engine.py}{30}{48}{The rest of the file: a prefill of 512 tokens and a step of eight rows at position 512 in PyEngine, against what the engine took for the same.}\label{lst:inf:project-a-small-serving-engine:pyvs2}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s11_python_vs_engine.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: both meet the targets on this light trace, the engine with a third of PyEngine's tail and a fifteenth of its gaps; Python prefills faster, the worker decodes faster.}
+
+The engine is not faster at everything, and the answer is not a single ratio. A prefill of 512 tokens takes Python less time than the worker: PyTorch's matrix product calls a BLAS library tuned for this processor, and a prefill is 512 rows against each weight matrix, exactly the work such a library is made for, while the worker's three nested loops are plain. A decode step of eight rows is faster in the worker: there each operator has little work, and PyTorch pays its fixed cost per operator call, chapter~8's \omterm{def:inf:fast-model:overhead}{framework overhead}, dozens of times a step. A chat service decodes far more steps than it prefills prompts, so on the trace the engine's gaps between tokens are a fifteenth of PyEngine's, and its tail of first tokens, which queue behind decode steps, a third. On this light trace both meet every target; \cref{fig:inf:project-a-small-serving-engine:rates} shows where each stops. Replacing the worker's \texttt{matmul} with a library call for rows beyond a few dozen would take the best of both; it would also take this chapter's point away, that every line of the worker is on the page.
+
+\Cref{fig:inf:project-a-small-serving-engine:rates} replays traces at rising rates through both.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=7.4cm,height=5.2cm,xlabel={requests offered a second},ylabel={TTFT p99 (ms)},xmin=0,
+  ymode=log,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west},legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.4pt] table[x=offered,y=ttft99_ms]{figdata/inference/16-project-a-small-serving-engine/measured_rates_engine.csv};
+\addlegendentry{engine}
+\addplot[ocBlue,thick,dashed,mark=square*,mark size=1.4pt] table[x=offered,y=ttft99_ms]{figdata/inference/16-project-a-small-serving-engine/measured_rates_python.csv};
+\addlegendentry{PyEngine}
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[width=7.4cm,height=5.2cm,xlabel={requests offered a second},ylabel={within targets},xmin=0,
+  ymin=0,ymax=1.05,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\scriptsize,at={(0.98,0.5)},anchor=east},legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.4pt] table[x=offered,y=met]{figdata/inference/16-project-a-small-serving-engine/measured_rates_engine.csv};
+\addlegendentry{engine}
+\addplot[ocBlue,thick,dashed,mark=square*,mark size=1.4pt] table[x=offered,y=met]{figdata/inference/16-project-a-small-serving-engine/measured_rates_python.csv};
+\addlegendentry{PyEngine}
+\addplot[ocRed,thick,dotted,mark=triangle*,mark size=1.6pt] table[x=offered,y=refused]{figdata/inference/16-project-a-small-serving-engine/measured_rates_engine.csv};
+\addlegendentry{engine, refused}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot 20-second chat traces at rising rates, through the engine and through PyEngine with eight slots each: the 99th percentile time to the first token of the requests served, on a log scale, and the share of all requests within both targets, with the share the engine refused. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_engine.py}).}\label{fig:inf:project-a-small-serving-engine:rates}
+\end{omfigure}
+
+On these traces PyEngine keeps every target up to 1.45 requests a second and meets them for only 57\,\% of the requests at 3.05, where its tail of first tokens passes eight seconds: its decode steps of 3 to 15\,ms add up, and the queue grows. The engine meets every target up to 4.45 requests a second, three times as far; at 6.15 its slots are full, its router refuses a tenth of the requests, and every request it admits meets its targets. A router that refuses keeps the tail of the requests it takes bounded, which is why the engine's first-token tail stays under half a second while PyEngine's, which queues everything, grows without limit.
+
+\section{Where the time goes}
+
+At a fifth of a millisecond a token, what is not compute is no longer small. The worker can say when it sent each token: with \texttt{--stamps 1} each token's line carries the worker's monotonic clock, which on Linux is the clock Python's \texttt{perf\_counter} reads, so the client can subtract. One stream of 1\,000 tokens, straight to the worker and then through the router; then the load generator on cores of its own, and on the worker's core:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s12_overhead.py}{1}{22}{A new file: one long request, and a client that reads each token's line with the worker's send time.}\label{lst:inf:project-a-small-serving-engine:overhead}
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s12_overhead.py}{23}{48}{The rest of the file: the period against the step's compute, each hop's delay, and a replay with the client on its own cores and on the worker's.}\label{lst:inf:project-a-small-serving-engine:overhead2}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s12_overhead.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: a token's step is most of its period; the router adds less than a tenth of a millisecond; the client sends a millisecond late wherever it runs, and its tails grow on the worker's core.}
+
+A token of a single stream comes every 0.29\,ms, of which the step's compute is 0.26\,ms; the rest is the worker's loop, its \texttt{poll}, building the line and \texttt{send}. From the worker's send to the client's read takes about 0.05\,ms directly and about 0.12\,ms through the router: the router's hop, a read, a channel and a write on another thread, costs about 0.07\,ms a token, a quarter of a step. At the speeds of a GPU engine, where a decode step of a large model takes 10 to 30\,ms, that is noise; here it is not, and a measurement of this engine's latency is partly a measurement of its sockets. \Cref{fig:inf:project-a-small-serving-engine:journey} splits a token's time at one, four and eight streams.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5cm,ybar stacked,bar width=18pt,xlabel={streams at once},ylabel={ms a token},
+  symbolic x coords={1,4,8},xtick=data,ymin=0,enlarge x limits=0.3,tick label style={font=\small},
+  label style={font=\small},table/col sep=comma,legend style={font=\small,at={(1.03,1)},anchor=north west},
+  legend cell align=left,reverse legend]
+\addplot[fill=omDef!70] table[x=streams,y=compute_ms]{figdata/inference/16-project-a-small-serving-engine/measured_journey.csv};
+\addlegendentry{the step's compute}
+\addplot[fill=omProp!60] table[x=streams,y=loop_ms]{figdata/inference/16-project-a-small-serving-engine/measured_journey.csv};
+\addlegendentry{the worker's loop}
+\addplot[fill=ocBlue!50] table[x=streams,y=socket_ms]{figdata/inference/16-project-a-small-serving-engine/measured_journey.csv};
+\addlegendentry{socket to the client}
+\addplot[fill=ocRed!50] table[x=streams,y=router_ms]{figdata/inference/16-project-a-small-serving-engine/measured_journey.csv};
+\addlegendentry{the router's hop}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot where a token's time goes, from the start of its step to the client's read, with one, four and eight requests streaming at once: the step's compute per step, the rest of the worker's period, the socket to a client reading directly, and what the router adds. Medians and means of one run each. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_engine.py}).}\label{fig:inf:project-a-small-serving-engine:journey}
+\end{omfigure}
+
+With one stream of 600 tokens the step's compute is 0.15\,ms and everything after it, the loop, the socket and the router, adds 0.10\,ms more, two fifths of the total. With eight streams the step takes 1.8\,ms and the rest 0.56\,ms, under a quarter: the worker writes eight lines a step and the router forwards eight, so the overhead grows with the streams, at about the same cost per token: the worker's loop and send take about 0.02\,ms a token at one stream and at eight. Batching shares the weights across rows (chapter~9); it shares nothing on the way out, where each token is its own line on each hop.
+
+The last two lines of the output are about the load generator. Wherever it runs, on cores of its own or sharing the worker's, it sends a request about a millisecond after its time at the median. The cause is in Python's standard library: \texttt{selectors.EpollSelector} rounds a positive timeout up to a whole millisecond, because \texttt{epoll\_wait} counts in milliseconds (source ledger), so a generator that waits for the next arrival wakes up to a millisecond late. A millisecond is nothing against a target of 500\,ms and is why the acceptance test allows 50\,ms; it would be a large error in a test of time between tokens at 0.2\,ms, which must be timed by the worker's stamps, not by the client's clock. The second effect is the one the stamps are for. A generator on the worker's core takes the core's time from the worker and counts its own delays as the engine's. At the median it hardly shows: the two lines' medians are within a tenth of a millisecond, and in earlier runs on this laptop their tails were close too. In this run the tails part: on the worker's core the client sends late by 5\,ms at the 99th percentile instead of under 3, and it reads a token 3\,ms after the worker sent it instead of under half a millisecond. A client-side timer would put those milliseconds on the engine; the worker's stamps show they were spent before the client read. The acceptance test checks the generator's own lateness, as \emph{open loop}; its target on the gaps, 20\,ms, is far above what the client's clock can get wrong.
+
+\section{Keeping our word under load}
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s14_acceptance.py}{1}{22}{A new file: start the engine as \texttt{lab/engine} holds it, run the acceptance test, and print each check and what it saw.}\label{lst:inf:project-a-small-serving-engine:green}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s14_acceptance.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: every check passes.}
+
+Every check passes. At the promised rate no request is refused and every one meets both targets. In the burst, ten times the rate for ten seconds, the router refuses 73 of the 152 requests, each refusal within a millisecond, and the 79 it takes still meet their targets: the engine keeps its word to the requests it accepts by refusing the rest. No request's tokens differ from Python's in this run, so \texttt{same} did not need its allowance for near ties; on another processor or with other flags it may. A test that passes proves little until it fails for the right reasons, so each of the seven mistakes is planted in a copy of the engine's sources, or in the weights or the client, and the test runs again:
+
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s13_mutants.py}{1}{23}{A new file: the acceptance test's functions, four edits to the sources, two weight files made wrong, and Python's tokens computed once.}\label{lst:inf:project-a-small-serving-engine:mutants}
+\omcode{code/inference/16-project-a-small-serving-engine/steps/s13_mutants.py}{24}{43}{The rest of the file: each mutant in its own directory, the test against it, and the checks that failed.}\label{lst:inf:project-a-small-serving-engine:mutants2}
+\omoutput{code/inference/16-project-a-small-serving-engine/outputs/s13_mutants.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: each of the seven mutants fails at least one check, and each check that fails is the one meant for it.}
+
+Each mutant is caught, and by what it breaks. A position embedding read one place early changes every token: \emph{parity}. A finished request that does not give its blocks back leaves the tokens right and the pool short: only \emph{blocks} sees it, and in a long enough run the engine would refuse everything. An unchained hash makes a block's hash depend on its own tokens only, so the planted prompt that starts with another's second block is served from the wrong prefix: \emph{parity}, and only because the test plants such a prompt. A closed-loop client waits for each request before sending the next, so it sends late and never offers the burst: \emph{open loop} and \emph{burst}, where a closed-loop test would have reported a perfect engine. A router with no admission limit takes the whole burst, and the admitted requests miss their targets: \emph{burst}. Weights with two arrays swapped, or from the wrong seed, give other tokens and another digest: \emph{digest} and \emph{parity}. The digest names the mistake before anyone reads a token.
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact.} The worker's and the router's self-tests, the tokens of the trained BASE over the socket against Python's, the shape of every trace, and the exercises' counts of bytes, blocks and cache hits.
+\item \textbf{Measured on the laptop.} Everything with a time in it: the end-to-end request, the replays, the comparison with PyEngine, the overhead of each hop, the acceptance test and the mutants' runs, which are timed tests. The laptop's other work moves these numbers by a fifth or more between runs, and once, in a burst, a stall of the whole machine held a refusal for 14 seconds; a rerun passed. The verdicts were the same in every run; the digits are this run's.
+\item \textbf{Not measured here.} A GPU, a model beyond BASE's size, a network other than loopback, more than one worker, and any real trace. The engine is a correct small engine for one core; its speed says what one core can do for a model of a million parameters, and nothing about a production engine's.
+\end{itemize}
+
+\begin{omsources}
+\item Hugging Face, Text Generation Inference documentation, Architecture; vLLM documentation, Architecture Overview; both read, accessed 2026-11-07.
+\item Linux \texttt{socket(7)} manual page, \texttt{SO\_REUSEADDR}, read, accessed 2026-11-07.
+\item CPython source, \texttt{Lib/selectors.py}, \texttt{EpollSelector.select}, read in the 3.10 branch and in the laptop's installed copy, accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:project-a-small-serving-engine:1}
+The \omterm{def:inf:project-a-small-serving-engine:wire}{wire protocol} is text. For the trace of \cref{lst:inf:project-a-small-serving-engine:replay}, how many bytes does a prompt token cost from client to router, and an output token from worker to router and from router to client, against a 4-byte integer (\texttt{ex1\_wire.py})? How many bytes did the whole replay move, and does it matter on loopback?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:project-a-small-serving-engine:2}
+How much memory does a \omterm{def:inf:kv-memory:paged}{KV block} of 16 positions take for BASE in 32-bit floats, a full request of 2\,048 tokens, and the worker's pool of 2\,048 blocks? The same for a 6.7B model of 32 layers and width 4\,096 at 16 bits (\texttt{ex2\_memory.py}). How many blocks do eight full slots hold, and what does that say about the pool's size?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:project-a-small-serving-engine:3}
+Admission reserves every block a request will need. On the trace of \cref{lst:inf:project-a-small-serving-engine:replay}, without the prefix cache, count the block-steps reserved and those holding a computed position (\texttt{ex3\_reserve.py}). How much more does reserving hold, and when would a pool of 2\,048 blocks run out before the slots?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:project-a-small-serving-engine:4}
+Replay the trace of \cref{lst:inf:project-a-small-serving-engine:replay} with a prefill budget of 32, 256 and 2\,048 rows a step (\texttt{ex4\_budget.py}). How much do the first token's median and tail and the gaps' tail move, against the noise between runs? Why so little on this trace, and on what load would the budget matter?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:project-a-small-serving-engine:5}
+Run the acceptance test's load with an admission limit of 0, 2, 8 and 32 requests waiting beyond the slots (\texttt{ex5\_limit.py}). What happens to the burst's refusals and to the admitted requests' targets? Which limit would you ship, and what would make you change it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:project-a-small-serving-engine:6}
+Turn the worker's prefix cache off and replay the trace of \cref{lst:inf:project-a-small-serving-engine:replay} (\texttt{ex6\_no\_cache.py}). What does the cache save in compute and in the first token's time, and why is the saving smaller than the share of blocks seen before?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:project-a-small-serving-engine:7}
+An eighth mutant: the router serves its queue first come, first served. With a limit of 8, a heavy \omterm{def:inf:scheduling:tenant}{tenant} sending eight times the light \omterm{def:inf:scheduling:tenant}{tenant}'s rate, run both routers (\texttt{ex7\_fairness.py}). Does the acceptance test catch this mutant? Which \omterm{def:inf:scheduling:tenant}{tenant} pays for the change, and what check would you add?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:project-a-small-serving-engine:8}
+The fully cached prompt of \cref{brk:inf:project-a-small-serving-engine:allcached} needs a prompt that ends on a block boundary and was sent before. In chat traces of 40 and 600 seconds and an agent trace, count the requests with some cached block, those ending on a boundary, and those fully cached (\texttt{ex8\_full\_hits.py}). What does this say about testing an engine only on generated traffic, and about where else such a request comes from?
+\end{exercise}
+
+\section{Problem: An engine's rating}
+
+\begin{problem}[{Weekend problem --- An engine's rating}]\label{pb:inf:project-a-small-serving-engine:1}
+We go from replays to a named result: the highest rate this engine sustains with 95\,\% of requests within the targets, with an interval, and what a token's time is made of at that rate, for LATENCY on this laptop and no other. \texttt{pb\_rating.py} runs Part~I.
+
+\medskip\noindent\textbf{Part I --- Replays.}
+\begin{enumerate}
+\item Replay 20-second chat traces at rates 3 to 8, three seeds each, each on a fresh engine. For each rate give the requests offered a second, the refusals, the share within both targets with a bootstrap interval of 95\,\%, the \omterm{def:inf:continuous-batching:goodput}{goodput} and the share of time the worker computed.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The rating.}
+\begin{enumerate}[resume]
+\item Take as the rating the highest rate whose interval's lower bound is at least 95\,\%. Why the lower bound and not the share itself, and why three seeds and not one?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- What a token costs.}
+\begin{enumerate}[resume]
+\item At the rated rate, split a token's time into compute and overhead with \cref{lst:inf:project-a-small-serving-engine:overhead2} and \cref{fig:inf:project-a-small-serving-engine:journey}. What share of the worker's time is compute, and what bounds the rate: compute, the sockets, or the targets?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item State the rating with its conditions: model, machine, trace, targets, slots and limit. Say what would change it by more than its interval.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:project-a-small-serving-engine:1}
+Many \omterm{def:inf:project-a-small-serving-engine:engine}{serving engines} put a router in Rust or Go in front of a model loop in C++ or Python. Why split them, and why those languages for each side?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:project-a-small-serving-engine:2}
+Design the batch step of a decoder \omterm{def:inf:project-a-small-serving-engine:engine}{serving engine}: what goes into one step, in what order, and what must be true for a prompt's tokens to be prefilled in the same step?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:project-a-small-serving-engine:3}
+How would you show that your \omterm{def:inf:project-a-small-serving-engine:engine}{serving engine} writes the same tokens as the reference model under load, given that floating-point sums differ between implementations?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:inf:project-a-small-serving-engine:4}
+After a client on a bad mobile connection opens a stream, every other user's tokens stop. What is the likely bug, and how do you fix it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:project-a-small-serving-engine:5}
+Your load test reports a p99 time to the first token of 200\,ms, and users report seconds. List what in the test could be wrong before anything in the engine is.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:project-a-small-serving-engine:6}
+Why should a \omterm{def:inf:project-a-small-serving-engine:engine}{serving engine} refuse requests it could queue? How do you choose how many may wait?
+\end{interviewq}

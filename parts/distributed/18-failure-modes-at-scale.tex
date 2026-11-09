@@ -1,0 +1,568 @@
+\chapter{Failure Modes at Scale}\label{ch:dt:failure-modes-at-scale}
+
+One bit flips in one gradient value, on one of four ranks, at step~300. Nothing crashes and no loss turns into NaN. The four ranks still
+hold the same weights, so the check of chapter~\ref{ch:dt:project-a-fault-tolerant-trainer} passes, and the loss at the last step is the
+same to four decimals as in a run without the flip. Only a comparison with that second run, an unbroken twin, shows that the weights are
+not the ones they should be; a real run has no twin. This chapter injects faults into a real run of four processes on a laptop: a slow
+rank, a \omterm{def:dt:failure-modes-at-scale:flaky}{flaky link}, flipped bits, a machine that miscomputes now and then. For each it asks how the fault shows, if it shows at all, and how
+to find the machine that caused it. Questions about a thousand machines are answered with a simulator, and the rates it assumes are labelled
+as assumptions.
+
+\section{A slow machine}\label{sec:dt:failure-modes-at-scale:slow}
+
+The faults are injected into chapter~\ref{ch:dt:project-a-fault-tolerant-trainer}'s trainer: four ranks on \texttt{lab.ddp}, the sample
+corpus and the TinyGPT of width~32, now with 32 sequences per rank so that computing takes longer than talking. The file
+\texttt{steps/faulty.py} runs the four ranks and returns each one's log: how long it computed and waited at each step, a fingerprint of
+its gradient before and after the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, and the weights it ends with. Every fault is a keyword argument, off by default.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/faulty.py}{53}{70}{The helper's setup: the model and optimiser of
+chapter~\ref{ch:dt:project-a-fault-tolerant-trainer}, a resume from a saved state, and two of the faults. \texttt{machine} is where a rank
+runs; by default rank $r$ runs on machine $r$.}\label{lst:dt:failure-modes-at-scale:setup}
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/faulty.py}{71}{105}{The helper's training loop: the faults are applied at the
+places a real fault would strike, and every step is timed and fingerprinted.}\label{lst:dt:failure-modes-at-scale:loop}
+
+The slow fault makes rank~2 sleep for 30~per cent of its own compute time at every step, as if its machine were older, hotter, or shared
+with someone else's job.
+
+\begin{definition}[Straggler]\label{def:dt:failure-modes-at-scale:straggler}
+A \emph{straggler}\index{straggler} is a worker that finishes its part of a step later than the others. In synchronous training every
+other worker waits for it, so the step lasts as long as the straggler takes.
+\end{definition}
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s01_slow.py}{1}{9}{A new file: 400 steps healthy, then with rank~2 slow; the
+step time as rank~0 sees it.}\label{lst:dt:failure-modes-at-scale:slow}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s01_slow.txt}{Measured on a laptop: a rank 30~per cent slower makes the step a
+few per cent slower.}
+
+In our run the median step went from 9.3 to 9.7 milliseconds. A rank that computes 30~per cent longer should cost about 30~per cent of the
+compute, some 1.7 milliseconds; it cost less than a third of that, because the healthy run already had a slowest rank. Four processes on a
+laptop shared with other work never compute at the same speed, and the step always waits for the slowest. A \omterm{def:dt:failure-modes-at-scale:straggler}{straggler} costs what it adds
+beyond the previous slowest, and the run alone cannot tell us which rank that is: the step time is one number for the whole group.
+
+\section{Finding it from the wait}\label{sec:dt:failure-modes-at-scale:wait}
+
+Every rank, though, knows how long it waited. In \texttt{lab.ddp}'s \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, a rank sends its gradient and waits for the mean; the
+mean comes when the last gradient has arrived. The ranks that finished early wait for the one that finished last, and that one hardly waits
+at all.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s02_find.py}{1}{22}{A new file: the median compute and wait of each rank, and
+the rank that waits least.}\label{lst:dt:failure-modes-at-scale:find}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s02_find.txt}{Measured on a laptop: the slow rank waits least, by far.}
+
+In our run rank~2 waited 1.03 milliseconds, the others 2.52 to 3.79. Rank~3 also computed more slowly than ranks 0 and 1 and waited less
+than they did, with no fault injected: on this laptop one of the four processes is often a little slower, and the wait shows that too.
+Inverting the wait works for any number of ranks and needs no timer around the computation, which in a real framework overlaps with the
+communication and is hard to measure. It needs one number per rank, which is the point of the failure below.
+
+\begin{failure}{wrong}{The mean step time hides one slow machine}\label{brk:dt:failure-modes-at-scale:mean}
+A dashboard that shows the step time averaged over the ranks, or the mean wait, shows that the run got slower; it cannot show where.
+\texttt{exercises/localise.py} plants the slow rank on each of the four ranks in turn, in a model of the
+\omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}: the rank that waits least is always the planted one, and the mean wait is 2.20 milliseconds every time. The tests
+of this chapter include that mutant: a localiser that scores each rank by the mean over ranks names rank~0 whoever is slow. Every metric
+of a distributed run should be kept per rank before it is summed, so that the sum can be taken apart; chapter~\ref{ch:dt:observability}
+builds the dashboards that do this.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.6cm},width=6.4cm,height=5cm,
+  tick label style={font=\small},label style={font=\small},xtick={0,1,2,3},xmin=-0.6,xmax=3.6,ymin=0,ymax=11,
+  ymajorgrids,grid style={gray!25},table/col sep=comma,xlabel={rank},
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none,fill=white},legend columns=2]
+\nextgroupplot[ybar stacked,bar width=12pt,ylabel={milliseconds per step, median},title={\small healthy}]
+\addplot[fill=omDef!70,draw=omDef] table[x=rank,y=compute]{figdata/distributed/18-failure-modes-at-scale/ranks.csv};
+\addplot[fill=omThm!35,draw=omThm] table[x=rank,y=wait]{figdata/distributed/18-failure-modes-at-scale/ranks.csv};
+\legend{compute,wait}
+\nextgroupplot[ybar stacked,bar width=12pt,title={\small rank 2 slow}]
+\addplot[fill=omDef!70,draw=omDef] table[x=rank,y=slowcompute]{figdata/distributed/18-failure-modes-at-scale/ranks.csv};
+\addplot[fill=omThm!35,draw=omThm] table[x=rank,y=slowwait]{figdata/distributed/18-failure-modes-at-scale/ranks.csv};
+\legend{compute,wait}
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Compute and wait per rank, medians over 400 steps, measured on a laptop with the fault injected. Every bar has about the same
+height, the step time; the slow rank's bar is mostly compute and the others' mostly wait. Data: \texttt{fig\_all.py}, from a run separate from
+\cref{lst:dt:failure-modes-at-scale:find}.}\label{fig:dt:failure-modes-at-scale:ranks}
+\end{omfigure}
+
+\section{Tails grow with scale}\label{sec:dt:failure-modes-at-scale:tails}
+
+With four ranks, one \omterm{def:dt:failure-modes-at-scale:straggler}{straggler} among them is rare. With a thousand, there is always one, because the step waits for the slowest of a
+thousand draws. What that costs depends on the shape of each worker's delay, not on its mean.
+
+\begin{definition}[Tail latency]\label{def:dt:failure-modes-at-scale:tail}
+The \emph{tail latency}\index{tail latency} of an operation is a high percentile of its duration, such as the 99th: the time that one
+operation in a hundred exceeds. An operation that waits for $N$ independent parts is as slow as the slowest part, so its median is set by
+the parts' tail: with $N = 100$ parts and a 1~per cent chance that each one is slow, $1 - 0.99^{100} \approx 63$~per cent of operations
+are slow.
+\end{definition}
+
+The arithmetic is the core of Dean and Barroso's ``The Tail at Scale'' (2013), written about servers that answer one request by asking many
+others; we have its record and abstract only, and the numbers here are ours. A synchronous training step is the same pattern, with the
+workers as the servers.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s03_max_of_n.py}{1}{21}{A new file, simulated: each worker takes one unit plus a
+delay from one of three tails, and the step takes the maximum.}\label{lst:dt:failure-modes-at-scale:maxofn}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s03_max_of_n.txt}{Simulated. With the light tail, a step of 10\,000 workers
+takes 1.49 units; with the heavy tail, 3.66; with a stall in one draw in a thousand, 2.}
+
+The three delays are small for one worker: their means are 0.05, 0.033 and 0.001, and one worker's step takes 1.051, 1.035 and 1.001
+units. The exponential delay of One Artificial Intelligence Book~1, chapter~17, grows the step slowly: the expected maximum of $N$ exponential draws is the mean times the harmonic number
+$H_N \approx \ln N + 0.577$, which exercise~2 checks, so ten thousand workers cost less than half a unit more than one. A Pareto delay with
+exponent 2.5 grows as $N^{1/2.5}$: at 10\,000 workers the step takes 3.66 units, nearly four times a worker's own work. The stall column is
+the shape of a machine that sometimes pauses for a whole unit, for a page fault, a garbage collection or a noisy neighbour: once
+$N$ is past a thousand, nearly every step contains one. \Cref{fig:dt:failure-modes-at-scale:maxofn} draws the three curves.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xmode=log,xmin=1,xmax=10000,ymin=1,ymax=4.5,xlabel={workers in a synchronous step},
+  ylabel={mean step time, units},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white},legend cell align=left]
+\addplot[thick,omDef,mark=*,mark size=1.1pt] table[x=workers,y=light]{figdata/distributed/18-failure-modes-at-scale/maxofn.csv};
+\addplot[thick,omThm,mark=square*,mark size=1.1pt] table[x=workers,y=heavy]{figdata/distributed/18-failure-modes-at-scale/maxofn.csv};
+\addplot[thick,omProp,dashed,mark=triangle*,mark size=1.3pt] table[x=workers,y=stall]{figdata/distributed/18-failure-modes-at-scale/maxofn.csv};
+\legend{light tail: exponential,heavy tail: Pareto 2.5,stall: 1 unit in one draw of 1\,000}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The mean time of a synchronous step against the number of workers, each worker one unit of work plus a small random delay;
+simulated. The stall has the smallest mean of the three and costs more than the exponential from a thousand workers on: the mean delay of
+one worker says little about the step of a thousand. The points are a simulation of their own, 200 steps at 10\,000 workers: there the
+heavy tail's mean is 4.12, against 3.66 in \cref{lst:dt:failure-modes-at-scale:maxofn}'s output, because the maximum of a heavy tail varies a lot
+from one step to the next. Data: \texttt{fig\_all.py}.}\label{fig:dt:failure-modes-at-scale:maxofn}
+\end{omfigure}
+
+The classic remedy for servers is to stop waiting for the slowest: send a request twice, use the first answer. For synchronous training,
+Chen and coauthors (2016) proposed backup workers: run $N + b$ workers and apply the first $N$ gradients to arrive, dropping the rest.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s04_hedge.py}{1}{17}{A new file, simulated: 1\,000 workers with
+\cref{lst:dt:failure-modes-at-scale:maxofn}'s heavy tail, and 0 to 100 backups.}\label{lst:dt:failure-modes-at-scale:hedge}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s04_hedge.txt}{Simulated: ten backups, one per cent more machines, cut the step
+from 2.13 units to 1.26.}
+
+One per cent more machines buys a step 41~per cent shorter, and the machine time per gradient that is used falls from 2.13 to 1.28. Past
+fifty backups the extra machines cost more than they save: the machine time per gradient rises again, to 1.19 at a hundred. In \omterm{def:dt:data-parallelism:dp}{data parallelism} this is an option, at two prices. The dropped gradients are a
+different sample at every step, chosen by which machine was slow, so the run is no longer bit-identical to anything: the reproducibility of
+chapter~\ref{ch:dt:keeping-workers-consistent} is gone. And it needs spare \omterm{def:dt:data-parallelism:dp}{replicas}. A rank that holds a piece of the model, in tensor or
+\omterm{def:dt:sharding-the-model:pp}{pipeline parallelism}, has no backup: nobody else can compute its piece, so the step must wait for it. Most large runs shard the model, which
+is why they find their \omterm{def:dt:failure-modes-at-scale:straggler}{stragglers} and replace them instead of hedging around them.
+
+\section{A flaky link}\label{sec:dt:failure-modes-at-scale:flaky}
+
+\begin{definition}[Flaky link]\label{def:dt:failure-modes-at-scale:flaky}
+A \emph{flaky link}\index{flaky link} is a connection between two machines that works but sometimes delays or drops what it carries: a
+cable, a port or a switch that retransmits now and then. Its median latency is normal and its tail is not.
+\end{definition}
+
+The \texttt{flaky} fault patches \texttt{lab.ddp}'s send on rank~2, whose only link in this star is to rank~0: with probability $p$, a send
+waits 200 milliseconds first.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s05_flaky.py}{1}{10}{A new file: the link of rank~2 delayed with probability 0,
+0.01 and 0.05; the median, 99th percentile and maximum step time.}\label{lst:dt:failure-modes-at-scale:flakyrun}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s05_flaky.txt}{Measured on a laptop: the median stays near 10 milliseconds; the
+maximum jumps to 210 at $p = 0.01$, and the 99th percentile follows at $p = 0.05$.}
+
+At $p = 0.01$ the median and the 99th percentile are those of the healthy run, and only the maximum shows the fault: some four stalls in
+400 steps, under a second in all. At $p = 0.05$, some twenty stalls of 0.2 seconds, the run takes twice as long
+while its median step says nothing is wrong. A run's median
+step time is the wrong number to watch for a \omterm{def:dt:failure-modes-at-scale:flaky}{flaky link}; its tail, kept per rank, is the right one. To find the link itself, test the links
+one at a time. The mesh of chapter~\ref{ch:dt:collectives-from-scratch} has a socket for every pair of ranks, so every pair can send a small
+message back and forth and time it.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s06_ping.py}{1}{36}{A new file: every pair of the mesh, 200 round trips each; the
+link between ranks 1 and 3 is made flaky.}\label{lst:dt:failure-modes-at-scale:ping}
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s06_ping.py}{37}{56}{The same file, continued: the median and the 95th percentile
+of each pair, as a matrix.}\label{lst:dt:failure-modes-at-scale:pingmatrix}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s06_ping.txt}{Measured on a laptop: the medians are all about 140 microseconds; in the
+95th percentiles, one pair stands out at 20 milliseconds.}
+
+The median matrix is flat: one message in ten delayed does not move a median. The 95th percentile of pair (1,~3) is 20.5 milliseconds where
+the others are under 0.4, and both rank~1 and rank~3 have healthy links to everybody else, so it is the link and not either machine. The
+order of the pairs is the same on every rank: each rank waits only on pairs that come earlier in one shared list, so no two ranks can wait
+on each other, the \omterm{def:dt:collectives-from-scratch:deadlock}{send-send deadlock} of chapter~\ref{ch:dt:collectives-from-scratch} in another form. A real cluster runs such a
+test between jobs, or whenever a job's tails grow, with real message sizes; a few bytes test the latency, not the bandwidth.
+
+\section{Silent corruption}\label{sec:dt:failure-modes-at-scale:silent}
+
+A slow machine and a \omterm{def:dt:failure-modes-at-scale:flaky}{flaky link} make a run slower and leave it correct. The faults that remain make it wrong.
+
+\begin{definition}[Silent data corruption]\label{def:dt:failure-modes-at-scale:sdc}
+\emph{Silent data corruption}\index{silent data corruption} is a wrong result that no part of the system reports: the hardware raises no
+error, the logs are clean, and the program continues with the wrong value.
+\end{definition}
+
+Memory has error-correcting codes and links have checksums. The arithmetic of a processor core has nothing of the kind, and a core can be
+wrong without knowing it.
+
+\begin{definition}[Mercurial core]\label{def:dt:failure-modes-at-scale:mercurial}
+A \emph{mercurial core}\index{mercurial core} is a processor core that sometimes computes a wrong result, silently, for some instructions
+and some inputs, while it passes ordinary tests and runs most code correctly.
+\end{definition}
+
+\begin{paperfile}{Hochschild, Turner, Mogul, Govindaraju, Ranganathan, Culler and Vahdat 2021, ``Cores that don't count''}\label{pap:dt:failure-modes-at-scale:cores}
+\sfield{The problem} Software assumes that a core either computes correctly or stops. At the scale of a large fleet, some cores do neither:
+they compute wrongly and continue. The authors were at Google; the paper appeared at HotOS, a workshop, and argues for a research agenda.
+\sfield{The key idea} Name the failure, \omterm{def:dt:failure-modes-at-scale:mercurial}{mercurial cores}, and treat it as a systems problem: detection by screening, isolation of the core,
+and tolerance in software. In their words, ``Faulty cores typically fail repeatedly and intermittently, and often get worse with time'',
+and ``In a multicore processor, typically just one core fails, often consistently''.
+\sfield{The derivation} There is no theorem: the paper is a report and a taxonomy. Corruption rates ``vary by many orders of magnitude'' across
+defective cores, and for one core depend on the workload and on frequency, voltage and temperature. Detection trades false negatives
+against false positives and against its own cost; automatic correction ``seems to possibly require triple work'', as with triple modular
+redundancy.
+\sfield{What actually mattered} A rate, even though they withhold the exact one: ``on the order of a few \omterm{def:dt:failure-modes-at-scale:mercurial}{mercurial cores} per several
+thousand machines'', similar to what Facebook reported. And the admission that roughly half of the suspects identified by people turn out,
+on deeper investigation, to be \omterm{def:dt:failure-modes-at-scale:mercurial}{mercurial cores}.
+\sfield{What superseded it} Nothing yet: it is a call to action. Facebook's papers, the next paper file and its successor, report the same
+phenomenon from another fleet, with their detection infrastructure.
+\sfield{A small reproduction} \Cref{lst:dt:failure-modes-at-scale:canary,lst:dt:failure-modes-at-scale:intermittent}: a machine whose fault is
+injected, persistent or intermittent, and the detection by a fixed computation compared across machines. The rates, the hardware and the
+dependence on frequency, voltage and temperature are not reproduced.
+\end{paperfile}
+
+\begin{dated}{2026-11}{How common silent corruption is}\label{dat:dt:failure-modes-at-scale:fleet}
+Google's authors (2021) report ``on the order of a few \omterm{def:dt:failure-modes-at-scale:mercurial}{mercurial cores} per several thousand machines'', and do not give exact rates. Facebook's
+authors (2021) ran silent-error tests ``across hundreds of thousands of machines'', found ``hundreds of CPUs'' with such errors, and had
+monitored them for longer than 18 months. Neither gives a rate per machine-hour, the number a simulation would need; every rate used later
+in this chapter is assumed.
+\end{dated}
+
+\section{What a flipped bit does}\label{sec:dt:failure-modes-at-scale:flip}
+
+A wrong result from an arithmetic unit is a wrong number, and the simplest wrong number is a right one with one bit changed. A float32 has
+a sign bit, 8 bits of exponent and 23 of fraction (One Artificial Intelligence Book~1, chapter~1); which bit changes decides almost
+everything.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/faulty.py}{28}{46}{The faults' tools: flip one bit of the 1\,000th value of a
+tensor, a short fingerprint, and a canary for later.}\label{lst:dt:failure-modes-at-scale:flipfn}
+
+\begin{failure}{wrong}{A flipped low bit: the same loss, and every rank agrees}\label{brk:dt:failure-modes-at-scale:low}
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s07_flip.py}{1}{10}{A new file: bit~12 of one gradient value, on rank~2, at step~300,
+against the twin without the flip.}\label{lst:dt:failure-modes-at-scale:flip}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s07_flip.txt}{The same loss, the same validation loss, every rank in agreement,
+and different weights.}
+
+The value changes in its fourth significant digit. Rank~2 sends its gradient to the \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}, rank~0 averages it with the
+others, and every rank receives the same, slightly wrong, mean: the corruption is in a contribution, not in a copy, so the ranks agree
+exactly. The loss at the last step and the validation loss are those of the twin to four decimals. The weights' fingerprint differs, and
+nothing in the run can see it, because nothing in the run knows what the fingerprint should have been. A check that the ranks agree, the
+\omterm{def:dt:keeping-workers-consistent:check}{consistency check} of chapter~\ref{ch:dt:keeping-workers-consistent}, proves that they computed the same thing; it says nothing about whether
+the thing is right.
+\end{failure}
+
+How much does it matter? \Cref{lst:dt:failure-modes-at-scale:bits} repeats the flip at bits of every kind, once in a gradient value and
+once in a weight, and measures how far the final weights end from the twin's.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s08_bit_position.py}{1}{24}{A new file: nine bit positions, in a gradient and in a
+weight, each against the twin; then one flip with a second seed.}\label{lst:dt:failure-modes-at-scale:bits}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s08_bit_position.txt}{One NaN, from the top exponent bit of a weight; every
+other flip leaves the validation loss at 4.1111. With the second seed, the same flip gives no NaN.}
+
+In a gradient, no flip shows. No flip moves the final weights by more than $2.4 \times 10^{-4}$ of their size, not even bit~30, which
+turns $-0.000522$ into $-1.78 \times 10^{35}$. AdamW is the reason: it divides each update by the square root of the running mean of squared gradients,
+so a huge gradient produces an update of bounded size. Exercise~4 shows the price: $10^{35}$ squared overflows float32, the running mean
+for that weight becomes infinite, and the weight never moves again. One frozen weight among 37\,000 is silent too. Bit~0 changes nothing at
+all: the last bit of one rank's contribution is lost when the mean is rounded.
+
+In a weight, the flip happens in rank~2's copy only, so the copies differ and the ranks no longer agree: every flip but the one in bit~30
+fails the \omterm{def:dt:keeping-workers-consistent:check}{consistency check}. That check catches corruption of a copy. Bit~30 is different, and is the next failure.
+
+\begin{failure}{nolearn}{A flipped exponent bit: NaN or a spike, the lucky case}\label{brk:dt:failure-modes-at-scale:exponent}
+A weight of 0.0846 becomes $2.88 \times 10^{37}$. Rank~2's forward pass overflows, its loss and its gradients are NaN, and the
+\omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} spreads the NaN to every rank: from the next step all four hold NaN weights, identical, so the ranks even agree. The training is
+lost from step~300 on, and it is the best outcome of the sweep, because it is the one that anybody notices. A run that checks its loss for
+NaN stops, reloads its last checkpoint and continues; chapter~\ref{ch:dt:keeping-a-large-run-healthy} treats a spike in the loss the same
+way. The last line of the output is the same flip with the second seed, and this time nothing
+overflows. Rank~2's loss jumps from 4.17 to 6.73 and stays above 5.45 for the rest of the run, because its copy of the weights is now
+wrong; rank~0's loss, the one a run usually logs, never exceeds 4.43. The spike is there, on one rank, and a log of rank~0 alone hides it;
+the ranks no longer agree, so the \omterm{def:dt:keeping-workers-consistent:check}{consistency check} would catch it. A fault that announces itself costs a few minutes, provided someone
+is listening on the right rank; the others cost an unknown share of a model.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.6cm,ymode=log,xmin=-1,xmax=32,ymin=5e-10,ymax=3,xlabel={bit flipped at step 300 (31: sign, 30--23:
+  exponent, 22--0: fraction)},ylabel={distance from the twin},tick label style={font=\small},label style={font=\small},
+  xtick={0,4,8,12,16,20,24,28,31},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none,fill=white},legend columns=4,legend cell align=left]
+\addplot[only marks,omDef,mark=*,mark size=1.6pt] table[x=bit,y=grad1]{figdata/distributed/18-failure-modes-at-scale/flips.csv};
+\addplot[only marks,omDef,mark=o,mark size=2.4pt] table[x=bit,y=grad2]{figdata/distributed/18-failure-modes-at-scale/flips.csv};
+\addplot[only marks,omThm,mark=square*,mark size=1.6pt] table[x=bit,y=weight1]{figdata/distributed/18-failure-modes-at-scale/flips.csv};
+\addplot[only marks,omThm,mark=square,mark size=2.4pt] table[x=bit,y=weight2]{figdata/distributed/18-failure-modes-at-scale/flips.csv};
+\legend{gradient{,} seed 1,gradient{,} seed 2,weight{,} seed 1,weight{,} seed 2}
+\draw[gray,dashed] (axis cs:-1,1) -- (axis cs:32,1) node[pos=0.25,below,font=\scriptsize]{NaN is drawn at 1};
+\draw[gray,dotted] (axis cs:-1,1e-9) -- (axis cs:32,1e-9) node[pos=0.3,above,font=\scriptsize]{no change is drawn at $10^{-9}$};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{How far the final weights end from the twin's, relative to their size, after one flipped bit in rank~2's gradient (circles) or in
+its copy of one weight (squares), for two seeds; injected, 100 steps after the flip. Data: \texttt{fig\_all.py}.}\label{fig:dt:failure-modes-at-scale:flips}
+\end{omfigure}
+
+\Cref{fig:dt:failure-modes-at-scale:flips} repeats the sweep at sixteen bits and two seeds. It suggests two rules, and no more: below
+bit~16 of the fraction a flip does almost nothing, under $10^{-6}$ of the weights; and the top exponent bit of a weight is in a class of its
+own, a NaN with one seed and a distance of 6~per cent with the other. Between them, exponent and high fraction bits move the weights by
+$10^{-6}$ to $2 \times 10^{-3}$, with no order that both seeds share. Two seeds of one
+small model on one fault location are not enough for a finer rule, and the chapter does not draw one. The question it leaves is how to find
+the machine when nothing announces itself.
+
+\section{Canaries}\label{sec:dt:failure-modes-at-scale:canaries}
+
+\begin{definition}[Canary workload]\label{def:dt:failure-modes-at-scale:canary}
+A \emph{canary workload}\index{canary workload} is a fixed computation with a known answer, run on every machine from time to time; a machine
+whose answer differs from the known one, or from the other machines', is suspect.
+\end{definition}
+
+The canary of \cref{lst:dt:failure-modes-at-scale:flipfn} multiplies two fixed $64 \times 64$ matrices and fingerprints the result. The
+\texttt{bad} fault makes machine~2 mercurial: each time it runs the instruction the fault lives in, during training and during a canary,
+it flips bit~12 of the result with probability $p$. First, the fault is persistent: $p = 1$.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s09_canary.py}{1}{22}{A new file: a canary every 50 steps, compared across the
+ranks by majority.}\label{lst:dt:failure-modes-at-scale:canary}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s09_canary.txt}{Every check finds rank~2, while the ranks agree on the
+weights.}
+
+The canary works because the fault is in the machine, not in the job: it strikes whatever runs there. Comparing with the majority needs no
+stored answer, only machines that compute alike, which bit-identical arithmetic on identical hardware provides. Now the same machine, with
+a fault that fires one time in two hundred.
+
+\begin{failure}{wrong}{The canaries pass on a machine with an intermittent fault}\label{brk:dt:failure-modes-at-scale:intermittent}
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s10_intermittent.py}{1}{9}{A new file: $p = 0.005$; the fault's steps, the
+canaries, and the weights against the twin.}\label{lst:dt:failure-modes-at-scale:intermittent}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s10_intermittent.txt}{Three corrupted steps, eight clean canaries, and
+weights that are not the twin's.}
+
+The fault fired at steps 138, 160 and 217. The eight canaries all passed, since each had a chance of $0.005$ to catch it: together
+$1 - 0.995^8 \approx 0.04$, which exercise~5 checks. The weights differ from the twin's, and the ranks agree. A canary catches a fault in
+proportion to how often it runs and how often the fault fires; a fault that fires once in two hundred needs some two hundred canaries to
+be caught, by which time the training has absorbed about as many corrupted steps as there are steps between two canaries. A canary that
+passes says that the machine was right when it was asked.
+\end{failure}
+
+\begin{paperfile}{Dixit, Pendharkar, Beadon, Mason, Chakravarthy, Muthiah and Sankar 2021, ``Silent Data Corruptions at Scale''}\label{pap:dt:failure-modes-at-scale:sdc}
+\sfield{The problem} Wrong results from CPUs, not reported by the CPU's error mechanisms, propagate through a large service and corrupt
+data far from where they began. The authors were at Facebook.
+\sfield{The key idea} Hunt them with tests of known answer, run across the fleet, and when a machine fails, reduce the failure to a small
+reproducer. Their worked case is a decompression pipeline in which a file known to have contents was given a size of zero, traced to a power function: on one core of one
+CPU, $\mathrm{Int}(1.1^{53})$ came out as 0 while $\mathrm{Int}(1.1^{52}) = 142$ was correct, repeatably, for some inputs only.
+\sfield{The derivation} An engineering one: from the application's symptom, to the library, to the instruction sequence, to the core;
+``The host had clean system event logs and clean kernel logs.''
+\sfield{What actually mattered} Scale, and that the error is data-dependent: the same core gives right answers for most inputs. Tests ran
+``across hundreds of thousands of machines'' and found ``hundreds of CPUs''.
+\sfield{What superseded it} The same group's paper of 2022, on detection in the wild, compares testing out of production
+with testing in production over more than three years.
+\sfield{A small reproduction} \Cref{lst:dt:failure-modes-at-scale:canary,lst:dt:failure-modes-at-scale:intermittent}: a known-answer
+computation compared across machines finds a persistent injected fault every time and misses an intermittent one, with the chance that
+exercise~5 computes. The fleet, the real defects and their dependence on data are not reproduced.
+\end{paperfile}
+
+\section{Redundant execution}\label{sec:dt:failure-modes-at-scale:redundant}
+
+A canary tests the machine on the canary's input. To test it on the training's own computation, compute that twice.
+
+\begin{definition}[Redundant execution]\label{def:dt:failure-modes-at-scale:redundant}
+\emph{Redundant execution}\index{redundant execution} runs the same computation on two or more machines and compares the results; two copies
+detect a disagreement, and three can also outvote the wrong one.
+\end{definition}
+
+Ranks 0 and 1 now compute the same shard of the batch, and so do ranks 2 and 3. Rank~0 already receives every gradient, so the comparison
+costs nothing more in communication.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s11_redundant.py}{1}{33}{A new file: the
+\omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} of \texttt{lab.ddp} with a comparison of the two copies of each shard, and the intermittent fault of
+\cref{lst:dt:failure-modes-at-scale:intermittent}.}\label{lst:dt:failure-modes-at-scale:redundant}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s11_redundant.txt}{Every step at which the fault fired, and no other, is
+flagged, on the pair of ranks 2 and 3.}
+
+The fault fired three times and three disagreements were flagged at the same steps. The steps are not those of
+\cref{lst:dt:failure-modes-at-scale:intermittent}, because that run's canaries drew from the machine's luck too. Redundant pairs find
+every corrupted step at the step itself, and rank~0 could drop the step before it reaches the weights. Two things are not free. Half the
+machines now compute what the other half computes: the same four machines train on 64 sequences per step instead of 128. And a pair knows
+that one of its two copies is wrong, not which: rank~2 or rank~3. A third copy would vote, at a third of the machines' worth; exercise~6
+works out what each buys.
+
+\section{Replaying to find the machine}\label{sec:dt:failure-modes-at-scale:replay}
+
+Most runs can afford neither a canary every few steps nor half their machines. What they have is checkpoints: a saved
+complete training state every so often, from which chapter~\ref{ch:dt:project-a-fault-tolerant-trainer} showed that a run continues
+bit for bit. A run that is in doubt, because its loss looks odd, a later canary failed, or an evaluation disagrees with a previous one,
+can be replayed: rerun an interval from its checkpoint on other machines and compare with what was saved.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s12_replay.py}{1}{21}{A new file: a run with the intermittent fault saves every
+100 steps; replays on four other machines bisect to the interval, then compare step by step.}\label{lst:dt:failure-modes-at-scale:replay}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s12_replay.txt}{Three replays find step 140, the first at which the fault
+fired, and machine~2.}
+
+The bisection replays from step~0 to step~200 and finds that the weights at 200 differ from the saved ones; it replays from 0 to 100 and
+finds them equal; the fault is between 100 and 200. One more replay of that interval, comparing the fingerprint of the averaged gradient at
+every step, finds the first step that differs, 140, and comparing the ranks' own gradients at that step names rank~2. The original run
+logged which machine each rank was on, so the suspect is machine~2. \Cref{fig:dt:failure-modes-at-scale:replay} draws the search.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=0.028cm,y=0.75cm]
+\draw[thick,gray] (0,3) -- (400,3);
+\foreach \c in {0,100,200,300,400} {\fill[omDef] (\c,3) circle (2.2pt); \node[above] at (\c,3.1) {\c};}
+\node[anchor=east] at (-8,3) {the run, saved every 100};
+\draw[omThm,thick] (140,2.85) -- (140,3.15); \node[above,omThm] at (140,3.1) {fault};
+\draw[omProp,thick,->] (0,2) -- (200,2); \node[anchor=west] at (205,2) {replay 1: weights at 200 differ};
+\draw[omProp,thick,->] (0,1.2) -- (100,1.2); \node[anchor=west] at (105,1.2) {replay 2: weights at 100 equal};
+\draw[omProp,thick,->] (100,0.4) -- (200,0.4); \node[anchor=west] at (205,0.4) {replay 3: step 140 differs, in rank 2's gradient};
+\node[anchor=east] at (-8,1.2) {on machines 4--7};
+\end{tikzpicture}
+
+\omcaption{Replaying to find the machine, as in \cref{lst:dt:failure-modes-at-scale:replay}: bisection over the saved states finds the
+interval, a replay of it compared step by step finds the step, and the ranks' gradients at that step name the rank and so the
+machine.}\label{fig:dt:failure-modes-at-scale:replay}
+\end{omfigure}
+
+The replay rests on three assumptions, and each can fail. The replay machines must be healthy, or the comparison must be with a third run:
+a difference between two runs does not say which is wrong. The original run must be bit-identical when healthy, which is what
+chapter~\ref{ch:dt:keeping-workers-consistent} paid for; a run that uses nondeterministic kernels can replay only approximately, and a
+one-bit fault hides inside that approximation. And the fault must have left its mark in what was saved: bisection compares weights, so it
+finds a fault that changed them, as every fault here did, and not one that was undone later by rounding. With $K$ saved intervals the
+search costs about $\log_2 K$ replays of growing precision instead of $K$; the weekend problem asks what the same idea costs across
+machines instead of steps.
+
+\section{At a thousand machines}\label{sec:dt:failure-modes-at-scale:scale}
+
+The last step is a simulation, with assumptions in the open: 1\,000 workers, one step per second, one mercurial machine whose fault fires
+with probability $q$ at each step and at each canary.
+
+\omcode{code/distributed/18-failure-modes-at-scale/steps/s13_scale.py}{1}{24}{A new file, simulated with assumed rates: canaries every 50
+steps against redundant pairs.}\label{lst:dt:failure-modes-at-scale:scale}
+\omoutput{code/distributed/18-failure-modes-at-scale/outputs/s13_scale.txt}{Simulated, with assumed rates: canaries take 50 times longer
+than pairs to find the machine, and let about 50 corrupted steps in whatever $q$ is.}
+
+At an assumed one bad machine per thousand, a run of a thousand machines contains one with probability 0.63, the same arithmetic as the
+tail. Canaries every 50 steps find a fault that fires once per thousand steps in 13.7 hours, and the training absorbs about 50 corrupted
+steps meanwhile; at once per ten thousand, 137 hours and still about 50 steps. The number of corrupted steps is the canary interval, for
+any $q$: the canary runs once per interval and the fault strikes training $q$ times per step, so it strikes the interval's steps as often
+as it strikes the canary. Redundant pairs find it at its first firing and let none in, for twice the machines. The real choice mixes them:
+screening between jobs, canaries during them, replay when in doubt, and a model that is not much hurt by a few dozen corrupted steps, which
+\cref{fig:dt:failure-modes-at-scale:flips} suggests for most bits.
+
+\begin{dated}{2026-11}{What one large run reported}\label{dat:dt:failure-modes-at-scale:llama}
+The Llama~3 report (2024) lists the root causes of 419 unexpected interruptions over a 54-day snapshot of pre-training on up to 16\,000
+GPUs: 148 were attributed to faulty GPUs, 72 to GPU memory, and 6 to \omterm{def:dt:failure-modes-at-scale:sdc}{silent data corruption}; the run still kept more than 90~per cent of
+its time for training. Six of 419 are the corruptions that were found, by definition; how many were not is not a number anyone can report.
+\end{dated}
+
+\begin{omsources}
+\item P.~H. Hochschild, P.~Turner, J.~C. Mogul, R.~Govindaraju, P.~Ranganathan, D.~E. Culler and A.~Vahdat, ``Cores that don't count'',
+HotOS 2021.
+\item H.~D. Dixit, S.~Pendharkar, M.~Beadon, C.~Mason, T.~Chakravarthy, B.~Muthiah and S.~Sankar, ``Silent Data Corruptions at Scale'',
+arXiv:2102.11245, 2021.
+\item H.~D. Dixit, L.~Boyle, G.~Vunnam, S.~Pendharkar, M.~Beadon and S.~Sankar, ``Detecting silent data corruptions in the wild'',
+arXiv:2203.08989, 2022 (abstract).
+\item J.~Dean and L.~A. Barroso, ``The Tail at Scale'', \emph{Communications of the ACM} 56(2):74--80, 2013 (not read: record and
+abstract).
+\item J.~Chen, X.~Pan, R.~Monga, S.~Bengio and R.~Jozefowicz, ``Revisiting Distributed Synchronous SGD'', 2016,
+arXiv:\allowbreak 1604.00981 (abstract).
+\item Llama Team, AI @ Meta, ``The Llama 3 Herd of Models'', arXiv:2407.21783, 2024, section 3.3.4 and Table~5.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:failure-modes-at-scale:1}
+Run \texttt{exercises/inversion.py}, a model of the star \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}. Show that a rank's wait is the slowest compute, plus the
+communication, minus its own compute, and explain the third case, where two ranks are slow. What does the wait say about the second-slowest
+rank, and what does it not?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:failure-modes-at-scale:2}
+Prove that the expected maximum of $N$ independent exponential draws of mean $m$ is $m H_N$, and run \texttt{exercises/harmonic.py} to
+compare it with sampling and with $m(\ln N + 0.5772)$. How many workers does it take for the light tail of
+\cref{lst:dt:failure-modes-at-scale:maxofn} to cost a whole extra unit?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:failure-modes-at-scale:3}
+A \omterm{def:dt:failure-modes-at-scale:flaky}{flaky link} stalls a step with probability $p$. Run \texttt{exercises/flaky\_p.py}, which estimates $p$ from simulated step times. How many
+steps are needed to tell $p = 0.01$ from a healthy link with $p = 0.001$, and why does a 99th percentile computed over 400 steps say almost
+nothing about $p = 0.01$?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:failure-modes-at-scale:4}
+Run \texttt{exercises/adam\_flip.py}: one weight, a gradient of $10^{-3}$, and a single gradient of $1.8 \times 10^{35}$ at step 300, under
+AdamW and under SGD. Explain each printed number, and say what happens to the weight in each case for the rest of a long run. Would
+gradient clipping by norm have helped?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:failure-modes-at-scale:5}
+A fault fires with probability $p$ each time the machine runs a canary, independently. Derive the chance that $k$ canaries catch it, and
+check it with \texttt{exercises/canary\_odds.py}. How many canaries give a 95~per cent chance at $p = 0.005$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:failure-modes-at-scale:6}
+Run \texttt{exercises/pairs\_triples.py}. With pairs, what does rank~0 do when a pair disagrees, and what does it cost? With triples?
+Compare the machines each scheme needs per useful copy with the canaries of \cref{lst:dt:failure-modes-at-scale:scale}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:failure-modes-at-scale:7}
+Run \texttt{exercises/localise.py}. Write a localiser that uses only the step time of each rank, compute plus wait, and show that it fails
+too. Which per-rank numbers localise a slow rank, and which only detect one?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:failure-modes-at-scale:8}
+Run \texttt{exercises/design.py}. Assume a canary costs as much as 2~per cent of a step, one bad machine per thousand, and that a corrupted
+step costs the run as much as 100 steps of retraining. Choose a canary interval for $q = 10^{-3}$ and for $q = 10^{-4}$, and say what you
+would do instead if the model could not afford any corrupted step.
+\end{exercise}
+
+\section{Problem: Find the one bad machine}\label{sec:dt:failure-modes-at-scale:problem}
+
+\begin{problem}[{Weekend problem --- Find the one bad machine}]\label{pb:dt:failure-modes-at-scale:1}
+A cluster has $n$ machines, exactly one of them bad. A test takes a group of machines, replays a saved interval on them, and compares the
+result with a clean one; it fails if the bad machine is in the group and its fault fires during the test, which it does with probability
+$p$. A test costs one interval of replay, whatever the group's size. The script \texttt{exercises/group\_test.py} simulates what follows
+for $n = 1\,024$.
+
+\textbf{Part I: a persistent fault.}
+\begin{enumerate}
+\item With $p = 1$, show that testing machines one at a time needs $n - 1$ tests in the worst case and about $n/2$ on average, and that
+halving the suspect group needs $\lceil \log_2 n \rceil$.
+\item Show that no adaptive scheme can do better than $\lceil \log_2 n \rceil$ tests in the worst case: each test has two outcomes, and the
+scheme must distinguish $n$ possibilities. This is the group-testing bound for one defective.
+\end{enumerate}
+
+\textbf{Part II: an intermittent fault.}
+\begin{enumerate}[resume]
+\item With $p < 1$, a test of the group that holds the bad machine can pass. Show that halving then picks the wrong half, and that it finds
+the machine with probability $\bigl((1 + p)/2\bigr)^{\log_2 n}$ when each test runs once; compare with the script.
+\item Repeat each test $r$ times and call the group suspect if any repeat fails. Find the probability of success, and the number of
+repetitions for 95~per cent success at $p = 0.5$ and at $p = 0.1$. What does the total cost become, in intervals of replay?
+\end{enumerate}
+
+\textbf{Part III: the run.}
+\begin{enumerate}[resume]
+\item A test that passes on a group of healthy machines and a test that passes on a group with the bad machine look the same. Propose a
+rule that stops the search when the evidence is strong enough, and say what it costs at $p = 0.1$.
+\item The search uses replays, and replays use machines. Compare the cost of the search with retiring the half of the cluster that failed
+the first test until screening clears it.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:failure-modes-at-scale:1}
+A synchronous training job on 512 GPUs became 15~per cent slower overnight. The code did not change. How do you find out why, and how do you
+find the machine if it is one?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:failure-modes-at-scale:2}
+Every rank of your run computes the same fingerprint of the weights at every checkpoint. A colleague says that this proves the training is
+correct. What does it prove, and what does it not?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:failure-modes-at-scale:3}
+What is \omterm{def:dt:failure-modes-at-scale:sdc}{silent data corruption}, why does it matter more for a long training run than for a web server, and how would you detect it in a
+training fleet?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:failure-modes-at-scale:4}
+The 99th percentile of your step time doubled while the median did not move. What do you suspect, and what test do you run?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:failure-modes-at-scale:5}
+Why can a data-parallel job drop its slowest workers' gradients and a tensor-parallel job not? What does dropping cost even when it is
+possible?
+\end{interviewq}

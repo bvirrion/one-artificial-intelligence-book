@@ -1,0 +1,15 @@
+from collections import Counter
+from itertools import pairwise
+
+from lab.data import DATA
+
+text = (DATA / "one_course_sample.txt").read_text(encoding="utf8")
+alphabet = sorted(set(text))
+cut = int(0.9 * len(text))
+train, val = text[:cut], text[cut:]
+print(f"train {len(train)}, val {len(val)}, alphabet {len(alphabet)}")
+
+table: dict[str, Counter] = {}
+for a, b in pairwise(train):
+    table.setdefault(a, Counter())[b] += 1
+print(f"{sum(map(len, table.values()))} pairs seen in train")

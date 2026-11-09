@@ -1,0 +1,319 @@
+\chapter{Multimodal Inference}\label{ch:inf:multimodal-inference}
+
+A user pastes a screenshot and asks one question of twelve words. Before the model reads the first of them, the screenshot has been cut into patches, run through an encoder that is a transformer of its own, and written into the prompt as more than two thousand positions, each of which the decoder prefills and keeps in its cache like a token. A voice user asks nothing at all for the first second: they talk, and every twenty milliseconds a frame of their audio must be processed before the next arrives, because a frame that is late is not slow but lost. The serving stack of the earlier chapters has neither an encoder in its path nor a clock it must keep. This chapter adds both, on the laptop, with an untrained encoder of the right shape and a frame loop driven by the real clock, and measures what each breaks.
+
+\section{Inputs that are not tokens}\label{sec:inf:multimodal-inference:inputs}
+
+A vision transformer (Book~13, chapter~20) reads an image the way a language model reads text, as a sequence: it cuts the image into squares of $P \times P$ pixels, maps each square to a vector, and runs a transformer over the sequence of vectors. The paper that introduced it (Dosovitskiy and others, 2020, read) puts the count at $HW/P^2$, so the sequence grows with the image's area and falls with the square of the patch size. A multimodal model passes the encoder's output vectors, projected to its own width, into the decoder's prompt next to the text, and from there on each of them costs what a token costs.
+
+\begin{definition}[Image token count]\label{def:inf:multimodal-inference:count}
+The \emph{image token count}\index{image token count} of an image is the number of positions it occupies in the decoder's prompt: for an encoder with patches of $P$ pixels, $\lceil W/P \rceil \cdot \lceil H/P \rceil$ for an image of $W \times H$ pixels, plus any fixed tokens the model adds around it.
+\end{definition}
+
+\Cref{lst:inf:multimodal-inference:tokens} counts them for square images and four patch sizes, and the keys and values they leave in the decoder's cache, at chapter~12's 4\,096 bytes a token for BASE and half a mebibyte for a model of 6.7 billion parameters in 16 bits:
+
+\omcode{code/inference/21-multimodal-inference/steps/s01_image_tokens.py}{1}{18}{A new file: an image's token count from its size and the patch size, for five square images and four patches, with the keys and values they cost.}\label{lst:inf:multimodal-inference:tokens}
+\omoutput{code/inference/21-multimodal-inference/outputs/s01_image_tokens.txt}{Exact: doubling the side quadruples the tokens; a 1\,344-pixel square at patch 16 is 7\,056 tokens and 3.45\,GiB of keys and values in the larger model.}
+
+The count is a property of the image, not of the question. A 224-pixel thumbnail at patch 16 is 196 tokens; a 1\,344-pixel square is 7\,056, more than many whole conversations, and in the larger model it holds 3.45\,GiB of cache for as long as the request lives. A screenshot of 1\,920 by 1\,080 at patch 28 is 2\,691 tokens. \Cref{fig:inf:multimodal-inference:tokens} draws the four curves: each is a straight line of slope two on logarithmic axes, and the patch size moves it by a constant factor. This is why providers bound an image's tokens before the encoder runs, as \cref{dat:inf:multimodal-inference:image-tokens} documents, and why the count, not the number of images, is what a \omterm{def:inf:autoscaling-and-capacity:plan}{capacity plan} needs (\cref{exo:inf:multimodal-inference:1}).
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=10.5cm,height=5.6cm,xlabel={side of a square image (pixels)},ylabel={image tokens},
+  xmin=200,xmax=1500,ymin=30,ymax=12000,xtick={224,448,672,896,1344},xticklabels={224,448,672,896,1344},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=4,
+  /tikz/every even column/.append style={column sep=4pt}},legend cell align=left]
+\addplot[ocRed,thick] table[x=side,y=p14]{figdata/inference/21-multimodal-inference/tokens.csv};
+\addlegendentry{patch 14}
+\addplot[omProp,thick] table[x=side,y=p16]{figdata/inference/21-multimodal-inference/tokens.csv};
+\addlegendentry{patch 16}
+\addplot[ocBlue,thick] table[x=side,y=p28]{figdata/inference/21-multimodal-inference/tokens.csv};
+\addlegendentry{patch 28}
+\addplot[omDef,thick,dashed] table[x=side,y=p32]{figdata/inference/21-multimodal-inference/tokens.csv};
+\addlegendentry{patch 32}
+\end{loglogaxis}
+\end{tikzpicture}
+
+\omcaption{Plot the \omterm{def:inf:multimodal-inference:count}{image token count} of \cref{def:inf:multimodal-inference:count} against the side of a square image, from 224 to 1\,344 pixels, for patches of 14, 16, 28 and 32 pixels, on logarithmic axes. Exact, by formula (\texttt{fig\_multimodal.py}).}\label{fig:inf:multimodal-inference:tokens}
+\end{omfigure}
+
+\begin{dated}{2026-11}{How two providers count an image's tokens}\label{dat:inf:multimodal-inference:image-tokens}
+Anthropic's vision documentation (read) counts an image in patches of 28 by 28 pixels, $\lceil w/28 \rceil \times \lceil h/28 \rceil$ visual tokens. An image past either of a model's two limits, on the long edge and on tokens, is scaled down to the largest size of the same shape that fits: 1\,568 pixels and 1\,568 tokens on the standard tier, 2\,576 pixels and 4\,784 tokens on a high-resolution tier for its models from Claude 4.7 on. Its table gives 1\,296 tokens for 1\,000 by 1\,000 pixels on both tiers, and for 1\,920 by 1\,080 either 1\,560 tokens after scaling to 1\,456 by 819 or 2\,691 unscaled. A request on the API takes up to 100 images for models with a 200\,000-token context and 600 for the others, each at most 8\,000 by 8\,000 pixels. OpenAI's images and vision guide (read) uses two methods. Some models count patches of 32 by 32 pixels, $\lceil w/32 \rceil \times \lceil h/32 \rceil$, scale an image down to a per-model patch budget, and reject one past 30\,000 patches. Older models such as \texttt{gpt-4o} and \texttt{gpt-4.1} scale an image to fit in 2\,048 by 2\,048, then its shortest side to 768 at most, never enlarging it, and charge 85 base tokens plus 170 for each 512-pixel square that covers it.
+\end{dated}
+
+\section{An encoder in the path}
+
+Nothing in the lab sees images yet: the multimodal models are Book~13's. For time, the shape is enough. \Cref{lst:inf:multimodal-inference:encoder} builds an encoder with the shape of a small vision transformer, a convolution of stride 16 that turns each patch into a vector of 192 numbers, six transformer blocks and a projection to BASE's width of 128, and leaves it untrained: its outputs mean nothing, and its time is the time of a trained one of the same size.
+
+\omcode{code/inference/21-multimodal-inference/steps/s02_patch_encoder.py}{1}{38}{A new file: an untrained encoder of a small vision transformer's shape, the median time to encode one image, and that time for four sizes.}\label{lst:inf:multimodal-inference:encoder}
+\omoutput{code/inference/21-multimodal-inference/outputs/s02_patch_encoder.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: sixteen times the tokens take over fifty times as long.}
+
+The encoder has 2.8 million parameters, three times BASE, and its time grows faster than its tokens: from 196 to 3\,136 tokens, sixteen times as many, it takes over fifty times as long, because each block's attention compares every patch with every other, and at these lengths that part dominates. An image is not a prefix of text that the decoder reads in passing; it is a second model's forward pass, on a sequence as long as the image is large, before the decoder starts.
+
+\begin{definition}[Encoder-prefill-decode split]\label{def:inf:multimodal-inference:split}
+The \emph{encoder-prefill-decode split}\index{encoder-prefill-decode split} of a multimodal request is its end-to-end time divided into three parts: the encoder's forward pass over the non-text inputs, the decoder's prefill of the whole prompt, image positions and text together, and the decoding of the answer.
+\end{definition}
+
+\Cref{lst:inf:multimodal-inference:split} measures the split on chapter~16's engine with its latency model and a block of 2\,048. The engine takes token ids, not vectors, so the prompt it receives stands for the image by as many ids as the encoder wrote, followed by 20 tokens of text; its time to prefill them is the time to prefill vectors of the same count.
+
+\omcodes{code/inference/21-multimodal-inference/steps/s03_split.py}{1-1,5-5,10-10,36-61}{In the file of \cref{lst:inf:multimodal-inference:encoder}, add the engine and a request that stands for an image by its count of ids, salted so that two images differ, and replace the main: each image encoded, then prefilled and decoded.}\label{lst:inf:multimodal-inference:split}
+
+\begin{failure}{crashes}{An image past the block}\label{brk:inf:multimodal-inference:block}
+\omoutput{code/inference/21-multimodal-inference/outputs/s03_split.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the encoder is a third to almost half of each request; at 896 pixels the engine refuses the prompt.}
+The 896-pixel image is 3\,136 positions, and with its 20 tokens of text and 64 of answer it does not fit in the block of 2\,048: the worker answers \texttt{error}, after the encoder has already spent its time on the image. Nothing about the request was unusual, a photograph from a phone is larger. The check belongs before the encoder, where the count is known from the image's size alone: scale the image down until its count, plus the text and the answer, fits, as both providers of \cref{dat:inf:multimodal-inference:image-tokens} do with their limits on the long edge and on tokens.
+\end{failure}
+
+On the requests that fit, the encoder is a third to almost half of the end-to-end time, and the prefill most of the rest; decoding 64 tokens is the smallest part. \Cref{fig:inf:multimodal-inference:split} draws the split as medians of five runs. An image request is therefore a prefill-heavy request with a second model in front, and its time to the first token is the encoder's time plus a long prefill.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.6cm,ybar stacked,bar width=1.1cm,xlabel={side of the image (pixels)},
+  ylabel={time (ms)},symbolic x coords={224,448,672},xtick=data,ymin=0,ymax=750,enlarge x limits=0.3,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=3,
+  /tikz/every even column/.append style={column sep=6pt}},legend cell align=left]
+\addplot[fill=ocRed!60,draw=ocRed] table[x=side,y=encoder]{figdata/inference/21-multimodal-inference/measured_split.csv};
+\addlegendentry{encoder}
+\addplot[fill=ocBlue!50,draw=ocBlue] table[x=side,y=prefill]{figdata/inference/21-multimodal-inference/measured_split.csv};
+\addlegendentry{prefill}
+\addplot[fill=omProp!50,draw=omProp] table[x=side,y=decode]{figdata/inference/21-multimodal-inference/measured_split.csv};
+\addlegendentry{decode 64 tokens}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the \omterm{def:inf:multimodal-inference:split}{encoder-prefill-decode split} of \cref{lst:inf:multimodal-inference:split} for images of 224, 448 and 672 pixels, each part the median of five runs with other ids each run, so that the prefix cache finds nothing. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_multimodal.py}).}\label{fig:inf:multimodal-inference:split}
+\end{omfigure}
+
+The two models batch differently. The decoder's \omterm{def:inf:continuous-batching:continuous}{continuous batching} (chapter~9) adds a request's next token to a step that serves many streams, and a step costs about the same whatever the streams are doing. The encoder has no steps: an image is one forward pass, all at once, whose cost is set by its size. Put both in one loop and the decoder waits for the encoder. \Cref{lst:inf:multimodal-inference:loop} simulates that, with decode steps of 20\,ms and images of 100\,ms, the 448-pixel image of \cref{lst:inf:multimodal-inference:split}, arriving four a second:
+
+\omcode{code/inference/21-multimodal-inference/steps/s04_same_loop.py}{1}{40}{A new file: Poisson arrivals with an optional burst, and one loop that encodes the images that have arrived before each decode step.}\label{lst:inf:multimodal-inference:loop}
+\omoutput{code/inference/21-multimodal-inference/outputs/s04_same_loop.txt}{Exact, by seeded simulation: the median gap between a stream's tokens is one step, but one gap in a hundred is sixteen.}
+
+Most steps find no image and take their 20\,ms. A step that finds one takes 120, and with four images a second, sometimes three arrive close together: one gap in a hundred is 320\,ms, which every running text stream sees as a pause in its answer, whether it sent an image or not. The image requests themselves do well, since each is encoded as soon as the loop comes back to it.
+
+\section{A separate encoder pool}
+
+The fix is the one chapter~13 made for prefill and decode: put the two kinds of work on different workers. An encoder pool takes images as they arrive, encodes them one after the other, and hands the vectors to the decoder, whose loop never waits.
+
+\omcodes{code/inference/21-multimodal-inference/steps/s05_pool.py}{34-60}{In the file of \cref{lst:inf:multimodal-inference:loop}, add a separate encoder worker with an optional queue limit, and replace the main: the steady load, then a burst with and without the limit.}\label{lst:inf:multimodal-inference:pool}
+
+\begin{failure}{hangs}{An encoder queue with no limit}\label{brk:inf:multimodal-inference:queue}
+\omoutput{code/inference/21-multimodal-inference/outputs/s05_pool.txt}{Exact, by seeded simulation: the pool removes the stall; in a burst of 20 seconds past its capacity its queue holds images for 12 seconds, unless it refuses some.}
+At the steady four images a second the decoder's gap is always one step, and the images' median time to the first token falls from 190 to 116\,ms, since none waits for a decode step to finish. Then for 20 seconds images arrive at 15 a second, and the pool encodes 10. The queue grows by five a second, and each image waits for all those before it: at the end of the burst an image waits 12 seconds for its first token, and 53 wait more than ten, which a user's client has given up on long before. With no limit, a longer burst grows the wait without end; the pool keeps working, on images whose users have gone. A limit of 10 waiting images refuses 113 of the burst's, quickly, and bounds every other wait at about one second. The refusals are the fix: an answer the client can retry or show, instead of a request that never completes. \Cref{exo:inf:multimodal-inference:5} sizes the pool instead.
+\end{failure}
+
+The pool has a cost the simulation leaves out: the encoder's vectors must reach the decoder, which is another transfer of the kind chapter~13 measured for keys and values, though smaller: one vector per image position, where keys and values are two for every layer. Its benefit is the one disaggregation always buys: each pool is sized and scaled for its own load, and a burst of images queues in front of the encoders, not in front of every stream.
+
+\section{Caching what was encoded}
+
+Images repeat. A product's logo is in every second screenshot, a shared document is asked about by a whole team, an agent sends the same screenshot back after each click that changed nothing. An encoder's output depends only on its input, so it can be kept.
+
+\begin{definition}[Encoder cache]\label{def:inf:multimodal-inference:cache}
+An \emph{encoder cache}\index{encoder cache} maps a key computed from a non-text input to the encoder's output for it, so that a request whose input was already encoded skips the encoder. Its key must identify the input exactly: two inputs with the same key are served the same output.
+\end{definition}
+
+\Cref{lst:inf:multimodal-inference:cache,lst:inf:multimodal-inference:cache-trace} key the cache by a hash of the image's bytes, keep the most recently used entries, and replay 20\,000 requests drawn from 2\,000 images, popular ones often, with a Zipf law of exponent 1.1 like chapter~9's prompts:
+
+\omcode{code/inference/21-multimodal-inference/steps/s06_cache.py}{1}{22}{A new file: the size of one entry, and a cache of encoder outputs keyed by a hash of the image's bytes, least recently used first out.}\label{lst:inf:multimodal-inference:cache}
+\omcode{code/inference/21-multimodal-inference/steps/s06_cache.py}{25}{41}{The rest of the file: a trace of repeated images, and the hit rate and encoder time saved at four sizes.}\label{lst:inf:multimodal-inference:cache-trace}
+\omoutput{code/inference/21-multimodal-inference/outputs/s06_cache.txt}{Exact, by seeded generation: 500 entries find 81.5\,\% of requests; 2\,000 find all that can be found.}
+
+The cache must store vectors in the decoder's width, 784 of them of 4\,096 numbers for one 448-pixel image in a model of 6.7 billion parameters: 6\,MiB an entry, so 500 entries are 3\,GiB, and they find 81.5\,\% of requests, saving 27 of the 33 minutes the encoder would have spent. The 1\,641 distinct images are a ceiling: with 2\,000 entries every image stays once encoded, and 91.8\,\% is exactly the share of requests that are not the first of their image. How much a cache finds depends on how much images repeat (\cref{exo:inf:multimodal-inference:4}). An encoder hit also does not make the decoder's prefill free: the image's positions must still be prefilled, unless chapter~12's prefix cache holds the whole prompt up to and past the image, which it does only when the image comes at the same place after the same text.
+
+The key is the dangerous part. A hash of the bytes as they arrived misses an image that a client saved again, with other bytes and the same pixels, and a team that sees a low hit rate is tempted to make the key looser, from a small thumbnail that a re-saved copy shares:
+
+\omcodes{code/inference/21-multimodal-inference/steps/s07_key.py}{1-1,4-4,35-60}{In the file of \cref{lst:inf:multimodal-inference:encoder}, add two cache keys, the exact bytes and an 8 by 8 thumbnail, and replace the main: a chart, a re-saved copy, and the chart with one figure changed, through a cache keyed by the thumbnail.}\label{lst:inf:multimodal-inference:key}
+
+\begin{failure}{wrong}{A cache key that two images share}\label{brk:inf:multimodal-inference:key}
+\omoutput{code/inference/21-multimodal-inference/outputs/s07_key.txt}{Exact: the thumbnail key matches the re-saved chart, as it was meant to, and also the chart with one figure blacked out, which is served the first chart's output.}
+The thumbnail key does what it was made for: the re-saved chart, whose exact key differs, finds the original's entry. But image $b$ is the chart with 60 pixels changed, a figure in it overwritten, and its 8 by 8 thumbnail in 16 levels is the same. The cache serves $b$ the encoder output of $a$, which differs from $b$'s own by up to 0.199 in a coordinate, and the model then answers a question about $b$ by reading $a$: a confident answer about the old number, for the user who asked about the new one. Nothing fails, and the hit rate went up. A key must be computed from exactly what the encoder will see, after every preprocessing step that changes it and before none that does not: the pixels after decoding, resizing and normalisation, hashed in full. Two inputs the encoder cannot tell apart may share a key; two it can, never.
+\end{failure}
+
+\section{Audio and its clock}\label{sec:inf:multimodal-inference:audio}
+
+Speech arrives as a stream. Whisper (Radford and others, 2022, read), a transformer encoder-decoder for speech recognition (Book~13, chapter~13), resamples audio to 16\,kHz and computes an 80-channel log-Mel spectrogram on 25\,ms windows every 10\,ms, over segments of 30 seconds: 3\,000 frames a segment (\cref{exo:inf:multimodal-inference:3}). A voice assistant that answers while the user waits cannot take 30 seconds at a time; it processes the stream in frames of tens of milliseconds as they arrive, and plays its answer the same way.
+
+\begin{definition}[Frame deadline]\label{def:inf:multimodal-inference:deadline}
+A \emph{frame deadline}\index{frame deadline} is the time by which a frame of a real-time stream must be processed, because the next frame arrives then and the frame's output is due: for frames of $F$ seconds, frame $k$, available at $kF$, must be done by $(k+1)F$ plus any buffer the system allows. A frame finished after its deadline is a missed frame, whatever its output.
+\end{definition}
+
+\begin{definition}[Real-time factor]\label{def:inf:multimodal-inference:rtf}
+The \emph{real-time factor}\index{real-time factor} of a stream's processing is the compute time it takes divided by the duration of the stream it processes. A factor below 1 means the processor keeps up on average; it says nothing about any single frame.
+\end{definition}
+
+\Cref{lst:inf:multimodal-inference:clock} runs a frame loop on the real clock: frames of 20\,ms for ten seconds, each processed by a matrix product whose size stands for the model's step, waiting for each frame's audio to be available before processing it.
+
+\omcode{code/inference/21-multimodal-inference/steps/s08_audio_clock.py}{1}{34}{A new file: a stand-in step whose time is set by a matrix size, and a loop that processes 500 frames of 20 ms on the real clock and records each one's lateness.}\label{lst:inf:multimodal-inference:clock}
+\omoutput{code/inference/21-multimodal-inference/outputs/s08_audio_clock.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: at a \omterm{def:inf:multimodal-inference:rtf}{real-time factor} of about one half almost every frame is on time; at nine tenths, more than a quarter are late.}
+
+At a \omterm{def:inf:multimodal-inference:rtf}{real-time factor} near one half a few frames out of 500 are late, by a few milliseconds, when something else on the laptop took the core. At nine tenths, more than a quarter are late: the median frame still fits, but every frame that takes longer than its 20\,ms pushes the next one later, and the next has little slack to catch up with. This is the difference between text and audio. A text token that is late is a slower answer; a frame that is late is a gap in what the user hears, or a word the recogniser never saw. The clock also cannot be stopped to measure it, which is why this step is the one in the chapter that only a real loop on a real core can do. For the rest, a simulation with costs drawn like the laptop's makes the effect repeatable:
+
+\omcode{code/inference/21-multimodal-inference/steps/s09_jitter.py}{1}{34}{A new file: frame costs of about 9 ms with a few stalls of 20 to 80 ms, and frames played after a buffer of a given number of frames.}\label{lst:inf:multimodal-inference:jitter}
+
+\begin{failure}{wrong}{A \omterm{def:inf:multimodal-inference:rtf}{real-time factor} that hides missed frames}\label{brk:inf:multimodal-inference:mean}
+\omoutput{code/inference/21-multimodal-inference/outputs/s09_jitter.txt}{Exact, by seeded simulation: a \omterm{def:inf:multimodal-inference:rtf}{real-time factor} of 0.54 and 3.1\,\% of frames over their 20 ms, but without a buffer 3\,970 of 30\,000 frames are missed.}
+The processing has a \omterm{def:inf:multimodal-inference:rtf}{real-time factor} of 0.54, almost twice as fast as it needs to be, and a dashboard that reports it shows a healthy system. Yet with no buffer, 3\,970 frames of 30\,000, 13\,\%, are not ready when they are due. Only 3.1\,\% of frames take longer than 20\,ms themselves; the rest are frames that were fast but started late, behind a stall of 20 to 80\,ms that pushed several successors past their deadlines before the loop caught up. A deadline is per frame, and an average over frames cannot see it. Report the share of frames missed, and the tail of the frame time (Book~8, chapter~18), against the deadline, never the mean.
+\end{failure}
+
+\begin{definition}[Jitter buffer]\label{def:inf:multimodal-inference:buffer}
+A \emph{jitter buffer}\index{jitter buffer} holds a stream's frames for a fixed number of frame periods before they are played or consumed, so that a frame processed late, but within the buffer, is still on time. Each frame of buffer adds one frame of delay to everything the user hears.
+\end{definition}
+
+The buffer converts misses into delay. A buffer of 2 frames, 40\,ms, cuts the misses to 1\,111; one of 4 frames, 80\,ms, to 102, a third of a percent; one of 8 frames, 160\,ms, to a single frame. \Cref{fig:inf:multimodal-inference:buffer} draws the share missed against the buffer for three rates of stalls: each extra frame of buffer divides the misses, by about 1.5 when stalls are common and by two to ten when they are rare, and the stalls' rate sets where the curve meets a target. A conversation can pay a buffer on the way in and another on the way out, so the budget for each is small, and the alternative is to make stalls rarer: a core pinned to the loop, no garbage collection in it, no other batch on the same accelerator (\cref{exo:inf:multimodal-inference:6}).
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=10.5cm,height=5.6cm,xlabel={jitter buffer (frames of 20 ms)},ylabel={frames missed (\%)},
+  xmin=0,xmax=12,ymin=0.001,ymax=100,unbounded coords=discard,filter discard warning=false,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,1.08)},anchor=south,legend columns=4,
+  /tikz/every even column/.append style={column sep=4pt}},legend cell align=left]
+\addplot[ocBlue,thick,mark=*,mark size=1.2pt] table[x=buffer,y=s1]{figdata/inference/21-multimodal-inference/buffer.csv};
+\addlegendentry{stalls 1\,\%}
+\addplot[omProp,thick,mark=*,mark size=1.2pt] table[x=buffer,y=s3]{figdata/inference/21-multimodal-inference/buffer.csv};
+\addlegendentry{stalls 3\,\%}
+\addplot[ocRed,thick,mark=*,mark size=1.2pt] table[x=buffer,y=s10]{figdata/inference/21-multimodal-inference/buffer.csv};
+\addlegendentry{stalls 10\,\%}
+\addplot[black!60,dashed,domain=0:12] {0.1};
+\addlegendentry{target 0.1\,\%}
+\end{semilogyaxis}
+\end{tikzpicture}
+
+\omcaption{Plot the share of 30\,000 frames missed against the \omterm{def:inf:multimodal-inference:buffer}{jitter buffer} of \cref{lst:inf:multimodal-inference:jitter}, for stalls in 1, 3 and 10\,\% of frames, on a logarithmic scale; a buffer that misses no frame has no point. Exact, by seeded simulation (\texttt{fig\_multimodal.py}).}\label{fig:inf:multimodal-inference:buffer}
+\end{omfigure}
+
+Batching is the decoder's lever for throughput, and audio has a version of it: process several frames in one step, paying a fixed cost once. \Cref{lst:inf:multimodal-inference:batching} models a step of 4\,ms plus 5\,ms a frame, started when the last frame of the batch has arrived:
+
+\omcodes{code/inference/21-multimodal-inference/steps/s10_batching.py}{28-43}{In the file of \cref{lst:inf:multimodal-inference:jitter}, add frames processed in batches once the last of them arrives, and replace the main: the \omterm{def:inf:multimodal-inference:rtf}{real-time factor} and the frames missed for batches of 1 to 8.}\label{lst:inf:multimodal-inference:batching}
+\omoutput{code/inference/21-multimodal-inference/outputs/s10_batching.txt}{Exact: batching lowers the \omterm{def:inf:multimodal-inference:rtf}{real-time factor} from 0.45 to 0.27; from batches of 4, half the frames or more miss, every time.}
+
+The \omterm{def:inf:multimodal-inference:rtf}{real-time factor} improves with every batch size, from 0.45 to 0.27, and the frames missed go from none to half at batch 4 and seven in eight at batch 8. There is no jitter in this model; the misses are arithmetic. A batch of $b$ frames waits for its last frame, so its first frame is processed $b - 1$ frame periods after it arrived, and with a buffer of 2 frames every frame that waits longer than the buffer allows misses. Throughput and the deadline pull in opposite directions, and for one stream the deadline wins. Batching across streams, many users' frame $k$ in one step, has no such wait, which is how a server serves many voice users at once; the step then must finish before the earliest of their deadlines.
+
+\section{Barge-in}
+
+A voice reply is generated faster than it is spoken, and the server sends it ahead, so that the client's player always has audio to play. Then the user interrupts. The client hears the user's voice, which takes a detector some time to be sure of, stops playing, and sends a cancel, which chapter~19's path delivers to the generator some frames of generation later. \Cref{lst:inf:multimodal-inference:barge} counts what that costs, for a generator three times faster than real time and a detector that needs 200\,ms:
+
+\omcode{code/inference/21-multimodal-inference/steps/s11_barge_in.py}{1}{22}{A new file: frames generated and never played, their compute, and how long the user hears the reply over their own voice, for a reply that runs ahead and a cancel that lags.}\label{lst:inf:multimodal-inference:barge}
+\omoutput{code/inference/21-multimodal-inference/outputs/s11_barge_in.txt}{Exact: the frames wasted are those ahead plus those of the cancel lag; flushing the client's buffer keeps what the user hears at the detector's 0.2 s.}
+
+Every frame ahead of the speaker is thrown away at a barge-in, with the frames the generator writes before the cancel reaches it. With 150 frames, three seconds, sent ahead, an interruption wastes over a second of generator compute and, if the client does not flush its buffer, plays three more seconds of reply over the user's voice, which a person hears as the system not listening. Flushing makes what is heard the detector's time alone, however far ahead the reply ran; the compute is spent anyway. The buffer that protects against jitter is the same buffer that is wasted at an interruption, so its size is a trade between the two, which \cref{exo:inf:multimodal-inference:8} prices. \Cref{fig:inf:multimodal-inference:path} puts the chapter's pieces on one drawing.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,box/.style={draw=black!60,rounded corners=2pt,align=center,minimum height=8mm,
+  inner sep=3pt},arr/.style={-{Stealth[length=2mm]},thick,black!60}]
+\node[box] (req) at (0,0) {image\\request};
+\node[box,fill=black!8] (chk) at (2.3,0) {count\\and scale};
+\node[box,fill=ocBlue!15] (cache) at (4.6,0) {encoder\\cache};
+\node[box,fill=ocRed!15] (pool) at (4.6,-1.6) {encoder pool\\queue limit};
+\node[box,fill=omProp!20,minimum width=2.4cm] (dec) at (7.6,0) {decoder\\continuous batching};
+\node[box] (out) at (10.4,0) {tokens};
+\draw[arr] (req) -- (chk);
+\draw[arr] (chk) -- (cache);
+\draw[arr] (cache) -- node[above,font=\scriptsize]{hit} (dec);
+\draw[arr] (cache) -- node[left,font=\scriptsize]{miss} (pool);
+\draw[arr] (pool) -| node[below,pos=0.25,font=\scriptsize]{vectors} (dec);
+\draw[arr] (dec) -- (out);
+\draw[arr,dashed] (pool.west) -- ++(-1.6,0) node[left,font=\scriptsize,align=right]{refused\\when full};
+\node[box,fill=black!8] (mic) at (0,-3.4) {frames\\every 20\,ms};
+\node[box,fill=omProp!20,minimum width=2.4cm] (loop) at (3.4,-3.4) {frame loop\\deadline per frame};
+\node[box,fill=ocBlue!15] (buf) at (6.8,-3.4) {jitter buffer\\$b$ frames};
+\node[box] (spk) at (9.6,-3.4) {player};
+\draw[arr] (mic) -- (loop);
+\draw[arr] (loop) -- (buf);
+\draw[arr] (buf) -- (spk);
+\draw[arr,ocRed] (spk.south) -- ++(0,-0.6) -| node[below,pos=0.25,font=\scriptsize]{barge-in: flush, then cancel}
+  (loop.south);
+\end{tikzpicture}
+
+\omcaption{Follow an image request through the count check, the \omterm{def:inf:multimodal-inference:cache}{encoder cache}, the encoder pool with its queue limit, and the decoder; below, follow audio frames through a loop with a deadline per frame and a \omterm{def:inf:multimodal-inference:buffer}{jitter buffer} to the player, and a barge-in back from the player. A schematic.}\label{fig:inf:multimodal-inference:path}
+\end{omfigure}
+
+\section{What the chapter measured}
+
+\textbf{Exact.} \omterm{def:inf:multimodal-inference:count}{Image token counts} against resolution and patch size, and the keys and values they hold; an encoder in the decode loop against an encoder pool, and the pool's queue in a burst with and without a limit; an \omterm{def:inf:multimodal-inference:cache}{encoder cache}'s hit rate on a trace of repeated images; a thumbnail key that serves one image's output to another; missed frames against a \omterm{def:inf:multimodal-inference:buffer}{jitter buffer} under stalls, and a \omterm{def:inf:multimodal-inference:rtf}{real-time factor} that hides them; batching frames against their deadline; the cost of a barge-in.
+
+\textbf{Measured on the laptop.} The time of an untrained encoder of a small vision transformer's shape, the \omterm{def:inf:multimodal-inference:split}{encoder-prefill-decode split} on chapter~16's engine and its refusal past the block, and a frame loop on the real clock.
+
+\textbf{Not measured here.} A trained multimodal model, real images and audio, the transfer of the encoder's vectors to the decoder, any provider's real latencies, and what a person finds an acceptable delay in conversation.
+
+\begin{omsources}
+\item A.~Dosovitskiy and others, \emph{An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale}, arXiv 2010.11929, 2020, read (the patch sequence), accessed 2026-11-07.
+\item A.~Radford and others, \emph{Robust Speech Recognition via Large-Scale Weak Supervision}, arXiv 2212.04356, 2022, read (the audio front end), accessed 2026-11-07.
+\item Anthropic, \emph{Vision}, Claude platform documentation, read, accessed 2026-11-07.
+\item OpenAI, \emph{Images and vision}, API documentation, read, accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:multimodal-inference:1}
+\texttt{exercises/ex1\_screenshot.py} counts three images' tokens at 28-pixel patches as sent and after each tier's scaling in \cref{dat:inf:multimodal-inference:image-tokens}. Run it, and compare with the documentation's table. Which limit binds for the 1\,920 by 1\,080 screenshot on the standard tier, what does scaling save a fleet, and what can it cost the user who asked about a line of small text?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:multimodal-inference:2}
+\texttt{exercises/ex2\_formulas.py} counts four images by the two methods of \cref{dat:inf:multimodal-inference:image-tokens}: 28-pixel patches and 512-pixel tiles. Run it. Why does the tall image of 768 by 3\,000 cost so much less in tiles than its size suggests, and which method's count grows with the image's area?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:multimodal-inference:3}
+\texttt{exercises/ex3\_frames.py} prints the frames a second and the budget per frame for frames of 10, 20 and 40\,ms, and the frames in a 30-second window at a 10\,ms stride. Run it. What do larger frames buy and cost a voice product?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:multimodal-inference:4}
+\texttt{exercises/ex4\_skew.py} replays \cref{lst:inf:multimodal-inference:cache-trace} with Zipf exponents of 0.6, 1.1 and 1.6. Run it. When is an \omterm{def:inf:multimodal-inference:cache}{encoder cache} worth its memory, and how would you measure the exponent of a real product's images?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:multimodal-inference:5}
+\texttt{exercises/ex5\_pool\_size.py} sends the burst of \cref{lst:inf:multimodal-inference:pool} to pools of one, two and three encoders, with and without a queue limit of 10 an encoder. Run it. Why does a second encoder do more than halve the worst wait, and why keep the limit once the pool is large enough?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:multimodal-inference:6}
+\texttt{exercises/ex6\_buffer.py} finds the smallest \omterm{def:inf:multimodal-inference:buffer}{jitter buffer} that misses fewer than 0.1\,\% of frames for stalls in 1, 3 and 10\,\% of frames. Run it. Why does no buffer of up to 12 frames suffice at 10\,\%, and what would you change instead of the buffer?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:multimodal-inference:7}
+\texttt{exercises/ex7\_frame\_size.py} runs the loop of \cref{lst:inf:multimodal-inference:clock} on the real clock with frames of 10, 20 and 40\,ms, the work scaled to about 45\,\% of each frame. Run it, more than once. Why are short frames the most sensitive to the machine, and what in your own system would you look for when the 10\,ms run shows late frames?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:multimodal-inference:8}
+\texttt{exercises/ex8\_ahead.py} puts a voice reply 1 to 25 frames ahead of the speaker, with the stalls of \cref{lst:inf:multimodal-inference:jitter} and a cancel lag of 5 frames, not flushed. Run it. Which buffer would you choose, and how does flushing the client change the choice?
+\end{exercise}
+
+\section{Problem: A real-time budget}
+
+\begin{problem}[{Weekend problem --- A real-time budget}]\label{pb:inf:multimodal-inference:1}
+A voice model processes frames of 20\,ms. At batch 1 its step takes \emph{scale} times 9\,ms a frame; a batch of 2 or 4 frames takes 4\,ms plus \emph{scale} times 5\,ms a frame, once its last frame has arrived. Each step varies like \cref{lst:inf:multimodal-inference:jitter}'s, and meets a stall of 20 to 80\,ms in 3\,\% of steps on a shared core, 0.3\,\% on a core pinned to the loop. The product's target is fewer than 0.1\,\% of frames missed. \texttt{exercises/pb\_budget.py} computes what the parts use; reason through each first.
+
+\textbf{Part I --- The average.} For scales of 0.5 to 2.0 at batch 1, what is the \omterm{def:inf:multimodal-inference:rtf}{real-time factor} before stalls? Which scales keep up on average?
+
+\textbf{Part II --- A shared core.} With a buffer of 2 frames and stalls in 3\,\% of steps, does any scale and batch meet the target? What dominates the misses at batch 1 and at batch 4?
+
+\textbf{Part III --- A pinned core.} With stalls in 0.3\,\% of steps and the same buffer, what changes, and why is it still not enough?
+
+\textbf{Part IV --- The budget.} With a buffer of 4 frames, what is the largest model, as a scale, that meets the target, and at which batch? What delay does the buffer add, and what would you tell a team that wants a model twice the size?
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:multimodal-inference:1}
+A user sends a screenshot and a short question. Where does the time to the first token go, and what does the screenshot's size do to it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:multimodal-inference:2}
+Why would you run a multimodal model's vision encoder on a separate pool of workers from its decoder?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:multimodal-inference:3}
+Design a cache for a vision encoder's outputs. What is the key, and what goes wrong with a looser one?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:multimodal-inference:4}
+What makes serving audio different from serving text?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:multimodal-inference:5}
+Your speech pipeline's \omterm{def:inf:multimodal-inference:rtf}{real-time factor} is 0.5, and users still hear glitches. Why, and what do you measure instead?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{inference}]\label{iq:inf:multimodal-inference:6}
+A voice assistant keeps talking for a second after the user interrupts it. Walk through where that second comes from and how you would remove it.
+\end{interviewq}

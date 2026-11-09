@@ -1,0 +1,328 @@
+\chapter{Long Context}\label{ch:lm:long-context}
+
+Double the window a model reads, and the attention matrices it keeps for the backward pass grow fourfold, while the loss barely moves: a \omterm{def:lm:tokenisers:token}{token} of prose is predicted from the few dozen before it, and the rest of the window adds little to the average. Then plant a fact far back in the window and ask for it at the end. The loss says nothing about whether the model can answer, and the \omterm{def:lm:gpt:base}{base model}, which has a low loss, cannot. This chapter measures what a long window costs, builds a test that a low loss does not pass, and tries three cheaper attentions and two ways of stretching positions against it, on the laptop, at windows of up to 512 \omterm{def:lm:tokenisers:token}{tokens}.
+
+\section{What grows with length}
+
+\begin{definition}[Context length]\label{def:lm:long:context}
+A model's \emph{context length}\index{context length} is the number of \omterm{def:lm:tokenisers:token}{tokens} it reads at once to predict the next one: the window $T$ of its training, unless something is done to stretch it. A context length that a model accepts is not one that it uses; whether it uses it is measured on a task that needs the far \omterm{def:lm:tokenisers:token}{tokens}.
+\end{definition}
+
+The first step trains one step of the lab's \omterm{def:lm:block:gpt}{GPT} with chapter~20's rotary positions, $d = 64$, four heads and two blocks, at windows of 128 to 2\,048 \omterm{def:lm:tokenisers:token}{tokens}, and counts the bytes autograd keeps for the backward pass. A tensor of $B \times h \times T \times T$ numbers is an attention matrix; everything else is the rest.
+
+\omcode{code/language-models/21-long-context/steps/s01_grow.py}{1}{27}{A new file: the step's cost, measured with a hook on every tensor autograd saves; a view of a tensor already counted is not counted again.}\label{lst:lm:long:grow1}
+\omcode{code/language-models/21-long-context/steps/s01_grow.py}{28}{46}{The same file, continued: the step timed five times, the fastest kept, and the table.}\label{lst:lm:long:grow2}
+\omoutput{code/language-models/21-long-context/outputs/s01_grow.txt}{On the laptop, shared with other jobs: from 512 to 2\,048 \omterm{def:lm:tokenisers:token}{tokens} the attention matrices grow sixteenfold, everything else fourfold, and the step's time more than sixteenfold.}
+
+Each doubling of $T$ multiplies the attention matrices by exactly four, 2.1, 8.4, 33.6, 134.2 and 536.9~MB, and the rest by about two. The attention bytes are $N \times B \times h \times T^2 \times 4$: two blocks, four windows, four heads and four bytes a number, $128\,T^2$ bytes, 537~MB at $T = 2\,048$. Below 512 \omterm{def:lm:tokenisers:token}{tokens} the rest is larger; above it, the matrices are, and at 2\,048 they hold five bytes in six. At $T = 8\,192$ they would take 8.6~GB, more than the 4~GB this book allows a process, for a model of 167\,168 parameters. The time grows faster still from 512 on, more than sixteenfold for a fourfold window, and it is the noisy number: the same step on the same window took from about 100 to almost 400~ms in this chapter's runs, on a laptop running other jobs, and each listing prints the fastest of its repeats, the one least disturbed. FlashAttention (Book~7) never stores the $T \times T$ matrix and computes it again in the backward pass, which removes the memory term but not the arithmetic; this chapter's designs remove both, for a price.
+
+Does the model need the far \omterm{def:lm:tokenisers:token}{tokens}? The \omterm{def:lm:gpt:base}{base model}, chapter~13's four blocks at $T = 128$ (\cref{def:lm:gpt:base}), answers on its own validation prose: its loss at each position of the window, averaged over 256 windows.
+
+\omcode{code/language-models/21-long-context/steps/s02_loss_flat.py}{1}{19}{A new file: the \omterm{def:lm:gpt:base}{base model}'s loss at each position of 256 validation windows, averaged in bands of positions.}\label{lst:lm:long:flat}
+\omoutput{code/language-models/21-long-context/outputs/s02_loss_flat.txt}{The loss falls from 3.80 at the first position to 2.46 by position 8 to 31, then by less than 0.01 over the next 96 positions.}
+
+The first \omterm{def:lm:tokenisers:token}{token} of a window, predicted from nothing, costs 3.80 nats; with one to seven \omterm{def:lm:tokenisers:token}{tokens} before it, 2.74; from position 8 on the loss is flat, 2.4647 for positions 8 to 31 and 2.4515 for the last 32. On average the model has what it needs after a few dozen \omterm{def:lm:tokenisers:token}{tokens}, and the last 32 positions are only 0.008 nats below positions 32 to 63. This is what a loss on prose measures: most \omterm{def:lm:tokenisers:token}{tokens} are predicted from the last few words, and the few that need something far back are lost in the mean, as chapter~16 found with a window of 4 (\cref{brk:lm:cheap:window}). To see whether a model uses a long window, ask it something only the far \omterm{def:lm:tokenisers:token}{tokens} know.
+
+\section{A planted needle}
+
+\begin{definition}[Needle test]\label{def:lm:long:needle}
+A \emph{needle test}\index{needle test} plants a short fact, the needle, at a chosen place in a long window of unrelated text, asks for it at the end, and scores the share of answers the model gets right as a function of the window's length and of the needle's depth in it. A model that does not read the needle can only guess.
+\end{definition}
+
+\texttt{lab/needle.py} builds the windows. The needle is the sentence \emph{The code is \#@.}, nine \omterm{def:lm:tokenisers:token}{tokens}, with the code one of four symbols that our corpus never or almost never uses: @, \&, \textasciitilde{} and the backquote. It is written over a window of validation prose at a random place, and the question, the same sentence without its last two \omterm{def:lm:tokenisers:token}{tokens}, ends the window. The model must predict the code after the question's \#. Nothing in the windows comes from a person.
+
+\omcode{code/lab/needle.py}{41}{68}{\texttt{lab/needle.py}: \texttt{make\_needle\_docs} writes the needle and the question over windows of the corpus and records where each needle lies and how far back from the question its code is.}\label{lst:lm:long:needle}
+
+\omcode{code/language-models/21-long-context/steps/s03_needle.py}{1}{19}{A new file: one needle window decoded, and the \omterm{def:lm:gpt:base}{base model}'s recall on 400 windows of 128 \omterm{def:lm:tokenisers:token}{tokens}.}\label{lst:lm:long:base}
+\omoutput{code/language-models/21-long-context/outputs/s03_needle.txt}{The \omterm{def:lm:gpt:base}{base model}'s recall is 0.000: after the question it predicts ordinary pieces of words and backslashes, never one of the four codes.}
+
+\begin{failure}{wrong}{A long window that the loss does not need}\label{brk:lm:long:unused}
+The \omterm{def:lm:gpt:base}{base model} has a validation loss of 2.52 and a window of 128 \omterm{def:lm:tokenisers:token}{tokens}, and it does not answer one question in 400, at any distance. It was never asked to: nothing in its training rewards reading a hundred \omterm{def:lm:tokenisers:token}{tokens} back to fill in the last symbol of a sentence, and its loss is as low as its window allows without that. A lower loss at a longer window is no evidence that the window is used; only a task that fails without the far \omterm{def:lm:tokenisers:token}{tokens} is. The guesses also show that the model has not learned that the four symbols exist: a model that knew the format but not the needle would score 0.25. The \omterm{def:lm:gpt:base}{base model}'s 0.000 is below that.
+\end{failure}
+
+A model learns to read a needle only if it trains on needle windows. The code is one \omterm{def:lm:tokenisers:token}{token} in the window, and its loss would be a sixty-fourth of the mean, so \texttt{needle\_loss} adds the loss of that one \omterm{def:lm:tokenisers:token}{token} to the loss of the window: the \omterm{def:lm:tokenisers:token}{token} that needs the context counts as much as all the others together. Every model from here on is the lab's \omterm{def:lm:block:gpt}{GPT} at $d = 64$, four heads and two blocks, with rotary positions, \texttt{ModernGPT} with that one change, trained with AdamW at a constant rate of $3 \times 10^{-3}$.
+
+\omcode{code/language-models/21-long-context/steps/s04_needle_train.py}{1}{31}{A new file: 300 steps of 32 needle windows of 64 \omterm{def:lm:tokenisers:token}{tokens}, recall on 400 test windows during training, then by distance back.}\label{lst:lm:long:train}
+\omoutput{code/language-models/21-long-context/outputs/s04_needle_train.txt}{Recall jumps from 0.237 at step 20 to 1.000 at step 30 and stays there, at every distance in the window.}
+
+The loss starts near $2 \ln 528 = 12.5$, the sum of two means, and recall sits at chance until step 20. Between steps 20 and 30 it jumps to 1.000 and stays: a mechanism appears in a few steps rather than slowly. Every needle is read, whether its code lies 9 \omterm{def:lm:tokenisers:token}{tokens} back or 55. We call this model the short model. Two warnings belong with it. First, the jump is fragile: in our first trials, without the added loss of the code, the model sat at chance for more than a thousand steps, and with it, other draws of the initial weights waited many times longer than this one. Second, the four codes are the only rare symbols in the window, so the model can pass the test by finding a rare symbol and copying it, without reading the words \emph{The code is}. \Cref{exo:lm:long:4} checks which it does.
+
+The short model, trained at 64 \omterm{def:lm:tokenisers:token}{tokens}, is the start for every long run below: each design trains on from it for 400 steps of 16 needle windows of 512 \omterm{def:lm:tokenisers:token}{tokens}, \texttt{exercises/harness.py} caches the runs, and every design starts from the same weights. First, full attention against chapter~16's sliding window (\cref{def:lm:cheap:window}), with $w = 64$.
+
+\omcode{code/language-models/21-long-context/steps/s05_needle_far.py}{1}{14}{A new file: full attention and a window of 64 at $T = 512$, their prose loss past position 64 and their recall by the needle's distance back.}\label{lst:lm:long:far}
+\omoutput{code/language-models/21-long-context/outputs/s05_needle_far.txt}{Full attention reads every needle. The window reads every needle less than 64 \omterm{def:lm:tokenisers:token}{tokens} back and guesses the others, 0.25 to 0.28; its prose loss is 0.036 above full attention's.}
+
+The window's prose loss is within 0.04 of full attention's, and its recall beyond its window is a guess. Two blocks of a window of 64 reach 126 \omterm{def:lm:tokenisers:token}{tokens} back, and the copy is possible in principle for a needle 64 to 126 \omterm{def:lm:tokenisers:token}{tokens} back: one block would carry the code to a position the next block reads. In 400 steps the model has not learned it, and its recall in that band, 0.283, is a guess. Chapter~16 measured the same with a copy task; here the window reads an eighth of the 512 \omterm{def:lm:tokenisers:token}{tokens}. A long window needs something that reaches far at a price below $T^2$.
+
+\section{Sparse attention}
+
+\begin{definition}[Sparse attention]\label{def:lm:long:sparse}
+\emph{Sparse attention}\index{sparse attention} lets each query read a fixed subset of the earlier positions instead of all of them, chosen so that the subset grows more slowly than $T$ and any position can still reach any earlier one in a few layers. Our design, the fixed pattern of sparse transformers made causal, reads the $w$ positions up to its own and the last $c$ positions of every earlier block of $w$, which act as the blocks' summaries.
+\end{definition}
+
+The fixed pattern (Child and colleagues, 2019) cuts the window into blocks of $l$ and lets every position also read the last $c$ positions of every block; with $l = 128$ and $c = 8$, those eight positions carry what the other positions of their block need to pass on. Longformer, below, uses a sliding window and a few global positions instead. Ours keeps $w = 64$ and $c = 8$. \Cref{fig:lm:long:mask} draws the pattern at a small size; \texttt{allowed} in \texttt{exercises/longctx.py} writes it as a dense mask, which the tests compare with the block-by-block computation the models run.
+
+\omcode{code/language-models/21-long-context/exercises/longctx.py}{129}{140}{\texttt{exercises/longctx.py}: which keys each query reads, for full attention, the window and the sparse design.}\label{lst:lm:long:allowed}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=7.2cm,height=7.2cm,xmin=-0.5,xmax=39.5,ymin=-0.5,ymax=39.5,y dir=reverse,
+  xlabel={key position},ylabel={query position},xtick={0,8,16,24,32},ytick={0,8,16,24,32},
+  tick label style={font=\footnotesize},label style={font=\small},table/col sep=comma,
+  legend style={at={(1.04,0.5)},anchor=west,font=\footnotesize},axis equal image]
+\addplot[only marks,mark=square*,mark size=1.55pt,omDef!70,restrict expr to domain={\thisrow{kind}}{0:0}]
+  table[x=key,y=query]{figdata/language-models/21-long-context/mask.csv};
+\addplot[only marks,mark=square*,mark size=1.55pt,ocRed,restrict expr to domain={\thisrow{kind}}{1:1}]
+  table[x=key,y=query]{figdata/language-models/21-long-context/mask.csv};
+\legend{window of $w$,summary cells}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The sparse design at a small size, $T = 40$, $w = 8$, $c = 2$: each row is a query, each mark a key it reads. The band is the window of $w$ positions up to the query's own; the columns are the last $c$ positions of each block, read from $w$ positions on. Data: \texttt{fig\_long.py}.}\label{fig:lm:long:mask}
+\end{omfigure}
+
+\omcode{code/language-models/21-long-context/steps/s06_sparse.py}{1}{22}{A new file: the keys a query reads in each design, directly and through two layers, and the sparse model's recall.}\label{lst:lm:long:sparse}
+\omoutput{code/language-models/21-long-context/outputs/s06_sparse.txt}{The sparse design reads 81.6 keys a query on average, against 256.5 for full attention, and reaches every position in two layers. Its recall beyond the window: 0.33 to 0.41.}
+
+Through two layers, the sparse design reaches all 512 positions from the last query, and the window only 127. Reaching is not reading. Beyond the window the sparse model's recall is 0.413, 0.333 and 0.350 in the three far bands, and the number has a simple reading: one needle in eight has its code on a summary cell, where the question reads it directly, and the model reads those; for the other seven, which would need the first layer to copy the code to a cell, it guesses. That gives $1/8 + 7/8 \times 1/4 = 0.344$, the sparse model's recall at 128 \omterm{def:lm:tokenisers:token}{tokens} back and more in \cref{lst:lm:long:table}. In 400 steps the model learned the one-layer route and not the two-layer one (\cref{exo:lm:long:3}).
+
+\begin{paperfile}{Beltagy, Peters and Cohan, 2020, Longformer: The Long-Document Transformer}\label{pap:lm:long:longformer}
+\sfield{The problem} Self-attention's time and memory grow with the square of the sequence, so pretrained transformers of the time read 512 \omterm{def:lm:tokenisers:token}{tokens}, and longer documents were cut into pieces or shortened.
+\sfield{The key idea} An attention that scales linearly with the length: a sliding window of $w$ positions, $w/2$ on each side, at a cost of $n \times w$; dilated windows, with gaps, on a few heads of the upper layers to reach farther at the same cost; and global attention on a few task-chosen positions, such as a classification \omterm{def:lm:tokenisers:token}{token} or a question, which read and are read by every position.
+\sfield{The derivation} For autoregressive character modelling, windows that grow with depth and dilation on two heads of the upper layers; a custom kernel for the banded product. The small model reaches 1.10 bits per character on text8 and 1.00 on enwik8, evaluated on sequences of 32\,256 characters; then continued pretraining from RoBERTa, at 4\,096 \omterm{def:lm:tokenisers:token}{tokens}, for document tasks.
+\sfield{What actually mattered} The window as a default for long inputs, and the idea that a few positions can be global. The window itself returned in decoders: chapter~16's sliding window is Longformer's band, made causal.
+\sfield{What superseded it} Exact attention made cheaper in memory, FlashAttention, removed much of the reason to approximate at the lengths of the time; at longer lengths, windows mixed with full-attention layers.
+\sfield{A small reproduction} Our window is Longformer's band, causal and without dilation or global positions: at $T = 512$ it matches full attention's prose loss within 0.04 and guesses every needle beyond 64 \omterm{def:lm:tokenisers:token}{tokens} (\cref{lst:lm:long:far}). A global position would be the question itself; in a decoder, where the question comes last, it reads everything, which is full attention for one query.
+\end{paperfile}
+
+\section{Compressed attention}
+
+\begin{definition}[Compressed attention]\label{def:lm:long:compressed}
+\emph{Compressed attention}\index{compressed attention} lets each query read a fixed number of summaries of the earlier positions instead of the positions themselves: weighted sums of the keys and of the values, along the sequence. In a causal model, a summary may only include positions at or before the query that reads it.
+\end{definition}
+
+Linformer (below) projects the $T$ keys and the $T$ values of each head to $k$ rows with learned $k \times T$ matrices. Every query then reads $k$ summaries, a cost of $T \times k$ instead of $T^2$. It was published for an encoder, which reads the whole window in both directions. \texttt{Linformer} in \texttt{exercises/longctx.py} drops it into our decoder as published, with $k = 16$, and trains it on plain prose at $T = 128$ next to full attention.
+
+\omcode{code/language-models/21-long-context/steps/s07_compressed.py}{1}{31}{A new file: full attention and Linformer's projection, 600 steps of 16 windows of prose, the same batches; training loss every 100 steps, then validation loss.}\label{lst:lm:long:linformer}
+\omoutput{code/language-models/21-long-context/outputs/s07_compressed.txt}{Linformer's loss falls faster and further: 2.632 on validation against full attention's 3.316, after 600 steps.}
+
+A cheaper attention that learns faster than full attention, and ends 0.68 nats lower in 600 steps, nearer the \omterm{def:lm:gpt:base}{base model}'s 2.52 after 11\,000 steps than to its own baseline, is not a better attention. Each projected key mixes all 128 positions, the ones after the query included, so every prediction can read the \omterm{def:lm:tokenisers:token}{token} it is predicting. Chapter~7's check for this, \texttt{assert\_causal}, changes the \omterm{def:lm:tokenisers:token}{tokens} after a position and asks whether any output up to it moves.
+
+\omcode{code/language-models/21-long-context/steps/s08_compressed_leak.py}{1}{22}{A new file: \texttt{assert\_causal} on Linformer and on our compressed design, then the compressed design's recall at $T = 512$.}\label{lst:lm:long:leak}
+\omoutput{code/language-models/21-long-context/outputs/s08_compressed_leak.txt}{Linformer fails at the first position. The compressed design passes; its recall beyond the window is 0.22 to 0.35, a guess.}
+
+\begin{failure}{wrong}{A compression that reads the future}\label{brk:lm:long:leak}
+Linformer's projection, as published for an encoder, gives the output at position 0 the \omterm{def:lm:tokenisers:token}{tokens} at positions 1 to 127. In a decoder trained to predict the next \omterm{def:lm:tokenisers:token}{token}, that is a \omterm{def:lm:causal-self-attention:leak}{leak}: the validation loss falls to 2.63 in 600 steps, 0.68 below full attention, and a model that generates one \omterm{def:lm:tokenisers:token}{token} at a time, without the future, would be far worse than its loss. Nothing crashes, and the loss looks like a breakthrough. \texttt{assert\_causal} catches it before any training, at position 0. A summary along the sequence must be restricted to the past: per query, which costs what it was meant to save, or per block, as below.
+\end{failure}
+
+Our causal version, the \texttt{compressed} design, keeps the window of 64 and adds one summary per block of 64 that has ended: a learned weighted sum of its keys and one of its values, which a query reads only once the block's last position lies at or before its own. The weights start as the block's mean. A query reads at most 64 positions and seven summaries at $T = 512$. It passes \texttt{assert\_causal}, and it does not read a needle beyond the window: its recall there is 0.348, 0.250 and 0.218. A summary of 64 positions keeps what most of them share, and the needle's code is one \omterm{def:lm:tokenisers:token}{token} of 64, at a place that changes from window to window, which a fixed weighted sum cannot single out. Compression keeps the gist of the far past, which is what the prose loss rewards, and loses the details, which is what a \omterm{def:lm:long:needle}{needle test} asks for.
+
+\begin{paperfile}{Wang, Li, Khabsa, Fang and Ma, 2020, Linformer: Self-Attention with Linear Complexity}\label{pap:lm:long:linformer}
+\sfield{The problem} Self-attention costs $O(n^2)$ in time and memory in the sequence length $n$, which makes long sequences expensive to train and to serve.
+\sfield{The key idea} The attention matrix is approximately low rank, so project the keys and the values along the sequence, with learned $k \times n$ matrices $E_i$ and $F_i$, before attending: each head computes $\mathrm{softmax}(Q W^Q (E_i K W^K)^\top / \sqrt{d_k})\, F_i V W^V$, linear in $n$ for a fixed $k$.
+\sfield{The derivation} A spectrum analysis of pretrained attention matrices, then a bound in the style of Johnson and Lindenstrauss for $k$ of order $d/\varepsilon^2$; experiments pretraining with masked language modelling, in RoBERTa's setting. At $n = 512$ and $k = 128$ the model is nearly on par with a transformer, with 1.5 times faster inference and a 1.7 times larger batch; sharing the projections across heads and layers loses little. Mean or max pooling are named as other projections.
+\sfield{What actually mattered} The reminder that attention matrices are compressible, and the trade it names: a fixed number of summaries for any length.
+\sfield{What superseded it} For decoders, the projection had to be restricted to the past, which removes most of its saving; windows, sparse patterns and exact kernels took its place, and compressed memories of the past returned in recurrent and state-space mixers (chapter~17).
+\sfield{A small reproduction} Dropped into our decoder as published, it \omterm{def:lm:causal-self-attention:leak}{leaks} the future and its loss looks too good (\cref{lst:lm:long:linformer}); restricted to finished blocks, it passes the causality check and keeps the prose loss of a window, and it does not retrieve a needle beyond the window (\cref{lst:lm:long:leak}).
+\end{paperfile}
+
+\section{Position limits}
+
+A model's positions limit its context too. The \omterm{def:lm:gpt:base}{base model} has learned positions (\cref{def:lm:position:learned}), a table of 128 rows; our long models have rotary positions (\cref{def:lm:position:rope}), which are angles computed from the position and have no table to run out of. \Cref{lst:lm:long:positions} asks the \omterm{def:lm:gpt:base}{base model} for 129 \omterm{def:lm:tokenisers:token}{tokens}, then reads the short model, trained at 64 \omterm{def:lm:tokenisers:token}{tokens}, at windows of up to 512 without training, its positions taken as they are or scaled down by $64/T$ so that every angle lies within the range it was trained on. Scaling the positions is position \omterm{def:lm:from-n-grams-to-language-models:interpolation}{interpolation} (Chen and colleagues, 2023); YaRN (Peng and colleagues, 2023) refines it, scaling some rotary frequencies more than others and adding a \omterm{def:lm:samp:temperature}{temperature}.
+
+\omcode{code/language-models/21-long-context/steps/s09_position_limits.py}{1}{30}{A new file: the \omterm{def:lm:gpt:base}{base model} past its table; the short model at four window lengths, positions as trained or scaled by $64/T$, with no training.}\label{lst:lm:long:positions}
+\omoutput{code/language-models/21-long-context/outputs/s09_position_limits.txt}{The \omterm{def:lm:gpt:base}{base model} crashes at 129 \omterm{def:lm:tokenisers:token}{tokens}. Read past 64, the short model's prose loss rises to 7.06 to 7.44, above a uniform guess, and its recall at 512 falls to 0.555; with scaled positions, recall stays at 1.000 and the prose loss past 64 is 4.82 to 4.90.}
+
+\begin{failure}{crashes}{Learned positions past their table}\label{brk:lm:long:table}
+The \omterm{def:lm:gpt:base}{base model}'s position table has 128 rows, and the 129th \omterm{def:lm:tokenisers:token}{token} asks for row 128: \texttt{IndexError: index out of range in self}. Chapter~11 met the same error at 65 \omterm{def:lm:tokenisers:token}{tokens} with the small model and cropped the context to fit. A learned table cannot be stretched without training new rows, and its \omterm{def:lm:long:context}{context length} is fixed when it is built.
+\end{failure}
+
+The rotary model does not crash, and that is the worse failure. Read at 128 \omterm{def:lm:tokenisers:token}{tokens} with its positions as trained, its prose loss past position 64 is 7.06 nats, above $\ln 528 = 6.27$, the loss of a uniform guess: the far positions turn some pairs of each query and key by angles the model never saw, and its predictions there are worse than knowing nothing. Its loss on the first 64 positions stays near its trained value. Recall holds at 1.000 to 128 \omterm{def:lm:tokenisers:token}{tokens} and falls to 0.905 at 256 and 0.555 at 512, for the needles farthest back (\cref{exo:lm:long:8}). With positions scaled by $64/T$, recall is 1.000 at every length, and the prose loss past 64 is 4.8 to 4.9, worse than at short range but not a disaster: every angle is one the model saw, with neighbours closer together than in training. The published method trains briefly after scaling, up to 1\,000 steps for windows of 32\,768 (Chen and colleagues); \cref{exo:lm:long:7} measures what 100 steps do here. Our long runs train 400 steps at 512 without scaling, and \cref{lst:lm:long:far} shows that this is enough at this size: prose loss 3.06 past 64, recall 1.000.
+
+\section{A practical account}
+
+Every design has now been trained the same way, from the same short model, for the same 400 steps at 512 \omterm{def:lm:tokenisers:token}{tokens}. The last step puts them in one table with the laptop's time for one training step of four windows.
+
+\omcode{code/language-models/21-long-context/steps/s10_table.py}{1}{32}{A new file: each design's training step at $T = 512$, timed eight times in turn.}\label{lst:lm:long:table1}
+\omcode{code/language-models/21-long-context/steps/s10_table.py}{33}{41}{The same file, continued: the fastest time after the first, recall near and far, and the prose loss.}\label{lst:lm:long:table}
+\omoutput{code/language-models/21-long-context/outputs/s10_table.txt}{On the laptop: the window, sparse and compressed designs take about half of full attention's time, and only full attention reads needles 128 \omterm{def:lm:tokenisers:token}{tokens} back or more.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=5.4cm,xmin=0,xmax=512,ymin=0,ymax=1.08,
+  xlabel={distance back of the needle's code, tokens},ylabel={recall},xtick={0,64,128,192,256,320,384,448,512},
+  grid=major,grid style={gray!25},legend style={at={(0.5,-0.3)},anchor=north,font=\footnotesize,legend columns=4},
+  tick label style={font=\footnotesize},label style={font=\small},table/col sep=comma]
+\addplot[black,thick,mark=*,mark size=1.4pt] table[x=back,y=full]{figdata/language-models/21-long-context/recall.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.4pt] table[x=back,y=window]{figdata/language-models/21-long-context/recall.csv};
+\addplot[ocRed,thick,mark=triangle*,mark size=1.8pt] table[x=back,y=sparse]{figdata/language-models/21-long-context/recall.csv};
+\addplot[omDef!50,thick,dashed,mark=diamond*,mark size=1.8pt] table[x=back,y=compressed]{figdata/language-models/21-long-context/recall.csv};
+\draw[gray,dashed] (axis cs:0,0.25) -- (axis cs:512,0.25);
+\legend{full,window,sparse,compressed}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Needle recall by distance back at $T = 512$, after 400 steps from the short model, in bins of 32 \omterm{def:lm:tokenisers:token}{tokens}, about 25 needles a bin; the dashed line is a guess, 0.25. Every design reads the needles inside its window of 64; beyond it, only full attention reads them, and the sparse design reads the one in eight that lies on a summary cell. Data: \texttt{fig\_long.py}.}\label{fig:lm:long:recall}
+\end{omfigure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=7cm,height=5.4cm,xmin=0,ymin=0,ymax=1.08,
+  xlabel={laptop ms for one training step},ylabel={recall, 128 tokens back or more},
+  grid=major,grid style={gray!25},tick label style={font=\footnotesize},label style={font=\small},
+  table/col sep=comma,nodes near coords,point meta=explicit symbolic,
+  visualization depends on={value \thisrow{anchor}\as\where},
+  every node near coord/.append style={font=\footnotesize,anchor=\where}]
+\addplot[only marks,mark=*,mark size=2pt,omDef] table[x=ms,y=far,meta=design]{figdata/language-models/21-long-context/budget.csv};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[width=7cm,height=5.4cm,xmode=log,ymode=log,log basis x=2,xmin=100,xmax=2600,ymax=1e5,
+  xlabel={window $T$, tokens},ylabel={MB saved, or ms},xtick={128,256,512,1024,2048},
+  xticklabels={128,256,512,1024,2048},grid=major,grid style={gray!25},
+  legend style={at={(0.03,0.97)},anchor=north west,font=\footnotesize},
+  tick label style={font=\footnotesize},label style={font=\small},table/col sep=comma]
+\addplot[ocRed,thick,mark=*,mark size=1.4pt] table[x=T,y=attention]{figdata/language-models/21-long-context/grow.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.4pt] table[x=T,y=other]{figdata/language-models/21-long-context/grow.csv};
+\addplot[black,thick,dashed,mark=triangle*,mark size=1.6pt] table[x=T,y=ms]{figdata/language-models/21-long-context/grow.csv};
+\legend{attention MB,other MB,ms a step}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Left: recall of the needles 128 \omterm{def:lm:tokenisers:token}{tokens} back or more against the laptop's time for a training step at $T = 512$, from \cref{lst:lm:long:table}. Right: what one training step saves for the backward pass, and its time, against the window, on log-log axes (\cref{lst:lm:long:grow2}); the attention line rises fourfold a doubling, the rest twofold. Data: \texttt{fig\_long.py}.}\label{fig:lm:long:budget}
+\end{omfigure}
+
+The table and \cref{fig:lm:long:budget} hold the chapter's answer at this size. The cheaper designs save about half the time of a step, and in exchange they read nothing beyond their window, except the sparse design's lucky eighth. Their prose losses differ by less than 0.06, the window's 3.0914, the compressed design's 3.0755 and the sparse design's 3.1111 against full attention's 3.0558, so a choice made on the loss would be a choice made on the price. The timings are the noisiest numbers in the chapter. The designs are timed in turn, so that the laptop's other jobs slow all of them alike; between two captures of this listing, their ratios to full attention moved by a tenth, and the times themselves by up to a factor of four. At $T = 512$ full attention is affordable; the savings matter where $T^2$ dominates, at thousands of \omterm{def:lm:tokenisers:token}{tokens}, which this laptop measures in \cref{lst:lm:long:grow2} and does not train.
+
+The last question is where in the window a needle is lost. Liu and colleagues (2023) found that \omterm{def:lm:from-n-grams-to-language-models:model}{language models} answer best when the relevant passage is at the start or the end of a long input and worst in the middle, a U shape. \Cref{lst:lm:long:middle} asks our models, with 100 needles at each of eleven depths.
+
+\omcode{code/language-models/21-long-context/steps/s11_lost_middle.py}{1}{11}{A new file: recall at eleven fixed depths, for each design.}\label{lst:lm:long:middle}
+\omoutput{code/language-models/21-long-context/outputs/s11_lost_middle.txt}{Full attention reads every depth. The others read only the last two depths, inside their window, and the sparse design also the two depths whose code lands on a summary cell.}
+
+Our full-attention model loses nothing in the middle at 512 \omterm{def:lm:tokenisers:token}{tokens}; the cheaper designs lose everything outside their window, at every depth, with no U. The shape that large models show comes from how they were trained and from the length and difficulty of their inputs, and it is a measurement, not a law: a context claim is worth what its depth-by-length table shows. Our test is also easy: one needle, four codes that nothing else in the window resembles, a fixed sentence. Published tests vary the needle, add distractors and ask for reasoning over several facts, and a model that passes the simple test can fail those (\cref{exo:lm:long:4}).
+
+\begin{dated}{2026-11}{Published context lengths}\label{dat:lm:long:published}
+The Llama~3 report of 2024 gives its largest model 405 billion parameters and a \omterm{def:lm:train:block}{context window} of up to 128K \omterm{def:lm:tokenisers:token}{tokens}. The Gemini~1.5 report of the same year claims near-perfect \omterm{def:lm:vectors:embedding}{retrieval}, above 99\,\%, of needles in contexts up to at least 10 million \omterm{def:lm:tokenisers:token}{tokens}. Position \omterm{def:lm:from-n-grams-to-language-models:interpolation}{interpolation}'s paper extends models with rotary positions to 32\,768 \omterm{def:lm:tokenisers:token}{tokens} with at most 1\,000 steps of training, and YaRN's to 128K \omterm{def:lm:tokenisers:token}{tokens} with ten times fewer \omterm{def:lm:tokenisers:token}{tokens} and 2.5 times fewer steps than earlier methods. Lost in the Middle found the U shape in the models it tested, extended-context models included, with one model's accuracy in the middle falling below its accuracy with no documents at all, 56.1\,\%.
+\end{dated}
+
+A long context is one way to give a model a fact; \omterm{def:lm:vectors:embedding}{retrieval}, chapter~\ref{ch:lm:vectors}'s subject, is the other: find the passage first and put it in a short window. \omterm{def:lm:vectors:embedding}{Retrieval} costs an index and a search, and fails when the search misses; a long context costs $T^2$ or one of the approximations above, and fails where the model does not read. Which is cheaper depends on how much text there is, how often it changes, and what the task needs from it, and a lab measures both on its own task before it chooses.
+
+\begin{omsources}
+\item R.~Child, S.~Gray, A.~Radford and I.~Sutskever, ``Generating long sequences with sparse transformers'', arXiv:\allowbreak 1904.10509, 2019.
+\item I.~Beltagy, M.~E.~Peters and A.~Cohan, ``Longformer: the long-document transformer'', arXiv:2004.05150, 2020.
+\item S.~Wang, B.~Z.~Li, M.~Khabsa, H.~Fang and H.~Ma, ``Linformer: self-attention with linear complexity'', arXiv:\allowbreak 2006.04768, 2020.
+\item S.~Chen, S.~Wong, L.~Chen and Y.~Tian, ``Extending context window of large language models via positional interpolation'', arXiv:2306.15595, 2023.
+\item B.~Peng, J.~Quesnelle, H.~Fan and E.~Shippole, ``YaRN: efficient context window extension of large language models'', arXiv:2309.00071, 2023.
+\item N.~F.~Liu and colleagues, ``Lost in the middle: how language models use long contexts'', arXiv:2307.03172, 2023.
+\item Llama Team, ``The Llama 3 herd of models'', arXiv:2407.21783, 2024.
+\item Gemini Team, ``Gemini 1.5: unlocking multimodal understanding across millions of tokens of context'', arXiv:\allowbreak 2403.05530, 2024.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:lm:long:1}
+From \cref{lst:lm:long:grow2}'s table, give the slope of each column on log-log axes between successive windows, and the share of the saved bytes that the attention matrices hold at each window. Derive the attention column from the shapes. At what window would the attention matrices alone fill the 4~GB a process is allowed, with four windows a step, and with one?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:long:2}
+Count the keys that the last query reads in the sparse design, and the mean over all queries, for $T = 512$ and for $T = 8\,192$ with $w = 64$ and $c = 8$, by formula; check $T = 512$ against \cref{lst:lm:long:sparse}. How does each grow with $T$, against full attention's?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:lm:long:3}
+Explain the sparse model's recall beyond its window, 0.33 to 0.41, from the share of needles whose code lands on a summary cell. Which depths of \cref{lst:lm:long:middle} put the code on a cell? What would a model that had learned the two-layer route score?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:long:4}
+Is the full model reading \emph{The code is}, or copying the only rare symbol in the window? Plant a second sentence, \emph{The tag is \#} followed by another of the four symbols, at a place that does not overlap the needle, and measure how often the full model at $T = 512$ answers with the code and how often with the tag's symbol. What does the result say about the test?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:long:5}
+Our heads have $d_h = 16$, so eight rotary pairs, pair $i$ turning by $t \times 10\,000^{-2i/16}$ at position $t$. For each pair, give the largest angle seen in training at 64 \omterm{def:lm:tokenisers:token}{tokens} and the largest at 512. Which pairs meet angles at 512 that they never met in training, and why do the fastest pairs not? What does scaling the positions by $1/8$ change?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:lm:long:6}
+In \texttt{make\_needle\_docs} at $T = 512$, the needle starts at one of how many places, each equally likely? What share of needles has its code less than 64 \omterm{def:lm:tokenisers:token}{tokens} back? From that share alone, predict the window model's overall recall, and compare with its record.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:long:7}
+Train the short model at $T = 512$ for 100 steps of 16 needle windows, once with its positions as trained and once scaled by $1/8$, and record the recall and the prose loss past position 64 every 25 steps. How long does the scaled model's head start last? What does this say about position \omterm{def:lm:from-n-grams-to-language-models:interpolation}{interpolation} at this size, and what would you expect at 32\,768 \omterm{def:lm:tokenisers:token}{tokens}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:lm:long:8}
+Read the short model at $T = 512$ without training, positions as trained and scaled by $1/8$, and measure its recall at the eleven depths of \cref{lst:lm:long:middle}. Where does the unscaled model lose needles? Is it a U? Relate the answer to \cref{exo:lm:long:5}.
+\end{exercise}
+
+\section{Problem: A Context Budget}
+
+\begin{problem}[{Weekend problem --- A Context Budget}]\label{pb:lm:long:1}
+What does a long window cost, and what does it buy? The named result is a context budget for the lab's model at $T = 512$: for each design, the time of a training step, the memory, the recall near and far, and the prose loss, with the evidence that the far \omterm{def:lm:tokenisers:token}{tokens} are used.
+
+\medskip\noindent\textbf{Part I --- The cost}
+\begin{enumerate}
+\item Give the attention matrices' bytes as a formula in $N$, $B$, $h$ and $T$, and check it against \cref{lst:lm:long:grow2} at every window.
+\item At which window do the attention matrices first hold more than half of the saved bytes, and why does that window depend on $d$?
+\item Give the ratio of step times from 512 to 2\,048 \omterm{def:lm:tokenisers:token}{tokens}, and say why it is less reliable than the memory ratio.
+\item What would one training step at $T = 8\,192$ save for the backward pass, and could it run under the book's limit?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The test}
+\begin{enumerate}[resume]
+\item Give the \omterm{def:lm:gpt:base}{base model}'s loss at the first position, at positions 8 to 31 and at the last 32, and say what the difference means.
+\item Why does the \omterm{def:lm:gpt:base}{base model} score 0.000 on the \omterm{def:lm:long:needle}{needle test} and not 0.25?
+\item Why does the training loss add the code's loss to the window's? What happened without it?
+\item At what step does the short model's recall jump, and what does that suggest about how it learns?
+\item What does the distractor of \cref{exo:lm:long:4} show, and how would you change the test?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The designs}
+\begin{enumerate}[resume]
+\item For the window, sparse and compressed designs, give the keys a query reads on average at $T = 512$, and the recall in each band of distance.
+\item Explain the sparse design's far recall with a formula, and the compressed design's.
+\item How did Linformer, as published, fail in a decoder, and which check caught it? What did its loss look like?
+\item Give each design's prose loss past 64. Would a choice on the loss have found the differences in recall?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Positions}
+\begin{enumerate}[resume]
+\item What happens to the \omterm{def:lm:gpt:base}{base model} at 129 \omterm{def:lm:tokenisers:token}{tokens}, and to the short model read at 512 with its positions as trained?
+\item Why is a rotary model's silent failure worse than a learned table's crash?
+\item What does scaling the positions by $64/T$ give before any training, and what is left of its advantage after 25 steps (\cref{exo:lm:long:7})?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part V --- The budget}
+\begin{enumerate}[resume]
+\item Give each design's far recall per millisecond of a step at $T = 512$. Which design would you choose for a task that needs needles 300 \omterm{def:lm:tokenisers:token}{tokens} back, and which for a task that needs only the last 64?
+\item From the step times and the slopes of Part I, predict the order of the four designs' times at $T = 4\,096$.
+\item State the context budget: the table, the conditions under which it was measured, and the three things it cannot say about a model of a thousand times the size.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, pretraining}]\label{iq:lm:long:1}
+What limits the \omterm{def:lm:long:context}{context length} of a transformer you train, and which of the limits grows fastest?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, evals}]\label{iq:lm:long:2}
+A model card claims a context of a million \omterm{def:lm:tokenisers:token}{tokens}. What evidence would you ask for before you rely on it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:lm:long:3}
+Your model at 8\,192 \omterm{def:lm:tokenisers:token}{tokens} has a lower validation loss than at 2\,048. Does it use the extra context? How do you find out?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, inference}]\label{iq:lm:long:4}
+When would you retrieve passages and keep the context short, rather than extend the context?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:lm:long:5}
+A colleague drops a linear-attention layer from an encoder paper into your decoder, and the loss falls far below the baseline. What do you check first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{pretraining}]\label{iq:lm:long:6}
+You must extend a model with rotary positions from 4\,096 to 32\,768 \omterm{def:lm:tokenisers:token}{tokens} with a small budget. What do you change, how long do you train, and what do you measure?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, evals}]\label{iq:lm:long:7}
+Design a \omterm{def:lm:long:needle}{needle test} that a model cannot pass by copying the only unusual \omterm{def:lm:tokenisers:token}{token} in its window.
+\end{interviewq}

@@ -1,0 +1,369 @@
+\chapter{Routing and Multi-Model Serving}\label{ch:inf:routing-and-multi-model-serving}
+
+One worker was the whole story until now. A real service runs many, and in front of them sits a router that sends each request somewhere. The obvious rule is to send it to the least loaded worker, by the freshest number the router has. If that number is half a second old, every request of that half second goes to the same worker, and the smartest router of this chapter first does worse than a blind one. Caching makes the choice harder still: a router that follows the cache finds more of each prompt and then piles everything on three workers. The chapter builds the routers in chapter~9's simulator, now running sixteen workers on one clock, checks one result on two real workers of the laptop, and ends with fleets that serve several models and many adapters.
+
+\section{Choices at the front}
+
+\texttt{lab.servesim} gains one function, \texttt{fleet}. It runs many continuous-batching workers on one virtual clock, each exactly the loop of \texttt{simulate}, and asks a router object where each arrival goes: \texttt{router.route(req, workers, now)} returns a worker's index. A worker shows what a router may read: \texttt{load}, the requests it holds, waiting or running, and, for later, its prefix cache. A test in \texttt{lab/tests} checks that a fleet of one worker gives \texttt{simulate}'s times exactly, and that round robin over three workers gives each worker's \texttt{simulate} run on its third of the trace.
+
+The fleet is sixteen workers, each one A100 serving the 6.7B model of chapter~13 with 32 slots, fed a minute of generated chat requests. The first router does not look at the workers at all:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s01_round_robin.py}{1}{34}{A new file: chapter 13's public constants, a router that takes the workers in turn, and the time to the first token at four loads.}\label{lst:inf:routing-and-multi-model-serving:rr}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s01_round_robin.txt}{Exact: below 115 requests a second the tail stays near 0.14\,s; at 130 it is 1.1\,s and at 140 over 3\,s.}
+
+\begin{definition}[Round-robin routing]\label{def:inf:routing-and-multi-model-serving:rr}
+\emph{Round-robin routing}\index{round-robin routing} sends the requests to the workers in a fixed cycle, the $k$-th request to worker $k \bmod N$, without reading any state of the workers.
+\end{definition}
+
+Round robin gives every worker the same number of requests, not the same work. Chat answers range from tens of tokens to over a thousand, so at 130 requests a second, about 90\,\% of what sixteen full workers can serve by these step costs, some worker always holds a few long answers and its queue grows while a neighbour idles. The median does not see it; the 99th percentile does.
+
+\section{Round robin and least loaded}
+
+A router that reads the loads can send each request where the queue is shortest:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s02_least_loaded.py}{28}{45}{Replace the router table of \cref{lst:inf:routing-and-multi-model-serving:rr}: add a router that reads every worker's load and picks the smallest, reading again when its numbers are period seconds old.}\label{lst:inf:routing-and-multi-model-serving:ll}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s02_least_loaded.txt}{Exact: with loads read before every request, the tail stays at 0.14\,s up to 130 requests a second.}
+
+\begin{definition}[Load-aware routing]\label{def:inf:routing-and-multi-model-serving:loadaware}
+\emph{Load-aware routing}\index{load-aware routing} chooses a worker for each request from a measure of the workers' current load, such as the requests or tokens each one holds; \emph{least-loaded routing}\index{least-loaded routing} is the load-aware rule that picks the worker with the smallest load.
+\end{definition}
+
+At 130 requests a second least loaded keeps the 99th percentile at 0.140\,s where round robin lets it reach 1.13\,s, and at 140 at 0.76 against 3.15\,s. At 90 it is no better: when every worker has free slots, every rule works. The router of \cref{lst:inf:routing-and-multi-model-serving:ll} reads all sixteen loads before every request, which a real router cannot do. Its workers are on other machines; it learns their loads from a report every so often, or from a poll.
+
+\section{Stale information}
+
+\begin{failure}{wrong}{The least loaded worker, by numbers half a second old}\label{brk:inf:routing-and-multi-model-serving:herding}
+A router that polls its workers twice a second is not unusual. The same rule, on loads up to 0.5\,s old:
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s03_stale.py}{45}{59}{Replace the router table: add least loaded on loads read every 0.5 s, then count, for each half second of arrivals, the share that went to the busiest worker.}\label{lst:inf:routing-and-multi-model-serving:stale}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s03_stale.txt}{Exact: on stale loads the median grows from 0.02 to 0.35\,s even at 90 requests a second, the tail to 3.7\,s, worse than round robin at every load.}
+Between two reads the router's numbers do not change, so every request goes to the same worker, the one that was least loaded at the last read. At 130 requests a second that is 65 requests in half a second onto a worker with 32 slots; on average one worker takes 75\,\% of a half second's arrivals. That worker's queue builds while fifteen others drain, and at the next read the router moves the whole flood to another. The failure gives no error and looks fine on a dashboard of mean load, which is the same as with any router; it shows only in the time to the first token, already at 90 requests a second where every other router is fine.
+\end{failure}
+
+\begin{definition}[Herding]\label{def:inf:routing-and-multi-model-serving:herding}
+\emph{Herding}\index{herding} is the failure of a load-aware router acting on load information that does not change between updates: every request in an interval goes to the worker that looked least loaded at the last update, which overloads it while the others go idle.
+\end{definition}
+
+Mitzenmacher studied exactly this in 2000: with queue lengths that are $T$ seconds old, sending each task to the apparently least loaded server can do markedly worse than ignoring the information, and randomness is what breaks the symmetry (source ledger). The fix is not a faster poll alone. It is a rule that does not send everyone to the same place when everyone sees the same numbers.
+
+\section{Two random choices}
+
+Pick two workers at random and send the request to the less loaded of the two, by the same stale numbers:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s04_two_choices.py}{1}{3}{Add an import at the head of the file.}\label{lst:inf:routing-and-multi-model-serving:twoimport}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s04_two_choices.py}{47}{68}{Add the two-choice router and replace the router table: round robin, least loaded and two choices, both on loads 0.5 s old; the share is now counted for two choices.}\label{lst:inf:routing-and-multi-model-serving:two}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s04_two_choices.txt}{Exact: on the same stale loads, two random choices keep the tail at 0.14\,s up to 115 requests a second and below round robin's at 130 and 140; the busiest worker takes 15\,\% of a half second.}
+
+\begin{definition}[Power of two choices]\label{def:inf:routing-and-multi-model-serving:twochoices}
+The \emph{power of two choices}\index{power of two choices} is the routing rule that samples two workers uniformly at random and sends the request to the less loaded of the two, and the result that this single extra sample cuts the waiting time sharply compared with one random worker, while further samples add much less.
+\end{definition}
+
+Two random picks rarely both land on the worker everyone saw as least loaded, so the flood spreads over the whole fleet; the comparison still steers away from the worst queues. With loads half a second old two choices give 0.38\,s at 130 requests a second, between fresh least loaded and round robin, and 1.08\,s at 140, a third of round robin's 3.15\,s. Mitzenmacher's 2001 analysis of this rule, with fresh information and many servers, found two samples better than one by an exponential factor in the expected time in the system and three only a constant factor better than two (source ledger; \cref{exo:inf:routing-and-multi-model-serving:4} measures it here). \Cref{fig:inf:routing-and-multi-model-serving:load} gives the whole picture: the tail against load for the four routers, and against the age of the numbers at 130 requests a second.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[name=left,width=6.8cm,height=5.4cm,xlabel={requests a second},ylabel={p99 TTFT (s)},ymode=log,
+  log ticks with fixed point,xmin=55,xmax=150,ymin=0.05,ymax=20,tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,-0.3)},anchor=north},legend cell align=left,legend columns=2]
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=rate,y=roundrobin]{figdata/inference/14-routing-and-multi-model-serving/load.csv};
+\addlegendentry{round robin}
+\addplot[black,thick,mark=square*,mark size=1.2pt] table[x=rate,y=leastloaded]{figdata/inference/14-routing-and-multi-model-serving/load.csv};
+\addlegendentry{least loaded, fresh}
+\addplot[ocRed,thick,mark=triangle*,mark size=1.5pt] table[x=rate,y=stale]{figdata/inference/14-routing-and-multi-model-serving/load.csv};
+\addlegendentry{least loaded, 0.5\,s}
+\addplot[ocBlue,thick,dashed,mark=diamond*,mark size=1.5pt] table[x=rate,y=twochoices]{figdata/inference/14-routing-and-multi-model-serving/load.csv};
+\addlegendentry{two choices, 0.5\,s}
+\end{axis}
+\begin{axis}[at={(left.east)},anchor=west,xshift=2.0cm,width=6.8cm,height=5.4cm,xlabel={age of the loads (s)},
+  ylabel={p99 TTFT (s)},xmode=log,ymode=log,log ticks with fixed point,ymin=0.05,ymax=60,tick label style={font=\small},
+  label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.5,-0.3)},anchor=north},legend cell align=left,legend columns=2]
+\addplot[ocRed,thick,mark=triangle*,mark size=1.5pt] table[x=age,y=leastloaded]{figdata/inference/14-routing-and-multi-model-serving/staleness.csv};
+\addlegendentry{least loaded}
+\addplot[ocBlue,thick,dashed,mark=diamond*,mark size=1.5pt] table[x=age,y=twochoices]{figdata/inference/14-routing-and-multi-model-serving/staleness.csv};
+\addlegendentry{two choices}
+\addplot[omDef,thick] table[x=age,y=roundrobin]{figdata/inference/14-routing-and-multi-model-serving/staleness.csv};
+\addlegendentry{round robin}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot, left, the 99th percentile of the time to the first token against the fleet's load for four routers; right, at 130 requests a second, against the age of the loads the router reads, round robin as the line that reads nothing. Sixteen simulated A100 workers of 32 slots, a minute of generated chat. Exact, from the simulator. Data: \texttt{fig\_routing.py}.}\label{fig:inf:routing-and-multi-model-serving:load}
+\end{omfigure}
+
+The right-hand plot is the chapter's first result. Least loaded beats round robin only while its numbers are younger than about a tenth of a second, the time in which a dozen requests arrive at this rate; at 0.1\,s it is already worse, 1.26 against 1.13\,s, and at 3\,s it reaches 40\,s. Two choices degrade slowly and stay below round robin up to an age of a second. What matters is not the age in seconds but how many requests arrive within it: \cref{pb:inf:routing-and-multi-model-serving:1} turns that into a rule.
+
+The simulator has no network, no Python and no noise. A check on the laptop: two worker processes running the engine of chapter~9 with 4 slots each, and a router in a third that sends each request at its time. The router counts what it has sent to each worker and not yet got back, so its numbers are fresh; with two workers, two random choices are the same as least loaded. The trace mixes four short answers to every long one, the case where counting requests matters:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s05_real.py}{1}{17}{A new file: BASE, and 30 seconds of generated requests, four short answers to every long one.}\label{lst:inf:routing-and-multi-model-serving:realhead}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s05_real.py}{18}{42}{The file continues: a worker process, \omterm{def:inf:continuous-batching:continuous}{continuous batching} over 4 slots, fed by a pipe while a slot is free; finished requests go back with their times.}\label{lst:inf:routing-and-multi-model-serving:realworker}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s05_real.py}{43}{81}{The rest of the file: the router sends each request at its time and counts what each worker holds; round robin against the less loaded of the two.}\label{lst:inf:routing-and-multi-model-serving:real}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s05_real.txt}{Measured on the laptop's Core Ultra 7 155H, one thread per process: the 90th percentile falls several-fold with the less loaded worker; the 99th is the laptop's own pause.}
+
+The 90th percentile falls from 30.5 to 7.0\,ms in this run; two earlier runs gave 79 against 18 and 47 against 31, so the direction holds and the size moves with the machine. The 99th percentile is not about routing at all. The router's own loop stopped for 1.8\,s once in each run: the virtual machine this laptop runs under pauses every process for about 1.8\,s every half minute or so, which a loop of \texttt{time.time()} alone shows, and the requests that arrive in that pause wait for it whatever the router does. A tail percentile measured on a shared machine is a measurement of the machine first, which is why the simulator, not the laptop, gave \cref{fig:inf:routing-and-multi-model-serving:load}.
+
+\section{Cache-aware routing}
+
+Chapter~12's prefix cache lives on a worker. A chat session resends its whole conversation every turn, so whether turn two finds turn one's blocks depends on where the router sends it. The fleet now keeps 4\,096 blocks of 16 tokens per worker, least recently used out, 34\,GB of keys and values at 6.7B, and the trace is chapter~12's generated chat sessions:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s06_cache_blind.py}{1}{10}{Replace the head of the file of \cref{lst:inf:routing-and-multi-model-serving:two}: import the session generator; two minutes of trace and a prefix cache per worker.}\label{lst:inf:routing-and-multi-model-serving:cachehead}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s06_cache_blind.py}{24}{28}{Replace the runner: one trace of sessions, each worker with its cache.}\label{lst:inf:routing-and-multi-model-serving:cacherun}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s06_cache_blind.py}{61}{76}{Replace the end of the file: a table of the hit rate in tokens, the time to the first token, and the busiest worker's share against the mean.}\label{lst:inf:routing-and-multi-model-serving:blind}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s06_cache_blind.txt}{Exact: routers that ignore the cache find 34\,\% of the prompt tokens cached, where an endless cache would hold 58\,\% of the full blocks.}
+
+A third of the prompt tokens are found, nearly all of them the system prompts, which every worker sees often enough to keep. A session's own history is found only when its next turn happens to land on the same worker, one chance in sixteen. The obvious router sends each request to the worker that holds the longest run of its prompt's leading blocks, the least loaded among equals:
+
+\begin{failure}{wrong}{A cache-aware router with no limit on load}\label{brk:inf:routing-and-multi-model-serving:affinity}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s07_cache_aware.py}{61}{69}{Add a router that picks the longest cached prefix, the least loaded among equals.}\label{lst:inf:routing-and-multi-model-serving:aware}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s07_cache_aware.py}{85}{85}{Replace the last line: add it to the table.}\label{lst:inf:routing-and-multi-model-serving:awaretable}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s07_cache_aware.txt}{Exact: the hit rate rises to 40\,\%, and the median time to the first token becomes 156\,s.}
+The hit rate goes up, which is what the change was for, and a report of hit rates would call it a success. The time to the first token goes from 41\,ms to two and a half minutes at the median. The first request with a given system prompt lands on some worker; from then on that worker holds the prompt's blocks and no other does, so every later session with that system prompt goes there too. The trace has three system prompts, so three workers carry the whole fleet's traffic, 5.74 times the mean share each, and thirteen sit idle. Their caches thrash under all those sessions, which is why the hit rate rose by only six points.
+\end{failure}
+
+\begin{definition}[Cache-aware routing]\label{def:inf:routing-and-multi-model-serving:cacheaware}
+\emph{Cache-aware routing}\index{cache-aware routing} sends a request to a worker chosen by how much of the request's prompt that worker's prefix cache already holds, usually within a limit on how unequal the workers' loads may become.
+\end{definition}
+
+The limit is the second half of the rule. Here a worker may receive a request only while its load is at most a set multiple of the mean load, plus one; among those workers, the longest cached prefix wins:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s08_bounded.py}{70}{81}{Add the bounded router: cache-aware among the workers whose load is within slack times the mean, plus one.}\label{lst:inf:routing-and-multi-model-serving:bounded}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s08_bounded.py}{96}{98}{Replace the last call: round robin, unbounded, and two bounds.}\label{lst:inf:routing-and-multi-model-serving:boundedtable}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s08_bounded.txt}{Exact: a bound of 1.25 times the mean finds 55\,\% of the prompt tokens with a tail below round robin's; a bound of 2 lets the tail grow to 5.3\,s.}
+
+With a bound of 1.25 the router finds 55.0\,\% of the prompt tokens, close to the 58\,\% an endless cache would hold, and the 99th percentile is 0.143\,s, lower than round robin's 0.152 because cached tokens are not prefilled. A looser bound of 2 finds slightly less and lets the tail grow to 5.3\,s: two workers can each hold twice the mean before the rule moves anyone. \Cref{fig:inf:routing-and-multi-model-serving:bound} traces the trade over the bound.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=8cm,height=5.4cm,xlabel={hit rate in prompt tokens},ylabel={p99 TTFT (s)},ymode=log,
+  log ticks with fixed point,xmin=0.30,xmax=0.60,ymin=0.02,ymax=5000,tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[ocBlue,thick,mark=*,mark size=1.4pt] table[x=hit,y=p99]{figdata/inference/14-routing-and-multi-model-serving/bound.csv};
+\addplot[draw=none,nodes near coords,point meta=explicit symbolic,
+  every node near coord/.append style={font=\scriptsize,ocBlue,anchor=south west},
+  restrict expr to domain={\thisrow{slack}}{1.9:10}] table[x=hit,y=p99,meta=slack]{figdata/inference/14-routing-and-multi-model-serving/bound.csv};
+\node[font=\scriptsize,ocBlue,anchor=north] at (axis cs:0.535,0.11) {1.0 to 1.5};
+\addplot[ocRed,only marks,mark=triangle*,mark size=2.5pt,nodes near coords,point meta=explicit symbolic,
+  every node near coord/.append style={font=\scriptsize,anchor=south west}]
+  table[x=hit,y=p99,meta=router]{figdata/inference/14-routing-and-multi-model-serving/bound_ends.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the hit rate in prompt tokens against the 99th percentile of the time to the first token, for \omterm{def:inf:routing-and-multi-model-serving:cacheaware}{cache-aware routing} with the load bound marked at each point as a multiple of the mean, against no bound and round robin. Sixteen simulated workers, two minutes of generated chat sessions. Exact, from the simulator. Data: \texttt{fig\_routing.py}.}\label{fig:inf:routing-and-multi-model-serving:bound}
+\end{omfigure}
+
+\begin{dated}{2026-11}{Routers that follow the cache}\label{dat:inf:routing-and-multi-model-serving:routers}
+Accessed 2026-11-07. Preble (Srivatsa et al., 2024) sends a request to the GPU caching its longest prefix when the cached part is longer than the rest, the least loaded of several, and otherwise chooses by an estimate of each GPU's load in GPU time; when the most loaded GPU exceeds the lightest by a set factor, requests that would go to it go to the lightest instead, and a prefix whose queue keeps growing is copied to more GPUs. It reports 1.5 to 14.5 times lower average latency and 2 to 10 times lower 99th percentile than the systems it compares with, on A6000 and H100 servers. SGLang's router (blog of December 2024) predicts each worker's hits with an approximate copy of its prefix tree, kept without asking the workers, and balances load as well; on a workload of several long prefix groups it reports up to 1.9 times the throughput and hit rate rising from 20 to 75\,\%.
+\end{dated}
+
+\section{Sessions}
+
+A simpler way to keep a session's history in one place is to send all of its turns to one worker, chosen by the session's identifier. The choice should survive a worker leaving: if the worker is $\mathrm{hash} \bmod N$, losing one worker changes $N$ and moves almost every session. \omterm{def:inf:routing-and-multi-model-serving:consistent}{Consistent hashing} places every worker at many points on a circle of hash values; a key belongs to the first worker point after its own, so a departing worker hands over only its own keys:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s09_consistent_hash.py}{1}{3}{Add two imports at the head of the file of \cref{lst:inf:routing-and-multi-model-serving:bounded}.}\label{lst:inf:routing-and-multi-model-serving:ringimport}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s09_consistent_hash.py}{84}{110}{Add a ring of 100 points per worker and a router that sends every turn of a session to the session's worker on the ring.}\label{lst:inf:routing-and-multi-model-serving:ring}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s09_consistent_hash.py}{125}{133}{Replace the end of the file: the table for three routers, then how many of 100,000 sessions change worker when worker 7 leaves, by modulo and by ring.}\label{lst:inf:routing-and-multi-model-serving:ringtable}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s09_consistent_hash.txt}{Exact: \omterm{def:inf:routing-and-multi-model-serving:affinity}{session affinity} finds as much as the bounded router and has a tail nine times longer; worker 7 leaving moves 93.7\,\% of sessions by modulo and 6.7\,\% on the ring.}
+
+\begin{definition}[Consistent hashing]\label{def:inf:routing-and-multi-model-serving:consistent}
+\emph{Consistent hashing}\index{consistent hashing} assigns keys to workers by placing each worker at one or more points of a circle of hash values and giving each key to the first worker point at or after the key's own hash; adding or removing one of $N$ workers moves about $1/N$ of the keys, those of the arcs it gains or loses.
+\end{definition}
+
+\begin{definition}[Session affinity]\label{def:inf:routing-and-multi-model-serving:affinity}
+\emph{Session affinity}\index{session affinity} routes every request of a conversation or other session to the same worker, chosen from the session's identifier, so that the worker's state from earlier requests, here its cached prefix, serves the later ones.
+\end{definition}
+
+Affinity finds 55.2\,\% of the prompt tokens, as much as the bounded router, and needs no knowledge of any cache: the router reads nothing but the session's name. The price is its tail, 1.27\,s against 0.143: a hash spreads sessions evenly in number, not in work, and the busiest worker carries 1.2 times the mean with no way to shed it. On the ring of 16 workers, worker 7 leaving moves 6.7\,\% of the sessions, its own sixteenth; with modulo hashing 93.7\,\% move and every cache in the fleet goes cold at once. Karger and colleagues introduced the ring in 1997 for web caches (source ledger), the same problem with pages instead of prefixes.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small]
+\foreach \x/\pts in {0/{10/A,55/B,100/C,150/A,200/B,245/C,290/A,335/B},
+                       7.5/{10/A,100/C,150/A,245/C,290/A}} {
+  \draw[gray!60,thick] (\x,0) circle (2);
+  \foreach \ang/\w in \pts {
+    \fill[omDef] ({\x+2*cos(\ang)},{2*sin(\ang)}) circle (3pt);
+    \node at ({\x+2.45*cos(\ang)},{2.45*sin(\ang)}) {\w};
+  }
+  \foreach \ang in {30,80,125,175,220,268,312,350} {
+    \draw[ocRed,thick] ({\x+1.75*cos(\ang)},{1.75*sin(\ang)}) -- ({\x+2.25*cos(\ang)},{2.25*sin(\ang)});
+  }
+}
+\node at (0,-2.9) {three workers, each at three points};
+\node at (7.5,-2.9) {B leaves: only B's keys move};
+\node[ocRed] at (3.5,1.7) {keys};
+\draw[->,ocRed!70] (3.2,1.55) -- (2.0,1.1);
+\end{tikzpicture}
+
+\omcaption{Compare a consistent hash ring before and after a worker leaves: each key, a short red mark, belongs to the next worker point anticlockwise; when B leaves, its keys pass to the next point along, and every other key stays where it was. A schematic.}\label{fig:inf:routing-and-multi-model-serving:ring}
+\end{omfigure}
+
+\section{Many models, few machines}
+
+A service rarely runs one model. Each model needs workers that hold its weights, and moving a worker from one model to another means loading the other's weights first. On the laptop, the cost of a \omterm{def:inf:routing-and-multi-model-serving:coldstart}{cold start} for BASE and the small model, in a fresh process, from a file already in the operating system's page cache:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s10_two_models.py}{1}{27}{A new file: a child program that times each stage of a \omterm{def:inf:routing-and-multi-model-serving:coldstart}{cold start}, importing torch, reading the weights, building the model, the first token.}\label{lst:inf:routing-and-multi-model-serving:coldchild}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s10_two_models.py}{28}{45}{The rest of the file: write each model's weights to a file, start five fresh processes on it, and print the medians.}\label{lst:inf:routing-and-multi-model-serving:cold}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s10_two_models.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: importing the library takes about a second; reading, building and the first token take milliseconds.}
+
+\begin{definition}[Cold start]\label{def:inf:routing-and-multi-model-serving:coldstart}
+A \emph{cold start}\index{cold start} is the time from deciding that a worker should serve a model to the worker writing that model's first token: starting the process, loading the libraries, reading the weights into the device's memory, and any warm-up, during which the worker serves nothing.
+\end{definition}
+
+For these small models the \omterm{def:inf:routing-and-multi-model-serving:coldstart}{cold start} is the import, about 1.2\,s, and the weights are nothing: 9\,ms for BASE's 3.8\,MB. At 6.7B the weights are 13.4\,GB, and the read takes 13.4\,GB divided by whatever the storage delivers, several seconds from a local disk that delivers a few gigabytes a second and far longer from a network store; then the copy to the GPU. The laptop measures the parts that do not grow with the model; the part that grows has to be computed from a bandwidth.
+
+\begin{definition}[Model pool]\label{def:inf:routing-and-multi-model-serving:pool}
+A \emph{model pool}\index{model pool} is a set of workers shared by several models, each worker holding one model at a time, with a rule that moves workers between models as demand shifts, paying a \omterm{def:inf:routing-and-multi-model-serving:coldstart}{cold start} at each move; its alternative is a static split, a fixed set of workers per model.
+\end{definition}
+
+Two models whose demand swings between 8 and 72 requests a second every ten minutes, in opposite phase, so that together they always ask for about 80. A static split must give each model enough workers for its own peak. A pool can move workers to whichever model is busy, if a move is quick compared with the swing. The pool's rule: route to the least loaded worker of the request's model; when even that one is full, stop sending anything to the least loaded worker of the other model and, once it is empty, load this model there:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s11_pool_size.py}{1}{24}{A new file: two models with demand in opposite phase, and least loaded for a static split.}\label{lst:inf:routing-and-multi-model-serving:pooltraces}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s11_pool_size.py}{25}{47}{The file continues: the pool's router, which drains a worker of the quiet model and loads the busy one there.}\label{lst:inf:routing-and-multi-model-serving:poolrouter}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s11_pool_size.py}{48}{76}{The rest of the file: the fewest workers that keep both models' tails within 0.45 s, split and pooled, for a load of 10 and of 60 seconds.}\label{lst:inf:routing-and-multi-model-serving:pool}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s11_pool_size.txt}{Exact: a static split needs 18 workers; a pool that loads a model in 10\,s needs 14; one that takes 60\,s needs the same 18 and never moves a worker.}
+
+With 10-second loads the pool serves both models on 14 workers where the split needs 18, and moves workers 20 times in twenty minutes. With 60-second loads the pool needs 18 as well: a worker that drains, then loads for a minute, arrives after the part of the swing it was moved for, and the search finds no smaller fleet where moving pays. Whether pooling saves machines depends on the ratio of the \omterm{def:inf:routing-and-multi-model-serving:coldstart}{cold start} to the time over which demand moves, not on either alone, and chapter~15 meets the same ratio when it adds machines rather than moving them.
+
+\section{Adapters}
+
+Book~9 trained low-rank adapters: a model's weight $W$ plus a product $BA$ of two thin matrices, a few thousandths of the model's size. A service with many customers can keep one base model and one adapter per customer. Here each adapter is a stand-in, a random rank-8 change of BASE's output head with the digest of the model it was made for; one worker serves a short list of requests from three customers and one without an adapter, putting each adapter in before its request and taking it out after:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s12_adapters.py}{1}{34}{A new file: stand-in adapters, putting one into the head after checking the model it was made for, taking it out by copying the saved head back.}\label{lst:inf:routing-and-multi-model-serving:adapters}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s12_adapters.py}{35}{59}{The rest of the file: each request's answer with its own adapter alone on a fresh model, then the worker serving the list in turn, and a parity check per request.}\label{lst:inf:routing-and-multi-model-serving:adapterrun}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s12_adapters.txt}{Exact: every request gets the answer its own adapter gives alone; the head ends equal to the base's, bit for bit.}
+
+\begin{definition}[Adapter hot swap]\label{def:inf:routing-and-multi-model-serving:hotswap}
+An \emph{adapter hot swap}\index{adapter hot swap} changes which adapter a running worker applies, between requests or between decode steps, without restarting the worker or reloading the base model; the adapter is either added into the base weights and later removed, or kept apart and applied to the rows that need it.
+\end{definition}
+
+The adapter changes the answer from its first token for one prompt and from the fourth or fifth for two others; for customer B's prompt it changes nothing in 24 tokens, which a weak adapter may do. Taking an adapter out by copying the saved head back, not by subtracting $BA$, returns the exact bits: a subtraction leaves the rounding of the addition behind (\cref{exo:inf:routing-and-multi-model-serving:6}).
+
+\begin{failure}{crashes}{An adapter made for another model}\label{brk:inf:routing-and-multi-model-serving:wrongmodel}
+Customer E's adapter was made on the small model:
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s13_wrong_model.py}{37}{40}{Add a customer whose adapter was made on the small model, and put it in.}\label{lst:inf:routing-and-multi-model-serving:wrong}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s13_wrong_model.txt}{Exact: the worker refuses the adapter, with both digests in the message.}
+The check compares the digest the adapter carries with the model the worker serves, and stops with both in the message. Without it the small model's adapter would still fail, with a shape error from the addition, since its matrices are 64 wide and BASE's head is 128. The dangerous case is the one with no shape error: an adapter trained on an earlier checkpoint of the same model fits exactly, applies silently, and gives answers nobody trained. The digest is what catches that one.
+\end{failure}
+
+\begin{failure}{wrong}{An adapter left in for the next request}\label{brk:inf:routing-and-multi-model-serving:leak}
+The worker forgets to take an adapter out after its request:
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s14_not_removed.py}{48}{52}{Delete the two lines of \cref{lst:inf:routing-and-multi-model-serving:adapterrun} that take each adapter out after its request.}\label{lst:inf:routing-and-multi-model-serving:leak}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s14_not_removed.txt}{Exact: the first request is right; from the second on, each answer carries the adapters of earlier customers, and the parity check fails.}
+Customer B's answer now carries A's adapter as well as B's, and the request without an adapter carries three; it changes from its first token. Nothing raises, every answer is fluent, and a latency dashboard is unchanged. One customer's fine-tuning reaching another's requests is a privacy failure as much as a quality one. Only the parity check, each request against its adapter alone, sees it.
+\end{failure}
+
+Adding the adapter into the head and taking it out serves one adapter at a time; requests for four customers then need four batches. The other way keeps the adapters apart and adds each row's own $BA$ to that row, so one batch holds them all:
+
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s15_adapter_batching.py}{1}{3}{Add two imports at the head of the file of \cref{lst:inf:routing-and-multi-model-serving:adapters}.}\label{lst:inf:routing-and-multi-model-serving:batchimport}
+\omcode{code/inference/14-routing-and-multi-model-serving/steps/s15_adapter_batching.py}{63}{102}{Add, at the end, a step of 8 rows for 4 customers three ways: no adapter, each row its own adapter by gathers, and one batch per adapter with swaps; and one swap in and out.}\label{lst:inf:routing-and-multi-model-serving:batching}
+\omoutput{code/inference/14-routing-and-multi-model-serving/outputs/s15_adapter_batching.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the mixed batch costs a little more than no adapter; a batch per adapter costs about four.}
+
+A swap takes a tenth of a millisecond, so swapping is not what costs: the four separate batches are, each paying the fixed cost of a step. The mixed batch pays one fixed cost and a little arithmetic per row. On a GPU the arithmetic per row is a gather and two thin products that need kernels written for mixed ranks and layouts, which is what S-LoRA and the engines that followed it ship (\cref{dat:inf:routing-and-multi-model-serving:adapters}). The router's part is to send a customer's requests where its adapter already sits, a second kind of affinity.
+
+\begin{dated}{2026-11}{Serving many adapters}\label{dat:inf:routing-and-multi-model-serving:adapters}
+Accessed 2026-11-07. S-LoRA (Sheng et al., 2024) keeps adapters in host memory and moves those of running requests to the GPU, manages adapter weights and keys and values in one paged pool, batches requests for different adapters with custom kernels, and reports thousands of adapters on one GPU and up to 4 times the throughput of HuggingFace PEFT and of vLLM's naive LoRA support. vLLM documents serving LoRA adapters next to the base model in one batch, with limits on the number of adapters held at once and on their rank, and endpoints to load and unload adapters at run time that it warns are a security risk outside a trusted environment.
+\end{dated}
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Measured on the laptop.} Round robin against the less loaded of two real workers, at one load: the 90th percentile of the time to the first token falls several-fold, the 99th is the laptop's 1.8-second pauses (\cref{lst:inf:routing-and-multi-model-serving:real}). A \omterm{def:inf:routing-and-multi-model-serving:coldstart}{cold start} of the small model and BASE, from the page cache (\cref{lst:inf:routing-and-multi-model-serving:cold}). One step with four adapters in one batch against a batch per adapter (\cref{lst:inf:routing-and-multi-model-serving:batching}).
+\item \textbf{Exact, in the simulator with public constants.} Every routing result: \omterm{def:inf:routing-and-multi-model-serving:herding}{herding}, two choices, \omterm{def:inf:routing-and-multi-model-serving:cacheaware}{cache-aware routing} with and without a bound, \omterm{def:inf:routing-and-multi-model-serving:affinity}{session affinity}, and the pool against the static split. The fleet is sixteen idealised A100 workers; real fleets add network delays, heterogeneous machines and failures, and the numbers here rank rules, they do not forecast a deployment.
+\item \textbf{Exact, by counting.} The sessions \omterm{def:inf:routing-and-multi-model-serving:consistent}{consistent hashing} moves.
+\item \textbf{Not measured here.} Any GPU, any real router's polling interval, a network store's read speed, and the published gains of Preble, SGLang and S-LoRA.
+\end{itemize}
+
+\begin{omsources}
+\item M.~Mitzenmacher, ``The \omterm{def:inf:routing-and-multi-model-serving:twochoices}{power of two choices} in randomized load balancing'', IEEE Transactions on Parallel and Distributed Systems 12(10), 2001, abstract read.
+\item M.~Mitzenmacher, ``How useful is old information?'', IEEE Transactions on Parallel and Distributed Systems 11(1), 2000, abstract read.
+\item D.~Karger, E.~Lehman, T.~Leighton, R.~Panigrahy, M.~Levine and D.~Lewin, ``\omterm{def:inf:routing-and-multi-model-serving:consistent}{Consistent hashing} and random trees'', STOC 1997, record only, not read.
+\item V.~Srivatsa, Z.~He, R.~Abhyankar, D.~Li and Y.~Zhang, ``Preble: efficient distributed prompt scheduling for LLM serving'', arXiv 2407.00023 v2, 2024, abstract and scheduling section read.
+\item Y.~Sheng, S.~Cao, D.~Li and others, ``S-LoRA: serving thousands of concurrent LoRA adapters'', arXiv 2311.03285 v3, 2024, abstract read.
+\item LMSYS blog, SGLang v0.4, 2024-12-04; vLLM documentation, LoRA adapters; both accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:routing-and-multi-model-serving:1}
+A router on stale loads can still count what it sent since its last read. Change \texttt{LeastLoaded} so that it adds one to a worker's number each time it sends it a request, and run the table of \cref{lst:inf:routing-and-multi-model-serving:stale} again (\texttt{ex1\_count\_sends.py}). Does \omterm{def:inf:routing-and-multi-model-serving:herding}{herding} go? Compare with two choices on the same numbers.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:routing-and-multi-model-serving:2}
+With the ring of \cref{lst:inf:routing-and-multi-model-serving:ring}, a seventeenth worker joins (\texttt{ex2\_join.py}). What share of 100\,000 sessions moves by modulo and by ring, and where do the moved sessions go? How even are the sixteen workers' shares of the sessions with 1, 10 and 100 points per worker?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:routing-and-multi-model-serving:3}
+A rank-8 adapter on the query, key, value and output matrices of every layer of the 6.7B model (32 layers, $d = 4\,096$) at 16 bits: how many parameters and bytes is it, how many fit in 1\,GB of a GPU's memory, and how long does one take to cross a host link of 25\,GB/s (\texttt{ex3\_adapter\_bytes.py})? Compare with the model's weights.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:routing-and-multi-model-serving:4}
+Generalise \texttt{TwoChoices} to $d$ random choices and run $d = 1$, 2, 3 and 4 on loads 0.5\,s old and on fresh loads, at 130 requests a second (\texttt{ex4\_d\_choices.py}). How much does each extra choice buy? Why does $d = 16$ on stale loads bring \omterm{def:inf:routing-and-multi-model-serving:herding}{herding} back?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:routing-and-multi-model-serving:5}
+Run round robin, the bounded router at 1.25 and \omterm{def:inf:routing-and-multi-model-serving:affinity}{session affinity} on fleets of 4, 8, 16 and 32 workers, with the session trace's rate scaled to the fleet (\texttt{ex5\_fleet\_size.py}). How does each router's hit rate change with the fleet's size, and why?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:routing-and-multi-model-serving:6}
+Replace \texttt{swap\_out} in \cref{lst:inf:routing-and-multi-model-serving:adapters} by a subtraction of $BA$ and serve 200 requests that each put in and take out a random customer's adapter (\texttt{ex6\_subtract.py}). How many of the head's numbers differ from the base's at the end, by how much at most, and do the answers of requests without an adapter change?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:routing-and-multi-model-serving:7}
+Find the smallest pool of \cref{lst:inf:routing-and-multi-model-serving:pool} for loads of 5, 10, 20, 30 and 45 seconds, and then with demand that swings every 20 minutes instead of 10 (\texttt{ex7\_pool\_lag.py}). State the rule that tells you whether a pool saves machines, in terms of the load time and the swing's period, and check it against your numbers.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:routing-and-multi-model-serving:8}
+Least loaded counts requests. Write a router that counts tokens instead, each request's prompt plus the output it has yet to write, as the router would estimate it, and compare the two on the trace of \cref{lst:inf:routing-and-multi-model-serving:realhead}, simulated with chapter~9's laptop constants and with the public ones (\texttt{ex8\_tokens.py}). When does counting tokens pay, and what does the router need to know that it may not?
+\end{exercise}
+
+\section{Problem: A fleet's router}
+
+\begin{problem}[{Weekend problem --- A fleet's router}]\label{pb:inf:routing-and-multi-model-serving:1}
+We go from the age of a router's information and the size of the fleet to a named result: the age past which least loaded does worse than round robin, as a number of requests per worker, and the 99th percentile against load for each rule at this trace; then we check the simulator at two workers against the laptop. \texttt{pb\_router.py} does each step.
+
+\medskip\noindent\textbf{Part I --- How stale is too stale.}
+\begin{enumerate}
+\item For fleets of 4, 16 and 64 workers, each receiving $130/16$ requests a second as in \cref{lst:inf:routing-and-multi-model-serving:rr}, find the age of the loads at which least loaded's 99th percentile passes round robin's. Give it in seconds, as the number of requests that reach the fleet in that time, and as that number per worker.
+\item Which of the three numbers varies least across the fleet sizes, and why?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The rules against load.}
+\begin{enumerate}[resume]
+\item For each rule of \cref{fig:inf:routing-and-multi-model-serving:load}, the 99th percentile at 60 to 145 requests a second with loads 0.1\,s old. Which rule would you deploy if you did not know the age of your loads?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The simulator against the laptop.}
+\begin{enumerate}[resume]
+\item With chapter~9's constants for BASE on this laptop, simulate the two workers and the trace of \cref{lst:inf:routing-and-multi-model-serving:real} under both rules. Compare the 50th and 90th percentiles with \cref{lst:inf:routing-and-multi-model-serving:real}'s output, and say which differences come from the model of the engine and which from the machine.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item State the rule of Part I with what it assumes: one read of all workers at once, no counting of the router's own sends, this trace's lengths and slots, Poisson arrivals.
+\item What would you measure in a real fleet to place it on \cref{fig:inf:routing-and-multi-model-serving:load}?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:routing-and-multi-model-serving:1}
+Your router sends each request to the least loaded replica, using loads it polls every second, and latency got worse when you switched from round robin. What happened, and what would you change?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:routing-and-multi-model-serving:2}
+Why does sampling two replicas at random and taking the less loaded do so well, and why not sample all of them?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:routing-and-multi-model-serving:3}
+You add prefix-cache-aware routing and the \omterm{def:inf:prompt-caching:hitrate}{cache hit rate} goes up while the tail latency explodes. Explain, and design the fix.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:inf:routing-and-multi-model-serving:4}
+Why \omterm{def:inf:routing-and-multi-model-serving:consistent}{consistent hashing} rather than a hash modulo the number of replicas for \omterm{def:inf:routing-and-multi-model-serving:affinity}{session affinity}? What does it not solve?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:routing-and-multi-model-serving:5}
+You serve twenty fine-tuned variants of one model. Compare a deployment per variant, a pool that loads variants on demand, and one base model with adapters. What decides between them?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:routing-and-multi-model-serving:6}
+How would you test that a multi-adapter server never applies one customer's adapter to another customer's request?
+\end{interviewq}

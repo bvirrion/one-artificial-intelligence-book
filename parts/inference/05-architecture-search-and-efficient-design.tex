@@ -1,0 +1,354 @@
+\chapter{Architecture Search and Efficient Design}\label{ch:inf:architecture-search-and-efficient-design}
+
+Train ten random shapes of the lab's GPT for thirteen seconds each and keep the best: 3.58 nats. \omterm{def:inf:architecture-search-and-efficient-design:halving}{Successive halving}, which trains sixteen shapes briefly and gives the rest of its compute to the survivors, finds the best of all 42 shapes, 3.44, for less compute than the ten. A weight-sharing \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet}, the trick that made searches cheap, ranks eight candidates almost exactly backwards. And the best shape of all sits at the edge of the space. A decade of architecture search left the field fewer searched architectures than design rules and habits of measurement, and this chapter finds out why on a laptop.
+
+\section{A search space of small GPTs}
+
+\begin{definition}[Neural architecture search, search space]\label{def:inf:architecture-search-and-efficient-design:nas}
+\emph{Neural architecture search}\index{neural architecture search} (NAS) chooses a network's shape automatically: it proposes candidate architectures, estimates how good each is, and keeps the best. The \emph{search space}\index{search space} is the set of architectures it may propose.
+\end{definition}
+
+The first well-known search, Zoph and Le's in 2017, used a recurrent network trained by reinforcement learning to write architecture descriptions, Book~4's policy gradient with the validation accuracy as reward. They trained 800 child networks at a time on 800 GPUs, each for 50 epochs, and the controller went through 12\,800 architectures before its CIFAR-10 result. Our search is smaller. Its space is the lab's GPT with four choices: width $d$ of 64, 96 or 128, 2 or 4 heads, 1 to 4 blocks, and a feed-forward layer 2 or 4 times as wide as the model, with a block of 64 tokens. A cap of 600\,000 parameters keeps every candidate trainable in seconds.
+
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s01_space.py}{1}{12}{A new file: the grid of \texttt{lab.nas}, its size under the cap, and the parameters and work per token of each shape.}\label{lst:inf:architecture-search-and-efficient-design:space}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s01_space.txt}{Twice the parameters is about twice the work per token; 4 heads cost the same as 2, so the table shows only 2.}
+
+Six shapes of 128 wide and 3 or 4 blocks are over the cap, which leaves 42 candidates from 105\,024 to 553\,536 parameters. The work per token is counted at a context of 32, the middle of a 64-token block: two operations per multiply-add of every matrix product, the token table excluded since it is a lookup, plus the attention scores and their weighted sum. That count is what papers usually report as FLOPs per token. It will matter in the next section how little it says.
+
+\section{Does a FLOP count predict the time?}
+
+A search that has to fit a laptop needs the time each candidate takes per token, and it is tempting to read it from the FLOP count, which costs nothing to compute. The listing measures it instead, with the cached generation of chapter~2, for seven shapes.
+
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s02_latency.py}{1}{32}{A new file: seven candidates, untrained, timed in turn while each generates 56 tokens.}\label{lst:inf:architecture-search-and-efficient-design:latency}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s02_latency.txt}{Measured on the laptop's Core Ultra 7 155H, one thread. The shapes with 4 blocks are the slowest, whatever their work per token.}
+
+\begin{failure}{wrong}{FLOPs as a latency proxy}\label{brk:inf:architecture-search-and-efficient-design:flops}
+Sort the table by FLOPs and read the time beside it. It does not follow. The wide shape of 128 with one block does 545\,kFLOP per token; the narrow one of 64 with four blocks does 494. A FLOP count would call them equal, or the second cheaper. The second takes two to three times as long. Don't guess why. Count what the model does per token.
+\omcodes{code/inference/05-architecture-search-and-efficient-design/steps/s03_count_ops.py}{6-9,26-53}{In the file of \cref{lst:inf:architecture-search-and-efficient-design:latency}, import the profiler, and replace the candidates and the loop: the two shapes of equal work, their operator calls per token, and the time per call.}\label{lst:inf:architecture-search-and-efficient-design:ops}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s03_count_ops.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the deep model makes almost three times as many PyTorch calls per token, and each call costs about ten microseconds whatever its size. The call counts are exact.}
+Every PyTorch call from Python pays a fixed price, the interpreter, the dispatcher, the allocation of its output, before any arithmetic. At these widths the arithmetic inside a call is a small part of that price, so the time follows the number of calls, and the number of calls follows the number of blocks. FLOPs count arithmetic. On this laptop, for these sizes, the time is mostly calls. On a GPU the same shapes would pay a kernel launch per call instead, Book~7, chapter~3, which is the same story with other constants.
+\end{failure}
+
+\begin{definition}[Latency predictor]\label{def:inf:architecture-search-and-efficient-design:predictor}
+A \emph{latency predictor}\index{latency predictor} estimates an architecture's time per input on given hardware from features of the architecture, fitted to a sample of measured candidates, so that a search can rank thousands of candidates without running each one.
+\end{definition}
+
+So a predictor for this laptop needs the number of blocks beside the FLOPs. The listing times all 42 candidates and fits both by least squares.
+
+\omcodes{code/inference/05-architecture-search-and-efficient-design/steps/s04_predictor.py}{4-6,23-42}{In the file of \cref{lst:inf:architecture-search-and-efficient-design:latency}, replace the candidates and the loop: time all 42, and fit the time to the FLOPs alone, then to the FLOPs and the number of blocks.}\label{lst:inf:architecture-search-and-efficient-design:predictor}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s04_predictor.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: FLOPs alone miss by about a quarter on average; adding the number of blocks brings the error to a few per cent, and each block costs as much time as several hundred thousand FLOPs.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5.4cm,xlabel={MFLOP per token, at a context of 32},ylabel={ms per generated token},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left]
+\addplot[only marks,mark=*,mark size=1.6pt,omDef,restrict expr to domain={\thisrow{layers}}{1:1}] table[x=mflop,y=ms]{figdata/inference/05-architecture-search-and-efficient-design/measured_latency.csv};
+\addplot[only marks,mark=square*,mark size=1.6pt,ocBlue,restrict expr to domain={\thisrow{layers}}{2:2}] table[x=mflop,y=ms]{figdata/inference/05-architecture-search-and-efficient-design/measured_latency.csv};
+\addplot[only marks,mark=triangle*,mark size=2pt,omProp,restrict expr to domain={\thisrow{layers}}{3:3}] table[x=mflop,y=ms]{figdata/inference/05-architecture-search-and-efficient-design/measured_latency.csv};
+\addplot[only marks,mark=diamond*,mark size=2pt,ocRed,restrict expr to domain={\thisrow{layers}}{4:4}] table[x=mflop,y=ms]{figdata/inference/05-architecture-search-and-efficient-design/measured_latency.csv};
+\legend{1 block,2 blocks,3 blocks,4 blocks}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Time per generated token against FLOPs per token for the 42 candidates, measured on the laptop's Core Ultra 7 155H, one thread. The candidates fall in bands by number of blocks: at equal FLOPs, more blocks take longer. Data: \texttt{bench\_nas.py}.}\label{fig:inf:architecture-search-and-efficient-design:flops}
+\end{omfigure}
+
+Two features and three coefficients, fitted to 42 measurements that took a few seconds, are a better guide to this machine than any FLOP count. That is the general lesson: a \omterm{def:inf:architecture-search-and-efficient-design:predictor}{latency predictor} is fitted, on the hardware that will run the model, to the features that cost time there. It is also only valid where it was fitted. \Cref{exo:inf:architecture-search-and-efficient-design:2} asks it about two shapes outside the space.
+
+\section{Random search as the bar}
+
+Before any clever search, the bar it has to clear: pick ten candidates at random, train each, and keep the best. \texttt{lab.nas} gives every candidate the same training compute, counted as 6 operations per parameter per token, so a model of twice the parameters gets half the steps. A budget of 1 is 200 steps of a model of 500\,000 parameters, about 13 seconds on one core here. Training runs once, in a pinned subprocess, and the result is cached, so the next steps reuse it.
+
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s05_random.py}{1}{11}{A new file: ten random candidates, each trained on the same budget, sorted by validation loss.}\label{lst:inf:architecture-search-and-efficient-design:random}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s05_random.txt}{The best of ten random picks is 64 wide with one block: 3.5785. The losses rise with size almost in order, and the smaller models took three to four times as many steps.}
+
+Smaller is better here, and the steps column says why. At equal compute a model of 121\,536 parameters takes 823 steps and one of 442\,080 only 226, and thirteen seconds of training is not enough for a large model to use its capacity. This is Book~6, chapter~19's compute-optimal question in miniature: at a fixed budget, the best model size depends on the budget, and a small budget wants a small model. Every ranking in this chapter is for this budget. A search at ten times the compute would find a different shape.
+
+\Cref{fig:inf:architecture-search-and-efficient-design:ranks} has all 42 candidates, trained once each at the full budget and at a quarter, to check the searches against. The best of the 42 is 3.4413: 64 wide, 2 heads, one block, a feed-forward of 2. It is the smallest shape in the space. When the winner sits on the edge of a \omterm{def:inf:architecture-search-and-efficient-design:nas}{search space}, the search has found the space's limit rather than the best model, and the next thing to try is beyond the edge, as \cref{exo:inf:architecture-search-and-efficient-design:4} does.
+
+\section{Searching by training less}
+
+Most of a search's cost is training candidates. The cheapest saving is to train each one less and hope the ranking holds. The listing trains the same ten on a quarter of the budget and compares the ranks.
+
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s06_proxy.py}{1}{18}{In the file of \cref{lst:inf:architecture-search-and-efficient-design:random}, add the same ten trained on a quarter of the budget, and replace the printing: both rankings side by side, and their rank correlations.}\label{lst:inf:architecture-search-and-efficient-design:proxy}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s06_proxy.txt}{The quarter budget ranks the ten well, Spearman 0.89, but it puts the full budget's third first: it favours models that learn fastest early.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=7cm,height=6.2cm,xlabel={rank after the full budget},ylabel={rank after a quarter},xmin=0,xmax=43,ymin=0,ymax=43,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,axis equal image]
+\addplot[gray,dashed,domain=0:43] {x};
+\addplot[only marks,mark=*,mark size=1.6pt,omDef] table[x=rank,y=rank_quarter]{figdata/inference/05-architecture-search-and-efficient-design/grid.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{All 42 candidates ranked after the full budget and after a quarter of it. The full budget's top two are the quarter's top two, swapped; in the middle, where many candidates lie within a few hundredths of each other, some move by more than ten places. Data: \texttt{fig\_nas.py}.}\label{fig:inf:architecture-search-and-efficient-design:ranks}
+\end{omfigure}
+
+A quarter of the budget for a ranking that agrees this well is a good trade. It is not free: the short runs favour shapes that learn fast early, so their winner is the full runs' third. Rank correlation measures the whole order, and a search only needs the top. Hyperband, by Li and colleagues, turns cheap partial training into a schedule, and reports more than ten times the speed of the Bayesian optimisation methods it was compared with. Its core is a simple rule.
+
+\begin{definition}[Successive halving]\label{def:inf:architecture-search-and-efficient-design:halving}
+\emph{Successive halving}\index{successive halving} trains many candidates on a small budget, keeps the better half, doubles the budget of the survivors, and repeats until one remains. Each round costs the same, so $2^k$ candidates cost $k + 1$ times the final budget.
+\end{definition}
+
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s07_halving.py}{1}{19}{A new file: 16 random candidates at an eighth of the budget, then the better half at twice the budget, down to one.}\label{lst:inf:architecture-search-and-efficient-design:halving}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s07_halving.txt}{Sixteen candidates, then eight, four and two: the last two are the best two of the whole grid, and the pick is the best of all 42, for 8 budgets in all.}
+
+Random search spent 10 budgets on its ten and found 3.5785. \omterm{def:inf:architecture-search-and-efficient-design:halving}{Successive halving} spent 8 and found 3.4413, the best of the 42. Its candidates are as random as random search's; it learns nothing about the space. What it changes is where the compute goes: little on candidates that are clearly bad, most on the few that are close. It works here because the short runs, as \cref{lst:inf:architecture-search-and-efficient-design:proxy} measured, rank well enough to keep the winner in the top half at every round. A candidate that starts slowly and finishes first would be dropped in the first round, and \cref{exo:inf:architecture-search-and-efficient-design:5} sees how far that can be pushed. Li and Talwalkar's paper file, below, shows the same pair, random search and early stopping, holding its own against much more elaborate methods.
+
+\section{Sharing weights among candidates}
+
+\begin{definition}[Supernet, weight-sharing search]\label{def:inf:architecture-search-and-efficient-design:supernet}
+A \emph{supernet}\index{supernet} is one network that contains every candidate of a \omterm{def:inf:architecture-search-and-efficient-design:nas}{search space} as a part: a candidate is evaluated by running only its part, with the supernet's weights. A \emph{weight-sharing search}\index{weight-sharing search} trains a supernet once and ranks candidates by their loss inside it, instead of training each one alone.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,box/.style={draw,minimum width=2.6cm,minimum height=0.55cm,align=center}]
+\node[box] (emb) at (0,0) {token + position};
+\node[box,fill=omDef!15] (b1) at (0,1) {block 1};
+\node[box,fill=omDef!8,dashed] (b2) at (0,2) {block 2 (if 2 layers)};
+\node[box] (head) at (0,3) {norm, head};
+\draw[->] (emb) -- (b1); \draw[->] (b1) -- (b2); \draw[->] (b2) -- (head);
+\begin{scope}[xshift=2.3cm,yshift=0.55cm]
+\foreach \i in {0,...,15} {
+  \pgfmathsetmacro{\shade}{\i<4 ? 70 : (\i<8 ? 50 : (\i<12 ? 32 : 16))}
+  \fill[omDef!\shade] (\i*0.2,0) rectangle ++(0.17,0.9);
+}
+\draw[decorate,decoration={brace,mirror}] (0,-0.08) -- (0.77,-0.08) node[midway,below=2pt] {64};
+\draw[decorate,decoration={brace,mirror}] (0,-0.6) -- (3.17,-0.6) node[midway,below=2pt] {256 hidden units};
+\node[above,align=center] at (1.6,0.95) {block 1's feed-forward layer:\\a subnet uses the first\\64, 128, 192 or 256 units};
+\end{scope}
+\draw[dotted] (b1.east) -- (2.25,1);
+\begin{scope}[xshift=8.9cm]
+\node[circle,draw,inner sep=1.5pt] (in) at (0,0.2) {$x$};
+\node[circle,draw,inner sep=1.5pt] (out) at (0,2.8) {$x'$};
+\node[box,minimum width=1.2cm] (o1) at (-1.5,1.5) {skip};
+\node[box,minimum width=1.2cm] (o2) at (0,1.5) {conv};
+\node[box,minimum width=1.2cm] (o3) at (1.5,1.5) {pool};
+\foreach \o/\w in {o1/$p_1$,o2/$p_2$,o3/$p_3$} { \draw[->] (in) -- (\o); \draw[->,ocRed] (\o) -- node[right,font=\scriptsize] {\w} (out); }
+\node[align=center] at (0,-0.75) {one DARTS edge: $x' = \sum_o p_o\, o(x)$,\\$p = \mathrm{softmax}(\alpha)$};
+\end{scope}
+\end{tikzpicture}
+
+\omcaption{Left: the \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} of \cref{lst:inf:architecture-search-and-efficient-design:super1}, a 64-wide GPT of two blocks whose subnets use one or both blocks and the first 64 to 256 units of each feed-forward layer; the first units, darkest, are trained by every subnet. Right: one edge of the DARTS network of \cref{lst:inf:architecture-search-and-efficient-design:darts1}, a mixture of three operations whose weights are learned.}\label{fig:inf:architecture-search-and-efficient-design:supernet}
+\end{omfigure}
+
+Training each candidate is what a search pays for. Share the weights, and it pays once. Our \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} is the 64-wide GPT of two blocks with a feed-forward layer of 256 units, \cref{fig:inf:architecture-search-and-efficient-design:supernet}. Its eight subnets use the first one or two blocks and the first 64, 128, 192 or 256 units of each feed-forward layer. Each training step draws one subnet at random and trains only its part, so the first units, which every subnet uses, are trained the most.
+
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s08_supernet.py}{1}{24}{A new file, part 1: the largest subnet's shape, the eight subnets, and the forward pass of one subnet with the \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet}'s weights.}\label{lst:inf:architecture-search-and-efficient-design:super1}
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s08_supernet.py}{25}{50}{Part 2: train the \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet}, one random subnet per step, then the loss of each subnet without retraining.}\label{lst:inf:architecture-search-and-efficient-design:super2}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s08_supernet.txt}{All eight subnets land within 0.024 of each other, the larger ones a little ahead.}
+
+\begin{failure}{wrong}{Ranks that weight sharing does not keep}\label{brk:inf:architecture-search-and-efficient-design:ranks}
+The \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet}'s order is what a \omterm{def:inf:architecture-search-and-efficient-design:supernet}{weight-sharing search} would act on: it would pick 2 blocks and 192 units. Check it against the truth, each subnet trained alone on \texttt{lab.nas}'s budget.
+\omcodes{code/inference/05-architecture-search-and-efficient-design/steps/s09_rank_collapse.py}{8-10,49-57}{In the file of \cref{lst:inf:architecture-search-and-efficient-design:super1}, import \texttt{trained} and the rank correlations, and replace the last lines: each subnet also trained alone on the budget, and the two rankings side by side.}\label{lst:inf:architecture-search-and-efficient-design:collapse}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s09_rank_collapse.txt}{The two rankings are nearly reversed: Spearman $-0.86$. Inside the \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} the largest subnets look best; trained alone on equal compute, the smallest are.}
+The \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} is right about the \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet}. Its subnets share 1\,200 steps, so each gets far more training than its own budget would buy, and when training is not scarce a larger subnet wins. Alone, at equal compute, a larger subnet gets fewer steps and loses. Weight sharing answered a different question from the one the search asked. Yu and colleagues measured the same disagreement on standard \omterm{def:inf:architecture-search-and-efficient-design:nas}{search spaces}: a Kendall $\tau$ of 0.195 between rankings with and without weight sharing in their convolutional space and $-0.004$ in their recurrent one, averaged over 10 runs. Ours is $-0.71$, on eight subnets and one run. Before trusting a \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet}, train a few of its candidates alone and compare the orders. The smallest subnet, one block and 64 units, a feed-forward of 1, scores 3.4089 alone: better than the grid's best, from a shape the grid does not contain.
+\end{failure}
+
+\begin{failure}{nolearn}{A \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} trained too fast}\label{brk:inf:architecture-search-and-efficient-design:fast}
+Weight sharing has a quieter failure. Train the same \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} at a rate 33 times higher, and add one line for comparison: the loss of a model that knows only how often each token occurs.
+\omcodes{code/inference/05-architecture-search-and-efficient-design/steps/s10_supernet_lr.py}{46-46,50-52}{In the file of \cref{lst:inf:architecture-search-and-efficient-design:super2}, replace the learning rate by 0.1, and add the loss of a model of token frequencies alone.}\label{lst:inf:architecture-search-and-efficient-design:fast}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s10_supernet_lr.txt}{Every subnet ends between 5.21 and 5.22, only 0.08 below a model of token frequencies; nothing errors.}
+The run finishes, the eight losses come out, and a search would pick the best of them. But all eight sit within 0.006 of each other and barely below the frequency model's 5.29: the \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} learned how often tokens occur and almost nothing else. The order among the eight is noise. A \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet}'s losses need a floor to be read against, the frequency model or a uniform guess at $\ln 528 = 6.27$, before their order means anything.
+\end{failure}
+
+\section{Differentiable search}
+
+\begin{definition}[Differentiable architecture search]\label{def:inf:architecture-search-and-efficient-design:darts}
+\emph{Differentiable architecture search}\index{differentiable architecture search} (DARTS) replaces the choice of one operation on each edge of a network by a weighted sum of all candidate operations, with weights $\mathrm{softmax}(\alpha)$, and learns $\alpha$ by gradient descent on the validation loss while the operations' own weights learn on the training loss. At the end each edge keeps its operation of largest $\alpha$.
+\end{definition}
+
+Our test of DARTS is a task where the right answer is known. Each sequence is 32 random tokens out of 16, and the target at each position is the token four places back. Each edge chooses among the identity, a causal convolution of width 3, which reaches two positions back, and a causal mean of three. With two edges in a row, only two convolutions reach four back, so of the nine networks exactly one should solve the task. Each search step first moves $\alpha$ down the loss on validation batches, then the weights down the loss on training batches, both with Adam: first-order DARTS.
+
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s11_darts.py}{1}{31}{A new file, part 1: the copy task and the three operations.}\label{lst:inf:architecture-search-and-efficient-design:darts1}
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s11_darts.py}{32}{59}{Part 2: a network whose two edges mix the operations by $\mathrm{softmax}(\alpha)$, or hold one each, and its loss and accuracy.}\label{lst:inf:architecture-search-and-efficient-design:darts2}
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s11_darts.py}{60}{90}{Part 3: the two updates of a search step, then the choice, and every one of the nine networks trained alone.}\label{lst:inf:architecture-search-and-efficient-design:darts3}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s11_darts.txt}{DARTS picks two convolutions, the only pair that solves the task. But $\alpha$ hardly moves: the convolution's share goes from a third to a half.}
+
+The pick is right, and here an exhaustive check is cheap: the nine networks trained alone confirm that two convolutions copy perfectly, a convolution and a mean almost (0.970), and anything with the identity stays at chance, 1 in 16. Two things are worth noticing. The decision rests on a margin, 0.49 against 0.25: the network trained during the search was a mixture, never the network it chose. And the identity, the operation without parameters, kept its quarter of the weight throughout. On this task it did not take over. \Cref{exo:inf:architecture-search-and-efficient-design:7} gives DARTS a task with several right answers.
+
+\begin{paperfile}{Liu, Simonyan and Yang, 2019, DARTS: Differentiable Architecture Search}\label{pap:inf:architecture-search-and-efficient-design:darts}
+\sfield{The problem} Searches by reinforcement learning or evolution treated the architecture as a discrete choice and trained thousands of candidates: 2\,000 GPU days for NASNet, 3\,150 for AmoebaNet, by the paper's own table.
+\sfield{The key idea} Relax the discrete choice to a continuous one. Each edge of a cell computes a softmax-weighted mixture of all candidate operations, so the validation loss is differentiable in the mixing weights $\alpha$, and the architecture can be learned by gradient descent alongside the weights.
+\sfield{The derivation} A bilevel problem: minimise $L_\text{val}(w^*(\alpha), \alpha)$ over $\alpha$, where $w^*(\alpha)$ minimises $L_\text{train}(w, \alpha)$. Solving the inner problem for every $\alpha$ step is too costly, so $w^*$ is approximated by one gradient step, $w - \xi \nabla_w L_\text{train}$; a finite difference avoids the second-derivative product. With $\xi = 0$ it is the first-order approximation, which is our listing: $\alpha$ simply descends the validation loss at the current weights.
+\sfield{What actually mattered} The cost: 1.5 GPU days first order and 4 second order on CIFAR-10, with test errors of 3.00\,\% and 2.76\,\%. The paper's own random baseline, the best of 24 random cells, reached 3.29\,\%. The authors also found that optimising $\alpha$ and the weights on the same data gave cells worse than random search, so the separate validation batches matter.
+\sfield{What superseded it} Its analysis rather than its rank: the same year, Li and Talwalkar and Yu and colleagues showed that well-tuned random search came close, and that weight sharing reorders candidates. Later variants of DARTS are not reproduced here.
+\sfield{A small reproduction} \Cref{lst:inf:architecture-search-and-efficient-design:darts1,lst:inf:architecture-search-and-efficient-design:darts3}: first order, two edges, three operations, a copy task, 1\,500 steps on one core. It picked the right pair, which the nine networks trained alone confirm, with $\alpha$ moving only from a third to a half. Their CIFAR-10 and Penn Treebank results were not reproduced.
+\end{paperfile}
+
+\section{A latency-aware objective}
+
+Loss alone picks the best model. A model for this laptop has to be fast too. MnasNet put the time measured on a real phone into the objective, rather than a FLOP count, which it calls an often inaccurate proxy. We do the same with the ten candidates of \cref{lst:inf:architecture-search-and-efficient-design:random}: their losses, their measured times, the candidates that no other beats on both, and the pick of loss plus $\lambda$ times the log of the time.
+
+\omcodes{code/inference/05-architecture-search-and-efficient-design/steps/s12_objective.py}{1-8,27-39}{In the file of \cref{lst:inf:architecture-search-and-efficient-design:latency}, replace the candidates and the loop: the ten random candidates, their losses and times, the Pareto front, and three values of $\lambda$.}\label{lst:inf:architecture-search-and-efficient-design:objective}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s12_objective.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the most accurate of the ten is also the fastest, so the front has a single point, and no value of $\lambda$ changes the pick.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5.4cm,xlabel={ms per generated token},ylabel={validation loss},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left]
+\addplot[only marks,mark=*,mark size=1.6pt,omDef,restrict expr to domain={\thisrow{layers}}{1:1}] table[x=ms,y=loss]{figdata/inference/05-architecture-search-and-efficient-design/measured_latency.csv};
+\addplot[only marks,mark=square*,mark size=1.6pt,ocBlue,restrict expr to domain={\thisrow{layers}}{2:2}] table[x=ms,y=loss]{figdata/inference/05-architecture-search-and-efficient-design/measured_latency.csv};
+\addplot[only marks,mark=triangle*,mark size=2pt,omProp,restrict expr to domain={\thisrow{layers}}{3:3}] table[x=ms,y=loss]{figdata/inference/05-architecture-search-and-efficient-design/measured_latency.csv};
+\addplot[only marks,mark=diamond*,mark size=2pt,ocRed,restrict expr to domain={\thisrow{layers}}{4:4}] table[x=ms,y=loss]{figdata/inference/05-architecture-search-and-efficient-design/measured_latency.csv};
+\addplot[only marks,mark=o,mark size=4pt,thick,black,restrict expr to domain={\thisrow{front}}{1:1}] table[x=ms,y=loss]{figdata/inference/05-architecture-search-and-efficient-design/measured_latency.csv};
+\legend{1 block,2 blocks,3 blocks,4 blocks,Pareto front}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Validation loss against the time per generated token for all 42 candidates, measured on the laptop's Core Ultra 7 155H, one thread. Loss and time rise together, and the front, the candidates no other beats on both, is the single point at the lower left. Data: \texttt{bench\_nas.py}.}\label{fig:inf:architecture-search-and-efficient-design:pareto}
+\end{omfigure}
+
+At this budget loss and time agree. A small model is both better trained and faster, so there is no trade to make, and the latency term never changes the pick. \Cref{fig:inf:architecture-search-and-efficient-design:pareto} shows the same over all 42 candidates. A latency term matters only where the two disagree: at a training budget large enough for bigger models to win, or on hardware where a shape that does more work runs faster. The objective was right; the space and the budget made it idle. That is worth knowing before paying for a latency-aware search.
+
+The last check is the one every search result needs: is the winner's lead larger than the noise of one training run? The listing trains the two pairs that decided this chapter's searches again, with two more seeds.
+
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s13_seeds.py}{1}{14}{A new file: the top two of the random search and the last two of the halving, each trained again with seeds 2 and 3.}\label{lst:inf:architecture-search-and-efficient-design:seeds}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s13_seeds.txt}{Every lead holds on all three seeds: the random winner's by 0.04 to 0.13, the 2-head finalist's by 0.006 to 0.015. One seed moved the random winner's loss by 0.057.}
+
+A search's winner can carry a winner's curse, a lead that shrinks on a rerun. There is none to show here: both leads held, three seeds of three. Two things are still worth taking from the table. A seed moves one loss by as much as 0.057, so the random winner's single-seed number, 3.5785, was its worst of three. And the 2-head finalist's lead, 0.006 at seed 1, is ten times smaller than that movement, yet it held at every seed. The seed fixes both the initial weights and the order of the batches, and two shapes that differ only in heads see the same batches, so much of the noise is shared and cancels in their difference, as it did for chapter~4's pruned and unpruned pair. Three seeds of three is still only a one-in-eight chance under no difference at all; a claim that 2 heads beat 4 here needs more seeds than that.
+
+\begin{paperfile}{Li and Talwalkar, 2019, Random Search and Reproducibility for Neural Architecture Search}\label{pap:inf:architecture-search-and-efficient-design:li}
+\sfield{The problem} NAS methods were compared with each other and with weak random baselines, with complex machinery whose parts were never tested separately, and with results that could not be rerun.
+\sfield{The key idea} Architecture search is a kind of hyperparameter search, where random search is known to be strong. So give random search the tools of hyperparameter search, early stopping and weight sharing, and use it as the baseline.
+\sfield{The derivation} None: an experimental paper. Random search with early stopping uses an asynchronous form of \omterm{def:inf:architecture-search-and-efficient-design:halving}{successive halving}; random search with weight sharing trains one \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} on randomly sampled architectures and ranks samples by their loss in it, much as our \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} does.
+\sfield{What actually mattered} The baselines. With about the compute of DARTS, random search with early stopping matched ENAS, a leading method: 56.4 against 56.3 test perplexity on Penn Treebank, 2.85\,\% against 2.89\,\% error on CIFAR-10. Random search with weight sharing did better still. And of the 12 NAS papers of 2018 onwards at three main conferences that they examined, none could be reproduced exactly, for lack of code, seeds or tuning details.
+\sfield{What superseded it} Benchmarks with every architecture of a space already trained, such as NAS-Bench-101, so that a search can be compared with random search for the price of a table lookup.
+\sfield{A small reproduction} \Cref{lst:inf:architecture-search-and-efficient-design:random,lst:inf:architecture-search-and-efficient-design:halving,lst:inf:architecture-search-and-efficient-design:seeds}: random search, \omterm{def:inf:architecture-search-and-efficient-design:halving}{successive halving} and a seed check on a 42-candidate space. Their benchmarks were not reproduced.
+\end{paperfile}
+
+\section{What has outlasted the search}
+
+What has lasted from all this? Not many searched architectures, but rules that a person can apply, some found by hand and some with a search's help. MobileNets were built by hand from \omterm{def:inf:architecture-search-and-efficient-design:separable}{depthwise separable convolutions} and scaled with two knobs. EfficientNet found a small network by search, then grew it with \omterm{def:inf:architecture-search-and-efficient-design:separable}{compound scaling}, a rule rather than a search. Language models share keys and values among query heads, Book~5, chapter~16, and route tokens to experts, Book~5, chapter~18. And the method has lasted: a random baseline, a cheap proxy checked against full runs, a budget fixed in advance, and NAS-Bench-101's tables of about 423\,000 architectures already trained, so that a search can be compared with random search for the price of a lookup.
+
+\begin{definition}[Depthwise separable convolution, compound scaling]\label{def:inf:architecture-search-and-efficient-design:separable}
+A \emph{depthwise separable convolution}\index{depthwise separable convolution} replaces a $k\times k$ convolution from $C$ channels to $C$ channels, $k^2C^2$ weights, by a $k\times k$ convolution of each channel alone, $k^2C$ weights, followed by a $1\times1$ convolution that mixes the channels, $C^2$ weights. \emph{Compound scaling}\index{compound scaling} grows a network's depth, width and input resolution together, by fixed ratios tied to one coefficient, instead of growing one of them alone.
+\end{definition}
+
+\omcode{code/inference/05-architecture-search-and-efficient-design/steps/s14_design_rules.py}{1}{21}{A new file: what each of four lasting design rules changes in BASE, from the lab's own modules.}\label{lst:inf:architecture-search-and-efficient-design:rules}
+\omoutput{code/inference/05-architecture-search-and-efficient-design/outputs/s14_design_rules.txt}{Exact: two key-value heads halve BASE's cache, one quarters it; sixteen experts multiply the feed-forward parameters by eight for the same work per token; a separable $3\times3$ convolution over 128 channels has 8.4 times fewer weights.}
+
+Each rule changes one cost and says which: the cache, the work per token, the weights. None needs a search over our 42 shapes to be applied, and each would need a measurement on the target machine to be trusted, chapters~2 and~3 for the cache and the weights. The chapter's searches agree with the field's experience. On this space, at this budget, random search came within 0.14 of the best for ten budgets, \omterm{def:inf:architecture-search-and-efficient-design:halving}{successive halving} found the best for eight, and weight sharing ranked backwards. Before searching, fix the budget, fit the latency on the machine, and measure the random baseline; often that is most of the answer.
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here, on one space and one budget.} At equal training compute the best of 42 shapes is the smallest, 3.4413; the ten random picks reach 3.5785 for 10 budgets; \omterm{def:inf:architecture-search-and-efficient-design:halving}{successive halving} finds the best for 8. A quarter of the budget ranks ten candidates with Spearman 0.89 but picks the third. A weight-sharing \omterm{def:inf:architecture-search-and-efficient-design:supernet}{supernet} ranks eight subnets with Spearman $-0.86$ against training alone, and at too high a rate it learns token frequencies only. First-order DARTS picks the one pair of operations that solves a copy task. Every winner's lead held on three seeds.
+\item \textbf{Measured, and only on this laptop.} The time per token follows the number of blocks more than the FLOPs: two shapes of near-equal FLOPs differ by two to three times, and their PyTorch calls per token by almost three. A predictor with the number of blocks cuts the error of FLOPs alone from about a quarter to a few per cent. The most accurate candidate is also the fastest.
+\item \textbf{Not measured here.} Searches at larger budgets, on GPUs, or over operations rather than sizes; the published searches' results.
+\end{itemize}
+
+\begin{omsources}
+\item B.~Zoph and Q.~V.~Le, ``\omterm{def:inf:architecture-search-and-efficient-design:nas}{Neural architecture search} with reinforcement learning'', 2017, arXiv 1611.01578, abstract and section~4.
+\item H.~Liu, K.~Simonyan and Y.~Yang, ``DARTS: \omterm{def:inf:architecture-search-and-efficient-design:darts}{differentiable architecture search}'', ICLR 2019, arXiv 1806.09055, read in full.
+\item L.~Li and A.~Talwalkar, ``Random search and reproducibility for \omterm{def:inf:architecture-search-and-efficient-design:nas}{neural architecture search}'', UAI 2019, arXiv 1902.07638, abstract and section~1.
+\item K.~Yu, C.~Sciuto, M.~Jaggi, C.~Musat and M.~Salzmann, ``Evaluating the search phase of \omterm{def:inf:architecture-search-and-efficient-design:nas}{neural architecture search}'', 2019, arXiv 1902.08142, abstract and sections~1 and~4.
+\item L.~Li, K.~Jamieson, G.~DeSalvo, A.~Rostamizadeh and A.~Talwalkar, ``Hyperband: a novel bandit-based approach to hyperparameter optimization'', JMLR 18, 2018, arXiv 1603.06560, abstract.
+\item M.~Tan et al., ``MnasNet: platform-aware \omterm{def:inf:architecture-search-and-efficient-design:nas}{neural architecture search} for mobile'', CVPR 2019, arXiv 1807.11626, abstract.
+\item A.~G.~Howard et al., ``MobileNets: efficient convolutional neural networks for mobile vision applications'', 2017, arXiv 1704.04861, abstract.
+\item M.~Tan and Q.~V.~Le, ``EfficientNet: rethinking model scaling for convolutional neural networks'', ICML 2019, arXiv 1905.11946, abstract.
+\item C.~Ying et al., ``NAS-Bench-101: towards reproducible \omterm{def:inf:architecture-search-and-efficient-design:nas}{neural architecture search}'', ICML 2019, arXiv 1902.09635, abstract.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:architecture-search-and-efficient-design:1}
+Count by hand the parameters of the candidate 96 wide with 3 blocks and a feed-forward of 4, and its FLOPs per token at a context of 32, as \texttt{lab.nas} counts them. Check both against \cref{lst:inf:architecture-search-and-efficient-design:space}'s output.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:architecture-search-and-efficient-design:2}
+Fit the predictor of \cref{lst:inf:architecture-search-and-efficient-design:predictor} on the 42 candidates, then use it for two shapes beyond the cap, 128 wide with 4 blocks and a feed-forward of 2 or 4. Measure both in the same rounds. How far off is the prediction, and why might a fitted predictor fail outside the range it was fitted on?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:architecture-search-and-efficient-design:3}
+From the two rank columns of \cref{lst:inf:architecture-search-and-efficient-design:proxy}'s output, compute Spearman's coefficient by hand, $1 - 6\sum d_i^2 / (n(n^2 - 1))$, and check 0.891. Then count the pairs of candidates that the two rankings order the same way, and those they order differently, and give Kendall's $\tau$ as their difference over the number of pairs.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:architecture-search-and-efficient-design:4}
+The best shape sits at the edge of the space. Train six shapes beyond it on the same budget, one block and 2 heads, widths 32, 48, 64 and 96, feed-forward multiples 1 and 2, and say where the best now lies. What would you change in the space?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:architecture-search-and-efficient-design:5}
+Run \omterm{def:inf:architecture-search-and-efficient-design:halving}{successive halving} on the 16 candidates of \cref{lst:inf:architecture-search-and-efficient-design:halving} keeping a quarter at each round instead of a half: 16 at a sixteenth of the budget, 4 at a quarter, 1 at the full budget. What does it cost, and does it still find the best?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:architecture-search-and-efficient-design:6}
+A common repair for weight sharing is to fine-tune each subnet alone for a few steps before ranking. Fine-tune each of the eight subnets of \cref{lst:inf:architecture-search-and-efficient-design:collapse} for 100 steps from the shared weights, at a tenth of the rate, and rank them again. Does the order now agree with training alone?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:architecture-search-and-efficient-design:7}
+Give DARTS a task with several right answers: a delay of 2, which one convolution reaches alone. Which pair does it pick, which pairs solve the task, and does it prefer the one with fewer parameters?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:architecture-search-and-efficient-design:8}
+How lucky was \cref{lst:inf:architecture-search-and-efficient-design:random}'s draw? From the cached losses of all 42 candidates, draw ten at random 10\,000 times and record the best of each draw. How often does a draw contain the best of the 42, or one of the top three? Compare with the exact probabilities, and with what \omterm{def:inf:architecture-search-and-efficient-design:halving}{successive halving} found for less compute.
+\end{exercise}
+
+\section{Problem: Search or don't}
+
+\begin{problem}[{Weekend problem --- Search or don't}]\label{pb:inf:architecture-search-and-efficient-design:1}
+We decide whether a search is worth its compute on this space and budget, from the table of all 42 candidates (\texttt{pb\_search.py} prints what it needs) to a named result, with seed noise as the floor.
+
+\medskip\noindent\textbf{Part I --- Budgets.}
+\begin{enumerate}
+\item What do exhaustive search over the 42, random search of 10 and the \omterm{def:inf:architecture-search-and-efficient-design:halving}{successive halving} of \cref{lst:inf:architecture-search-and-efficient-design:halving} cost, in budgets?
+\item What is the probability that 10 random picks out of 42 include the best? One of the top three?
+\item How many random picks give a 90\,\% chance of including the best, and what do they cost?
+\item \omterm{def:inf:architecture-search-and-efficient-design:halving}{Successive halving} from 32 candidates at a sixteenth of the budget, down to one at the full budget: how many rounds, and how many budgets?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Proxies.}
+\begin{enumerate}[resume]
+\item Which candidate wins at a quarter of the budget, and where does it rank at the full budget?
+\item With \cref{fig:inf:architecture-search-and-efficient-design:ranks}, would the best of the 42 survive the first round of a halving that started with all 42 at a quarter of the budget and kept half?
+\item Does a Spearman coefficient of 0.89 guarantee that the short runs find the winner? Use \cref{lst:inf:architecture-search-and-efficient-design:proxy}.
+\item Why do short runs favour small models here, and what does that mean for halving towards a much larger final budget?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Noise.}
+\begin{enumerate}[resume]
+\item A seed moved one loss by 0.057 in \cref{lst:inf:architecture-search-and-efficient-design:seeds}. Which gaps between consecutive candidates of the grid's top five are larger than that?
+\item The grid has 21 pairs of twins, the same shape with 2 or 4 heads. From \texttt{pb\_search.py}'s output, what does the spread of their gaps say about the noise of one run?
+\item Why do two candidates trained with the same seed differ by less noise than one candidate trained with two seeds?
+\item How many seeds of the same sign would a one-sided sign test need to reject ``no difference'' at 5\,\%?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The decision.}
+\begin{enumerate}[resume]
+\item Write the one-sentence answer to ``search or don't'' for this space and budget.
+\item At what compute does a search beat random picks on this space? Compare the budgets of question~3 with those of the halving.
+\item Name two changes that would make a search more worth its cost here, and one that would make it less.
+\item A paper reports that its searched architecture beats the best hand-designed one. List the four facts you would ask for.
+\item Without any search, which rule of \cref{lst:inf:architecture-search-and-efficient-design:rules} would you apply first to make BASE cheaper to serve, which would not make it cheaper, and why?
+\item Which numbers in your answers are exact for these trained models, which are measured on this laptop, and which are estimates?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, evals}]\label{iq:inf:architecture-search-and-efficient-design:1}
+A paper reports that an architecture found by search beats the best hand-designed one. What do you check before believing it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:architecture-search-and-efficient-design:2}
+Why is a FLOP count a poor predictor of latency, and how would you predict latency for a search instead?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:inf:architecture-search-and-efficient-design:3}
+What is weight sharing in architecture search, and how can its rankings mislead?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:inf:architecture-search-and-efficient-design:4}
+Explain \omterm{def:inf:architecture-search-and-efficient-design:darts}{differentiable architecture search}: what is relaxed, what is optimised on which data, and how the final architecture is chosen.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, infra}]\label{iq:inf:architecture-search-and-efficient-design:5}
+How does \omterm{def:inf:architecture-search-and-efficient-design:halving}{successive halving} save compute in a search, and when can it drop the best candidate?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:architecture-search-and-efficient-design:6}
+You need a model twice as fast at the same quality for a latency target. Would you run an architecture search? What would you do first?
+\end{interviewq}

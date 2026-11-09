@@ -1,0 +1,444 @@
+\chapter{Sharding the Model}\label{ch:dt:sharding-the-model}
+
+\omterm{def:dt:data-parallelism:dp}{Data parallelism} keeps a whole copy of the model on every worker, with its gradients and its optimiser's state. Four workers, four copies. This
+chapter counts the bytes, then removes the copies one kind at a time, on the \omterm{def:dt:collectives-from-scratch:collective}{collectives} of chapter~2: first the optimiser's state, then the
+gradients, then the weights themselves. Then it cuts single layers across ranks, and finally drops activations and computes them again. Everything
+here is counted, not timed: a count is exact on any machine, and the laptop has no device memory to run out of. Two of the mistakes on the way
+train without complaint, and one of them changes no number but the one you meant to save.
+
+\section{What memory holds in training}\label{sec:dt:sharding-the-model:memory}
+
+From here on the model is the GPT of Book~5 with four blocks of width 64 and two heads, 268\,672 parameters, on windows of 64 tokens. A training step
+holds four kinds of bytes: the weights, their gradients, Adam's two moments for each weight, and what autograd keeps from the forward pass for the
+backward pass, the activations. The first three can be read off the tensors. The fourth we count with a hook that autograd calls on every tensor it
+saves; a tensor that shares its storage with another is counted once, and the weights, which autograd also saves, are left out.
+
+\omcode{code/distributed/04-sharding-the-model/steps/s01_ledger.py}{1}{36}{A new file: the GPT of Book~5 and a counter of the bytes that autograd saves for the backward pass.}\label{lst:dt:sharding-the-model:saved}
+\omcode{code/distributed/04-sharding-the-model/steps/s01_ledger.py}{37}{60}{The ledger of one step on 8 windows, against the formula of Book~5.}\label{lst:dt:sharding-the-model:ledger}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s01_ledger.txt}{Counted on one process: weights and gradients match the formula; Adam's state is 212 bytes over it; the activations are 16\,\% under it.}
+
+The activations are the largest item by far: 10.8\,MB against 4.3\,MB for everything else, at only 8 windows. The formula of Book~5 counts every
+intermediate result. Autograd keeps only those its backward pass reads: not the attention scores before the softmax, for instance, since the softmax's
+derivative needs only its output. The weekend problem finds the exact list. Adam's 212 extra bytes are its step counters, one 4-byte tensor per
+parameter tensor (\cref{exo:dt:sharding-the-model:1}).
+
+Now the same ledger per rank under \omterm{def:dt:data-parallelism:dp}{data parallelism}. Every rank keeps the weights, the gradients and Adam's state; only the activations shrink,
+since each rank's slice of the global batch of 8 is smaller.
+
+\omcodes{code/distributed/04-sharding-the-model/steps/s02_ddp_total.py}{2-3,53-59}{Change the imports and the end of the file of \cref{lst:dt:sharding-the-model:ledger}: the ledger of one rank at 1, 2 and 4 ranks, on its slice of the global batch.}\label{lst:dt:sharding-the-model:ddptotal}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s02_ddp_total.txt}{Counted. The copies cost 4.3\,MB on every rank whatever the world; four ranks hold 28.0\,MB where one process held 15.1\,MB.}
+
+Four ranks hold 28.0\,MB between them to train what one process trained in 15.1\,MB. The activations divide, the 4.3\,MB of copies does not: at
+four ranks it is 61\,\% of what a rank holds, and with more ranks or a larger model it is all of it. A model whose weights, gradients and optimiser
+state do not fit one device cannot be trained by \omterm{def:dt:data-parallelism:dp}{data parallelism} at all, however many devices there are.
+
+\begin{definition}[Model parallelism]\label{def:dt:sharding-the-model:mp}
+\emph{Model parallelism}\index{model parallelism} is any scheme in which no worker holds the whole model's state: weights, gradients or optimiser state
+are split across workers, which then exchange what they need while computing.
+\end{definition}
+
+\section{Shard the optimiser}\label{sec:dt:sharding-the-model:opt}
+
+Adam's update of a weight reads only that weight, its gradient and its own two moments. So the update can be split: rank $r$ updates a quarter of the
+weights and keeps the moments of that quarter only. Each rank needs the mean gradient of its quarter, which is what a \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} gives, and then
+every rank needs every updated weight, which is what an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} gives. A \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} followed by an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} is how the \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} of
+chapter~2 worked, so the bytes sent should not change.
+
+We shard by units: the two embeddings together, each block, then the last norm with the head. Each unit's parameters are flattened into one vector,
+padded with zeros so that it splits into equal slices, and the parameters become views of it. Rank $r$'s slice of each vector is a view too, so Adam,
+updating the slice, updates the weights in place. The first and last module of each unit will matter in the third stage.
+
+\omcodes{code/distributed/04-sharding-the-model/steps/s03_opt_sharded.py}{1-12,23-36}{Change the imports and constants of \cref{lst:dt:sharding-the-model:ddptotal}, and add the units and the padding.}\label{lst:dt:sharding-the-model:units}
+\omcode{code/distributed/04-sharding-the-model/steps/s03_opt_sharded.py}{39}{72}{Add the first part of \texttt{Zero}: the slices, the optimiser on the slices only, and the \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} of each unit's gradients.}\label{lst:dt:sharding-the-model:zeroinit}
+\omcodes{code/distributed/04-sharding-the-model/steps/s03_opt_sharded.py}{73-105}{Add the step, which ends with an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} of every updated slice, a record of the most bytes held, and the worker.}\label{lst:dt:sharding-the-model:zerostep}
+\omcode{code/distributed/04-sharding-the-model/steps/s03_opt_sharded.py}{108}{126}{Replace the end of the file: run four ranks and print what a rank held at most, and what it sent.}\label{lst:dt:sharding-the-model:zerorun}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s03_opt_sharded.txt}{Counted, at four ranks over three steps. Adam's state is a quarter of \cref{lst:dt:sharding-the-model:ledger}'s; the four ranks agree.}
+
+Adam's state per rank fell from 2\,149\,588 to 537\,368 bytes, a quarter plus the step counters. The rank sent 1\,612\,032 bytes a step:
+$\frac{3}{4}$ of the 1\,074\,688 bytes of the weights in the \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} and as much again in the \omterm{def:dt:collectives-from-scratch:allgather}{all-gather}, $2 \cdot \frac{P-1}{P}$ times the
+model, which is what a \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} of the gradients sends (chapter~2). This is the first stage of ZeRO, in the paper below.
+
+\section{Shard the gradients}\label{sec:dt:sharding-the-model:grads}
+
+In stage 1 a rank still holds the whole gradient until the end of the backward pass, then keeps a quarter of it. Gradients become complete unit by unit,
+from the head down, as chapter~3 saw. So \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} each unit as soon as its last parameter's gradient arrives, keep the slice, and free the rest.
+A counter per unit says when it is complete.
+
+\omcodes{code/distributed/04-sharding-the-model/steps/s04_grad_sharded.py}{12-12,48-48,62-67,73-81}{Change \texttt{Zero} of \cref{lst:dt:sharding-the-model:zeroinit,lst:dt:sharding-the-model:zerostep} at these lines: at stage 2, \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} each unit as soon as its gradients are complete.}\label{lst:dt:sharding-the-model:grads}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s04_grad_sharded.txt}{Counted. Stage 2 holds 380\,992 bytes of gradients at most, against the whole 1\,074\,688; it sends the same bytes and trains the same weights.}
+
+The most gradient bytes held at once fell to 380\,992: every rank's slices, 268\,672, and part of one unit still in progress. The weights are bit for
+bit those of stage 1: the same sums in the same order, only earlier.
+
+\section{Shard the weights}\label{sec:dt:sharding-the-model:weights}
+
+The weights are the last copy. A unit's weights are needed whole during its forward pass and again during its backward pass, and at no other time.
+So at stage 3 a rank keeps only its slices; a hook before each unit's forward \omterm{def:dt:collectives-from-scratch:allgather}{all-gathers} the unit, and a hook after it frees the unit's storage. The
+parameters keep their shapes, so the model's code does not change.
+
+Autograd is in the way: it saves weights for the backward pass, and a saved weight keeps its storage alive. We give autograd a pair of hooks. Packing
+a saved tensor that lives in a gathered unit stores a note instead of the tensor: which unit, and where in it. Unpacking the note in the backward pass
+gathers the unit again if it is gone. Once a unit's gradients are reduce-scattered, its weights are freed again.
+
+\omcodes{code/distributed/04-sharding-the-model/steps/s05_weights_sharded.py}{1-1,13-13,43-58,82-83,92-94}{Change \texttt{Zero} of \cref{lst:dt:sharding-the-model:grads}: at stage 3, the slices are copies, and hooks gather each unit before its forward pass and free it after.}\label{lst:dt:sharding-the-model:weightsinit}
+\omcodes{code/distributed/04-sharding-the-model/steps/s05_weights_sharded.py}{106-133,143-150}{Add the gather, the release and the two hooks that let autograd save a note instead of a weight, and run the forward pass inside them.}\label{lst:dt:sharding-the-model:weights}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s05_weights_sharded.txt}{Counted. Stage 3 holds 467\,584 bytes of weights at most: the slices and one block. It sends 43\,\% more, and trains the same weights again.}
+
+At most 467\,584 bytes of weights: the slices, 268\,672, and one block of 49\,728 parameters. The total a rank holds is 1.39\,MB against 4.30\,MB under
+\omterm{def:dt:data-parallelism:dp}{data parallelism}. The price is bytes sent: each unit is gathered twice, once for its forward pass and once for its backward pass, so a step sends three
+quarters of the model three times, less the embeddings, which nobody gathers twice: an embedding's backward pass needs the indices, not the table
+(\cref{exo:dt:sharding-the-model:7}). That is 2\,307\,456 bytes, 1.43 times stages 1 and 2; with no embeddings, 1.5 times.
+
+\begin{definition}[Fully sharded data parallelism]\label{def:dt:sharding-the-model:fsdp}
+\emph{Fully sharded data parallelism}\index{fully sharded data parallelism} (FSDP) is \omterm{def:dt:data-parallelism:dp}{data parallelism} in which each of $P$ ranks keeps $1/P$ of the
+weights, of the gradients and of the optimiser state; it \omterm{def:dt:collectives-from-scratch:allgather}{all-gathers} each unit of the model just before the unit computes, frees it after, and
+\omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatters} the unit's gradients. It is ZeRO's third stage.
+\end{definition}
+
+\begin{paperfile}{Rajbhandari, Rasley, Ruwase and He 2019, ``ZeRO: Memory Optimizations Toward Training Trillion Parameter Models''}\label{pap:dt:sharding-the-model:zero}
+\sfield{The problem} \omterm{def:dt:data-parallelism:dp}{Data parallelism} replicates the model states on every device, so the largest model it trains is set by one device's memory. \omterm{def:dt:sharding-the-model:mp}{Model parallelism} splits them, but cuts layers finely and communicates within each layer.
+\sfield{The key idea} Keep \omterm{def:dt:data-parallelism:dp}{data parallelism}'s computation and partition the model states instead of replicating them: the optimiser state, then the gradients, then the parameters, each fetched or reduced when it is needed. The authors were at Microsoft.
+\sfield{The derivation} With mixed-precision Adam a parameter costs 2 bytes of weights, 2 of gradients and $K = 12$ of optimiser state, 16 in all. Partitioning over $N_d$ devices gives $4\Psi + 12\Psi/N_d$, $2\Psi + 14\Psi/N_d$ and $16\Psi/N_d$ bytes: up to 4 times, 8 times and $N_d$ times less. A \omterm{def:dt:collectives-from-scratch:allreduce}{reduce-scatter} and an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} move what an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} moves, so the first two stages cost no extra communication; the third gathers the weights twice, 1.5 times.
+\sfield{What actually mattered} A 7.5-billion-parameter model needs 120\,GB per device with plain \omterm{def:dt:data-parallelism:dp}{data parallelism} and 31.4, 16.6 and 1.9\,GB with the three stages at $N_d = 64$. The paper's experiments ran the first two stages, with other optimisations, on up to 400 GPUs, and trained a 17-billion-parameter language model.
+\sfield{What superseded it} Nothing in the idea. Its third stage was implemented later, and PyTorch's FSDP, by its authors' account, is motivated by it, with a revised design.
+\sfield{A small reproduction} \Cref{lst:dt:sharding-the-model:units,lst:dt:sharding-the-model:grads,lst:dt:sharding-the-model:weights} on four CPU processes, with every byte counted, and in float32: there Adam costs 4, 4 and 8 bytes per parameter, so the first stage saves at most half. The large models and the throughput are not reproduced.
+\end{paperfile}
+
+Do the stages train the model of one process? We train 100 steps at two and at four ranks, record the most bytes held and the bytes sent, and compare
+the weights with one process on the whole batch.
+
+\omcodes{code/distributed/04-sharding-the-model/steps/s06_against_one.py}{12-12,151-152,167-191}{Change the file of \cref{lst:dt:sharding-the-model:weights}: 100 steps, every stage at two and at four ranks, against one process.}\label{lst:dt:sharding-the-model:againstone}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s06_against_one.txt}{Counted. Memory per rank falls with each stage and with more ranks; the three stages agree with each other, but differ from one process by 0.05 to 0.08.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.9cm},width=6.6cm,height=5.4cm,tick label style={font=\small},
+  label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,legend cell align=left]
+\nextgroupplot[xmode=log,log basis x=2,xmin=0.8,xmax=80,ymin=0,ymax=4.6,xtick={1,2,4,8,16,32,64},xticklabels={1,2,4,8,16,32,64},
+  xlabel={ranks},ylabel={MB per rank, without activations},legend style={font=\scriptsize,at={(0.98,0.98)},anchor=north east,fill=white,draw=none}]
+\addplot[omDef,thick,mark=*] table[x=world,y expr=\thisrow{ddp}/1e6]{figdata/distributed/04-sharding-the-model/memory.csv};
+\addplot[omThm,thick,mark=square*] table[x=world,y expr=\thisrow{stage1}/1e6]{figdata/distributed/04-sharding-the-model/memory.csv};
+\addplot[omStrat,thick,mark=triangle*] table[x=world,y expr=\thisrow{stage2}/1e6]{figdata/distributed/04-sharding-the-model/memory.csv};
+\addplot[black,thick,mark=diamond*] table[x=world,y expr=\thisrow{stage3}/1e6]{figdata/distributed/04-sharding-the-model/memory.csv};
+\addplot[omThm,densely dashed,domain=4:64,samples=40] {0.268672*(8 + 8/x)};
+\addplot[omStrat,densely dashed,domain=4:64,samples=40] {0.268672*(4 + 12/x)};
+\addplot[black,densely dashed,domain=4:64,samples=40] {0.268672*16/x};
+\legend{DDP,stage 1,stage 2,stage 3}
+\nextgroupplot[ybar,bar width=7pt,xmin=1.4,xmax=4.6,xtick={2,4},xlabel={ranks},ylabel={MB sent per rank and step},ymin=0,ymax=2.8,
+  legend style={font=\scriptsize,at={(0.03,0.98)},anchor=north west,fill=white,draw=none},legend columns=2]
+\addplot[fill=omDef!70,draw=omDef] table[x=world,y expr=\thisrow{ddp}/1e6]{figdata/distributed/04-sharding-the-model/sent.csv};
+\addplot[fill=omThm!70,draw=omThm] table[x=world,y expr=\thisrow{stage1}/1e6]{figdata/distributed/04-sharding-the-model/sent.csv};
+\addplot[fill=omStrat!70,draw=omStrat] table[x=world,y expr=\thisrow{stage2}/1e6]{figdata/distributed/04-sharding-the-model/sent.csv};
+\addplot[fill=gray!60,draw=black] table[x=world,y expr=\thisrow{stage3}/1e6]{figdata/distributed/04-sharding-the-model/sent.csv};
+\legend{DDP,stage 1,stage 2,stage 3}
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Left: what a rank holds at most for weights, gradients and Adam's state, counted at 1, 2 and 4 ranks in \cref{lst:dt:sharding-the-model:ddptotal,lst:dt:sharding-the-model:againstone}; the dashed lines continue the counts with the formulas of float32 Adam, $8\Psi + 8\Psi/P$, $4\Psi + 12\Psi/P$ and $16\Psi/P$ bytes, which are not measured. Right: bytes a rank sends per step, counted; DDP's bar is the \omterm{def:dt:collectives-from-scratch:ring}{ring all-reduce} of chapter~2, from its formula. Data: \texttt{fig\_all.py}.}\label{fig:dt:sharding-the-model:memory}
+\end{omfigure}
+
+The left of \cref{fig:dt:sharding-the-model:memory} shows the shape the formulas predict: each stage removes one copy, the first two level off at
+the weights and gradients they keep whole, and only the third keeps falling with more ranks. The right shows the price, paid by the third stage only.
+
+The difference from one process is another matter: 0.077 at two ranks, after 100 steps. It is not sharding. At two ranks, every stage's weights equal,
+bit for bit, those of one process that adds the gradients of two half batches, which is what the test checks; and that process differs from one process
+on the whole batch by the same 0.077. \Cref{exo:dt:sharding-the-model:4} follows the gap: it stays near $2 \times 10^{-5}$ for twenty steps, then
+grows, while the losses agree to four decimals. Chapter~3's smaller model stayed within a few millionths over the same 100 steps. A deeper model
+amplifies the order of a sum more, and chapter~6 asks when that matters.
+
+\section{The library's way}\label{sec:dt:sharding-the-model:library}
+
+PyTorch's version is \texttt{fully\_shard}. It is applied to modules from the bottom up, each block first, then the root, which collects what is left:
+here the embeddings, the last norm and the head. A parameter becomes a DTensor, a tensor that knows it is split across a mesh of ranks and holds only
+its rank's rows. We count the values that are whole while a block runs, and train three steps.
+
+\omcodes{code/distributed/04-sharding-the-model/steps/s07_fully_shard.py}{1-17,28-29}{Change the imports and constants of \cref{lst:dt:sharding-the-model:zerorun}, and replace the units and \texttt{Zero} by a fingerprint of a flat tensor.}\label{lst:dt:sharding-the-model:fsimports}
+\omcodes{code/distributed/04-sharding-the-model/steps/s07_fully_shard.py}{32-61,64-64,67-67,76-81}{Replace the worker and the end of the file: try the older wrapper, shard each block then the root, count what is whole while a block runs.}\label{lst:dt:sharding-the-model:fullyshard}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s07_fully_shard.txt}{At four ranks. The older wrapper refuses a machine without an accelerator; \texttt{fully\_shard} works, and a block runs with 119\,488 values whole.}
+
+Rank 0 holds rows 0 to 15 of a $64 \times 64$ matrix: FSDP in this version splits each parameter along its first dimension, where our units split one
+flat vector. While a block runs, 119\,488 values are whole: the block's 49\,728 and the root's 69\,760, which stays gathered from the embeddings to the
+head. The older \texttt{FullyShardedDataParallel} class refuses outright on this machine.
+
+\begin{failure}{wrong}{\texttt{fully\_shard} on the root alone}\label{brk:dt:sharding-the-model:rootonly}
+\omcodes{code/distributed/04-sharding-the-model/steps/s08_root_only.py}{40-44}{Change the worker of \cref{lst:dt:sharding-the-model:fullyshard}: shard the root only.}\label{lst:dt:sharding-the-model:rootonly}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s08_root_only.txt}{Counted. Same parameters, same shapes, same weights after three steps; but the whole model is gathered while a block runs.}
+Everything works, and the weights are those of \cref{lst:dt:sharding-the-model:fullyshard} to the bit. But the whole model is one unit, gathered
+whole before the forward pass, and at its peak a rank holds every weight and every gradient, as our stage 1 did. Nothing warns: the documentation
+says that users ``generally should not call \texttt{fully\_shard()} only on the topmost root module''. Only a count shows it.
+\end{failure}
+
+The weights live as slices, so looking at one takes a \omterm{def:dt:collectives-from-scratch:collective}{collective}. Printing the model's weights from rank 0 is a common line to write.
+
+\begin{failure}{hangs}{A gather on one rank only}\label{brk:dt:sharding-the-model:fulltensor}
+\omcodes{code/distributed/04-sharding-the-model/steps/s09_full_tensor.py}{4-4,58-66,82-83}{Change the end of the worker of \cref{lst:dt:sharding-the-model:fullyshard}: only rank 0 gathers the weights, then every rank meets at a barrier.}\label{lst:dt:sharding-the-model:fulltensor}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s09_full_tensor.txt}{On the laptop. Every rank fails after the 5\,s timeout of its group; with the default timeout, they would wait 30 minutes.}
+Rank 0 waits in an \omterm{def:dt:collectives-from-scratch:allgather}{all-gather} that no other rank joins; the others wait at a barrier that rank 0 never reaches. With our 5\,s timeout every rank
+raises the error that chapter~3 met, ``Timed out waiting 5000ms'' or a closed connection, depending on which rank gives up first. The fix is to
+gather on every rank, as \cref{lst:dt:sharding-the-model:fullyshard} did, and print on one.
+\end{failure}
+
+\section{Tensor parallelism}\label{sec:dt:sharding-the-model:tp}
+
+Sharding as above still computes each layer whole on one rank, after gathering it. The other way is to cut the computation of a layer across ranks,
+so that no rank ever holds the whole weight. A linear layer computes $y = xA$ with $A$ of size $d \times h$; cut $A$ into column blocks
+$[A_1, \dots, A_P]$, and rank $r$ computes $xA_r$, its own $h/P$ output features. PyTorch stores the weight as $A^\top$, so a column block of $A$
+is a block of rows of the weight.
+
+\begin{definition}[Tensor parallelism, column- and row-parallel layers]\label{def:dt:sharding-the-model:tp}
+In \emph{tensor parallelism}\index{tensor parallelism}, the weight matrices of a layer are split across ranks, and each rank computes with its block. A
+\emph{column-parallel layer}\index{column-parallel layer} splits $A$ by columns: each rank holds the whole input and computes a slice of the output
+features. A \emph{row-parallel layer}\index{row-parallel layer} splits $A$ by rows: each rank holds a slice of the input features and computes a partial
+output, and the partial outputs are summed by an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce}.
+\end{definition}
+
+\omcode{code/distributed/04-sharding-the-model/steps/s10_column.py}{1}{26}{A new file: every rank draws the same layer of $64 \to 256$ and computes its slice of the output features.}\label{lst:dt:sharding-the-model:column}
+\omcode{code/distributed/04-sharding-the-model/steps/s10_column.py}{27}{45}{\omterm{def:dt:collectives-from-scratch:allgather}{All-gather} the slices and compare with the whole layer, at two and four ranks.}\label{lst:dt:sharding-the-model:columnrun}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s10_column.txt}{Real, at two and four ranks: the gathered output is the layer's output, to rounding.}
+
+The products are the same products; a matrix product of another shape may add in another order, which is the $7 \times 10^{-7}$ at two ranks. The
+two kinds of layer chain without communication between them. A \omterm{def:dt:sharding-the-model:tp}{column-parallel layer} leaves each rank with a slice of the features, and a \omterm{def:dt:sharding-the-model:tp}{row-parallel
+layer} wants exactly that slice as its input, so the MLP of a transformer block, a linear map up, GELU, a linear map down, needs one \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} at its
+end. GELU applies to each feature alone, so it runs on the slices.
+
+In the backward pass the same block needs one \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} too, at its start: each rank's path contributes part of the gradient of the input, and the parts
+are summed. The Megatron-LM paper wraps the two in a pair of autograd functions, which we call \texttt{Copy} and \texttt{Sum}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=0.52cm,y=0.5cm]
+\node[draw,minimum width=1.2cm,minimum height=1.6cm,fill=omDef!10] (x) at (0,0) {$x$};
+\node[below=2pt of x,align=center] {whole,\\every rank};
+\node[draw,circle,inner sep=1.5pt] (f) at (4,0) {Copy};
+\node[above=3pt of f,align=center,font=\scriptsize] {forward: nothing\\backward: all-reduce};
+\foreach \r/\c in {0/omDef,1/omThm,2/omStrat,3/gray} {
+  \fill[\c!45] (7.5+0.6*\r,-1.6) rectangle (8.1+0.6*\r,1.6);
+}
+\draw (7.5,-1.6) rectangle (9.9,1.6);
+\node[align=center] at (8.7,-2.9) {$A$, by columns\\column-parallel};
+\node[draw,rounded corners] (g) at (12.4,0) {GELU};
+\foreach \r/\c in {0/omDef,1/omThm,2/omStrat,3/gray} {
+  \fill[\c!45] (15,1.6-0.8*\r) rectangle (18.2,0.8-0.8*\r);
+}
+\draw (15,-1.6) rectangle (18.2,1.6);
+\node[align=center] at (16.6,-2.9) {$B$, by rows\\row-parallel};
+\node[draw,circle,inner sep=1.5pt] (s) at (21,0) {Sum};
+\node[above=3pt of s,align=center,font=\scriptsize] {forward: all-reduce\\backward: nothing};
+\node[draw,minimum width=1.2cm,minimum height=1.6cm,fill=omDef!10] (y) at (25.4,0) {$y$};
+\node[below=2pt of y,align=center] {whole,\\every rank};
+\draw[->] (x) -- (f); \draw[->] (f) -- (7.5,0); \draw[->] (9.9,0) -- (g); \draw[->] (g) -- (15,0); \draw[->] (18.2,0) -- (s); \draw[->] (s) -- (y);
+\end{tikzpicture}
+
+\omcaption{The MLP of a block at four ranks, schematic. Rank $r$ holds the $r$-th colour: a block of columns of $A$ and the matching block of rows of $B$.
+Each rank computes $\mathrm{GELU}(xA_r)B_r$, a partial output; \texttt{Sum} adds the four. One \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} forward and one backward per MLP.}\label{fig:dt:sharding-the-model:tp}
+\end{omfigure}
+
+\omcodes{code/distributed/04-sharding-the-model/steps/s11_row.py}{16-43}{Change the file of \cref{lst:dt:sharding-the-model:columnrun}: \texttt{Copy} is the identity going forward and an \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} coming back; \texttt{Sum} is the reverse.}\label{lst:dt:sharding-the-model:copysum}
+\omcodes{code/distributed/04-sharding-the-model/steps/s11_row.py}{46-59,75-75,77-78}{Replace the worker and the end of the file: a column-parallel then a \omterm{def:dt:sharding-the-model:tp}{row-parallel layer}, against the whole block, forward and backward.}\label{lst:dt:sharding-the-model:row}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s11_row.txt}{Real. The block's output and all its gradients match the whole block to rounding, on every rank.}
+
+Every rank's slice of each weight gradient is the matching slice of the whole block's gradient, and every rank holds the whole input gradient,
+because \texttt{Copy}'s backward pass summed the parts. \Cref{exo:dt:sharding-the-model:5} removes it.
+
+\begin{paperfile}{Shoeybi, Patwary, Puri, LeGresley, Casper and Catanzaro 2019, ``Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism''}\label{pap:dt:sharding-the-model:megatron}
+\sfield{The problem} Models whose weights do not fit one device, trained without a new compiler or a new language.
+\sfield{The key idea} Split the first matrix of the MLP by columns, so that GeLU needs no synchronisation, and the second by rows; split attention by heads, each head's query, key and value on one device, and its output matrix by rows. The authors were at NVIDIA.
+\sfield{The derivation} Two conjugate operators: $f$, ``an identity operator in the forward pass and all reduce in the backward pass'', and $g$, the reverse. A transformer layer then needs ``only two \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduces} in the forward path and two in the backward path''. The input embedding is split along the vocabulary.
+\sfield{What actually mattered} An 8.3-billion-parameter model on 512 GPUs, 8-way model parallel, at 15.1 PetaFLOPs with 76\,\% scaling efficiency. And the random number rule of their appendix, below.
+\sfield{What superseded it} Nothing in the layer split. Korthikanti and coauthors later added sequence parallelism, which splits along the sequence the activations that \omterm{def:dt:sharding-the-model:tp}{tensor parallelism} leaves whole.
+\sfield{A small reproduction} \Cref{lst:dt:sharding-the-model:column,lst:dt:sharding-the-model:copysum,lst:dt:sharding-the-model:row} on two and four CPU processes, for the MLP only. Attention, the embeddings and the throughput are not reproduced.
+\end{paperfile}
+
+\section{Seeds in a sharded model}\label{sec:dt:sharding-the-model:seeds}
+
+Above, every rank drew the whole block from one seed and kept its slice. Drawing the whole block is the step a sharded model is meant to avoid, so
+each rank draws its own slice instead. The obvious way to make that reproducible is to seed every rank alike.
+
+\begin{failure}{wrong}{Every shard from one seed}\label{brk:dt:sharding-the-model:seed}
+\omcodes{code/distributed/04-sharding-the-model/steps/s12_tp_seed.py}{8-8,44-50,57-75,79-79,82-82,91-95}{Change the file of \cref{lst:dt:sharding-the-model:row}: draw each slice from the same seed, then train the block for 300 steps to fit another block's output.}\label{lst:dt:sharding-the-model:seed}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s12_tp_seed.txt}{Real, at four ranks. Sliced from one whole draw, the hidden layer has rank 256; from one seed per slice, 64, before and after training, and the loss is 0.0058 against 0.0003.}
+Every rank drew the same 64 rows, so the 256 hidden units are four copies of 64. Training cannot separate them: identical units receive identical
+gradients, so they take identical steps and stay copies. The block trains, its loss falls, and it is a block of width 64 that costs width 256.
+\end{failure}
+
+The rule follows from what should be the same and what should differ. Weights of a sharded layer must differ across its slices: draw the whole matrix
+from one seed and slice it, or give each slice a seed of its own. A random draw on data that every rank holds whole, such as dropout on the residual
+stream, must be the same on every rank, or the ranks compute different models. A draw on data that is split, such as dropout on the hidden units of
+the MLP, must differ. Megatron-LM keeps two generators for this: one seeded the same everywhere, one seeded uniquely per rank.
+
+\section{Activation checkpointing}\label{sec:dt:sharding-the-model:checkpointing}
+
+None of the above touches the largest item of \cref{lst:dt:sharding-the-model:ledger}, the activations. \omterm{def:dt:data-parallelism:dp}{Data parallelism} divides them by giving each
+rank less of the batch; \omterm{def:dt:sharding-the-model:tp}{tensor parallelism} divides those inside each block. The other way is not to keep them.
+
+\begin{definition}[Activation checkpointing]\label{def:dt:sharding-the-model:checkpointing}
+\emph{Activation checkpointing}\index{activation checkpointing} runs a segment of the network in the forward pass without saving its intermediate
+results, keeping only the segment's input, and runs the segment's forward pass again during the backward pass to recompute them.
+\end{definition}
+
+\omcodes{code/distributed/04-sharding-the-model/steps/s13_activation.py}{1-3,10-10,42-51,53-53,56-56,58-64,67-73}{Change the file of \cref{lst:dt:sharding-the-model:ddptotal}: write GPT's forward pass out, run each block under \texttt{checkpoint}, and count the saved bytes and time both passes.}\label{lst:dt:sharding-the-model:checkpoint}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s13_activation.txt}{Counted bytes, and times on the laptop. Checkpointing every block keeps 17\,\% of the bytes, takes about one and a half times as long, and gives the same gradients to the bit.}
+
+The saved bytes fell from 10.8 to 1.8\,MB: the four blocks' inputs, and what lies outside the blocks, mostly the log-probabilities of the head over 512
+tokens. During the backward pass one block's activations exist again while it is recomputed. The time rose by a factor of 1.69 in this run, and
+between 1.47 and 1.81 over six runs while other jobs shared the laptop. One more forward pass of the blocks would cost about a third of a step if a
+backward pass cost twice a forward pass; the rest we did not instrument. Chen and coauthors, who brought the idea from automatic differentiation to
+neural networks in 2016, cut $n$ layers into segments so that training needs $O(\sqrt{n})$ memory for the cost of one extra forward pass. Book~7
+treats rematerialisation in general.
+
+The second forward pass must compute what the first computed. With dropout inside the segment, that means the same mask.
+
+\begin{failure}{wrong}{A recompute with another mask}\label{brk:dt:sharding-the-model:rng}
+\omcode{code/distributed/04-sharding-the-model/steps/s14_activation_rng.py}{1}{23}{A new file: a block with dropout, checkpointed with and without the saved random state, against the plain block.}\label{lst:dt:sharding-the-model:rng}
+\omoutput{code/distributed/04-sharding-the-model/outputs/s14_activation_rng.txt}{Real. With the random state preserved, the gradients are those of the plain block; without it, they differ by about a fifth of the largest gradient.}
+With \texttt{preserve\_rng\_state=False}, the recompute draws a new mask, and the backward pass differentiates a function the forward pass never
+computed. The gradients are wrong by up to $1.5 \times 10^{-3}$ on a largest gradient of $6.8 \times 10^{-3}$, and nothing raises. The flag defaults to
+\texttt{True}; the documentation offers \texttt{False} to save the cost of storing and restoring the random state.
+\end{failure}
+
+\section{Which one when}\label{sec:dt:sharding-the-model:which}
+
+A fourth kind of \omterm{def:dt:sharding-the-model:mp}{model parallelism} splits the model by depth instead of width.
+
+\begin{definition}[Pipeline parallelism]\label{def:dt:sharding-the-model:pp}
+In \emph{pipeline parallelism}\index{pipeline parallelism}, each of $K$ ranks holds a consecutive group of layers, a stage; the batch is cut into $M$
+micro-batches, and each stage passes its activations to the next while it starts on the next micro-batch.
+\end{definition}
+
+A stage has nothing to do until the first micro-batch reaches it, and nothing at the end once the last has left; GPipe's analysis puts this idle time,
+the bubble, at $O\big(\frac{K-1}{M+K-1}\big)$ of the step, and found it negligible once $M \ge 4K$. We do not run a pipeline in this book.
+
+The schemes answer different shortages. \omterm{def:dt:data-parallelism:dp}{Data parallelism} needs the whole model state on each device and sends the gradients once a step. FSDP needs one
+unit gathered at a time and sends the weights twice and the gradients once, whatever the batch: a cost per parameter. \omterm{def:dt:sharding-the-model:tp}{Tensor parallelism} sends
+activations, twice per block forward and twice backward: a cost per token (\cref{exo:dt:sharding-the-model:8}). Megatron-LM kept its 8-way
+\omterm{def:dt:sharding-the-model:tp}{tensor parallelism} inside one server, where its GPUs had three times the bandwidth they had between servers. \omterm{def:dt:sharding-the-model:pp}{Pipeline parallelism} sends only activations at the stage boundaries, and pays in bubbles. \omterm{def:dt:sharding-the-model:checkpointing}{Activation checkpointing}
+sends nothing and pays in computation. Large runs combine them, and the weekend problem builds a budget from them.
+
+\begin{dated}{2026-11}{Sharding in PyTorch 2.14}\label{dat:dt:sharding-the-model:torch}
+In PyTorch~2.14 on a CPU-only machine, \texttt{fully\_shard} works over gloo, while the older \texttt{FullyShardedDataParallel} class refuses with
+``FSDP needs a non-CPU accelerator device''. \texttt{fully\_shard} splits each parameter along its first dimension as a DTensor, where the older class
+flattened a unit into one vector. \texttt{torch.utils.checkpoint} asks for \texttt{use\_reentrant} to be passed: its warning says that from
+version~2.9 leaving it out will raise, yet in 2.14 it still only warns. Names and defaults of this kind change between versions.
+\end{dated}
+
+\begin{omsources}
+\item S.~Rajbhandari, J.~Rasley, O.~Ruwase and Y.~He, ``ZeRO: memory optimizations toward training trillion parameter models'', arXiv:1910.02054, 2019.
+\item M.~Shoeybi et al., ``Megatron-LM: training multi-billion parameter language models using model parallelism'', arXiv:1909.08053, 2019.
+\item T.~Chen, B.~Xu, C.~Zhang and C.~Guestrin, ``Training deep nets with sublinear memory cost'', arXiv:1604.06174, 2016.
+\item V.~Korthikanti et al., ``Reducing activation recomputation in large transformer models'', arXiv:2205.05198, 2022.
+\item Y.~Huang et al., ``GPipe: efficient training of giant neural networks using pipeline parallelism'', arXiv:1811.06965, 2018.
+\item Y.~Zhao et al., ``PyTorch FSDP: experiences on scaling fully sharded data parallel'', arXiv:2304.11277, 2023.
+\item PyTorch 2.14 documentation: ``torch.distributed.fsdp.fully\_shard'' and ``torch.utils.checkpoint''.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:sharding-the-model:1}
+Adam's state in \cref{lst:dt:sharding-the-model:ledger} is 212 bytes over the formula, and 24 bytes over a quarter of it in \cref{lst:dt:sharding-the-model:zerorun}.
+Explain both numbers from the number of parameter tensors of the model and of \texttt{Zero}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:sharding-the-model:2}
+With $\Psi = 268\,672$ float32 parameters and $P = 4$, compute the bytes of weights, gradients and Adam state per rank that the formulas $8\Psi + 8\Psi/P$,
+$4\Psi + 12\Psi/P$ and $16\Psi/P$ predict, and compare them with the totals of \cref{lst:dt:sharding-the-model:weights}. Account for every difference.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:sharding-the-model:3}
+Derive the bytes sent per step in \cref{lst:dt:sharding-the-model:againstone}, at two and four ranks and for each stage, from the sizes of the units. Why is
+no padding sent?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:sharding-the-model:4}
+Run \texttt{exercises/same\_sums.py}, which trains one process on the whole batch, and on two halves and four quarters whose gradients it adds. Use it and the
+test of this chapter to explain the last column of \cref{lst:dt:sharding-the-model:againstone}. Why are four ranks not equal to four quarters?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:sharding-the-model:5}
+Run \texttt{exercises/tp\_partial.py}, which follows each rank's path through the block of \cref{lst:dt:sharding-the-model:row} alone. What would every rank
+hold as its input gradient if \texttt{Copy} were the identity in both directions, and what would go wrong one layer earlier?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:sharding-the-model:6}
+Run \texttt{exercises/every\_other.py}, which checkpoints two of the four blocks. Work out from its output how many bytes one block saves when it is not
+checkpointed, and what the most bytes kept at once would be during the backward pass, counting the recompute. Which two blocks would you choose, and does it matter here?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:sharding-the-model:7}
+Run \texttt{exercises/gathers.py}, which records which units stage 3 gathers in the forward and in the backward pass. Explain why the embeddings are not
+gathered again, and check the 2\,307\,456 bytes of \cref{lst:dt:sharding-the-model:weights}. Real implementations gather the next unit while the current one
+computes. What does that change in what a rank holds at most?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:sharding-the-model:8}
+Take one MLP of width $d$ and hidden width $4d$, with biases, at $P$ ranks, on a batch of $n$ tokens, everything in float32 and every \omterm{def:dt:collectives-from-scratch:collective}{collective} a ring.
+Count the bytes a rank sends per forward and backward pass under \omterm{def:dt:sharding-the-model:tp}{tensor parallelism}, as in \cref{fig:dt:sharding-the-model:tp}, and under FSDP of that
+MLP as one unit. For which $n$ are they equal at $d = 64$? What does the answer say about where each scheme belongs?
+\end{exercise}
+
+\section{Problem: The sharding budget}
+
+\begin{problem}[{Weekend problem --- The sharding budget}]\label{pb:dt:sharding-the-model:1}
+The inputs below are invented, and stated as such: a transformer of $L = 80$ layers of width $h = 10\,240$ with $a = 80$ heads, about $12Lh^2$ parameters,
+trained on sequences of $s = 2\,048$ tokens, one sequence per device ($b = 1$), on devices of $M = 80$\,GB, with mixed-precision Adam at 16 bytes per
+parameter. \texttt{exercises/budget.py} prints the numbers this problem asks for.
+
+\medskip\noindent\textbf{Part I --- The model state.}
+\begin{enumerate}
+\item Compute $\Psi$ and the model state in GB.
+\item Show that plain \omterm{def:dt:data-parallelism:dp}{data parallelism} cannot train this model on these devices, however many there are.
+\item For each of ZeRO's three stages, write the bytes per device as a part kept whole plus a part divided by $P$. Which stages can fit at all?
+\item For the stage that fits, find the smallest $P$ if activations took no memory.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The activations.}
+\begin{enumerate}[resume]
+\item Korthikanti and coauthors count $sbh(34 + 5as/h)$ bytes of activations per layer, at 16 bits with 1-byte dropout masks. Evaluate it, per layer and for the model.
+\item Show that stage 3 without checkpointing cannot fit, at any $P$.
+\item With every layer checkpointed, the device keeps each layer's input, $2sbh$ bytes, and one layer's activations during its recompute. Evaluate both.
+\item Add one gathered layer of weights and one of gradients at 16 bits, and find the smallest $P$. This is the sharding budget:
+$P \ge 16\Psi \big/ \big(M - \text{kept activations} - \text{one layer} - \text{gathered layers}\big)$.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- A measurement.}
+\begin{enumerate}[resume]
+\item Run \texttt{budget.py}'s first part, which counts what autograd saves for one block of this chapter's GPT, at $s = 64$, $b = 8$, $h = 64$, $a = 2$.
+\item List the tensors that block saves, using the hooks of \cref{lst:dt:sharding-the-model:saved}, and match each to a term of the formula.
+\item Our block has no dropout and runs in float32. Remove the dropout terms from the formula, convert it to 4-byte values, and show that it gives $4(16sbh + as^2b)$.
+\item The count is 8\,192 bytes over that. Find what the formula leaves out, and say whether it matters at $h = 10\,240$.
+\item Does the count support using the formula in Part II? Say what it does not check.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- \omterm{def:dt:sharding-the-model:tp}{Tensor parallelism} and 16 bits.}
+\begin{enumerate}[resume]
+\item With $t$-way \omterm{def:dt:sharding-the-model:tp}{tensor parallelism}, the same paper counts $sbh(10 + 24/t + 5as/(ht))$ per layer. Evaluate it at $t = 2$, 4 and 8 without checkpointing.
+\item With \omterm{def:dt:sharding-the-model:tp}{tensor parallelism} over $t$ and the gathered layer divided by $t$, for which $t$ does a run without checkpointing fit, and on how many devices in all?
+\item Mixed precision keeps 16-bit weights and gradients but 32-bit optimiser state. Why does the model state stay at 16 bytes a parameter rather than halve?
+\item Compare the two plans of Parts II and IV: one with checkpointing, one with \omterm{def:dt:sharding-the-model:tp}{tensor parallelism} over 8 and no recompute. What does each cost per step?
+\item Which assumption of this problem would you check first on a real cluster, and how?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, pretraining}]\label{iq:dt:sharding-the-model:1}
+What does each rank hold under DDP and under FSDP, and what does FSDP send that DDP does not?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:dt:sharding-the-model:2}
+Training a 7-billion-parameter model with Adam in mixed precision, how much memory do the weights, gradients and optimiser state take, before any activations?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:sharding-the-model:3}
+You wrapped your model in FSDP and peak memory did not move. What is the first thing you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining}]\label{iq:dt:sharding-the-model:4}
+When would you use \omterm{def:dt:sharding-the-model:tp}{tensor parallelism} rather than FSDP, and when \omterm{def:dt:sharding-the-model:pp}{pipeline parallelism} rather than either?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:dt:sharding-the-model:5}
+What does \omterm{def:dt:sharding-the-model:checkpointing}{activation checkpointing} cost, and how do you choose which layers to checkpoint?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:dt:sharding-the-model:6}
+In a tensor-parallel model, which random draws must be identical across ranks and which must differ? What goes wrong in each direction?
+\end{interviewq}

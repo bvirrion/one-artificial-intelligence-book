@@ -1,0 +1,38 @@
+# 2. PyTorch Tensors --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson, 15 pp
+- **Hook.** We save a ten-number slice of a tensor and the file is 4 MB, because the slice kept the whole storage alive (probe: 4,001,577 bytes for 10 floats).
+- **Sections.** A tensor is a header over a storage; Dtypes and what they cost; Shapes, and moving axes; Devices, on a machine with one; The memory a tensor really uses.
+- **Defines.** storage (of a tensor); dtype; device (of a tensor); contiguous tensor.
+- **Uses (defined elsewhere).** tensor (B1.8); view (of an array), array stride (ch. 1); broadcasting (B1.4); GPU, accelerator (B7.3, B7.4, reserved); float16, bfloat16, mixed precision (B7.6, reserved: show that the dtypes exist and their bytes; the theory is Book 7's).
+- **Listing arc.** s01 torch.tensor against torch.as_tensor against from_numpy: which share memory, shown by writing to one; s02 default dtypes: float32 for floats, int64 for integers; numpy's float64 surviving from_numpy; s03 .nbytes, .untyped_storage().nbytes(), a slice's two numbers; s04 torch.save of a slice against the same slice after .clone(): file sizes; s05 the digits of float32: 1e8+1, a running sum of 0.1, how many exact integers fit; s06 a table of dtypes with bytes and range; bfloat16 and float16 only named, with B7.6's pointer; s07 reshape, view, unsqueeze, squeeze, flatten on a batch of images, printing shapes; s08 permute against reshape on an NCHW batch: same shape, different pictures (see failures); s09 .is_contiguous, then the view crash, then .contiguous(); s10 devices: cpu, the real cuda error, the meta device for sizing a model without allocating it; s11 a device-mismatch crash staged with meta, which is honest on a machine with no GPU; s12 memory of a small MLP computed from its parameters, against RSS measured before and after (MEASURED); s13 torch.no_grad and requires_grad seen only as a memory fact; the mechanism waits for ch. 5
+- **Staged failures.** wrong: a saved slice keeps the whole storage alive (probe confirmed, 4 MB for 10 numbers); wrong: from_numpy shares memory, and an augmentation edits the dataset in place; crashes: .view on a permuted tensor (real message: view size is not compatible... at least one dimension spans across two contiguous subspaces); wrong: reshape where permute was meant scrambles the images with no error, and the model still trains to a worse score (measured here small, then again in ch. 16); crashes: torch.zeros(1, device='cuda') on this laptop (real message: Torch not compiled with CUDA enabled); and a meta/cpu mismatch (real message)
+- **Figures.** header and storage: two tensors over one buffer, offset, shape, strides (TikZ); NCHW and NHWC: which axis is which, and what reshape does to a picture (generated image, or a generated shape if that chapter must stay offline); chart: rounding error of a float32 running sum against float64
+- **Lab components.** none
+- **Data.** lab/images.py generated shapes for the picture; no download. CPU: all under 2 s per step. State plainly that this book runs with no GPU, and that Book 7 and the GPU tier take over there.
+- **Weekend problem.** The 40 GB checkpoint: a colleague's saved slices, labels and float64 leftovers. From a manifest, work out each tensor's true bytes, what each fix saves and the bytes per parameter of a model. Named result: the storage audit, the ratio of file size to the bytes the tensors can actually reach.
+- **Facts to verify.** PyTorch docs for this pinned version (torch 2.14): from_numpy sharing; torch.save and shared storage behaviour (Saving and loading tensors preserves views note); Tensor.view contiguity condition; Dated box: dtypes available and CUDA or other backends named in the docs at this version; torch.get_default_dtype is float32
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | from_numpy shares memory with the array | PyTorch 2.14 docs, torch.from_numpy | https://docs.pytorch.org/docs/2.14/generated/torch.from_numpy.html | 2026-11-05 | "The returned tensor and ndarray share the same memory." | section 2.1 |
+| F2 | as_tensor shares where possible; torch.tensor copies | PyTorch 2.14 docs | https://docs.pytorch.org/docs/2.14/generated/torch.as_tensor.html | 2026-11-05 | as_tensor: "sharing data and preserving autograd history if possible"; torch.tensor page: "by copying data" (https://docs.pytorch.org/docs/2.14/generated/torch.tensor.html) | section 2.1 |
+| F3 | torch.save stores storages and metadata separately, preserves views, and files can be reduced by cloning | PyTorch 2.14 docs, Serialization semantics | https://docs.pytorch.org/docs/2.14/notes/serialization.html | 2026-11-05 | "Saving and loading tensors preserves views"; "saves their storage objects and tensor metadata separately"; "can be reduced by first cloning the tensors" | failure saved slice |
+| F4 | torch.load uses weights_only=True by default since 2.6; it narrows the attack surface | same | https://docs.pytorch.org/docs/2.14/notes/serialization.html | 2026-11-05 | "Starting in version 2.6, torch.load will use weights_only=True if the pickle_module argument is not passed."; "narrows the surface of remote code execution attacks" | section 2.1 |
+| F5 | view's contiguity condition; contiguous() or reshape otherwise | PyTorch 2.14 docs, Tensor.view | https://docs.pytorch.org/docs/2.14/generated/torch.Tensor.view.html | 2026-11-05 | "it will not be possible to view self tensor as shape without copying it (e.g., via contiguous())"; "it is advisable to use reshape()" | failure .view |
+| F6 | Default floating dtype is float32; integer scalar int64 | PyTorch 2.14 docs, get_default_dtype; Tensor Attributes | https://docs.pytorch.org/docs/2.14/generated/torch.get_default_dtype.html | 2026-11-05 | "initial default for floating point is torch.float32"; "an integral non-boolean scalar operand has dtype torch.int64" (https://docs.pytorch.org/docs/2.14/tensor_attributes.html) | section 2.2 |
+| F7 | Device types and float formats named in the docs: cpu, cuda, mps, xpu, xla, meta; float16, bfloat16, 8-bit and 4-bit floats, some with limited support | PyTorch 2.14 docs, Tensor Attributes | https://docs.pytorch.org/docs/2.14/tensor_attributes.html | 2026-11-05 | "torch.float8_e4m3fn"; "torch.float4_e2m1fn_x2"; "Entries marked as shell dtypes have limited op and backend support."; device types cpu, cuda, mps, xpu, xla, meta | dat:dl:pytorch-tensors:backends |
+| F8 | Meta device records only metadata | PyTorch 2.14 docs, Meta device | https://docs.pytorch.org/docs/2.14/meta.html | 2026-11-05 | "records only metadata, but no actual data" | section 2.4 |
+
+## Changed from the brief
+
+- Hook probe 4,001,577 bytes; this version prints 4,001,499 with the file made in a temp dir, and the chapter quotes what prints.
+- Reshape-for-permute was planned as "still trains to a worse score". Measured: a small CNN loses 11 points on three seeds (permute 0.967-0.987, reshape 0.854-0.892) and an MLP loses nothing, since reshape is a fixed reordering. Printed both.
+- A meta model built with `nn.Linear(...).to("meta")` allocates first: real crash at 40 GB. The chapter uses `with torch.device("meta")`.
+- The memory step was planned with RSS for autograd, which was noise. It counts what `saved_tensors_hooks` keeps instead (exact), with RSS kept only for the model and backward.
+- Running-sum error is not a random walk: in each binade every addition makes the same rounding error (exercise 5).
+- Steps s03, s06, s07 print in a section order that differs from their numbers. All are new files, so no reader is affected.

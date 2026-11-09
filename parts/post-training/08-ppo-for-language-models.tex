@@ -1,0 +1,341 @@
+\chapter{PPO for Language Models}\label{ch:pst:ppo-for-language-models}
+
+Book~4 built PPO for CartPole and the pendulum (Book~4, ch.~11 and~13). This chapter hands it tokens instead. Most of the work is bookkeeping: which position predicts which token, which tokens count, which temperature a probability was computed at, where the reward is paid. Each piece of bookkeeping has a bug that does not crash. We stage three: one leaves the run learning with every number in its log slightly wrong, one makes it unlearn the task in 40 updates, and one makes its KL read $-16$ nats while the replies look fine. Then we measure the parts PPO adds to the plain policy gradient of \cref{ch:pst:rlhf-end-to-end}: a \omterm{def:pst:ppo-for-language-models:value}{value head}, per-token advantages, a penalty that holds the policy near where it started, and several epochs per batch. On replies of a few tokens, not all of them pay.
+
+\section{What is the state, what is the action}\label{sec:pst:ppo-for-language-models:state}
+
+\begin{definition}[Token action]\label{def:pst:ppo-for-language-models:action}
+In reinforcement learning on a language model, a \emph{token action}\index{token action} is the choice of one token. The state is the prompt and the reply so far, the policy is the model's distribution over the next token, and a reply is an episode that ends at the stop id.
+\end{definition}
+
+With that reading every part of Book~4 has a place. One reply to \texttt{3+4=?} is a short episode, and the next step prints it decision by decision.
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s01_decisions.py}{1}{17}{A new file: one reply sampled from \cref{ch:pst:rlhf-end-to-end}'s supervised pocket model, as a table of states, actions and log-probabilities.}\label{lst:pst:ppo-for-language-models:decisions}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s01_decisions.txt}{The reply \texttt{Sure!\ 7} is 8 decisions, all in the mask. Only two of them are uncertain: whether to start with \texttt{S}, at $-0.511$, and which digit, at $-0.130$. The other six cost at most 0.001 nats between them, and the reply's log-probability is $-0.644$.}
+
+\begin{omfigure}
+\small
+\begin{tabular}{@{}rllrc@{}}
+\toprule
+$t$ & state $s_t$ & action $a_t$ & $\log \pi(a_t \mid s_t)$ & in the mask \\
+\midrule
+0 & \texttt{3+4=?} & \texttt{S} & $-0.511$ & yes \\
+1--5 & \texttt{3+4=?S} \dots\ \texttt{3+4=?Sure!} & \texttt{u}, \texttt{r}, \texttt{e}, \texttt{!}, space & $-0.001$ to $-0.000$ & yes \\
+6 & \texttt{3+4=?Sure!\textvisiblespace} & \texttt{7} & $-0.130$ & yes \\
+7 & \texttt{3+4=?Sure!\textvisiblespace 7} & stop & $-0.000$ & yes \\
+\midrule
+& & & sum $-0.644$ & \\
+\bottomrule
+\end{tabular}
+\medskip
+
+\omcaption{One reply as an episode of \omterm{def:pst:ppo-for-language-models:action}{token actions}, from \cref{lst:pst:ppo-for-language-models:decisions}. Each state is the prompt and the reply so far; each action is the next token. The polite word is one decision and five formalities; the sum is one decision. A reward for the whole reply is earned only after the stop id.}\label{fig:pst:ppo-for-language-models:decisions}
+\end{omfigure}
+
+The table already says what is unusual about this episode. Almost every decision is certain, so almost every token's log-probability, and every gradient through it, is near zero. The decisions that matter are few, and nothing in the episode's shape says which ones they are. The reward comes once, at the end.
+
+A batch holds replies of different lengths, and \texttt{lab.gpt} has no padding mask, so the rollouts of \cref{ch:pst:rlhf-end-to-end} batch prompts of equal length and let each reply run to its stop id. After its stop id a row keeps writing the stop id, outside its mask.
+
+\begin{definition}[Response mask]\label{def:pst:ppo-for-language-models:mask}
+A \emph{response mask}\index{response mask} marks, in a batch of sampled replies, the \omterm{def:pst:ppo-for-language-models:action}{token actions} that belong to a reply: here every token up to and including its stop id. Losses, advantages and KL estimates are averaged over it and nothing else.
+\end{definition}
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s02_rollouts.py}{1}{17}{A new file: two replies to each of three prompts in one batch, each row's mask, and its log-probability inside and outside the mask.}\label{lst:pst:ppo-for-language-models:rollouts}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s02_rollouts.txt}{Six replies of 2 to 9 tokens share one tensor of 9 columns; \texttt{\#} is the stop id. Inside their masks the replies have log-probabilities from $-3.80$ to $-0.64$. Outside, the stop ids written after the stop add up to $-39.228$ on one row and $0.000$ on another.}
+
+The tokens after the stop are not decisions: the sampler wrote them, whatever the model said. Their log-probabilities are the model's opinion of a stop id after a stop id, which it was never trained on, and on some rows they are huge. Any sum that includes them is dominated by them.
+
+\section{Log-probabilities, recorded and recomputed}\label{sec:pst:ppo-for-language-models:logp}
+
+PPO's ratio compares the policy now with the policy that sampled the batch: $\rho_t = \pi_\theta(a_t \mid s_t) / \pi_\text{old}(a_t \mid s_t)$ (Book~4, ch.~11). The sampler records $\log \pi_\text{old}$ as it draws each token, and the update recomputes $\log \pi_\theta$ in one forward pass over the whole reply. The two must agree before the first step, or the ratio is wrong from its first line.
+
+\omcode{code/lab/rl_llm.py}{18}{27}{The recomputation of \texttt{lab/rl\_llm.py}: position $P-1+t$ of the prompt-and-reply sequence predicts action $t$, at the sampling temperature, with the sampling's forbidden ids masked.}\label{lst:pst:ppo-for-language-models:logp}
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s03_recompute.py}{1}{22}{A new file: 64 replies sampled at two temperatures, the recorded log-probabilities against the recomputed ones, and what PPO's two watch numbers say before any update.}\label{lst:pst:ppo-for-language-models:recompute}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s03_recompute.txt}{Recomputed at the temperature they were sampled at, the log-probabilities agree to $1.07 \times 10^{-6}$ and $1.91 \times 10^{-6}$. Sampled at 0.7 and recomputed at 1.0 they differ by up to 1.96; before any update, the approximate KL reads 0.0247 and the clip fraction 0.102.}
+
+Before an update the policy has not moved, so its approximate KL must be 0 and its clip fraction 0. With the two temperatures mixed, the approximate KL reads 0.0247, an ordinary value for a healthy PPO step, and a tenth of the tokens are already outside the clip range. The test that catches this costs nothing: recompute the old log-probabilities and compare them with the recorded ones before the first update, and assert a clip fraction of 0 on the first minibatch.
+
+The update itself, \texttt{ppo\_tokens}, wraps Book~4's clipped loss: per-token advantages, minibatches of whole replies, the mask in every mean.
+
+\omcode{code/lab/rl_llm.py}{103}{135}{Token-level PPO in \texttt{lab/rl\_llm.py}: the reference's log-probabilities, the values and the advantages once, then epochs of minibatches of replies through Book~4's \texttt{clipped\_policy\_loss}, with the mask in every mean.}\label{lst:pst:ppo-for-language-models:ppo}
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s04_loop.py}{1}{39}{A new file: 40 PPO updates of 64 replies each from the supervised model, the \omterm{def:pst:rlhf-end-to-end:gold}{gold utility} as the reward, a frozen reference and a \omterm{def:pst:ppo-for-language-models:value}{value head} on the policy's features.}\label{lst:pst:ppo-for-language-models:loop}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s04_loop.txt}{The gold rises from 0.61 to 0.83 after 10 updates and 0.91 after 30. The approximate KL stays between 0.0016 and 0.0072 and the clip fraction at or below 0.013; the KL to the reference grows to 0.658 nats per reply.}
+
+The reward here is the \omterm{def:pst:rlhf-end-to-end:gold}{gold utility} itself, a program that knows the sum: this chapter is about the update, and a learned reward would add its own failures, which \cref{ch:pst:reward-models} measured. The loop works. Now we break it three ways. The first sampling bug is the temperature: a pipeline that samples at 0.7 for quality and leaves the update at 1.0.
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s05_temperature.py}{24}{25}{Change \cref{lst:pst:ppo-for-language-models:loop}: sample at temperature 0.7; the update still computes at 1.0.}\label{lst:pst:ppo-for-language-models:temperature}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s05_temperature.txt}{The training reward is higher from the start, 0.969 after 10 updates, but the gold measured at temperature 1 is 0.70 there against 0.83 in \cref{lst:pst:ppo-for-language-models:loop}. By update 40 it is 0.87. The KL to the reference reads 1.122.}
+
+\begin{failure}{wrong}{Two temperatures}\label{brk:pst:ppo-for-language-models:temperature}
+We expected this run to learn nothing. It learns, a little more slowly. The gradient of the clipped objective is the gradient of the new log-probability scaled by the ratio, so it still points toward replies with a high advantage; what is wrong is everything measured against the old policy. The ratio starts away from 1, so the clip region is centred on a policy that never sampled anything; the approximate KL and the clip fraction describe the gap between two temperatures, not the update; and the KL to the reference, which subtracts a log-probability at 1.0 from one at 0.7, reads 1.122 nats where the correct run reads 0.658. A KL penalty computed from it would push on a number that is not a divergence. Ziegler et al.\ avoided the trap by building the temperature into the model: they divided the initial model's logits by $T$, ``so that future sampling and RL with $T = 1$ corresponds to a lower temperature''. Pass one temperature to both the sampler and the update, or fold it into the model, and check that the first minibatch clips nothing.
+\end{failure}
+
+The second bug is an index. \Cref{lst:pst:ppo-for-language-models:logp} reads position $P-1+t$ for action $t$; reading position $P+t$ instead takes the logits that predict the next token. The step recomputes the old log-probabilities with the same wrong function, as pipelines that recompute rather than record do, so the ratio starts at 1.
+
+\omcodes{code/post-training/08-ppo-for-language-models/steps/s06_off_by_one.py}{7-7,18-28,38-49}{Change \cref{lst:pst:ppo-for-language-models:loop}: a log-probability function that reads one position late, used for the old and the new log-probabilities alike.}\label{lst:pst:ppo-for-language-models:offbyone}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s06_off_by_one.txt}{The gold falls from 0.61 to 0.41 after 10 updates and to $-0.70$ after 40, with 0.04 right. The clip fraction climbs from 0.234 to 0.407, and the KL to the reference is negative, $-13.223$ by update 40.}
+
+\begin{failure}{wrong}{One position late}\label{brk:pst:ppo-for-language-models:offbyone}
+Each token is now trained on the probability the model gives it as the next-but-one token, so a good reply raises the probability of its tokens one step too early. The policy unlearns: after 40 updates it writes malformed replies and gets 4 sums in 100 right, while the reward falls with it. The log carries two signs that something is off, and neither names the bug. The clip fraction is 0.23 to 0.41, ten times that of the correct run, because the update is steering a probability it does not control directly. And the KL to the reference is negative, which a KL cannot be: averaged over the policy's own samples, the log-ratio to any other distribution is at least 0. A negative estimate is a bug in what the estimate reads. The check is the one of \cref{lst:pst:ppo-for-language-models:recompute}: the recomputed log-probabilities must equal the ones the sampler recorded, and a function read one position late fails it at once.
+\end{failure}
+
+The third bug is the mask of \cref{lst:pst:ppo-for-language-models:rollouts}. The step replaces each reply's mask with ones, so the stop ids written after the stop are trained on, and the reward is paid at the final column.
+
+\omcodes{code/post-training/08-ppo-for-language-models/steps/s07_mask.py}{7-7,31-32}{Change \cref{lst:pst:ppo-for-language-models:loop}: every column of the batch in the mask.}\label{lst:pst:ppo-for-language-models:maskbug}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s07_mask.txt}{The gold rises much as in \cref{lst:pst:ppo-for-language-models:loop}, to 0.88 after 30 updates. The KL to the reference reads $-2.383$, $-0.307$, $-0.190$ and $-16.294$, and the clip fraction 0.133 at update 40.}
+
+\begin{failure}{wrong}{A mask that does not stop}\label{brk:pst:ppo-for-language-models:mask}
+The task is learned, because every reply's real tokens are still in the mask and still carry their advantage. What the extra tokens change is the bookkeeping. Their log-probabilities are the large negative numbers of \cref{lst:pst:ppo-for-language-models:rollouts}, and the update now trains them too, so the policy's opinion of a stop after a stop moves far from the reference's and the KL estimate swings between $-16.294$ and $-0.190$ with the batch. A KL penalty would spend its whole force on tokens that are never read. We expected the replies to drift in length and measured no such drift in 40 updates; the damage is to every number averaged over the mask. Test the mask by its sum: it must equal each reply's number of characters plus one, for the stop id.
+\end{failure}
+
+\section{A reward at the end of a sequence}\label{sec:pst:ppo-for-language-models:reward}
+
+Book~4's PPO took one reward per step. Here a reply earns one reward, after its stop id, and every other decision earns nothing, unless a KL penalty adds a small cost at each token, as \cref{sec:pst:ppo-for-language-models:kl} will. \texttt{token\_rewards} lays the rewards out on the reply's decisions, and \texttt{advantages} turns them into one advantage per token: Book~4's \texttt{gae} with $\gamma = 1$ and $\lambda = 0.95$, the trace cut at each reply's last masked token, or one flat number for the whole reply.
+
+\omcode{code/lab/rl_llm.py}{74}{94}{The rewards and advantages of \texttt{lab/rl\_llm.py}: the reply's reward on its last masked token, a per-token penalty on every masked token, and per-token GAE or one flat advantage.}\label{lst:pst:ppo-for-language-models:advantages}
+
+With a reward only at the end and no critic, per-token GAE with $\lambda = 1$ gives every token the reply's reward, the same number as the flat advantage; a critic is what makes them differ. Does the per-token version help on replies this short? The next step runs both for 150 updates on three seeds.
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s08_gae.py}{1}{16}{A new file: per-token GAE advantages against one flat advantage per reply, three seeds, 150 updates each, every run cached.}\label{lst:pst:ppo-for-language-models:gae}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s08_gae.txt}{At update 150 the per-token runs score 0.94, 0.82 and 0.89, median 0.89; the flat runs 0.95, 0.97 and 0.93, median 0.95. Per-token seed~1 dips to 0.69 at update 90 and recovers.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11.6cm,height=5.4cm,xmin=-5,xmax=155,ymin=0.55,ymax=1.0,
+  xlabel={PPO update},ylabel={gold},legend pos=south east,
+  legend style={font=\scriptsize,draw=none,fill=white,fill opacity=0.85},legend cell align=left,
+  tick label style={font=\scriptsize},label style={font=\small},yticklabel style={text width=1.7em,align=right}]
+\addplot[omThm,densely dotted,forget plot] table[x=update,y=token_hi,col sep=comma]{figdata/post-training/08-ppo-for-language-models/advantages.csv};
+\addplot[omThm,thick,mark=*,mark size=1.4pt] table[x=update,y=token_mid,col sep=comma]{figdata/post-training/08-ppo-for-language-models/advantages.csv};
+\addplot[omThm,densely dotted,forget plot] table[x=update,y=token_lo,col sep=comma]{figdata/post-training/08-ppo-for-language-models/advantages.csv};
+\addplot[omDef,thick,mark=triangle*,mark size=1.6pt] table[x=update,y=flat_mid,col sep=comma]{figdata/post-training/08-ppo-for-language-models/advantages.csv};
+\addplot[omDef,densely dashed,forget plot] table[x=update,y=flat_lo,col sep=comma]{figdata/post-training/08-ppo-for-language-models/advantages.csv};
+\addplot[omDef,densely dashed,forget plot] table[x=update,y=flat_hi,col sep=comma]{figdata/post-training/08-ppo-for-language-models/advantages.csv};
+\legend{per-token GAE (median),flat (median)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Gold against updates for per-token GAE advantages and one flat advantage per reply, median of three seeds. The dotted lines are the lowest and highest per-token seeds, the dashed lines the lowest and highest flat seeds. The flat runs are never behind for long. Data: \texttt{fig\_ppo.py}.}\label{fig:pst:ppo-for-language-models:advantages}
+\end{omfigure}
+
+Per-token credit did not pay here. The flat advantage ends ahead on two seeds of three and the seeds' ranges overlap for most of the run, so we report no gain for GAE, and a small loss. Per-token credit is worth something when a critic can say, at each decision, how the reply will end. The next section measures what our critic can say.
+
+\section{The value head}\label{sec:pst:ppo-for-language-models:value}
+
+\begin{definition}[Value head]\label{def:pst:ppo-for-language-models:value}
+A \emph{value head}\index{value head} on a language model is a linear map from the trunk's features at each decision of a reply to one number, an estimate of the return from that decision on. It sits on the policy's own trunk (shared) or on a separate copy of it.
+\end{definition}
+
+\omcode{code/lab/rl_llm.py}{34}{48}{The \omterm{def:pst:ppo-for-language-models:value}{value head} of \texttt{lab/rl\_llm.py}: one linear map, on the policy's features or on a copy of its trunk, at the position that holds each decision's state.}\label{lst:pst:ppo-for-language-models:valuehead}
+
+A shared head adds one linear map, 65 parameters, to the policy and one term to its loss, so the value's gradient flows into the trunk the policy decides with; this is Book~4's actor-critic with one network. A separate trunk doubles the model and keeps the critic's gradient out of the policy. The step runs four critics: the shared head, a separate trunk, no critic at all, and the shared head with its loss weighted 50 instead of 0.5. It prints the critic's \emph{explained variance}, $1 - \mathrm{Var}(\text{return} - V)/\mathrm{Var}(\text{return})$ over the masked tokens: 1 for a perfect critic, 0 for one no better than a constant, below 0 for one worse than a constant.
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s09_value_head.py}{1}{19}{A new file: four critics for the same PPO run, three seeds each; explained variance early and late, and gold at update 150.}\label{lst:pst:ppo-for-language-models:critics}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s09_value_head.txt}{Every learning critic explains less than nothing: the shared head ends at $-0.10$, $-0.10$ and $-1.18$, the separate trunk at $-3.38$, $-5.21$ and $-2.84$. Gold at 150 has median 0.89 with the shared head, 0.97 with the separate trunk, 0.92 with no critic, and 0.34 with the value loss weighted 50.}
+
+No critic here earns its place. With the reward at the end, the return from every decision of a reply is the reply's gold, $-1$, 0 or 1. Before the digit is written, nothing in the state says whether it will be right: the policy samples it. After the digit, the state does say, but that is one or two decisions of six. And as the policy improves, nearly every reply is right, the returns' variance shrinks towards 0, and any error in $V$ is a large share of it, which is why the separate trunk's figure falls further as its gold rises. The run without a critic is as good as the run with the shared head: whitening the advantages already subtracts the batch's mean reward, which is the baseline a critic was meant to supply. That is a result for six-token replies with one reward; the separate trunk's 0.97 rests on two seeds that the third, at 0.77, does not join.
+
+\begin{failure}{nolearn}{A critic that drowns the policy}\label{brk:pst:ppo-for-language-models:valuecoef}
+With the value loss weighted 50, the gold falls from 0.61 to 0.34 on all three seeds, and the policy loss gives no sign of it. The shared trunk serves two masters, and the critic's loss, weighted a hundred times more than in the default run, decides what its features become. The gradient is clipped to norm 1 as a whole, so the larger term also takes almost all of the clipped step. The policy is not unstable; it is ignored. Its explained variance is the only critic in the table above 0, which is the trap: the one dashboard number that looks best belongs to the run that learns least. Keep the value coefficient small with a shared trunk, give the critic its own trunk, or, for replies this short, do without it, as \cref{ch:pst:policy-optimisation-at-scale} does.
+\end{failure}
+
+\section{Staying near the reference}\label{sec:pst:ppo-for-language-models:kl}
+
+\begin{definition}[Reference policy, KL penalty to the reference]\label{def:pst:ppo-for-language-models:reference}
+The \emph{reference policy}\index{reference policy} is a frozen copy of the model that reinforcement learning starts from, usually the supervised model. A \emph{KL penalty to the reference}\index{KL penalty to the reference} subtracts $\beta \log \bigl(\pi(a_t \mid s_t) / \pi_\text{ref}(a_t \mid s_t)\bigr)$ from the reward of each token a reply's policy samples, so that a reply's total penalty is $\beta$ times an estimate of $\mathrm{KL}(\pi \,\Vert\, \pi_\text{ref})$ on that reply.
+\end{definition}
+
+Ziegler et al.\ trained on the reward $R(x, y) = r(x, y) - \beta \log \bigl(\pi(y \mid x) / \rho(y \mid x)\bigr)$, with $\rho$ the pretrained model, and gave the term three jobs: it acts as an entropy bonus, it keeps the policy where the \omterm{def:pst:reward-models:rm}{reward model} is valid, and for their style tasks it is part of the task, standing in for coherence. \texttt{token\_rewards} spreads the same term over the reply's tokens. The step sweeps $\beta$ over 0, 0.05, 0.2 and 1 on three seeds and prints the KL to the reference, measured on 64 fixed prompts, and the gold.
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s10_kl_sweep.py}{1}{13}{A new file: the per-token KL penalty at four weights, three seeds each, 150 updates; KL to the reference and gold at the end.}\label{lst:pst:ppo-for-language-models:sweep}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s10_kl_sweep.txt}{The median KL to the reference falls from 0.636 at $\beta = 0$ to 0.157 at $\beta = 1$, and the median gold from 0.89 to 0.74. At $\beta = 0.05$ the gold is 0.93, 0.95 and 0.94. Without a penalty seed~2 ends at a KL of 1.371, the other two near 0.62.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.6cm},width=6.6cm,height=5.2cm,xmin=-5,xmax=155,
+  xlabel={PPO update},tick label style={font=\scriptsize},label style={font=\small},
+  legend style={font=\scriptsize,draw=none,fill=white,fill opacity=0.85},legend cell align=left]
+\nextgroupplot[ylabel={KL to the reference},ymin=0,ymax=2.1,legend pos=north west,legend columns=2]
+\addplot[black,thick] table[x=update,y=kl0,col sep=comma]{figdata/post-training/08-ppo-for-language-models/kl_sweep.csv};
+\addplot[omDef,thick,densely dashed] table[x=update,y=kl005,col sep=comma]{figdata/post-training/08-ppo-for-language-models/kl_sweep.csv};
+\addplot[omThm,thick,densely dotted] table[x=update,y=kl02,col sep=comma]{figdata/post-training/08-ppo-for-language-models/kl_sweep.csv};
+\addplot[omExo,thick,dashdotted] table[x=update,y=kl1,col sep=comma]{figdata/post-training/08-ppo-for-language-models/kl_sweep.csv};
+\legend{$\beta = 0$,$\beta = 0.05$,$\beta = 0.2$,$\beta = 1$}
+\nextgroupplot[ylabel={gold},ymin=0.55,ymax=1.0,yticklabel style={text width=1.7em,align=right}]
+\addplot[black,thick] table[x=update,y=gold0,col sep=comma]{figdata/post-training/08-ppo-for-language-models/kl_sweep.csv};
+\addplot[omDef,thick,densely dashed] table[x=update,y=gold005,col sep=comma]{figdata/post-training/08-ppo-for-language-models/kl_sweep.csv};
+\addplot[omThm,thick,densely dotted] table[x=update,y=gold02,col sep=comma]{figdata/post-training/08-ppo-for-language-models/kl_sweep.csv};
+\addplot[omExo,thick,dashdotted] table[x=update,y=gold1,col sep=comma]{figdata/post-training/08-ppo-for-language-models/kl_sweep.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{KL to the reference (left) and gold (right) against updates for four penalty weights, median of three seeds at each point. The KL rises fast in the first 20 updates and then wanders around a level set by $\beta$; at $\beta = 1$ it peaks at update 10 and falls back. Data: \texttt{fig\_ppo.py}.}\label{fig:pst:ppo-for-language-models:kl}
+\end{omfigure}
+
+A small penalty cost nothing measurable, and a large one cost more than half of the gain: 0.13 above the supervised model's 0.61 at $\beta = 1$, against 0.28 without a penalty. The run without a penalty does not run away either: the gold reward has nothing to gain from replies far from the supervised model's, since the supervised model already writes the right form, so the KL levels off by itself. The seeds disagree on how far it levels: 1.371 against 0.61 for the same $\beta$. Ziegler et al.\ saw the same thing, models with different seeds and the same $\beta$ ending at quite different KL, and for some experiments replaced the constant with a controller that steers $\beta$ towards a target KL, which \cref{exo:pst:ppo-for-language-models:7} works through.
+
+The penalty earns its keep when the reward can be raised by leaving the reference. \texttt{reward\_long} pays 1 for the right sum's digits anywhere in the reply and 0.05 per character, a stand-in for a \omterm{def:pst:reward-models:rm}{reward model} that likes long answers.
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s11_long_reward.py}{1}{12}{A new file: PPO on a reward that length can raise, without and with a penalty of 0.2; reward, mean length, gold and the first evaluation reply every 50 updates, seed~1.}\label{lst:pst:ppo-for-language-models:long}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s11_long_reward.txt}{Without a penalty the replies grow from 6.33 to 12.00 characters, the cap, and the gold falls to $-1.00$ by update 100: every reply is malformed, like \texttt{Sure!\ 16SSSS}, while the reward rises to 1.53. With $\beta = 0.2$ the length stays near 8.4 and the gold is 0.92 at update 150. The reward is not yet measured at update 0.}
+
+One seed, and the effect is not subtle: without the penalty, the policy pads every reply to the length cap and the gold falls to its floor; with it, the replies stay in the reference's form and the sum is still learned. The reward, which counts the right digits anywhere, never notices the difference between \texttt{Sure!\ 16} and \texttt{Sure!\ 16SSSS}.
+
+The reference must be a separate, frozen model. Two shortcuts crash, and the step prints what they say.
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s12_reference.py}{1}{40}{A new file: two KL-penalised steps on one batch with the reference's log-probabilities computed once before the loop; the reference as the policy itself, the same with \texttt{retain\_graph=True}, and a frozen copy.}\label{lst:pst:ppo-for-language-models:reference}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s12_reference.txt}{The policy as its own reference fails on the second step, ``Trying to backward through the graph a second time''; with \texttt{retain\_graph=True}, ``one of the variables needed for gradient computation has been modified by an inplace operation''. A frozen copy runs, and its KL to the reference after two steps is 0.0451.}
+
+\begin{failure}{crashes}{The reference is the policy}\label{brk:pst:ppo-for-language-models:reference}
+\texttt{ref = logp\_of\_rollout(reference, \ldots)} with \texttt{reference = policy} builds a graph through the policy's weights, and the loss of every step reuses it. The first backward pass frees that graph, so the second step stops with ``Trying to backward through the graph a second time''. The usual reflex, \texttt{retain\_graph=True}, keeps the graph, and the optimiser's step then changes in place the weights the graph recorded, so the second backward stops with ``one of the variables needed for gradient computation has been modified by an inplace operation''. Neither message says ``reference''. Detaching would silence both and leave a reference that moves with the policy, so that the penalty measures nothing. The fix is a copy: \texttt{copy.deepcopy(policy).requires\_grad\_(False)}, made once before training.
+\end{failure}
+
+\section{What PPO adds over a plain policy gradient here}\label{sec:pst:ppo-for-language-models:compare}
+
+PPO's two watch numbers, the approximate KL between the old and new policies and the clip fraction, describe one update. The KL to the reference describes where the policy has gone. The step reruns the loop at three learning rates and prints all three numbers.
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s13_diagnostics.py}{1}{12}{A new file: approximate KL, clip fraction, KL to the reference and gold at three learning rates, seed~1, every 50 updates.}\label{lst:pst:ppo-for-language-models:diagnostics}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s13_diagnostics.txt}{At $10^{-4}$ the approximate KL stays between 0.0045 and 0.0090 and the gold rises to 0.93. At $10^{-3}$ the first ten updates have an approximate KL of 0.0893 and clip 0.158, the gold is 0.08 and the KL to the reference 2.802; by update 110 the approximate KL is 0.0022, the clip fraction 0.004, the gold 0.04 and the KL to the reference 12.532. At $3 \times 10^{-3}$ both watch numbers reach 0.}
+
+\begin{failure}{wrong}{A calm dashboard on a dead policy}\label{brk:pst:ppo-for-language-models:calm}
+At ten times the learning rate, the gold collapses within ten updates and never recovers, and by update 110 the approximate KL and the clip fraction are lower than those of the healthy run. A policy that has collapsed onto a few replies samples them with probability near 1, every update leaves them there, and the two numbers that describe an update read nearly 0; at $3 \times 10^{-3}$ they read exactly 0. Only the KL to the reference, 12.532 nats per reply, says the policy is far from where it started. Watch numbers judge a step, not a policy: log the KL to a frozen reference and a task score on fresh prompts beside them, and alarm when either moves fast, whatever the clip fraction says.
+\end{failure}
+
+PPO's case over a plain policy gradient is that it reuses each batch: four epochs of four minibatches, sixteen steps per batch, held near the batch's policy by the clip. Is that worth its cost on six-token replies? The step compares three runs on three seeds by replies sampled, the cost that matters when sampling is the bottleneck, and by seconds of training on this laptop.
+
+\omcode{code/post-training/08-ppo-for-language-models/steps/s14_pg_against_ppo.py}{1}{18}{A new file: plain policy gradient at two learning rates against PPO, three seeds, gold after 640, 3\,200 and 9\,600 replies and the laptop's seconds for the loop.}\label{lst:pst:ppo-for-language-models:pgppo}
+\omoutput{code/post-training/08-ppo-for-language-models/outputs/s14_pg_against_ppo.txt}{After 640 replies PPO's median gold is 0.82 and the plain policy gradient's 0.67 at $10^{-4}$, 0.72 at $10^{-3}$. After 9\,600, PPO reaches 0.89 (0.82 to 0.94), plain at $10^{-4}$ 0.94 (0.93 to 0.94), and at $10^{-3}$ 0.86. PPO's loop takes about four times as long on this laptop.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11.6cm,height=5.8cm,xmin=-300,xmax=9900,ymin=0.4,ymax=1.0,
+  xlabel={replies sampled},ylabel={gold},legend pos=south east,
+  legend style={font=\scriptsize,draw=none,fill=white,fill opacity=0.85},legend cell align=left,
+  scaled x ticks=false,xticklabel style={/pgf/number format/1000 sep=\,},
+  tick label style={font=\scriptsize},label style={font=\small},yticklabel style={text width=1.7em,align=right}]
+\addplot[omExo,thick,mark=*,mark size=1.3pt,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{samples}-60,y=pg_mid,
+  y error plus expr=\thisrow{pg_hi}-\thisrow{pg_mid},y error minus expr=\thisrow{pg_mid}-\thisrow{pg_lo},col sep=comma]{figdata/post-training/08-ppo-for-language-models/pg_ppo.csv};
+\addplot[black!60,thick,densely dashed,mark=diamond*,mark size=1.6pt] table[x=samples,y=pgfast_mid,col sep=comma]{figdata/post-training/08-ppo-for-language-models/pg_ppo.csv};
+\addplot[omThm,thick,mark=square*,mark size=1.3pt,error bars/.cd,y dir=both,y explicit] table[x expr=\thisrow{samples}+60,y=ppo_mid,
+  y error plus expr=\thisrow{ppo_hi}-\thisrow{ppo_mid},y error minus expr=\thisrow{ppo_mid}-\thisrow{ppo_lo},col sep=comma]{figdata/post-training/08-ppo-for-language-models/pg_ppo.csv};
+\legend{plain policy gradient{,} lr $10^{-4}$,plain policy gradient{,} lr $10^{-3}$ (median only),PPO{,} lr $10^{-4}$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Gold against replies sampled for plain policy gradient and PPO, median of three seeds with bars from the lowest to the highest. PPO's median is ahead for the first 4\,500 replies; after that it swings, dipping to 0.71 at 5\,760, while the plain gradient at the same learning rate climbs steadily and ends higher and tighter. The faster plain run is ahead of the slower only up to about 3\,000 replies. Data: \texttt{fig\_ppo.py}.}\label{fig:pst:ppo-for-language-models:pgppo}
+\end{omfigure}
+
+On replies this short, PPO buys speed per sample early and nothing at the end. Its sixteen steps per batch move the policy further on each batch, which is what wins the first few thousand replies, and they cost about four times the seconds. Raising the plain gradient's learning rate tenfold buys some of the early speed and loses the end. Ziegler et al.\ ran four PPO epochs per batch with one minibatch each, $\gamma = 1$, and batches of 1\,024 continuations for their style tasks, on continuations of 24 tokens and summaries of up to 75, with a sampler far slower than ours; where sampling dominates the bill, reusing each batch is worth more than it is here. \Cref{ch:pst:policy-optimisation-at-scale} returns to the question with group baselines and longer replies.
+
+\section{What Ziegler et al.\ measured, and what we did not}\label{sec:pst:ppo-for-language-models:ziegler}
+
+\begin{paperfile}{Ziegler et al.\ 2019, ``Fine-Tuning Language Models from Human Preferences''}\label{pap:pst:ppo-for-language-models:ziegler}
+\sfield{The problem} Reinforcement learning from a \omterm{def:pst:reward-models:rm}{reward model} of human comparisons had worked on games and simulated robots. Can it fine-tune a pretrained language model on tasks that only people can judge, continuing text in a style and summarising?
+\sfield{The key idea} Start the policy and the \omterm{def:pst:reward-models:rm}{reward model} from the same pretrained model; train the \omterm{def:pst:reward-models:rm}{reward model} on choices between four samples; then train the policy with PPO on the reward minus a KL penalty to the pretrained model. The authors are at OpenAI.
+\sfield{The derivation} The reward $R(x, y) = r(x, y) - \beta \log \bigl(\pi(y \mid x)/\rho(y \mid x)\bigr)$, with $\beta$ either constant or steered by a proportional controller towards a target KL. The \omterm{def:pst:reward-models:rm}{reward model}'s output is normalised to mean 0 and variance 1 under the initial policy. Sampling temperature is folded into the model by dividing the initial logits by $T$, so that sampling and training both run at $T = 1$.
+\sfield{What actually mattered} For stylistic continuation, 5\,000 comparisons gave a policy that a majority of three labellers preferred to the zero-shot model 86\,\% of the time for descriptiveness, and 88\,\% for sentiment. Without the KL penalty, samples turned to gibberish even with an entropy bonus. The summarisation policies became ``smart copiers''. A refactor once flipped the sign of both the reward and the KL penalty, and the policy optimised for the outcome its raters were told to rate lowest while staying fluent: ``not gibberish but maximally bad output'', noticed only after training had finished. Sharing one network between the \omterm{def:pst:reward-models:rm}{reward model} and the policy was tried and not made to work.
+\sfield{What superseded it} The same recipe, at larger scale and with \omterm{def:pst:supervised-fine-tuning:sft}{supervised fine-tuning} first, became the standard pipeline of \cref{ch:pst:rlhf-end-to-end}. \Cref{ch:pst:dpo-and-its-relatives} removes the \omterm{def:pst:reward-models:rm}{reward model} and the sampling.
+\sfield{A small reproduction} \Cref{lst:pst:ppo-for-language-models:sweep,lst:pst:ppo-for-language-models:long} and \cref{fig:pst:ppo-for-language-models:kl}: PPO with a KL penalty on the pocket world, and a reward that the penalty keeps from being gamed; the temperature trap of \cref{brk:pst:ppo-for-language-models:temperature}. \Cref{ch:pst:rlhf-end-to-end} reproduced a flipped reward sign on its own. The language models, the human labels and the tasks are not reproduced.
+\end{paperfile}
+
+\section{What this result does not prove}\label{sec:pst:ppo-for-language-models:notprove}
+
+The pocket world proves that token-level PPO's bookkeeping can be wrong in ways the training log hides: a temperature mismatch, an index one position late and a mask that does not stop all ran without an error, and only checks on the recorded log-probabilities and the mask caught them at once. It proves that the dashboard of a collapsed policy can be the calmest one, and that a KL penalty stops a reward that length can raise. It does not prove that per-token GAE or a critic is useless: our replies are six decisions long, one or two of which matter, and the reward is exact. With replies of hundreds of tokens, a learned reward and intermediate signals, a critic has more to explain. Nor does it prove that PPO is slower than a plain policy gradient in general; our sampler is cheap, and the comparison turns on what a batch of samples costs.
+
+The results of this chapter are \textbf{measured here}: every number comes from pocket models trained by the steps themselves, with three seeds wherever a comparison rests on them and the lowest, median and highest printed; the length-reward run and the diagnostics are one seed and say so. The settings of large-model PPO in the paper file are \textbf{not reproduced}.
+
+\begin{omsources}
+\item D.~M.~Ziegler, N.~Stiennon, J.~Wu, T.~B.~Brown, A.~Radford, D.~Amodei, P.~Christiano and G.~Irving, ``Fine-tuning language models from human preferences'', arXiv:1909.08593, 2019.
+\item J.~Schulman, F.~Wolski, P.~Dhariwal, A.~Radford and O.~Klimov, ``Proximal policy optimization algorithms'', arXiv:1707.06347, 2017.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pst:ppo-for-language-models:1}
+Take the reply \texttt{Sure!\ 7} of \cref{fig:pst:ppo-for-language-models:decisions}, eight decisions with a reward of 1 on the last, no KL penalty and no critic ($V = 0$). Compute the per-token GAE advantage of every decision for $\gamma = 1$ and $\lambda = 1$, then for $\lambda = 0.95$. Which decision gets the smallest advantage at $\lambda = 0.95$, and is it a decision that matters?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:ppo-for-language-models:2}
+\texttt{exercises/first\_check.py} compares the log-probabilities a sampler recorded with the ones an update recomputes, on 64 replies, for four ways of computing them: right, at another temperature, one position late, and without forbidding the pad. Which fail, by how much, and why does the last one fail by so little? Where in a training loop would you run this check, and how often?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:ppo-for-language-models:3}
+Show that $\mathrm{KL}(\pi \,\Vert\, \pi_\text{ref}) = \mathbb{E}_{y \sim \pi}\bigl[\log \pi(y)/\pi_\text{ref}(y)\bigr] \geq 0$, and that a single reply's estimate $\log \pi(y)/\pi_\text{ref}(y)$ can be negative. \Cref{lst:pst:ppo-for-language-models:offbyone} printed a mean over 64 replies of $-13.223$. Why is that a bug and not bad luck?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:ppo-for-language-models:4}
+Suppose a policy writes a right sum (gold 1) with probability $p$ and a wrong one (gold 0) otherwise, and the reward comes at the end, so that every decision's return is the reply's gold. Show that the returns' variance is $p(1-p)$. A critic whose error has standard deviation 0.3 at every decision has what explained variance at $p = 0.6$ and at $p = 0.95$? Use the result to read the separate trunk's row of \cref{lst:pst:ppo-for-language-models:critics}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:ppo-for-language-models:5}
+\texttt{exercises/entropy.py} measures the supervised model's entropy at every masked decision of 300 sampled replies, grouped by the kind of token chosen. Before running it, say which kinds of decision carry the entropy. Run it. What share of a reply's entropy sits on its first decision and on its digits, and what does that say about where a per-token critic could help?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:ppo-for-language-models:6}
+PPO's epochs are the number of passes over each batch. \texttt{exercises/epochs.py} runs 1, 4 and 8 epochs on three seeds. Predict which learns fastest by update 50 and which ends highest, run it, and relate the answer to \cref{lst:pst:ppo-for-language-models:pgppo}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:ppo-for-language-models:7}
+Ziegler et al.\ steer $\beta$ towards a target KL with $e_t = \mathrm{clip}\bigl((\mathrm{KL}_t - \mathrm{KL}_\text{target})/\mathrm{KL}_\text{target}, -0.2, 0.2\bigr)$ and $\beta_{t+1} = \beta_t (1 + K_\beta e_t)$, $K_\beta = 0.1$. Start at $\beta = 0.05$ with a target of 0.3 nats, and suppose the measured KL stays near the 0.64 of \cref{lst:pst:ppo-for-language-models:sweep}. How many updates until $\beta$ reaches 1, the weight at which the sweep's KL was 0.157? Is this controller fast enough for a run of 150 updates, and what would you change? What does the clip on $e_t$ protect against?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:ppo-for-language-models:8}
+Remove the clip: \texttt{exercises/no\_clip.py} sets it to 100, so that no ratio is ever clipped, and runs three seeds against the clip of 0.2. Predict the clip fraction and the largest approximate KL of each, and whether the unclipped runs learn. Run it. What does the clip do on these replies, and when would it matter more?
+\end{exercise}
+
+\section{Problem: The token-PPO fault table}
+
+\begin{problem}[{Weekend problem --- Reading the numbers from a token-level PPO run}]\label{pb:pst:ppo-for-language-models:1}
+\texttt{exercises/dashboards.py} trains five token-level PPO runs from the same supervised model for 30 updates each, one healthy and four with one fault each: the two temperatures of \cref{brk:pst:ppo-for-language-models:temperature}, the index one position late of \cref{brk:pst:ppo-for-language-models:offbyone}, the mask of \cref{brk:pst:ppo-for-language-models:mask} and the critic of \cref{brk:pst:ppo-for-language-models:valuecoef}. It prints their dashboards in a shuffled order, A to E: the training reward, the approximate KL, the clip fraction, the explained variance and the KL to the reference, every 10 updates. The named result is the \textbf{token-PPO fault table}: for each fault, which of the five numbers moves, and which way.
+
+\medskip\noindent\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item From the chapter alone, fill a table with one row per fault and one column per number, writing up, down, or unchanged against the healthy run. Which number do you expect to name the most faults?
+\item Which fault do you expect to leave every column within the healthy run's range?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Read.}
+\begin{enumerate}[resume]
+\item Run the script without \texttt{--reveal}. Name the fault behind each dashboard, and give the one number that decided each name.
+\item Run it with \texttt{--reveal}. Which names were right? Correct the table of Part~I from the five dashboards.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Decide.}
+\begin{enumerate}[resume]
+\item Write three alarms, each a rule on one number and a threshold, that between them would stop the four faulty runs and not the healthy one. Which fault needs a check outside the dashboard?
+\item The dashboards are 30 updates of one seed. What would you run before trusting the table on a new pipeline?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Beyond the pocket world.}
+\begin{enumerate}[resume]
+\item A real run logs these numbers for replies of hundreds of tokens and a learned reward. Which rows of your table would you expect to change, and which checks of this chapter cost nothing at any size?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{post-training}]\label{iq:pst:ppo-for-language-models:1}
+In PPO for a language model, what are the state and the action, and where does the reward arrive?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{post-training, infra}]\label{iq:pst:ppo-for-language-models:2}
+Your sampler records log-probabilities and your trainer recomputes them. What check do you put between the two, and what bugs does it catch?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training}]\label{iq:pst:ppo-for-language-models:3}
+Why do \omterm{def:pst:rlhf-end-to-end:rlhf}{RLHF} pipelines penalise the KL to a reference model? What happens without the penalty, and what does its weight trade?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, research}]\label{iq:pst:ppo-for-language-models:4}
+Your PPO run's approximate KL and clip fraction are both near zero. Is the run healthy? What else would you look at?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training}]\label{iq:pst:ppo-for-language-models:5}
+Should the \omterm{def:pst:ppo-for-language-models:value}{value head} share the policy's trunk? What can go wrong with a shared trunk, and what does a separate one cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:pst:ppo-for-language-models:6}
+When is PPO worth its extra cost over a plain policy gradient with a baseline for a language model, and when is it not? How would you measure it for your setting?
+\end{interviewq}

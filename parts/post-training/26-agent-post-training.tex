@@ -1,0 +1,386 @@
+\chapter{Agent Post-Training}\label{ch:pst:agent-post-training}
+
+A trajectory is a conversation in which some of the tokens were written by a calculator. We record 2\,000 of them by a rule, fine-tune chapter~5's SMALL assistant on them, and it learns to call the calculator for every three-digit sum and gets 0.95 of them right. Train it with the calculator's results left in the loss, serve it with a loop that misses the end of a call, and on 200 sums of 200 it writes the result itself, \texttt{1127} for $964+161$, and answers with it. One mask decides which of the two models we get. With that settled, the chapter measures the skill it is about: knowing when to call, and what a call should cost.
+
+\section{A tool call as tokens}\label{sec:pst:agent-post-training:call}
+
+\begin{definition}[Tool call]\label{def:pst:agent-post-training:call}
+A \emph{tool call}\index{tool call} is a message the model writes to a program instead of to the user: the name of a tool and its arguments, between special tokens that ordinary text can never produce. The environment runs the tool and writes its result into the conversation as a message of its own, which the model reads before it writes again.
+\end{definition}
+
+The chat format of Book~5 kept two of its reserved tokens (Book~5, chapter~24) for this: \texttt{<|tool\_call|>}, id 518, and \texttt{<|tool\_result|>}, id 519. A call is a message with the first as its role: \texttt{<|tool\_call|>calc 347 + 589<|end|>}. Because the role is the first token the model writes after the prompt, whether to call is one decision, at one position, and we can read its probability.
+
+\omcode{code/post-training/26-agent-post-training/steps/s01_call.py}{1}{15}{A new file: five calls rendered to ids and parsed back, run on the calculator, and three malformed calls.}\label{lst:pst:agent-post-training:call}
+\omoutput{code/post-training/26-agent-post-training/outputs/s01_call.txt}{Every call comes back as it went; the division is an error message from the tool; the three malformed calls are errors, not exceptions.}
+
+\texttt{parse\_call} never raises: a call that is missing its end, empty, or not a call comes back as an \texttt{Error} that says what is wrong, and the calculator answers a division it does not have with a sentence. Both go back to the model as text, because what it reads after a malformed call is part of the training data.
+
+The environment follows \texttt{lab.env\_kit}'s protocol from \cref{ch:pst:building-rl-environments}. \texttt{reset(seed)} draws a task, a sum of two three-digit numbers, a sum of two digits or a word task of chapter~1's suite, and returns its prompt. \texttt{step(text)} runs a call and returns its result, or grades an answer and ends the episode; a third call cuts the episode off with no reward. The oracle is the rule the data will follow: call the calculator for a three-digit sum and answer with the result, answer the rest directly.
+
+\omcode{code/post-training/26-agent-post-training/steps/s02_env.py}{1}{30}{A new file: two episodes of the rule as messages and as ids, the kit's checks, and a malformed call through a parser that raises and through the environment.}\label{lst:pst:agent-post-training:env}
+\omoutput{code/post-training/26-agent-post-training/outputs/s02_env.txt}{A three-digit sum is four messages and a small sum two. The kit's checks pass; the first parser raises on \texttt{calc 964+161}, and the environment returns an error message instead.}
+
+\begin{failure}{crashes}{A parser that raises}\label{brk:pst:agent-post-training:parser}
+\textbf{Symptom.} The first parser, written for calls that look like the data's, raises \texttt{ValueError} on \texttt{calc 964+161}, a call with no spaces, and the episode dies mid-way: no reward, no record, and in a batch of episodes every other one stops with it. \textbf{Cause.} A parser written for the calls a rule writes meets the calls a model writes. \textbf{Fix.} Parse into a call or an error, never an exception, and return the error to the model as the tool's result, as \texttt{ToolEnv.step} does. Whether the model can use that message is a separate question, and \cref{sec:pst:agent-post-training:when} measures it.
+\end{failure}
+
+\section{Recorded episodes}\label{sec:pst:agent-post-training:recorded}
+
+\begin{definition}[Recorded episode]\label{def:pst:agent-post-training:episode}
+A \emph{recorded episode}\index{recorded episode} is one complete interaction written down as messages: the user's prompt, every call and every result in order, and the final answer, together with how it was produced: by a rule, a person or a model.
+\end{definition}
+
+\begin{definition}[Trajectory dataset]\label{def:pst:agent-post-training:dataset}
+A \emph{trajectory dataset}\index{trajectory dataset} is a set of \omterm{def:pst:agent-post-training:episode}{recorded episodes} used as training data, stored with a fingerprint of its contents so that a run can say exactly which episodes it learnt from.
+\end{definition}
+
+Our episodes are written by the rule. That is behavioural cloning (Book~4, chapter~14): the model will copy what the rule did in the states the rule visited, and nothing in the data shows it a state the rule never reached. \Cref{sec:pst:agent-post-training:when} returns to that.
+
+\enlargethispage{2\baselineskip}% keeps the box's last lines and caption on one page
+\omcode{code/post-training/26-agent-post-training/steps/s03_record.py}{1}{26}{A new file: 2\,000 episodes of the rule written to a file with a fingerprint, and one byte changed.}\label{lst:pst:agent-post-training:record}
+\omoutput{code/post-training/26-agent-post-training/outputs/s03_record.txt}{A third of the episodes are three-digit sums with a call, four messages each. One changed byte and the file no longer reads.}
+
+\begin{definition}[Tool-result mask]\label{def:pst:agent-post-training:mask}
+The \emph{tool-result mask}\index{tool-result mask} is the \omterm{def:pst:supervised-fine-tuning:mask}{loss mask} of a trajectory that excludes the tokens the environment wrote, the tools' results, so that the model is trained only on the tokens it will have to write itself.
+\end{definition}
+
+\begin{omfigure}
+\pgfplotstableread[col sep=semicolon]{figdata/post-training/26-agent-post-training/trajectory.csv}\trajcells
+\begin{tikzpicture}[cell/.style={draw,minimum height=5.5mm,inner xsep=2pt,font=\ttfamily\scriptsize},
+  special/.style={cell,draw=black!60,fill=black!10},context/.style={cell,draw=black!40,fill=white},
+  trained/.style={cell,draw=omDef,fill=omDef!22},
+  specialhatched/.style={special,postaction={pattern=north east lines,pattern color=omStrat}},
+  contexthatched/.style={context,postaction={pattern=north east lines,pattern color=omStrat}}]
+\pgfplotstablegetrowsof{\trajcells}\pgfmathtruncatemacro{\trajlast}{\pgfplotsretval-1}
+\foreach \i in {0,...,\trajlast}{
+  \pgfplotstablegetelem{\i}{text}\of\trajcells\let\celltext\pgfplotsretval
+  \pgfplotstablegetelem{\i}{style}\of\trajcells\let\cellstyle\pgfplotsretval
+  \pgfplotstablegetelem{\i}{row}\of\trajcells\let\cellrow\pgfplotsretval
+  \pgfplotstablegetelem{\i}{col}\of\trajcells\let\cellcol\pgfplotsretval
+  \pgfmathtruncatemacro{\prev}{\i-1}
+  \ifnum\cellcol=0
+    \node[\cellstyle,anchor=west] (c\i) at (0,-\cellrow*0.8) {\strut\celltext};
+  \else
+    \node[\cellstyle,anchor=west] (c\i) at ([xshift=1.2pt]c\prev.east) {\strut\celltext};
+  \fi}
+\end{tikzpicture}
+
+\omcaption{\Cref{lst:pst:agent-post-training:env}'s first episode as the 43 ids the model trains on, one row per message: special tokens grey, the ids the loss counts blue, the others white. The rows are the user's prompt, the call, the calculator's result and the answer. Without the \omterm{def:pst:agent-post-training:mask}{tool-result mask} the result's ids, hatched, are in the loss too: 27 ids instead of 21. Data: \texttt{fig\_trajectory.py}.}\label{fig:pst:agent-post-training:trajectory}
+\end{omfigure}
+
+The loss counts a token when it is a target the model will have to produce: the role token of each message the model writes, its text and its end. The prompt is context, and so is the calculator's result. Every other line of this chapter depends on that last choice.
+
+\section{The mask, again}\label{sec:pst:agent-post-training:mask}
+
+We fine-tune chapter~5's SMALL assistant on the 2\,000 \omterm{def:pst:agent-post-training:episode}{recorded episodes}, 1\,500 steps of 16 with the \omterm{def:pst:agent-post-training:mask}{tool-result mask}, as in \cref{ch:pst:supervised-fine-tuning}, and serve it in the environment on 600 held-out tasks: sums from lab.reasoning's held-out pairs and words it never saw. The serving loop lets the model choose the role of each message it writes, runs a call, appends the result and lets it write again.
+
+\omcode{code/post-training/26-agent-post-training/steps/s04_sft.py}{1}{13}{A new file: the run on the \omterm{def:pst:agent-post-training:episode}{recorded episodes}, cached, and each family's share right and share with a call. Under a minute on one thread of the laptop.}\label{lst:pst:agent-post-training:sft}
+\omoutput{code/post-training/26-agent-post-training/outputs/s04_sft.txt}{Every three-digit sum gets a call and 0.95 are right; no other task gets one.}
+
+The model has learnt the rule exactly as recorded: a call on every three-digit sum and on nothing else. The sums are right when the calculator's result is copied, which 0.95 of the time it is. The small sums, answered directly, are right 0.58 of the time, and the word tasks are where chapter~5 left them; the episodes taught nothing about them except to answer directly.
+
+Now the mutant. The same run, with the results left in the loss: 27 ids of the episode in \cref{fig:pst:agent-post-training:trajectory} instead of 21.
+
+\omcode{code/post-training/26-agent-post-training/steps/s05_unmasked.py}{1}{22}{A new file: the masked run of \cref{lst:pst:agent-post-training:sft} and the unmasked one side by side; then both served by a loop that misses the end of a call, on 200 held-out sums.}\label{lst:pst:agent-post-training:unmasked}
+\omoutput{code/post-training/26-agent-post-training/outputs/s05_unmasked.txt}{The unmasked run has the higher loss and the same scores. With the end of the call missed, it writes the result itself in every episode, and never right.}
+
+The losses do not show the difference that matters. The unmasked run's loss is higher, 0.184 against 0.058 at the end of training, because it is asked to predict the calculator's digits, which are harder than the rest. On held-out episodes and on the model's own tokens only, it is 0.387 against 0.345. The scores do not show it either: 0.97 of the sums right against 0.95, and 0.73 of the small sums against 0.58, a gap smaller than the one between two seeds of the masked run, 0.58 and 0.85 (\cref{exo:pst:agent-post-training:5}). On these numbers the unmasked run looks as good.
+
+The difference appears when the result does not come. A serving loop that misses the end of a call, a stop token not passed to the sampler, lets the model write on after its call. The unmasked model writes \texttt{<|tool\_result|>1127}, a result it was trained to predict, and answers \texttt{1127} to $964+161$; it does this in 200 episodes of 200 and is never right. The masked model was never trained to write a result. It writes no \texttt{<|tool\_result|>} at all, and answers \texttt{21110110100}, also wrong, but nothing in its transcript looks like a tool said so.
+
+\begin{failure}{wrong}{Tool results in the loss}\label{brk:pst:agent-post-training:unmasked}
+\textbf{Symptom.} With the end of a call missed, the model writes the tool's result itself, \texttt{1127} where the calculator would say 1125, and answers with it, in every episode; served correctly, it scores as well as the masked run, and its loss is no help, higher by design. \textbf{Cause.} The results were targets: the model was trained to produce what the environment writes. \textbf{Fix.} The \omterm{def:pst:agent-post-training:mask}{tool-result mask}, and a check that counts results the model wrote: \texttt{serve} counts them as \texttt{self\_results}, and any number above zero is a bug in the mask, the loop or both.
+\end{failure}
+
+\begin{failure}{wrong}{A call without its result}\label{brk:pst:agent-post-training:noresult}
+\textbf{Symptom.} The masked model, served by the same loop, calls, gets nothing back, and answers \texttt{21110110100}: an answer drawn from nowhere, and no sum of 200 is right. \textbf{Cause.} The loop dropped the result, or, in a longer episode, a result was cut from the context when the episode was truncated, and the model answers as if it had one. \textbf{Fix.} The loop must stop at the call's end and append the result; a truncation must drop a call together with its result, never one without the other.
+\end{failure}
+
+What does a model do with a result that is wrong? The calculator below is wrong on 5\,\% of its calls, off by ten, and we serve both runs on 600 held-out sums.
+
+\omcode{code/post-training/26-agent-post-training/steps/s07_faulty.py}{1}{9}{A new file: a calculator wrong on one call in twenty, and what the two runs answer after a wrong result.}\label{lst:pst:agent-post-training:faulty}
+\omoutput{code/post-training/26-agent-post-training/outputs/s07_faulty.txt}{42 wrong results; the masked run copies 34 into its answer, the unmasked one 38, and neither answers right once.}
+
+Neither run notices. Every \omterm{def:pst:agent-post-training:episode}{recorded episode} copied the result, so copying is the skill; checking was never shown. Catching a faulty tool takes episodes in which a result is checked, and a reward that pays for it; \cref{exo:pst:agent-post-training:4} prices the check.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.6cm},width=6.6cm,height=5.2cm,ybar,/pgf/bar width=7pt,
+  ymin=0,ymax=1.08,xtick={0,1,2,3},xmin=-0.6,xmax=3.6,grid=major,grid style={gray!20},
+  xticklabels from table={figdata/post-training/26-agent-post-training/mask.csv}{label},
+  xticklabel style={font=\scriptsize,rotate=30,anchor=east,align=right},tick label style={font=\scriptsize},
+  title style={font=\small},table/col sep=semicolon]
+\nextgroupplot[title={share right},legend to name=masklegend,legend columns=2,
+  legend style={font=\small,/tikz/every even column/.append style={column sep=0.35cm}}]
+\addplot[fill=omDef,draw=omDef] table[x=i,y=masked]{figdata/post-training/26-agent-post-training/mask.csv};
+\addlegendentry{results masked}
+\addplot[fill=omStrat!45,draw=omStrat] table[x=i,y=unmasked]{figdata/post-training/26-agent-post-training/mask.csv};
+\addlegendentry{results in the loss}
+\nextgroupplot[title={share with a result the model wrote}]
+\addplot[fill=omDef,draw=omDef] table[x=i,y=masked_self]{figdata/post-training/26-agent-post-training/mask.csv};
+\addplot[fill=omStrat!45,draw=omStrat] table[x=i,y=unmasked_self]{figdata/post-training/26-agent-post-training/mask.csv};
+\end{groupplot}
+\node[anchor=north] at ($(group c1r1.south)!0.5!(group c2r1.south)+(0,-1.9cm)$) {\pgfplotslegendfromname{masklegend}};
+\end{tikzpicture}
+
+\omcaption{The two runs of \cref{lst:pst:agent-post-training:unmasked} on held-out tasks. Served as trained, they are as good as each other; the gap on the small sums is within two seeds' spread. With the call's end missed, both answer every sum wrong, and only the unmasked run writes the tool's result itself, in every episode. Data: \texttt{fig\_mask.py}.}\label{fig:pst:agent-post-training:mask}
+\end{omfigure}
+
+\section{When to call}\label{sec:pst:agent-post-training:when}
+
+\begin{definition}[Call rate]\label{def:pst:agent-post-training:callrate}
+The \emph{call rate}\index{call rate} of a model on a family of tasks is the share of the family's episodes in which it makes at least one \omterm{def:pst:agent-post-training:call}{tool call}.
+\end{definition}
+
+The run of \cref{lst:pst:agent-post-training:sft} calls on every three-digit sum and on no small one, because the rule did; with 0.58 of the small sums right, a call might pay there too. Three other sets of episodes decide differently. One calls the calculator for every sum, small ones too. The other two keep a recorded call only where Schick and colleagues' Toolformer filter, in the paper file below, says that its result helps a judge model predict the answer, by at least $\tau = 1$ nat, with two different judges.
+
+\omcode{code/post-training/26-agent-post-training/steps/s06_when.py}{1}{27}{A new file: four sets of episodes, the run of \cref{lst:pst:agent-post-training:sft} on each, and the \omterm{def:pst:agent-post-training:callrate}{call rate} and score on held-out tasks; a budget; the two judges' losses.}\label{lst:pst:agent-post-training:when}
+\omoutput{code/post-training/26-agent-post-training/outputs/s06_when.txt}{Calling on every sum makes the small sums right and doubles the calls. The filter keeps no call with chapter~5's judge and nearly every call with the other.}
+
+Calling the calculator for every sum lifts the small sums from 0.58 to 0.99 and costs 0.67 calls per task instead of 0.33. Whether that is better depends on what a call costs, which the suite does not say: a score that counts only answers prefers the model that calls most.
+
+\begin{failure}{wrong}{A suite that does not count calls}\label{brk:pst:agent-post-training:budget}
+\textbf{Symptom.} The run that calls on every sum passes every row of the suite, with the best scores in the table, and doubles the calls; on a task where the model is already right, every one of them is waste, and with a slow or paid tool, that is latency and money. \textbf{Cause.} The suite scores answers only. \textbf{Fix.} Count calls per task, or tokens, as a row of the suite with a budget: at 0.40 calls per task, the rule passes and the call-everything run fails. \Cref{sec:pst:agent-post-training:outcomes} puts a price on each call instead.
+\end{failure}
+
+\begin{paperfile}{Schick et al.\ 2023, ``Toolformer: Language Models Can Teach Themselves to Use Tools''}\label{pap:pst:agent-post-training:toolformer}
+\sfield{The problem} A language model is bad at what a tool does well, arithmetic or looking up a fact, and data that shows where to call a tool is expensive to label. Can the model annotate its own text with calls?
+\sfield{The key idea} Sample candidate calls in ordinary text, run them, and keep a call only if its result makes the following tokens easier to predict: the loss after the call and its result, $L^+$, against the lower of the loss with no call and with the call and an empty result, $L^-$. A call is kept when $L^- - L^+ \geq \tau_f$, and the model is fine-tuned on the text with the kept calls.
+\sfield{The derivation} None beyond the criterion. The losses are weighted over the next tokens by $\tilde w_t = \max(0, 1 - 0.2t)$, so a result counts only if it helps soon after the call, and the empty-result term rules out calls that help by their arguments alone.
+\sfield{What actually mattered} The judge was the model itself, GPT-J, with 6.7 billion parameters. Even so, at $\tau_f = 1$ it kept fewer calculator examples than for any other of its five tools, 994. Fine-tuned with them, the model asked the calculator on 97.9\,\% of the maths examples, and its scores on three maths benchmarks rose from 7.5, 5.2 and 9.9 to 40.4, 29.4 and 44.0. The paper names its limits: no tool's output feeds another, none is used interactively, and whether to call depends on the input's exact wording; our episodes share the first two.
+\sfield{What superseded it} We cannot cite how production models are trained to call tools: the public APIs of the dated box below document a call's format, not the recipe. This chapter's alternatives are \omterm{def:pst:agent-post-training:episode}{recorded episodes} and RL on outcomes with a price per call.
+\sfield{A small reproduction} \Cref{lst:pst:agent-post-training:when}, with the answer's tokens weighted equally. Chapter~5's assistant has never seen a result: with the right answer in front of it, its loss on a small sum's answer is 5.24 nats against 1.39 with no call, and it keeps one call in a hundred. The same assistant after a run on the call-everything episodes reads results, 0.00 nats with one, but has not answered a sum directly for 1\,500 steps, 7.14 nats without, so it keeps 0.92 of the small sums' calls. The criterion asks the judge both to answer without the tool and to read it, and no model of ours does both: \textbf{not reproduced}.
+\end{paperfile}
+
+\subsection{When the first step goes wrong}
+
+Every \omterm{def:pst:agent-post-training:episode}{recorded episode} is right at every step, so the run of \cref{lst:pst:agent-post-training:sft} has never seen the state after a mistake. We force one: on each held-out three-digit sum, the first call is written for the model without spaces, \texttt{calc 964+161}, and the calculator answers with an error. Three runs, on BASE's assistant, because an error and a retry outgrow SMALL's window: s04's recipe; the same with the error and the rule's retry recorded on a tenth of the sums; and one round of DAgger (Book~4, chapter~14). The first run serves 2\,000 training prompts at temperature~1; in each episode, its first message that differs from the expert's is kept as context only, and the expert finishes; then the run is trained again on both sets.
+
+\omcode{code/post-training/26-agent-post-training/steps/s08_recover.py}{1}{18}{A new file: a first step forced to go wrong, and three runs: no error states, recorded errors, and one round of DAgger.}\label{lst:pst:agent-post-training:recover}
+\omoutput{code/post-training/26-agent-post-training/outputs/s08_recover.txt}{Without error states the error is the end; with them the model calls again, and 0.94 of the sums are right. DAgger adds 41 episodes, none after an error like this one.}
+
+Recorded errors teach the retry. Without them the model answers \texttt{nooner} to a sum after the error, and none is right. With a tenth of the sums recorded with the error, it calls again with the spaces, 0.94 of the sums are right, and the clean sums lose nothing.
+
+DAgger does not help here: it labels the states the learner reaches, and this learner never writes a call without spaces. The 41 episodes it adds are its own mistakes, a wrong digit such as \texttt{calc 700 + 633} for $700+632$, kept as context and followed by the expert's second call. Its clean sums fell from 0.96 to 0.80, from one seed, a change we did not trace (\cref{exo:pst:agent-post-training:5} shows how far a seed moves a score). The expert must also be one in every state: a first version finished these episodes with the rule, which answers with the calculator's last result, and labelled \texttt{1333} as the answer to $700+632$.
+
+\subsection{Which tool}
+
+A second tool tests whether the model picks by task. The lookup tool returns an invented code for each of 200 words, a capital and a digit that nothing in any corpus holds. The rule calls the calculator for a three-digit sum and the table for a code, and answers word tasks directly; the table's last quarter of words is kept out of the training episodes.
+
+\omcode{code/post-training/26-agent-post-training/steps/s10_two_tools.py}{1}{12}{A new file: two tools, and which one each family's first call goes to, on held-out sums and codes and on codes of words seen in training.}\label{lst:pst:agent-post-training:twotools}
+\omoutput{code/post-training/26-agent-post-training/outputs/s10_two_tools.txt}{The right tool every time on sums, and on codes when it calls; codes of new words are never right, because the word in the call is not the word in the prompt.}
+
+The choice of tool is learnt: every sum goes to the calculator, every code that gets a call to the table, no word task to either. The codes of words seen in training are right 0.96 of the time, those of new words never: the model calls \texttt{lookup clattern} and the table has no such entry. The argument of a call is copied from the prompt, and this model cannot copy a word it has never written; the word tasks' echo family fails for the same reason, at 0.14. Picking the tool and filling its arguments are two skills, and \omterm{def:pst:agent-post-training:episode}{recorded episodes} taught only the first one here.
+
+\section{Training on outcomes}\label{sec:pst:agent-post-training:outcomes}
+
+\omterm{def:pst:agent-post-training:episode}{Recorded episodes} teach the rule that recorded them. To let the model find when a call pays, we train on outcomes instead: the reward is 1 for a right answer, less a price $c$ for each call, and the update is chapter~17's policy gradient with a group baseline, four episodes per task, sampled at temperature~1, with the gradient on the model's own tokens only: the \omterm{def:pst:agent-post-training:mask}{tool-result mask} again. The run must start undecided, so it starts from s04's recipe on episodes that call for half the small sums. Then 300 updates of 16 tasks each, about three minutes per price on SMALL.
+
+\omcode{code/post-training/26-agent-post-training/steps/s09_rl.py}{1}{20}{A new file: RL on outcomes at five prices per call, and the mutant with each message capped at 12 ids during RL.}\label{lst:pst:agent-post-training:rl}
+\omoutput{code/post-training/26-agent-post-training/outputs/s09_rl.txt}{Up to 0.4 the small sums keep their call, from 0.6 they lose it; the three-digit sums keep it at every price, except in the cut run, which never calls on them.}
+
+The three-digit sums keep their call at every price: answered directly, none is right. The small sums are the test. Answered directly before RL, 0.51 of them are right; with a call, nearly all are, and \cref{exo:pst:agent-post-training:6} measures what a call is worth: $q - p = 1.00 - 0.51 = 0.49$. The runs agree with that number. At prices 0 and 0.2, every small sum gets a call by the end. At 0.6 and 0.8 the call is gone within the first third of training, and the greedy rate is 0.00. At 0.4, just under 0.49, the greedy rate is 0.80, and the sampled rate is still falling at the end, from 0.77 to 0.69.
+
+It falls because RL moves $p$ too. Every episode that answers directly and is right is rewarded, so the model practises adding: direct accuracy rises from 0.51 to 0.67 at price 0.4 and to 0.73 at 0.6. At 0.67 a call is worth 0.33, less than its price, and the run at 0.4 is on its way to dropping the call. The threshold moves during training, and the problem of this chapter derives it and measures how far.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.6cm,xmin=-0.04,xmax=0.84,ymin=0,ymax=1.05,xtick distance=0.2,
+  xlabel={price per call, $c$},ylabel={share, small sums},grid=major,grid style={gray!20},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=semicolon,
+  legend cell align=left,legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,legend columns=2,/tikz/every even column/.append style={column sep=0.3cm}}]
+\addplot[omDef,thick,mark=*] table[x=price,y=greedy]{figdata/post-training/26-agent-post-training/rl.csv};
+\addlegendentry{greedy call rate, after}
+\addplot[omStrat,thick,dashed,mark=o] table[x=price,y=last]{figdata/post-training/26-agent-post-training/rl.csv};
+\addlegendentry{sampled call rate, last tenth}
+\addplot[black!60,thick,dotted,mark=square*,mark options={solid,scale=0.7}] table[x=price,y=direct]{figdata/post-training/26-agent-post-training/rl.csv};
+\addlegendentry{direct accuracy, after}
+\addplot[gray,dashed,thin] table[x=x,y=y]{figdata/post-training/26-agent-post-training/rl_threshold.csv};
+\addlegendentry{$q - p$ before RL}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The runs of \cref{lst:pst:agent-post-training:rl} on the small sums. Below the price $q - p$ at which a call stops paying, the model keeps calling; above it, it stops, and its direct accuracy rises, which moves the threshold down during training. Data: \texttt{fig\_rl.py}.}\label{fig:pst:agent-post-training:rl}
+\end{omfigure}
+
+\begin{failure}{wrong}{A cap that cuts calls}\label{brk:pst:agent-post-training:cut}
+\textbf{Symptom.} At price 0.2, far below what a three-digit call is worth, RL stops calling on three-digit sums: called 0.00 and right 0.00 after training, served with the full cap. The small sums keep their calls. \textbf{Cause.} During RL each message is capped at 12 ids, and a three-digit call is 14 or 15 with its role and end; it is cut at \texttt{calc 823 + 8}, the calculator duly adds 823 and 8, and the episode pays the price for a wrong answer. A small sum's call is 11 ids and fits. RL learns, correctly for the environment it was given, that calls on three-digit sums fail. \textbf{Fix.} A cap above the longest call in the data, and a row of the training curve that counts messages stopped by the cap rather than by \texttt{<|end|>}: here it would have been every three-digit call from the first update.
+\end{failure}
+
+\section{A screen in small}\label{sec:pst:agent-post-training:screen}
+
+\begin{definition}[Text screen]\label{def:pst:agent-post-training:screen}
+A \emph{text screen}\index{text screen} is a stand-in for a graphical interface: a grid of labelled cells written as text, and actions written as text that change it, such as \texttt{type a2 Flo} or \texttt{click a1}.
+\end{definition}
+
+A model that uses a computer reads a screen and writes clicks and keystrokes; trained on \omterm{def:pst:agent-post-training:episode}{recorded episodes}, it is the recipe of this chapter with the screen as the tool. We stand a \omterm{def:pst:agent-post-training:screen}{text screen} in for the pixels. \texttt{ScreenEnv} draws a form of three cells on a grid of two by two, a name field, an age field and a button, in a new layout every episode, and a task such as \texttt{Name Cy, age 7.} Each action is a message, the screen answers with what changed, as a tool result, and the mask leaves its answers out of the loss. An episode is three actions; the longest is 87 ids, past SMALL's window of 64, so this run is on BASE's assistant. Eight names are used in training and four others are held out.
+
+\omcode{code/post-training/26-agent-post-training/steps/s11_screen.py}{1}{14}{A new file: 2\,000 \omterm{def:pst:agent-post-training:episode}{recorded episodes} on the screen, BASE's assistant trained on them, and each field of 300 new forms, with the training names and with new ones.}\label{lst:pst:agent-post-training:screen}
+\omoutput{code/post-training/26-agent-post-training/outputs/s11_screen.txt}{Every form right with the training names. With new names the age and the button are right 0.99 of the time, and the name never: \texttt{Jo} is typed as \texttt{Bo}.}
+
+With the training names, every form is sent right. With new names no form is, and the fields say why. The age goes into the right cell and the right button is clicked 0.99 of the time, in layouts the model reads anew each time, so it finds a field by its label. What it types in the name field is a training name, \texttt{Bo} for \texttt{Jo}: the failure of the lookup's new words again. The interface is learnt and the argument is not, and a score of forms sent, 0.00, would hide the first; score each field.
+
+\begin{omfigure}
+\begin{tikzpicture}[cell/.style={draw=black!60,minimum width=1.6cm,minimum height=0.55cm,font=\tiny\ttfamily,inner sep=1pt},
+  off/.style={cell,fill=black!8},act/.style={font=\tiny\ttfamily},
+  bad/.style={cell,fill=omStrat!30},good/.style={cell,fill=omDef!25}]
+\foreach \k/\n/\a/\s/\t in {0/{[\,]}/{[\,]}/cell/cell,1/{[Bo]}/{[\,]}/bad/cell,2/{[Bo]}/{[7]}/bad/good} {
+  \begin{scope}[xshift=\k*5cm]
+  \node[\s] at (0,0) {a1 Name \n};
+  \node[off] at (1.6,0) {a2};
+  \node[cell,fill=black!3] at (0,-0.55) {b1 Send};
+  \node[\t] at (1.6,-0.55) {b2 Age \a};
+  \end{scope}}
+\foreach \x/\l in {2.55/type a1 Bo,7.55/type b2 7,12.55/click b1} {
+  \draw[->,thick] (\x,-0.275) -- (\x+1.45,-0.275);
+  \node[act,above] at (\x+0.72,-0.25) {\l};}
+\node[act,anchor=west] at (14.05,-0.275) {sent};
+\node[act,anchor=north] at (0.8,-0.95) {Name Jo, age 7.};
+\end{tikzpicture}
+
+\omcaption{The second transcript of \cref{lst:pst:agent-post-training:screen}, a form with a name the model never saw: the screen before each action. The age goes into the age field and the right button is clicked; the name field gets \texttt{Bo}, a training name. Data: the output of \cref{lst:pst:agent-post-training:screen}.}\label{fig:pst:agent-post-training:screen}
+\end{omfigure}
+
+\section{What this leaves to Book 16}\label{sec:pst:agent-post-training:book16}
+
+Everything above used one calculator, one table and one form, in episodes of one or two calls; Book~16 builds the agent that runs for hundreds of steps on pages of tool output. What this chapter carries there is a list of checks for any recipe that trains on trajectories, each \textbf{measured here} from one seed unless an exercise adds one, on SMALL's assistant and on BASE's for the screen and the recovery runs.
+
+\begin{center}
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{7.6cm}>{\raggedright\arraybackslash}p{3.6cm}@{}}
+\toprule
+claim & here & tier \\
+\midrule
+results must be masked & a run that predicts results writes them when they do not come & measured here \\
+calls must be counted & the call-everything run passes the suite & measured here \\
+a call's price sets the \omterm{def:pst:agent-post-training:callrate}{call rate} & calls kept below $q - p = 0.49$, dropped above &  measured here \\
+recorded errors teach recovery & right after a forced error: 0.00 without, 0.94 with; DAgger adds none & measured here \\
+picking a tool is learnt from episodes & right tool on every call; new arguments not copied & measured here \\
+screens are trained the same way & a three-cell form in text & mechanism on a stand-in \\
+the Toolformer filter & no judge of ours both answers and reads & not reproduced \\
+computer use from recorded screens & one public report read, below & cited, not tried \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+A \omterm{def:pst:agent-post-training:dataset}{trajectory dataset} for a production system must reproduce its public interface token for token.
+
+\begin{dated}{2026-11}{Tool calls in two public APIs (read, not reproduced)}\label{dat:pst:agent-post-training:formats}
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{4.9cm}>{\raggedright\arraybackslash}p{4.9cm}@{}}
+\toprule
+API & the call & the result \\
+\midrule
+Anthropic, Claude API & a \texttt{tool\_use} block with \texttt{id}, \texttt{name} and \texttt{input}, an object that matches the tool's schema; the turn stops with \texttt{stop\_reason} \texttt{tool\_use} & a \texttt{tool\_result} block in a \texttt{user} message, with \texttt{tool\_use\_id}, \texttt{content} and \texttt{is\_error}; it must follow its call at once and come first in the message \\
+OpenAI, function calling & an output item of type \texttt{function\_call} with \texttt{call\_id}, \texttt{name} and \texttt{arguments}, a JSON string to parse; zero, one or several per response & an item of type \texttt{function\_call\_output} with the \texttt{call\_id} and an \texttt{output}, usually a string \\
+\bottomrule
+\end{tabular}
+\medskip
+
+Both pair each result with its call by an id, which our one-call-at-a-time episodes do not need. One documents what the model does with an error result: given a call that is invalid or missing parameters, ``Claude will retry 2--3 times with corrections before apologizing to the user'', the behaviour \cref{lst:pst:agent-post-training:recover} trains in small. Read the current documentation.
+\end{dated}
+
+Training on recorded screens has at least one detailed public report. He, Jin and Liu recorded 312 human trajectories on a desktop, screenshots with keyboard and mouse actions, and asked another model, Claude 3.7 Sonnet, for nine alternative actions at each step, never executed: 27\,000 training samples. A model fine-tuned on them succeeded on 36.0\,\% of their benchmark's tasks, against 14.9\,\% for the model they started from and 32.6\,\% for the model that wrote the alternatives (\textbf{not reproduced}; the benchmark is the authors' own). It is behavioural cloning with the labels widened by a model.
+
+\begin{omsources}
+\item T.~Schick, J.~Dwivedi-Yu, R.~Dessì, R.~Raileanu, M.~Lomeli, L.~Zettlemoyer, N.~Cancedda and T.~Scialom, ``Toolformer: language models can teach themselves to use tools'', arXiv:\allowbreak 2302.04761, 2023, sec.~2, 4 and 7.
+\item Y.~He, J.~Jin and P.~Liu, ``Efficient agent training for computer use'', arXiv:\allowbreak 2505.13909, 2025, revised 2026.
+\item Anthropic, ``Handle tool calls'', Claude API documentation, read 2026-11-08.
+\item OpenAI, ``Function calling'', API documentation, read 2026-11-08.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pst:agent-post-training:1}
+Feed \texttt{parse\_call} 10\,000 random sequences of ids, half of them wrapped in \texttt{<|tool\_call|>} and \texttt{<|end|>}, and the environment 2\,000 random calls (\texttt{exercises/fuzz.py}). Does anything raise? How many sequences parse as calls, and why is that not a problem?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:agent-post-training:2}
+Count the ids of s03's 2\,000 episodes that the loss counts, with the \omterm{def:pst:agent-post-training:mask}{tool-result mask} and without it, by task (\texttt{exercises/mask\_share.py}). What share of the unmasked loss is results, overall and on the three-digit sums? Which tasks does the mask not change, and why?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pst:agent-post-training:3}
+Count the ids of the rule's and the call-everything rule's episodes on 600 held-out tasks (\texttt{exercises/budget.py}). How many more ids does calling on every sum cost? Set a budget in ids per task that separates the two, and say why ids are closer to the real cost than calls.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:agent-post-training:4}
+The calculator of \cref{lst:pst:agent-post-training:faulty} is wrong on 5\,\% of its calls, and which calls is fixed by the call. Compare three policies on 10\,000 sums: one call; the same call twice, with a third on disagreement; the call and its mirror, $b+a$ (\texttt{exercises/call\_twice.py}). How many wrong answers get through each, at what cost in calls? Why does repeating a call catch nothing here, and when would it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:agent-post-training:5}
+Train the masked and the unmasked runs again with seed~2 (\texttt{exercises/seeds.py}). How far apart are two seeds of the same run on each task? Is the unmasked run's gain on the small sums larger than that floor with both seeds? Does it write results in every episode with seed~2 too?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pst:agent-post-training:6}
+Measure the small sums' direct accuracy $p$ before RL and their accuracy $q$ with a call, and the price at which a call stops paying (\texttt{exercises/threshold.py}). Which prices of \cref{lst:pst:agent-post-training:rl} are above it? Do the trained rates agree? What does the direct accuracy after training change?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:agent-post-training:7}
+Print the share of calls each Toolformer judge keeps at thresholds from 0 to 20 nats, by task (\texttt{exercises/tau.py}). Is there a threshold at which the reader judge keeps the three-digit sums' calls and drops the small sums'? Train on the data it keeps at $\tau = 10$ and compare the \omterm{def:pst:agent-post-training:callrate}{call rates} with the rule's. What did you have to know to choose that threshold?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pst:agent-post-training:8}
+Record the malformed call and the retry on three tenths of the sums instead of one (\texttt{exercises/error\_share.py}). After the forced error, how often is the answer right? On clean sums, how often, and in how many calls? Explain the difference. Then keep the malformed calls as context only, \texttt{train=False}, as DAgger keeps its learner's mistakes, and train again. What changes, and what does it say about mistakes in training data?
+\end{exercise}
+
+\section{Problem: Pricing a tool}
+
+\begin{problem}[{Weekend problem --- Pricing a tool}]\label{pb:pst:agent-post-training:1}
+A model answers a task directly and is right with probability $p$. A call to a tool, whose result it then copies, makes it right with probability $q$, and costs $c$, in the units of the reward, which is 1 for a right answer.
+
+\medskip\noindent\textbf{Part I --- The rule.}
+\begin{enumerate}
+\item Write the expected reward of answering directly and of calling once, then answering with the result.
+\item Show that a call pays exactly when $p < q - c$. Name $p^* = q - c$ the \emph{call threshold}: the direct accuracy below which a call pays.
+\item With $q = 1$ and $c = 0.2$, which of three tasks with $p = 0.95$, $0.5$ and $0$ should get a call? At what price does the second stop getting one?
+\item A policy calls with probability $\pi$ on a task. Write its expected reward as a function of $\pi$, show that it is linear, and say what the best $\pi$ is on each side of the threshold.
+\item A tool right with probability $q$ is called twice, and the model answers with the result if the two agree, directly if not. With independent faults that never agree, write the expected reward, and the $p$ below which this beats answering directly.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Measuring $p$ and $q$.}
+\begin{enumerate}[resume]
+\item Read $p$ and $q$ for the small sums and for the three-digit sums from the script of \cref{exo:pst:agent-post-training:6}. Compute each family's threshold price.
+\item $p$ is an estimate from 200 prompts. Give its standard error, and the range of prices for which the decision is uncertain.
+\item The direct accuracy after training is not the one before. Why can RL move $p$ itself, and what does that do to the threshold during training?
+\item In the cut run of \cref{lst:pst:agent-post-training:rl}, what is $q$ on the three-digit sums, and what does the threshold predict?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The trained rates.}
+\begin{enumerate}[resume]
+\item Read the greedy \omterm{def:pst:agent-post-training:callrate}{call rate} on the small sums after training at each price. Which prices keep calling, and which stop?
+\item Compare with the thresholds of question~6. Where do they agree, and where not?
+\item Under a group baseline, a call's advantage is $(q - c) - p$ times something positive. Why does the \omterm{def:pst:agent-post-training:callrate}{call rate} move slowly near the threshold?
+\item Read the sampled \omterm{def:pst:agent-post-training:callrate}{call rates} in the first and last tenth of training. Which were still moving at the end?
+\item On the three-digit sums, $p = 0$. Up to which price should they keep a call, and did they?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- Your result.}
+\begin{enumerate}[resume]
+\item One tool is right with probability 0.99 at price 0.5, another 0.8 at 0.1. Which should be called, as a function of $p$?
+\item Show that the best policy under a budget of $B$ calls per task is the best policy at some price $c$, and say how to find $c$.
+\item A tool's price is latency, not money. Name a way to measure it in the reward's units.
+\item State the result as you would in a design review: \emph{the call threshold, $p^* = q - c$, with the measured $p$, $q$ and trained \omterm{def:pst:agent-post-training:callrate}{call rate} for each family.}
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{post-training, applied}]\label{iq:pst:agent-post-training:1}
+Your fine-tuned model starts writing tool results itself. What do you check first?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{post-training, infra}]\label{iq:pst:agent-post-training:2}
+Your tool parser throws on a malformed call mid-way through a batch of rollouts. What should it do instead, and why does it matter for training?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, research}]\label{iq:pst:agent-post-training:3}
+Trained on expert trajectories, your agent is good until its first mistake and never recovers. Why, and what are two fixes?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{post-training, infra}]\label{iq:pst:agent-post-training:4}
+Your RL run with a small cost per call slowly stops calling a tool it clearly needs. What could be wrong besides the cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, post-training}]\label{iq:pst:agent-post-training:5}
+Toolformer keeps a call in its training data only if the result lowers the loss on the next tokens. What does that criterion assume about the model that judges, and how can it fail?
+\end{interviewq}

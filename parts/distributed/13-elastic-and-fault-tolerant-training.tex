@@ -1,0 +1,503 @@
+\chapter{Elastic and Fault-Tolerant Training}\label{ch:dt:elastic-and-fault-tolerant-training}
+
+A worker dies at step 230. The launcher restarts both workers, three times, and the fourth attempt reaches step 300 and reports success, with
+exit code 0. The run computed 990 steps to make 300 steps of progress, because nobody told the trainer to load anything. That is the first thing
+this chapter fixes, and the easiest. Then come failures that close nothing: a worker that stops making progress while its process stays alive,
+a \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} that keeps reporting good health while the loop is stuck, and a batch that fails every time and keeps a run restarting for ever. We
+end with a group that changes size: workers meet, are numbered, lose one of their number, and the rest continue from a checkpoint resharded to
+three.
+
+\section{The launcher}\label{sec:dt:elastic-and-fault-tolerant-training:launcher}
+
+Until now each chapter started its workers itself. PyTorch ships a launcher for this, \texttt{torch.\allowbreak distributed.\allowbreak run}, also installed as the
+command \texttt{torchrun}: it starts a given number of copies of a script, gives each its rank in the environment, watches them, and returns one
+exit code for the whole group. Our step files launch themselves: run directly, a file starts the launcher on itself; run by the launcher, it
+finds \texttt{RANK} in its environment and trains.
+
+\omcode{code/distributed/13-elastic-and-fault-tolerant-training/steps/s01_torchrun.py}{1}{25}{A new file: chapter~7's data-parallel trainer on two workers, with a port for every attempt.}\label{lst:dt:elastic-and-fault-tolerant-training:torchrun}
+\omcode{code/distributed/13-elastic-and-fault-tolerant-training/steps/s01_torchrun.py}{26}{60}{Add: train, and a driver that runs this file under the launcher.}\label{lst:dt:elastic-and-fault-tolerant-training:launch}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s01_torchrun.txt}{What the launcher tells a worker, and an unbroken run's result.}
+
+The environment holds the rank, the number of workers, where to meet, and two numbers that will matter: how many times the group has been
+restarted, and how many restarts are allowed, none by default. The fingerprint \texttt{f21c2b945fe8} is the target: whatever happens to this run,
+a correct recovery must reach it. The workers meet through a \texttt{tcp://} address of their own rather than the launcher's, on a port that
+changes with every restart, because a second attempt on the same address failed to connect in our trials. The launcher also keeps a log
+directory for every run, in the system's temporary directory unless told otherwise; ours is given one that is removed afterwards, or a
+morning of experiments leaves dozens behind.
+
+Now rank 1 dies at step 230. It does not raise an exception: it leaves at once, as a process does when its machine loses power.
+
+\omcodes{code/distributed/13-elastic-and-fault-tolerant-training/steps/s02_kill_one.py}{3-3,17-17,35-37,57-61}{Change these lines of
+\cref{lst:dt:elastic-and-fault-tolerant-training:torchrun,lst:dt:elastic-and-fault-tolerant-training:launch}: rank 1 leaves at step 230, and the
+driver prints the launcher's closing report without times, host names and process numbers.}\label{lst:dt:elastic-and-fault-tolerant-training:kill}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s02_kill_one.txt}{One death ends the group.}
+
+The report reads from the bottom. The root cause is rank 1, exit code 7, the code it chose. Rank 0 is listed too, with exit code $-15$: it did
+not fail, the launcher stopped it with \texttt{SIGTERM} as soon as it saw rank 1 go. A worker whose peer is gone cannot finish a \omterm{def:dt:collectives-from-scratch:collective}{collective}, and
+the launcher does not wait for it to find out.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  box/.style={draw=black,fill=black!5,minimum width=24mm,minimum height=7mm,align=center},
+  work/.style={draw=omDef,fill=omDef!12,minimum width=24mm,minimum height=7mm,align=center},
+  file/.style={draw=omThm,fill=omThm!10,minimum width=17mm,minimum height=5mm,align=center}]
+\node[box] (sup) at (0,3.2) {supervisor\\ restarts, pages};
+\node[box] (run) at (0,1.6) {launcher};
+\node[work] (w0) at (-2.2,0) {worker 0};
+\node[work] (w1) at (2.2,0) {worker 1};
+\node[file] (b0) at (-2.2,-1.4) {beat-0};
+\node[file] (b1) at (2.2,-1.4) {beat-1};
+\node[box] (dog) at (0,-2.6) {watchdog};
+\draw[->] (sup) -- node[right,align=left] {exit code\\ of the group} (run);
+\draw[->] (run) -- node[above left] {exit codes} (w0);
+\draw[->] (run) -- (w1);
+\draw[<->,omDef,thick] (w0) -- node[above] {collectives} (w1);
+\draw[->] (w0) -- node[left] {step, time} (b0);
+\draw[->] (w1) -- (b1);
+\draw[->,omThm] (b0) -- (dog);
+\draw[->,omThm] (b1) -- (dog);
+\draw[->,omThm,dashed] (dog.east) -| (4.4,3.2) node[pos=0.75,right] {stop the job} -- (sup.east);
+\end{tikzpicture}
+
+\omcaption{Who sees what. The launcher sees each worker's exit code; each worker sees its peers only through \omterm{def:dt:collectives-from-scratch:collective}{collectives}; the \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} sees
+nothing but the \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} files. A worker that hangs keeps its process and its sockets, so only the \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} can notice it, by a step that stops
+changing.}\label{fig:dt:elastic-and-fault-tolerant-training:who}
+\end{omfigure}
+
+\section{Restarting everyone}\label{sec:dt:elastic-and-fault-tolerant-training:gang}
+
+\begin{definition}[Gang restart]\label{def:dt:elastic-and-fault-tolerant-training:gang}
+A \emph{gang restart}\index{gang restart} stops every worker of a job when one of them fails and starts them all again together, as one group,
+usually from the job's last checkpoint; no worker continues on its own, because no worker can finish a \omterm{def:dt:collectives-from-scratch:collective}{collective} without its peers.
+\end{definition}
+
+The launcher does exactly this when it is allowed restarts: \texttt{-{}-max-restarts 3} lets it restart the group three times. Rank 1 now dies at
+step 230 in each of the first three attempts, and the driver adds up the steps computed.
+
+\begin{failure}{wrong}{Restarted from zero, and reported a success}\label{brk:dt:elastic-and-fault-tolerant-training:zero}
+\omcodes{code/distributed/13-elastic-and-fault-tolerant-training/steps/s03_from_zero.py}{28-28,36-38,69-71}{Change these lines of
+\cref{lst:dt:elastic-and-fault-tolerant-training:kill}: rank 1 dies in each of the first three attempts, and the driver counts the steps
+computed.}\label{lst:dt:elastic-and-fault-tolerant-training:fromzero}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s03_from_zero.txt}{Exit code 0, the target fingerprint, and 990 steps
+of work for 300.}
+
+Every attempt starts at step 0. The launcher did its job: it restarted the group, and the last attempt reached the target fingerprint, so the
+run looks perfect from outside. The trainer never loads anything, so each restart repeats all the work since the start of the run. This run lost
+690 steps, more than twice its length. A real run that fails every few hours and restarts from zero never finishes at all, and every attempt
+still reports a healthy loss.
+\end{failure}
+
+The restart is the launcher's job; resuming is the trainer's. Every 50 steps the trainer saves its full state with the library of
+chapter~12, and on start it loads the newest checkpoint whose \texttt{.metadata} file, the library's \omterm{def:dt:distributed-checkpoints:marker}{commit marker}, exists.
+
+\omcodes{code/distributed/13-elastic-and-fault-tolerant-training/steps/s04_resume.py}{10-10,16-16,19-19,24-42,48-48,54-57,66-67,93-98}{Change these
+lines of \cref{lst:dt:elastic-and-fault-tolerant-training:fromzero}, moving the line that prints the start below the resume: a save every 50
+steps, and a resume from the newest complete one.}\label{lst:dt:elastic-and-fault-tolerant-training:resume}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s04_resume.txt}{The same failures cost 90 steps instead of
+690.}
+
+The restarts begin at step 200, the last save before each death, and the final fingerprint is the unbroken run's to the bit: the checkpoint
+holds everything that the next step reads, the generator included. Each failure now costs the 30 steps since the last save plus the time to
+restart, and chapter~14 shows how to choose the interval that makes that cost smallest.
+
+\section{A heartbeat that a watchdog reads}\label{sec:dt:elastic-and-fault-tolerant-training:heartbeat}
+
+The launcher notices a worker that exits. It cannot notice a worker that stays alive and stops working: a read from a file system that never
+returns, a device that stops answering, a deadlock between two threads. The process is still there, its sockets are open, and its peers wait in
+the next \omterm{def:dt:collectives-from-scratch:collective}{collective} for as long as their timeout allows: thirty minutes by default for PyTorch's CPU backend. Something must watch the work itself.
+
+\begin{definition}[Heartbeat]\label{def:dt:elastic-and-fault-tolerant-training:heartbeat}
+A \emph{heartbeat}\index{heartbeat} is a small record that a worker publishes again and again while it runs, holding at least its step and the
+time, so that another process can tell whether it is making progress without talking to it.
+\end{definition}
+
+\begin{definition}[Watchdog]\label{def:dt:elastic-and-fault-tolerant-training:watchdog}
+A \emph{watchdog}\index{watchdog} is a process that reads the \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeats} of a job and acts when one of them has not changed for longer than a
+limit: it stops the job, so that the supervisor can restart it.
+\end{definition}
+
+Our \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} is \texttt{lab.supervise.Heartbeat}: a file per rank, holding a step and a time, replaced whole through a temporary file. The
+worker beats at the top of each step. Rank 1 stops at step 150 and sleeps for an hour, and the \omterm{def:dt:collectives-from-scratch:collective}{collective} timeout is raised to ten minutes so
+that nothing else intervenes. The driver replaces \texttt{subprocess.run} with a loop that starts the launcher, reads both files ten times a
+second, and stops the job when either file is more than 2 seconds old.
+
+\omcodes{code/distributed/13-elastic-and-fault-tolerant-training/steps/s05_heartbeat.py}{2-4,7-7,16-16,22-22,50-50,60-65}{Change these lines of
+\cref{lst:dt:elastic-and-fault-tolerant-training:resume}, without \texttt{import re}: a beat at every step, and a worker that stops without
+dying.}\label{lst:dt:elastic-and-fault-tolerant-training:beat}
+\omcodes{code/distributed/13-elastic-and-fault-tolerant-training/steps/s05_heartbeat.py}{78-108,115-115}{And replace the driver: a \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} that
+reads the files and stops the job.}\label{lst:dt:elastic-and-fault-tolerant-training:watch}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s05_heartbeat.txt}{The freeze is noticed two seconds after the last
+beat, timed on the laptop. The workers' lines come last, because the driver prints them after the job has stopped.}
+
+Both files stop at step 150: rank 1 is asleep, and rank 0 waits in step 150's gradient \omterm{def:dt:collectives-from-scratch:allreduce}{all-reduce} for a peer that never sends. From
+outside, a frozen worker and a worker waiting for it look the same, and that does not matter: the remedy is a \omterm{def:dt:elastic-and-fault-tolerant-training:gang}{gang restart} in either case.
+Detection took the limit plus at most one interval between reads, instead of the \omterm{def:dt:collectives-from-scratch:collective}{collective}'s timeout of ten minutes.
+
+Stopping the job held a trap. Our first version killed the launcher's process group, and both workers kept running: the launcher starts each
+worker in a session of its own, so a signal to the launcher's group never reaches them, and the driver then waited for ever for output that the
+orphans still held open. \texttt{terminate()} sends \texttt{SIGTERM} to the launcher alone, which stops its workers before it exits.
+
+\section{A heartbeat that lies}\label{sec:dt:elastic-and-fault-tolerant-training:liar}
+
+A \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} at the top of each step has a weakness: a step that is merely slow, a save to a busy disk, looks like a dead worker. A common
+reaction is to beat from a thread of its own, so that the beat keeps coming whatever the loop is doing.
+
+\begin{failure}{wrong}{A heartbeat from a thread stays green while the loop has stopped}\label{brk:dt:elastic-and-fault-tolerant-training:liar}
+\omcodes{code/distributed/13-elastic-and-fault-tolerant-training/steps/s06_liar.py}{7-7,61-70,98-98}{Change these lines of
+\cref{lst:dt:elastic-and-fault-tolerant-training:beat,lst:dt:elastic-and-fault-tolerant-training:watch}: a thread beats every 0.2 seconds, and
+the loop only records its step.}\label{lst:dt:elastic-and-fault-tolerant-training:liar}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s06_liar.txt}{The same freeze, and the \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} sees nothing for ten
+seconds.}
+
+The thread is alive, so the files are always fresh, and the \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} checks only freshness. The beat now proves that the process exists, which
+the launcher knew already, and says nothing about the loop. A real \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} of this kind would leave a stuck run of several thousand machines
+idle until a person looked at the loss curve.
+\end{failure}
+
+The step in the beat is the honest part: the thread repeats the same step for as long as the loop is stuck. \texttt{lab.supervise.Watchdog}
+therefore ignores the time in the file and remembers, for each worker, when it last saw the step change. A worker that has never beaten gets a
+separate allowance, \texttt{grace}, because starting, with its imports and its first load, takes much longer than a step.
+
+\omcodes{code/distributed/13-elastic-and-fault-tolerant-training/steps/s07_progress.py}{1-2,16-16,85-85,91-97}{Change these lines of
+\cref{lst:dt:elastic-and-fault-tolerant-training:liar}, deleting \texttt{import json} and the function \texttt{stale}: the \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} judges
+progress, not freshness.}\label{lst:dt:elastic-and-fault-tolerant-training:progress}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s07_progress.txt}{The lying thread is still running, and the freeze is
+caught again, two seconds later on the laptop.}
+
+The thread can stay: it keeps the file fresh during a long step, and the step counter in it lets the \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} judge the loop. What a beat must
+carry is evidence of progress that only the loop can produce.
+
+\section{How long to wait}\label{sec:dt:elastic-and-fault-tolerant-training:delay}
+
+A \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog}'s limit trades two errors. Too short, and a healthy step that happens to be slow stops the job: a false alarm, which costs a full
+restart. Too long, and every real freeze wastes the limit on every machine before anyone acts. Healthy steps on a large run are not all alike.
+Ours are simulated for a month at one second each, with a checkpoint save every 1\,000 steps that stalls the loop for 40 seconds, and one step
+in a thousand that waits for data, at least 5 seconds and sometimes much longer, by a Pareto distribution with a heavy tail.
+
+\omcode{code/distributed/13-elastic-and-fault-tolerant-training/steps/s08_delay.py}{1}{22}{A new file, simulated: false alarms against delay as
+the limit grows, and the hours they cost together.}\label{lst:dt:elastic-and-fault-tolerant-training:delay}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s08_delay.txt}{Below the length of a save, every save is a false
+alarm. Above it, the \omterm{def:dt:data-loading-at-scale:stall}{data stalls} set the price.}
+
+The false alarms fall off a cliff at the length of a save, from 2\,793 a month at 30 seconds to 77 at 60, and then slowly. The cost of the
+real freezes rises in proportion to the limit. Counting a restart as 15 minutes of the whole job, and 20 real freezes a month, the total is
+smallest near ten minutes, 8.8 hours a month at 600 seconds, against 703 hours for a limit of 30 seconds. The numbers are ours, not a
+measurement of any cluster; the shape is general. A better cure than a long limit is a beat that says what the loop is doing: a worker that
+announces ``saving step 3\,000'' can be given the save's own allowance, and the limit for ordinary steps can stay short.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5.5cm,xmode=log,ymode=log,xmin=4,xmax=2200,ymin=5,ymax=2000,
+  xlabel={watchdog limit, seconds},ylabel={hours lost a month},xtick={5,10,30,60,120,300,600,1800},
+  xticklabels={5,10,30,60,120,300,600,1800},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25}]
+\addplot[omThm,thick,mark=*] table[x=limit,y=lost]{figdata/distributed/13-elastic-and-fault-tolerant-training/delay.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Hours of the job lost a month against the \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog}'s limit, log scales (\cref{lst:dt:elastic-and-fault-tolerant-training:delay}),
+simulated: one-second steps, a 40-second save every 1\,000 steps, rare \omterm{def:dt:data-loading-at-scale:stall}{data stalls} with a heavy tail, 15 minutes a restart and 20 real freezes a
+month. Left of 40 seconds, every save is a false alarm; far to the right, each freeze waits out the limit. Data:
+\texttt{fig\_all.py}.}\label{fig:dt:elastic-and-fault-tolerant-training:delay}
+\end{omfigure}
+
+\section{A crash loop}\label{sec:dt:elastic-and-fault-tolerant-training:loop}
+
+So far each failure came from outside: a machine, a device. Some failures come from the job itself and happen in the same place every time. A
+record that cannot be decoded, a sample that makes the loss infinite, a sequence longer than a buffer: each is reached at the same step by every
+attempt, because a correct resume replays exactly the same batches. Rank 1 now fails on step 212, and the launcher is given a restart limit that
+no one will reach.
+
+\begin{failure}{hangs}{A crash loop: nobody fails for good, and the run never ends}\label{brk:dt:elastic-and-fault-tolerant-training:loop}
+\omcodes{code/distributed/13-elastic-and-fault-tolerant-training/steps/s09_poison.py}{19-19,46-48,59-61,74-87,95-98}{Change these lines of
+\cref{lst:dt:elastic-and-fault-tolerant-training:resume}: a batch that fails at step 212 every time, 1\,000 restarts allowed, and a driver that
+stops waiting after 30 seconds.}\label{lst:dt:elastic-and-fault-tolerant-training:poison}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s09_poison.txt}{Every attempt resumes at step 200 and fails at step
+212. The number of attempts in 30 seconds is the laptop's.}
+
+Each attempt is a correct \omterm{def:dt:elastic-and-fault-tolerant-training:gang}{gang restart} from a correct checkpoint, and each one fails. The launcher, which counts attempts, has
+almost all of its thousand left; on a real cluster, where a restart takes minutes, a budget of a thousand is weeks of machines spent on 12 steps. Nothing
+crashes for good, so no alert fires, and the dashboard shows a job that is running.
+\end{failure}
+
+\begin{definition}[Crash loop]\label{def:dt:elastic-and-fault-tolerant-training:crashloop}
+A \emph{crash loop}\index{crash loop} is a job that fails, is restarted, and fails again for the same reason, repeatedly: every attempt runs,
+and none makes lasting progress.
+\end{definition}
+
+The signature of a \omterm{def:dt:elastic-and-fault-tolerant-training:crashloop}{crash loop} is in the numbers the supervisor already has: attempts keep starting from the same checkpoint and failing at the
+same step. Restarting cannot help, because nothing that a restart changes is the cause.
+
+\section{Restart policies}\label{sec:dt:elastic-and-fault-tolerant-training:policy}
+
+\begin{definition}[Restart policy]\label{def:dt:elastic-and-fault-tolerant-training:policy}
+A \emph{restart policy}\index{restart policy} is the rule that a supervisor applies after each failure of a job: whether to restart it, after
+how long a wait, and when to stop trying and hand the job to a person.
+\end{definition}
+
+\begin{definition}[Restart budget]\label{def:dt:elastic-and-fault-tolerant-training:budget}
+A \emph{restart budget}\index{restart budget} is the number of restarts, or the time, that a \omterm{def:dt:elastic-and-fault-tolerant-training:policy}{restart policy} allows before it stops
+restarting a job and pages a person.
+\end{definition}
+
+\begin{definition}[Exponential backoff]\label{def:dt:elastic-and-fault-tolerant-training:backoff}
+\emph{Exponential backoff}\index{exponential backoff} waits $\min(c, b\,2^n)$ before retry $n$, for a base $b$ and a cap $c$, usually with a
+random part called \emph{jitter}: with full jitter the wait is drawn uniformly between 0 and that ceiling, so that many clients that failed
+together do not retry together.
+\end{definition}
+
+The budget is what ends a \omterm{def:dt:elastic-and-fault-tolerant-training:crashloop}{crash loop}; the backoff keeps a failing dependency from being hammered while it recovers. Both are in
+\texttt{lab.supervise.RestartPolicy}, whose \texttt{next\_delay(n)} returns the wait before retry $n$, or \texttt{None} when the budget is spent.
+The supervisor moves out of the launcher, which now gets no restarts of its own, into our own loop; the attempt number reaches the workers
+through the environment.
+
+\omcodes{code/distributed/13-elastic-and-fault-tolerant-training/steps/s10_budget.py}{7-7,16-16,47-47,76-100}{Change these lines of
+\cref{lst:dt:elastic-and-fault-tolerant-training:poison}: one attempt per launch, and a supervisor that restarts under a
+policy.}\label{lst:dt:elastic-and-fault-tolerant-training:budget}
+\omcode{code/distributed/13-elastic-and-fault-tolerant-training/steps/s10_budget.py}{107}{117}{Add: a run with a small budget, then the waits of
+a production policy.}\label{lst:dt:elastic-and-fault-tolerant-training:budgetrun}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s10_budget.txt}{Three retries, then a page, after a time measured on the
+laptop. The table draws the waits of a policy in seconds: base 10, cap 600, eight retries.}
+
+The poison batch now costs four attempts and a page. The table shows what the policy costs in waiting: the ceiling doubles from 10 seconds to
+the cap of 600, each wait is drawn below its ceiling, and eight retries wait 15.4 minutes in all before a person is called. Between those
+waits, each attempt also costs a start, a load and a run to the failing step. A budget counted in attempts is crude: it cannot tell three
+failures in a row at step 212 from three failures a week apart on a run that keeps moving. \Cref{exo:dt:project-a-fault-tolerant-trainer:8}
+asks for the rule that counts progress instead, and the weekend problem asks when a run of failures at one step is evidence enough to stop.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5.5cm,xmin=0.5,xmax=10.5,ymin=0,ymax=70,xlabel={restart budget, attempts},
+  ylabel={minutes until the page},tick label style={font=\small},label style={font=\small},table/col sep=comma,grid=major,
+  grid style={gray!25},legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white},legend cell align=left]
+\addplot[black!60,thick,mark=*] table[x=budget,y=none]{figdata/distributed/13-elastic-and-fault-tolerant-training/budget.csv};
+\addplot[omDef,thick,mark=square*] table[x=budget,y=fixed]{figdata/distributed/13-elastic-and-fault-tolerant-training/budget.csv};
+\addplot[omThm,thick,mark=triangle*] table[x=budget,y=backoff]{figdata/distributed/13-elastic-and-fault-tolerant-training/budget.csv};
+\legend{{no wait},{a fixed minute},{backoff: base 10\,s, cap 600\,s, full jitter}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{A poison batch: the time from the first failure to the page, against the budget, when each attempt takes 2 minutes to reach the bad
+step. Waits are the policy's means. Without waits the cost grows by one attempt per retry; backoff costs little for a few retries and then
+doubles. Data: \texttt{fig\_all.py}.}\label{fig:dt:elastic-and-fault-tolerant-training:budget}
+\end{omfigure}
+
+\begin{dated}{2026-11}{The launcher's defaults}\label{dat:dt:elastic-and-fault-tolerant-training:torchrun}
+In PyTorch 2.14, \texttt{torchrun} allows no restarts unless \texttt{-{}-max-restarts} says otherwise, and checks its workers every 0.1 seconds.
+When some workers fail, it stops all of them and restarts the group, up to that limit, and it tells each worker how many restarts have happened
+in \texttt{TORCHELASTIC\_RESTART\_COUNT}. \texttt{-{}-nnodes} accepts a range such as \texttt{1:4} for an elastic job, and on a membership change,
+a machine leaving or one arriving, it stops all workers and starts them again with a new \texttt{RANK} and \texttt{WORLD\_SIZE}. Each worker is
+started in a session of its own.
+\end{dated}
+
+\section{Rendezvous}\label{sec:dt:elastic-and-fault-tolerant-training:rendezvous}
+
+A \omterm{def:dt:elastic-and-fault-tolerant-training:gang}{gang restart} puts the same workers back in the same places. When a machine is gone for good, the job must either wait for a replacement or
+continue without it, and either way the workers must first agree on who is in the group.
+
+\begin{definition}[Rendezvous]\label{def:dt:elastic-and-fault-tolerant-training:rendezvous}
+A \emph{rendezvous}\index{rendezvous} is the step in which the processes that want to train together find each other, agree on the members of
+the group, and receive a rank and a \omterm{def:dt:collectives-from-scratch:rank}{world size}; each completed rendezvous is a new \emph{generation} of the group.
+\end{definition}
+
+\texttt{lab.supervise.rendezvous} needs only a shared directory. Each generation is a subdirectory; a process joins by creating a file named
+after itself, and the generation closes when four have joined, or when at least the minimum have and the first has waited a second. Closing
+writes the list of members to a file \texttt{closed}, created by a hard link, so that it appears whole and only once even when two processes
+try to close at the same moment. A process that arrives after a generation closed waits for the next one. The driver below starts three
+workers, then a late fourth, then kills one.
+
+\omcode{code/distributed/13-elastic-and-fault-tolerant-training/steps/s11_rendezvous.py}{1}{21}{A new file: workers that meet, train until a
+new generation opens, and meet again.}\label{lst:dt:elastic-and-fault-tolerant-training:rdzv}
+\omcode{code/distributed/13-elastic-and-fault-tolerant-training/steps/s11_rendezvous.py}{22}{45}{Add: three workers, a latecomer, and a
+death.}\label{lst:dt:elastic-and-fault-tolerant-training:rdzvrun}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s11_rendezvous.txt}{Three generations: three workers, then four, then
+three again, renumbered.}
+
+The latecomer found generation 0 closed, opened generation 1 by joining it, and waited: alone, it is below the minimum. Its directory is the
+signal the others watch, so they left their work and joined it, and generation 1 closed at once with four. After worker 1's death, worker 3
+became rank 2: ranks are positions in the current generation, not names. Everything that a rank selects, the slice of the batch, the shard of
+the weights, the piece of the checkpoint it writes, must be computed again for each generation.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=1cm,y=0.62cm,
+  w/.style={draw=omDef,fill=omDef!12,minimum width=17mm,minimum height=4.6mm},
+  gone/.style={draw=black!40,fill=black!5,text=black!50,minimum width=17mm,minimum height=4.6mm}]
+\foreach \g/\x in {0/0,1/3.6,2/7.2} {\node[font=\footnotesize\bfseries] at (\x,1.2) {generation \g};}
+\foreach \h/\y in {0/0,1/-1,2/-2} {\node[w] at (0,\y) {worker \h: rank \h};}
+\node[gone] at (0,-3) {worker 3: late};
+\foreach \h/\y in {0/0,1/-1,2/-2,3/-3} {\node[w] at (3.6,\y) {worker \h: rank \h};}
+\node[w] at (7.2,0) {worker 0: rank 0}; \node[gone] at (7.2,-1) {worker 1: dead};
+\node[w] at (7.2,-2) {worker 2: rank 1}; \node[w] at (7.2,-3) {worker 3: rank 2};
+\draw[->] (1.0,-4.1) -- node[below,align=center] {worker 3 joins:\\ a new generation} (2.6,-4.1);
+\draw[->] (4.6,-4.1) -- node[below,align=center] {worker 1 dies:\\ a new generation} (6.2,-4.1);
+\end{tikzpicture}
+
+\omcaption{The \omterm{def:dt:elastic-and-fault-tolerant-training:rendezvous}{rendezvous} of \cref{lst:dt:elastic-and-fault-tolerant-training:rdzvrun}. Every change of membership opens a generation, and every
+generation numbers its members again, in a fixed order, from 0.}\label{fig:dt:elastic-and-fault-tolerant-training:generations}
+\end{omfigure}
+
+\section{Continuing with fewer workers}\label{sec:dt:elastic-and-fault-tolerant-training:shrink}
+
+\begin{definition}[Elastic training]\label{def:dt:elastic-and-fault-tolerant-training:elastic}
+\emph{Elastic training}\index{elastic training} continues when the number of workers changes: the workers that remain, or the new set, meet in a
+new \omterm{def:dt:elastic-and-fault-tolerant-training:rendezvous}{rendezvous}, load the last checkpoint resharded to the new number, and go on, with whatever the change of size requires of the batch
+and the learning rate.
+\end{definition}
+
+The last step puts the pieces together. Four workers train a model sharded with \texttt{fully\_shard}, as in chapter~12's library listing, and
+save with the library every 50 steps. Each worker loops: meet, train; if a \omterm{def:dt:collectives-from-scratch:collective}{collective} fails, meet again with whoever is left. Worker 3 is lost
+at step 130. The global batch is 24 sequences, because the batch must stay the same when the group shrinks, and 24 divides by four and by
+three; the file refuses a batch that does not divide.
+
+\omcode{code/distributed/13-elastic-and-fault-tolerant-training/steps/s12_shrink.py}{1}{33}{A new file: a sharded model, chapter~12's library,
+and a minimum of three workers.}\label{lst:dt:elastic-and-fault-tolerant-training:shrink}
+\omcode{code/distributed/13-elastic-and-fault-tolerant-training/steps/s12_shrink.py}{34}{70}{Add: one generation's training, from the newest
+complete checkpoint, on however many workers it has.}\label{lst:dt:elastic-and-fault-tolerant-training:shrinktrain}
+\omcode{code/distributed/13-elastic-and-fault-tolerant-training/steps/s12_shrink.py}{73}{100}{Add: the loop of meeting and training, an
+unbroken run, and a run that loses a worker.}\label{lst:dt:elastic-and-fault-tolerant-training:shrinkrun}
+\omoutput{code/distributed/13-elastic-and-fault-tolerant-training/outputs/s12_shrink.txt}{Four workers, then three from the checkpoint of step
+100: the same loss, other bits.}
+
+The survivors notice the loss as chapter~7's \omterm{def:dt:project-ddp-from-scratch:peerloss}{peer loss}, a \omterm{def:dt:collectives-from-scratch:collective}{collective} that fails, and the minimum of three makes the next generation wait
+for all of them. Each loads the checkpoint of step 100 into a third of each tensor instead of a quarter: chapter~12's \omterm{def:dt:distributed-checkpoints:resharding}{resharding}, done
+by the library. The loss at step 300 is the unbroken run's to four decimals, and the fingerprint differs. Each step averages the same 24
+sequences, drawn from the same generator, but the gradient is now summed in thirds rather than quarters, and floating-point addition depends on
+the order. An elastic run is not expected to match an unbroken one bit for bit; it is expected to make the same computation up to rounding.
+
+That holds only because the global batch stayed at 24. Keeping each worker's share at 6 instead would make the batch 18 after the loss, and the
+\omterm{def:dt:large-batches-and-learning-rates:linear}{linear scaling rule} of chapter~8 says that the learning rate should then shrink by the same factor; few elastic trainers do that, and a schedule tuned for one
+batch is then silently applied to another. With a global batch of 32, three workers would take 10 each and train on 30 sequences a step, and
+the data generator would move differently from then on (\cref{exo:dt:elastic-and-fault-tolerant-training:5}). The data is the third thing that
+changes: a run that shards its data by rank must recompute which worker reads what, from a position saved in the checkpoint, or some samples
+are read twice and others never.
+
+\section{Designing for failure}\label{sec:dt:elastic-and-fault-tolerant-training:design}
+
+A large run fails often, and chapter~14 turns the rate into a number. What this chapter adds is a set of layers, each catching what the one
+below cannot see. The trainer saves and resumes: without that, every restart repeats the run. The launcher notices exits and restarts the
+group. A \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} notices a loop that stops, if the \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} carries something only progress can change. A \omterm{def:dt:elastic-and-fault-tolerant-training:policy}{restart policy} waits between
+attempts, so that a failing dependency can recover, and stops after a budget, so that a \omterm{def:dt:elastic-and-fault-tolerant-training:crashloop}{crash loop} becomes a page instead of a month. A
+\omterm{def:dt:elastic-and-fault-tolerant-training:rendezvous}{rendezvous} lets the group change size, and \omterm{def:dt:elastic-and-fault-tolerant-training:elastic}{elastic training} continues with the members it has, provided the batch, the learning rate and the
+data are adjusted with intent.
+
+Each layer has its own failure, and each was staged here: a restart that loads nothing, a \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} that reports only that a thread is alive, a
+retry that repeats a failure for ever. The common cure is the same: test the recovery itself, by killing, freezing and poisoning a run on
+purpose and checking that it reaches the unbroken run's result, or a result within rounding of it, with a known bill. Retries also add load
+where they are least welcome: the guidance of Google's site reliability engineers is to back off with randomness, to limit retries, and to
+fail rather than retry once a budget is spent, and Amazon's builders add that retries should happen at one layer only, because retries at
+every layer of a stack multiply.
+
+\begin{omsources}
+\item PyTorch 2.14 documentation, \texttt{torchrun} (Elastic Launch), and the PyTorch source code at version 2.14.0: \texttt{torch/distributed/run.py}
+and the elastic subprocess handler.
+\item B.~Beyer, C.~Jones, J.~Petoff and N.~R.~Murphy (eds.), \emph{Site Reliability Engineering}, Google, 2016, chapter ``Addressing Cascading
+Failures''.
+\item M.~Brooker, ``Timeouts, retries, and backoff with jitter'', Amazon Builders' Library, 2019, and ``Exponential Backoff And Jitter'', AWS
+Architecture Blog, 2015.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:elastic-and-fault-tolerant-training:1}
+Run \texttt{exercises/delay\_knobs.py}, which repeats the simulation of \cref{lst:dt:elastic-and-fault-tolerant-training:delay} with saves of
+90 seconds instead of 40. Which limits change, and by how much? Propose a change to the \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} that would let the limit for ordinary steps
+stay at one minute whatever a save takes.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:elastic-and-fault-tolerant-training:2}
+In \cref{lst:dt:elastic-and-fault-tolerant-training:resume} a save comes every 50 steps and three failures come at step 230. Count the steps
+computed with a save every 100 steps, every 75, and every 10. Write the count for a run of $S$ steps with $f$ failures at step $D$ and a save
+every $E$ steps, and say what the formula leaves out.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:elastic-and-fault-tolerant-training:3}
+The first version of \cref{lst:dt:elastic-and-fault-tolerant-training:watch} stopped the job with \texttt{os.killpg} on the launcher's process
+group and \texttt{SIGKILL}. Explain why both workers survived and why the driver then never returned. Why does \texttt{SIGTERM} to the launcher
+alone work, and what would still be left running if the launcher itself were killed with \texttt{SIGKILL}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:elastic-and-fault-tolerant-training:4}
+The \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} of \cref{lst:dt:elastic-and-fault-tolerant-training:progress} trusts the step counter. Describe two ways in which a worker can keep
+increasing its step while the run makes no useful progress, and for each, what the beat would have to carry for a \omterm{def:dt:elastic-and-fault-tolerant-training:watchdog}{watchdog} to notice. Which of
+your checks can be made by a process that does not hold the model?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:elastic-and-fault-tolerant-training:5}
+Run \texttt{exercises/batch32.py}. What does \texttt{global\_batch} do with a global batch of 32 on three workers? Explain why the rest of the
+run then differs from an unbroken one by more than rounding, even if no sequence were lost, and what \cref{lst:dt:elastic-and-fault-tolerant-training:shrinktrain}
+does instead.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:elastic-and-fault-tolerant-training:6}
+\texttt{rendezvous} creates the file \texttt{closed} with a hard link, which fails if the name exists. Suppose it wrote the file with an ordinary
+\texttt{open(path, \textquotedbl{}w\textquotedbl{})} instead. Construct an order of events in which two workers of the same generation end with different worlds, and say
+what happens at their first \omterm{def:dt:collectives-from-scratch:collective}{collective}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:elastic-and-fault-tolerant-training:7}
+Extend \cref{lst:dt:elastic-and-fault-tolerant-training:shrinkrun} in your mind so that worker 3 comes back at step 200 and the group grows to
+four again. What must happen at the moment it joins, what does it load, and what changes in the batch and the learning rate if the job keeps
+the global batch at 24? If instead it keeps 8 sequences per worker? Name one reason a team might prefer to let the new worker wait until the next
+save.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:elastic-and-fault-tolerant-training:8}
+A thousand jobs lose a shared store at time 0; it returns at 60 seconds and serves 200 requests a second, and every job retries until served,
+under a policy with base 1 second and cap 64 seconds. Run \texttt{exercises/thundering.py}, which compares no jitter with full jitter. Explain
+the busiest second and the time the last job is served in each case, and why full jitter sends fewer requests in all.
+\end{exercise}
+
+\section{Problem: The give-up rule}\label{sec:dt:elastic-and-fault-tolerant-training:problem}
+
+\begin{problem}[{Weekend problem --- The give-up rule}]\label{pb:dt:elastic-and-fault-tolerant-training:1}
+A job has failed $k$ times in a row at the same step. Either the cause is poison, which fails every time, or it is transient. Before the first
+failure, a failure is poison with probability $\pi = 0.05$; a transient failure happens again at the same step, on a retry, with probability
+$a = 0.1$. A retry costs $r = 0.2$ hours of the whole job; paging a person costs $P = 2$ hours, the time the job waits until someone acts, and
+ends the matter either way. \texttt{exercises/giveup.py} computes what follows.
+
+\textbf{Part I: the evidence.}
+\begin{enumerate}
+\item Show by Bayes' rule that the probability of poison after $k$ failures in a row is $\pi_k = \pi / (\pi + (1 - \pi)\,a^{k-1})$, and
+compute it for $k = 1$ to 5.
+\item Give the probability that the next retry succeeds, $s_k$, and compute it for the same $k$.
+\end{enumerate}
+
+\textbf{Part II: the rule.}
+\begin{enumerate}[resume]
+\item A supervisor retries while a retry's expected saving, $s_k P$, exceeds its cost $r$. Find the $k$ after which it pages. This is the
+\emph{give-up rule}.
+\item Recompute the rule for priors of 0.01, 0.2 and 0.5, and explain in a sentence why it moves so little.
+\end{enumerate}
+
+\textbf{Part III: the backoff bill.}
+\begin{enumerate}[resume]
+\item The supervisor waits before each retry under full jitter with base 5 minutes and cap one hour, while the whole job waits. Add the mean
+wait to the cost of retry $k$ and find the new rule.
+\item A budget counted in attempts, as in \cref{lst:dt:elastic-and-fault-tolerant-training:budget}, ignores where the failures happen. Say how
+the rule should treat a run that has failed three times, at steps 212, 4\,180 and 9\,600.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}\label{iq:dt:elastic-and-fault-tolerant-training:1}
+How does a training job notice a worker that has hung, as opposed to one that has crashed?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:elastic-and-fault-tolerant-training:2}
+Your job restarts automatically after failures. Months later you find it has been restarting every 20 minutes for a week. What went wrong, and
+what policy would have stopped it?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:elastic-and-fault-tolerant-training:3}
+Why do retry policies use \omterm{def:dt:elastic-and-fault-tolerant-training:backoff}{exponential backoff} with jitter rather than a fixed wait?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:elastic-and-fault-tolerant-training:4}
+A job trained on 512 machines continues on 480 after a failure. What has to change, and what can go wrong silently?
+\end{interviewq}
+
+\begin{interviewq}\label{iq:dt:elastic-and-fault-tolerant-training:5}
+Your \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat} dashboard is green, and the loss curve has not moved for two hours. How is that possible, and how would you design the \omterm{def:dt:elastic-and-fault-tolerant-training:heartbeat}{heartbeat}
+so that it cannot happen?
+\end{interviewq}

@@ -1,0 +1,368 @@
+\chapter{Speculative Decoding}\label{ch:inf:speculative-decoding}
+
+A small model guesses the next four tokens, and the big one checks all four in a single call. Where a call costs the same for one token or five, that is up to five tokens for the price of one, and the papers report two to three times faster generation with exactly the same output. On this laptop, with our two models, the first honest run is slower than plain decoding at every \omterm{def:inf:speculative-decoding:speculative}{speculation length} we try. The gain depends on two ratios, what a draft call costs against a target call and what checking five tokens costs against one, and the papers' hardware has both ratios small. This chapter builds speculation, proves that it leaves the output unchanged, measures both ratios, and then finds a draft cheap enough to pay.
+
+\section{A draft and a check}
+
+\begin{definition}[Speculative decoding, draft and target models, speculation length]\label{def:inf:speculative-decoding:speculative}
+\emph{Speculative decoding}\index{speculative decoding} generates from a \emph{target model}\index{target model}, the model whose output we want, with the help of a cheaper \emph{draft model}\index{draft model}. The draft proposes the next $k$ tokens, one call per token. The target scores all $k$ in one call, keeps the longest prefix it agrees with, and adds one token of its own. $k$ is the \emph{speculation length}\index{speculation length}.
+\end{definition}
+
+Why should one call on $k+1$ tokens cost less than $k+1$ calls on one? Generating a token reads every weight of the model once, and on a GPU that reading, not the arithmetic, sets the time: the arithmetic units sit mostly idle (Book~7, chapter~3). Scoring five positions instead of one reads the same weights once and uses the idle units. The target is BASE; the draft is SMALL, the model of 64 dimensions and two blocks that Book~5 trained with it, on the same tokeniser. First, what does each cost per token here?
+
+\omcode{code/inference/06-speculative-decoding/steps/s01_two_models.py}{1}{34}{A new file: both models' sizes, and their time per generated token over eight prompts of 24 tokens.}\label{lst:inf:speculative-decoding:two}
+\omoutput{code/inference/06-speculative-decoding/outputs/s01_two_models.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the draft has a fifth of the target's parameters and takes about half its time per token.}
+
+SMALL has 18\,\% of BASE's parameters and needs 40 to 45\,\% of its time per token over our runs: the ratio $c$, the draft's time per call over the target's, is close to half, where the parameters would say a fifth. Chapter~5 found the reason: at these sizes a PyTorch call costs mostly its fixed overhead, paid once per block, and SMALL has half BASE's blocks. On the papers' hardware $c$ follows the size, and it is small.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,tok/.style={draw,minimum width=0.95cm,minimum height=0.55cm,inner sep=1pt},
+  ok/.style={tok,fill=omDef!18},no/.style={tok,fill=ocRed!15},new/.style={tok,fill=omProp!25}]
+\node[anchor=east] at (-0.3,2.4) {text so far};
+\foreach \w [count=\i] in {the,model,reads} \node[tok] at (\i*1.05-1.05+0.2,2.4) {\w};
+\node[anchor=east] at (-0.3,1.4) {draft, 4 calls};
+\foreach \w [count=\i] in {every,weight,of,it} \node[tok] at (\i*1.05+2.0,1.4) {\w};
+\node[anchor=east] at (-0.3,0.4) {target, 1 call};
+\node[ok] at (3.05,0.4) {every}; \node[ok] at (4.1,0.4) {weight}; \node[no] at (5.15,0.4) {once}; \node[tok,dashed,text=gray] at (6.2,0.4) {it};
+\draw[->,gray] (5.15,1.1) -- (5.15,0.7);
+\node[align=left,anchor=west] at (6.9,0.4) {kept: \emph{every weight};\\the target's \emph{once} replaces \emph{of};\\\emph{it} is never checked};
+\node[align=left,anchor=west] at (6.9,1.4) {each guess feeds the next};
+\draw[ocRed,thick] (4.62,0.0) -- (4.62,1.85);
+\end{tikzpicture}
+
+\omcaption{One round of speculation with $k = 4$. The draft guesses four tokens one call at a time; the target scores all four positions in one call. The first disagreement cuts the round: the guesses before it are kept, the target's own token replaces the first wrong one, and everything after is thrown away. This round adds three tokens for one target call.}\label{fig:inf:speculative-decoding:round}
+\end{omfigure}
+
+\section{Greedy speculation}
+
+Start with greedy decoding, where agreeing is simple: the target agrees with a guess if the guess is its own most likely token. Both models keep a \omterm{def:inf:the-kv-cache:cache}{KV cache} from chapter~2's \texttt{lab.kv}, and both caches hold position counters.
+
+\omcode{code/inference/06-speculative-decoding/steps/s02_greedy_spec.py}{1}{17}{A new file: both models, eight prompts, and a greedy choice that never picks the chat ids.}\label{lst:inf:speculative-decoding:greedy1}
+
+\omcode{code/inference/06-speculative-decoding/steps/s02_greedy_spec.py}{18}{43}{Add to the file of \cref{lst:inf:speculative-decoding:greedy1}: one round per loop, $k$ draft calls and one target call, and one generation of 32 tokens at $k = 4$.}\label{lst:inf:speculative-decoding:greedy2}
+\omoutput{code/inference/06-speculative-decoding/outputs/s02_greedy_spec.txt}{Thirty-two tokens for 16 target calls: two tokens per call instead of one.}
+
+Read the loop once more. The target's call takes everything it has not yet seen, which after the first round is the one token it added last time, followed by the $k$ guesses. Its logits at those $k+1$ positions are its choices after each prefix, so \texttt{checked[i]} is what it would have written in place of guess $i$, and \texttt{checked[k]} is its token after all $k$. The round keeps $m$ guesses and \texttt{checked[m]}: one token more than it kept, whatever happens. The last two lines of the loop move both caches back to the text that was kept.
+
+Is the output the target's own greedy output? That is the claim, and it is easy to test exactly.
+
+\omcodes{code/inference/06-speculative-decoding/steps/s03_same_output.py}{4-4,41-50}{In the file of \cref{lst:inf:speculative-decoding:greedy2}, import \texttt{generate\_cached} and replace the last three lines: compare with plain greedy decoding for all eight prompts and four values of $k$.}\label{lst:inf:speculative-decoding:same}
+\omoutput{code/inference/06-speculative-decoding/outputs/s03_same_output.txt}{Exact: the same 32 tokens as plain greedy decoding for all eight prompts at every $k$, and more tokens per target call as $k$ grows, though each extra guess adds less.}
+
+Thirty-two prompts and lengths, thirty-two exact matches. Up to float ties this is a theorem, not a measurement: each kept token is the target's argmax after a prefix that is the target's own text. The target's call on $k+1$ tokens and its calls on one token at a time sum in different orders, so two logits within rounding of each other could tie differently; none did here. This comparison is the test any implementation of speculation needs first.
+
+\begin{failure}{wrong}{Rejected tokens left in the cache}\label{brk:inf:speculative-decoding:rollback}
+\omcodes{code/inference/06-speculative-decoding/steps/s04_cache_rollback.py}{32-36,41-41}{In the file of \cref{lst:inf:speculative-decoding:same}, delete the line that moves the target's cache back, and try $k$ of 1 and 2 only.}\label{lst:inf:speculative-decoding:rollback}
+\omoutput{code/inference/06-speculative-decoding/outputs/s04_cache_rollback.txt}{Not one prompt matches, tokens per call fall to about one, and the text turns to noise.}
+The target's cache still holds the keys and values of every guess it rejected, so its next call attends to text that was never kept, at positions shifted by the rejected tokens, and the token it added last is never fed at all. Here the damage is loud: the text degrades at once, the target agrees with nothing, and at $k = 4$ the rejected tokens fill its block of 128 and the call fails, which is why the listing stops at 2. A larger model drifts more quietly. The comparison with plain decoding catches it either way, at the first prompt.
+\end{failure}
+
+\begin{failure}{crashes}{A draft whose block is shorter than the target's}\label{brk:inf:speculative-decoding:block}
+\omcode{code/inference/06-speculative-decoding/steps/s05_long_answer.py}{41}{47}{In the file of \cref{lst:inf:speculative-decoding:same}, replace the comparison: generate 32 tokens, then 96, which fit in the target's block of 128.}\label{lst:inf:speculative-decoding:long}
+\omoutput{code/inference/06-speculative-decoding/outputs/s05_long_answer.txt}{Thirty-two tokens work; 96 fail inside the draft, whose block holds 64.}
+SMALL was trained on windows of 64 tokens, and its position table stops there. A text of 64 tokens is short for BASE and full for SMALL. The draft only needs to guess well, not to see everything, so the fix is to crop its context: when the text no longer fits, empty its cache and refill it with the last $64 - k + 1$ tokens, which leaves room for the $k - 1$ guesses it feeds itself. Its guesses get a little worse; the target still checks every one, so the output does not change.
+\end{failure}
+
+From here the chapter uses \texttt{lab.speculative}, written whole before this chapter. Its function \texttt{speculative\_generate} takes the target, the draft, the prompt, $n$, $k$, a temperature and a seed. It is \cref{lst:inf:speculative-decoding:greedy2}'s loop with the crop, with sampling as well as greedy choice, and with a \texttt{Stats} record of what each round kept. Its test file checks the greedy equality on small untrained models, with the draft cropped and without.
+
+\section{Acceptance and speed}
+
+\begin{definition}[Acceptance rate]\label{def:inf:speculative-decoding:acceptance}
+The \emph{acceptance rate}\index{acceptance rate} of a draft is the share of its guesses that the target keeps. Leviathan and colleagues define $\alpha$ as the expected probability that one guess is kept, given the text before it; if every guess were kept independently with probability $\alpha$, a round of length $k$ would add $(1 - \alpha^{k+1})/(1 - \alpha)$ tokens on average.
+\end{definition}
+
+\omcode{code/inference/06-speculative-decoding/steps/s06_stats.py}{1}{19}{A new file: 96 tokens after each of the eight prompts, greedy, at four values of $k$, with the acceptance at each position of the round.}\label{lst:inf:speculative-decoding:stats}
+\omoutput{code/inference/06-speculative-decoding/outputs/s06_stats.txt}{Exact for these models: the first guess is kept about half the time; once it is, the next ones are kept more often; a round of 4 adds 2.19 tokens, a round of 6 only 2.31.}
+
+The first guess is kept 51 to 53\,\% of the time, at every $k$. The guesses are not independent. Once the first is kept, the second is kept 69 to 73\,\% of the time, because the draft and the target then share a text that both find easy. With $\alpha = 0.51$ and independence, a round of 4 would add 1.97 tokens; it adds 2.19. Beyond 4 the gain is small, 2.31 at $k = 6$ for half as many draft calls again.
+
+So a round of 4 makes 2.19 tokens for one target call and four draft calls. Is that faster?
+
+\omcode{code/inference/06-speculative-decoding/steps/s07_speed.py}{1}{35}{A new file: the time per token of plain decoding and of speculation at five values of $k$, the draft's calls included, best of three rounds.}\label{lst:inf:speculative-decoding:speed}
+\omoutput{code/inference/06-speculative-decoding/outputs/s07_speed.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: speculation is slower than plain decoding at every $k$, and slower the longer the round.}
+
+Slower at every $k$, and the more we speculate the worse it gets. This is the result to report, and there is a way not to.
+
+\begin{failure}{wrong}{A speed-up that leaves out the draft}\label{brk:inf:speculative-decoding:draft-time}
+\omcodes{code/inference/06-speculative-decoding/steps/s08_target_only.py}{7-7,17-27,34-34,40-45}{In the file of \cref{lst:inf:speculative-decoding:speed}, add a stopwatch on the draft's calls and subtract its time from the report.}\label{lst:inf:speculative-decoding:target-only}
+\omoutput{code/inference/06-speculative-decoding/outputs/s08_target_only.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: without the draft's time, every $k$ looks faster than plain decoding, and longer rounds look better.}
+Every number in this output is a true measurement of something: the time the target spent, per token. It is also the opposite of the truth about the system. A profile that shows only the big model, or a benchmark that runs the draft on another device and does not count it, produces exactly this table. The time per token a user waits includes every call made for that token.
+\end{failure}
+
+Why is the honest run slower? Write $t(1)$ for one target call on one token, $t(k+1)$ for one on $k+1$ tokens, and $c\,t(1)$ for one draft call. A round costs $k\,c\,t(1) + t(k+1)$ and makes $E$ tokens, so the speed-up over plain decoding is
+\[
+S = \frac{E}{k\,c + r(k)}, \qquad r(k) = \frac{t(k+1)}{t(1)}.
+\]
+The papers' argument is that $r(k)$ is close to 1 and $c$ close to 0. Measure both.
+
+\omcode{code/inference/06-speculative-decoding/steps/s09_why.py}{1}{40}{A new file: the time of one call of each model on one token, of the target on $k+1$ tokens, and the time per token the formula predicts, beside the measured one.}\label{lst:inf:speculative-decoding:why}
+\omoutput{code/inference/06-speculative-decoding/outputs/s09_why.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the draft costs nearly half a target call; checking up to 7 tokens costs more than one, though far less than seven; the formula's prediction is already no gain, and the measured times are worse.}
+
+Both ratios are against us. $c$, between 0.4 and 0.45 in our runs, is eight or nine times the papers' bound of 0.05. And $r(k)$ is not 1: under PyTorch on one thread, five tokens cost noticeably more than one. Even with both, the formula predicts a time per token a little above one target call's, so already no gain; the measured times are higher still, nearly twice the prediction, because each round also pays for the speculation itself in Python: two caches moved, the probabilities built, the guesses compared, tensors concatenated, all calls of the same fixed-overhead kind as the models' own. The papers' setting, a target of billions of parameters on an accelerator, makes all three costs small against one target call. Ours makes them comparable.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[name=left,width=6.4cm,height=5cm,xlabel={speculation length $k$},ylabel={tokens per target call},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,ymin=1,xtick={1,2,3,4,5,6,8}]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=k,y=tokens_per_call]{figdata/inference/06-speculative-decoding/measured_speed.csv};
+\end{axis}
+\begin{axis}[at={(left.east)},anchor=west,xshift=1.6cm,width=6.4cm,height=5cm,xlabel={speculation length $k$},ylabel={ms per token},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,ymin=0,xtick={1,2,3,4,5,6,8},
+  legend style={font=\small,at={(0.97,0.03)},anchor=south east,fill=white,draw=none},legend cell align=left]
+\addplot[ocRed,thick,mark=square*,mark size=1.6pt] table[x=k,y=ms]{figdata/inference/06-speculative-decoding/measured_speed.csv};
+\addplot[gray,dashed,thick] table[x=k,y=plain_ms]{figdata/inference/06-speculative-decoding/measured_speed.csv};
+\legend{speculation,plain decoding}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Left: tokens per target call against $k$, exact for these models; the curve flattens after 4. Right: time per token, measured on the laptop's Core Ultra 7 155H, one thread, draft calls included: above plain decoding at every $k$. Data: \texttt{bench\_spec.py}.}\label{fig:inf:speculative-decoding:k}
+\end{omfigure}
+
+\section{Choosing \texorpdfstring{$k$}{k}}
+
+When does speculation pay, and with how long a round? The formula answers both once $\alpha$, $c$ and $r(k)$ are known. The listing takes $r(k) = 1 + \beta k$: a flat $\beta = 0$, a mild $\beta = 0.2$, and $\beta = 1$, where checking $k+1$ tokens costs $k+1$ calls.
+
+\omcode{code/inference/06-speculative-decoding/steps/s10_when_it_pays.py}{1}{19}{A new file: the best $k$ from 0 to 10, and its expected speed-up, for four \omterm{def:inf:speculative-decoding:acceptance}{acceptance rates}, four draft costs and three verification costs.}\label{lst:inf:speculative-decoding:pays}
+\omoutput{code/inference/06-speculative-decoding/outputs/s10_when_it_pays.txt}{Exact arithmetic: with a free draft and flat verification the best $k$ is as long as allowed; each cost shortens it; when verification costs one call per token, the best $k$ is 0 everywhere.}
+
+Three rules come out of the table. With a free draft and free verification the best round is as long as allowed, and $1/(1 - \alpha)$ bounds the speed-up. Every cost shortens the round: at $c = 0.45$ the best $k$ is 1 to 3, and the gain at most 1.46. When verification costs one call per token, $k = 0$ wins at every $\alpha$: then speculation does more work in the same number of serial steps' worth of time, and it can only lose. That last row is a CPU running a large model at full arithmetic load, or an accelerator serving a batch large enough to be compute-bound, which is where chapter~9 is going.
+
+For $k = 1$ the condition is short. A round costs $c + r(1)$ and makes $1 + \alpha$ tokens, so it pays when $\alpha > c + r(1) - 1$. With $r(1) = 1$ that is $\alpha > c$, Leviathan and colleagues' own corollary; our first guess is kept with $\alpha$ about 0.5, $c$ is 0.4 to 0.45, and $r(1)$ is near 1.2, so the condition fails before the bookkeeping is counted.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=6cm,xlabel={acceptance $\alpha$},ylabel={speed-up at the best $k$},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  xmin=0,xmax=0.95,ymin=0,ymax=5,legend style={font=\scriptsize,at={(1.03,0.5)},anchor=west,draw=none},legend cell align=left]
+\addplot[gray!60,thick] table[x=alpha,y=c0]{figdata/inference/06-speculative-decoding/speedup.csv};
+\addplot[omDef,thick] table[x=alpha,y=c005]{figdata/inference/06-speculative-decoding/speedup.csv};
+\addplot[ocBlue,thick,dashed] table[x=alpha,y=c02]{figdata/inference/06-speculative-decoding/speedup.csv};
+\addplot[omProp,thick,dotted] table[x=alpha,y=c045]{figdata/inference/06-speculative-decoding/speedup.csv};
+\addplot[only marks,mark=triangle*,mark size=2.4pt,black] table[x=alpha,y=speedup]{figdata/inference/06-speculative-decoding/published.csv};
+\addplot[only marks,mark=*,mark size=2.4pt,ocRed] table[x=alpha,y=speedup]{figdata/inference/06-speculative-decoding/measured_points.csv};
+\legend{$c = 0$, $c = 0.05$, $c = 0.2$, $c = 0.45$, published (T5-XXL{,} TPU-v4), ours (this laptop)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Expected speed-up at the best $k$ against the \omterm{def:inf:speculative-decoding:acceptance}{acceptance rate}, for four draft costs, with flat verification. Triangles: Leviathan and colleagues' published T5-XXL results, argmax sampling, batch 1 on one TPU-v4, not reproduced. Dots: our three drafts at $k = 4$, measured on the laptop's Core Ultra 7 155H, one thread, at the first guess's acceptance; SMALL sits far below its curve, the two drafts without a model above 1. Data: \texttt{fig\_spec.py}, \texttt{bench\_spec.py}.}\label{fig:inf:speculative-decoding:pays}
+\end{omfigure}
+
+\begin{dated}{2026-11}{Published speed-ups from speculation (not reproduced)}\label{dat:inf:speculative-decoding:public}
+Leviathan and colleagues report 2 to 3 times faster generation from T5-XXL, 11 billion parameters, in their abstract, and up to 3.4 times in their table, with drafts of 77 to 800 million parameters, at batch 1 on one TPU-v4, with $c$ below 0.05 in all their experiments. Chen and colleagues report 1.92 to 2.46 times for Chinchilla 70B on 16 TPU v4s at $k = 4$, with a draft of 4 billion parameters and only 8 layers that runs at 1.8\,ms per token against the target's 14.1, so $c$ near 0.13. Saxena's prompt lookup reports about 2.4 times on summarisation and question answering over a document, with a 7-billion-parameter model on one A100 GPU. vLLM's documentation presents speculation as a way to cut \omterm{def:inf:anatomy-of-a-request:numbers}{inter-token latency} at medium to low load on memory-bound workloads, rates its n-gram method as a low to medium gain, and says real gains depend on the model, the traffic, the hardware and the sampling settings. None of these numbers is reproduced here; every one is at batch 1 or low load, on hardware where $r(k)$ is near 1.
+\end{dated}
+
+\section{Rejection without bias}
+
+Greedy agreement is easy: keep a guess if it is the target's argmax. With sampling, the target has a distribution $p$ over the next token and the draft a distribution $q$, and a guess drawn from $q$ is never ``right'' or ``wrong''. Here is a plausible rule: keep the guess $d$ with probability $p(d)$, the target's own probability for it, and if it is refused, draw from $p$ instead. \texttt{lab.speculative} calls a module-level \texttt{verify}, so a listing can swap the rule in.
+
+\begin{failure}{wrong}{A rule that passes every greedy test}\label{brk:inf:speculative-decoding:biased}
+\omcode{code/inference/06-speculative-decoding/steps/s11_sampling_wrong.py}{1}{39}{A new file: the plausible rule, the greedy comparison again, then 20\,000 draws of one token at temperature 1, against the target's own probabilities.}\label{lst:inf:speculative-decoding:wrong}
+\omoutput{code/inference/06-speculative-decoding/outputs/s11_sampling_wrong.txt}{Exact for these models and seeds: the greedy test passes for all eight prompts, and the sampled tokens are off: the most likely token comes out 55\,\% of the time instead of 44.}
+At temperature 0, $p$ is 1 on the argmax and 0 elsewhere, so the rule keeps exactly the argmax and replaces anything else by it: greedy output is correct, and every greedy test passes. With sampling, a token comes out if it was drafted and kept, $q(x)\,p(x)$, or if the guess was refused and $p$ chose it, so $P(x) = q(x)\,p(x) + (1 - \sum_y q(y)\,p(y))\,p(x)$. That favours the tokens both models like. Here the top token rises from 0.436 to 0.548, the second falls from 0.350 to 0.276, and the total variation from the target is 0.11. The output is fluent; it is just not the target's.
+\end{failure}
+
+\begin{definition}[Residual distribution]\label{def:inf:speculative-decoding:residual}
+When a guess $d \sim q$ is refused, the \emph{residual distribution}\index{residual distribution} is the one to draw the replacement from: $r(x) = \max(0, p(x) - q(x)) / \sum_y \max(0, p(y) - q(y))$, the probability the target wants and the draft did not offer.
+\end{definition}
+
+The correct rule keeps $d$ with probability $\min(1, p(d)/q(d))$: always when the target likes $d$ at least as much as the draft did, less often when the draft overrated it.
+
+\omcodes{code/inference/06-speculative-decoding/steps/s12_rejection.py}{14-19}{In the file of \cref{lst:inf:speculative-decoding:wrong}, replace the rule: keep with probability $\min(1, p/q)$, and on a refusal draw from the residual.}\label{lst:inf:speculative-decoding:rejection}
+\omoutput{code/inference/06-speculative-decoding/outputs/s12_rejection.txt}{Exact for these models and seeds: greedy still matches, and the sampled frequencies now sit on the target's probabilities, total variation 0.009.}
+
+The proof is three lines. A token $x$ comes out either because it was drafted and kept, with probability $q(x)\min(1, p(x)/q(x)) = \min(p(x), q(x))$, or because the guess was refused and the residual chose $x$. A guess is refused with probability $1 - \sum_y \min(p(y), q(y)) = \sum_y \max(0, p(y) - q(y))$, since $p$ sums to 1, and that is exactly the residual's normalising sum. So
+\[
+P(x) = \min(p(x), q(x)) + \max(0, p(x) - q(x)) = p(x).
+\]
+Whatever the draft, the output has the target's distribution; the draft only changes how often a guess is kept, $\sum_x \min(p(x), q(x))$, which is $1$ minus the total variation between $p$ and $q$. The proof covers later positions too: each one is conditioned on the kept prefix, which is the target's text, and the target's own token at the end of a full round is drawn from $p$ directly.
+
+A total variation of 0.009 against 0.11 is convincing for this one position, but a test needs a threshold, and 20\,000 draws over 528 tokens have noise of their own. A chi-squared test supplies both.
+
+\omcodes{code/inference/06-speculative-decoding/steps/s13_chi_squared.py}{6-6,24-32,41-59}{In the file of \cref{lst:inf:speculative-decoding:rejection}, add the biased rule back beside the correct one, and replace the drawing loop: test each rule's 20\,000 draws against the target's probabilities, pooling the rare tokens.}\label{lst:inf:speculative-decoding:chi}
+\omoutput{code/inference/06-speculative-decoding/outputs/s13_chi_squared.txt}{Exact for these models and seeds: the correct rule is consistent with the target ($p = 0.43$); the biased rule is rejected beyond any doubt.}
+
+\texttt{lab.speculative}'s test file runs the same kind of check, by total variation, on small untrained models. The greedy equality catches a broken cache, and only a distribution test catches a broken rule. Tokens with fewer than 5 expected draws are pooled into one bin, since the chi-squared approximation needs that many; 29 bins remain, so 28 degrees of freedom.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=5.4cm,ybar=0pt,bar width=6pt,ylabel={probability},xlabel={next token, by the target's rank},
+  symbolic x coords={1,2,3,4,5,6,7,8},xtick=data,xticklabels from table={figdata/inference/06-speculative-decoding/next_token.csv}{token},
+  tick label style={font=\small},label style={font=\small},ymin=0,ymax=0.62,enlarge x limits=0.08,table/col sep=comma,
+  legend style={font=\small,at={(0.98,0.97)},anchor=north east,draw=none,fill=white,/tikz/every even column/.append style={column sep=0.4cm}},legend cell align=left,legend columns=2,
+  grid=major,grid style={gray!25},xmajorgrids=false]
+\addplot[fill=gray!45,draw=gray] table[x=rank,y=target]{figdata/inference/06-speculative-decoding/next_token.csv};
+\addplot[fill=ocBlue!35,draw=ocBlue] table[x=rank,y=draft]{figdata/inference/06-speculative-decoding/next_token.csv};
+\addplot[fill=omDef!55,draw=omDef] table[x=rank,y=correct]{figdata/inference/06-speculative-decoding/next_token.csv};
+\addplot[fill=ocRed!45,draw=ocRed] table[x=rank,y=biased]{figdata/inference/06-speculative-decoding/next_token.csv};
+\legend{target $p$,draft $q$,{$\min(1, p/q)$ rule},biased rule}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The next token of one prompt at temperature 1: the target's probabilities, the draft's, and the frequencies of 20\,000 draws under each rule. The correct rule's bars match the target's even where the draft is far off, as for the second token; the biased rule pushes up the token both models like. Exact for these models and seeds. Data: \texttt{fig\_spec.py}.}\label{fig:inf:speculative-decoding:hist}
+\end{omfigure}
+
+\begin{paperfile}{Leviathan, Kalman and Matias, 2023, Fast Inference from Transformers via Speculative Decoding}\label{pap:inf:speculative-decoding:leviathan}
+\sfield{The problem} Decoding $K$ tokens from a large autoregressive model takes $K$ serial runs of it, and each run is limited by memory bandwidth and communication rather than arithmetic, so the hardware has compute to spare.
+\sfield{The key idea} Run a cheaper approximation model ahead, and let the large model score its guesses in parallel. A new sampling method, speculative sampling, keeps a guess with probability $\min(1, p/q)$ and otherwise draws from the normalised $\max(0, p - q)$, so the output distribution is exactly the large model's. No retraining and no change to the models.
+\sfield{The derivation} The proof of \cref{lst:inf:speculative-decoding:rejection}'s rule. Then $\alpha = \mathbb{E}[\sum_x \min(p, q)]$; with independent acceptances a run makes $(1 - \alpha^{\gamma+1})/(1 - \alpha)$ tokens, and with $c$ the cost of one approximation run relative to one target run, the walltime improves by $(1 - \alpha^{\gamma+1})/((1 - \alpha)(\gamma c + 1))$, assuming the $\gamma + 1$ parallel scores cost one run. If $\alpha > c$, some $\gamma$ helps.
+\sfield{What actually mattered} The exactness: no quality trade-off to argue about, so the method could be dropped into existing serving. On T5-XXL with T5-small as the draft they measured 2.3 to 3.4 times, and $c$ was below 0.05 in all their experiments; even a bigram draft, $\alpha \approx 0.2$, gave 1.25 times on translation at $\gamma = 3$.
+\sfield{What superseded it} Not the rule, which every later method keeps. The drafts changed: heads on the target itself (Medusa), drafts that predict the target's features (EAGLE), and trees of guesses checked in one call. Their reported gains are in the source list as a record; none is reproduced here.
+\sfield{A small reproduction} \Cref{lst:inf:speculative-decoding:greedy2,lst:inf:speculative-decoding:rejection,lst:inf:speculative-decoding:chi}: the algorithm, the greedy equality and the distribution test, on BASE with SMALL. Their speed-ups were not reproduced: our $c$ is eight or nine times their bound, and our $r(k)$ is not 1.
+\end{paperfile}
+
+\begin{paperfile}{Chen et al., 2023, Accelerating Large Language Model Decoding with Speculative Sampling}\label{pap:inf:speculative-decoding:chen}
+\sfield{The problem} The same, at the scale of a 70-billion-parameter model served on 16 TPU v4s, where model parallelism adds communication to every call.
+\sfield{The key idea} The same modified rejection sampling, found independently, with a \omterm{def:inf:speculative-decoding:speculative}{draft model} designed for the hardware rather than picked from an existing family: wide and shallow, 4 billion parameters in 8 layers, because the number of layers sets the communication cost per call.
+\sfield{The derivation} A proof that the scheme recovers the target's distribution, ``within hardware numerics''. Note the names: their draft is $p$ and their target $q$, the reverse of Leviathan and colleagues'.
+\sfield{What actually mattered} The draft's design. A 7B model, the obvious choice, runs fastest on 4 TPUs and gets slower on 16, so it would have made a poor draft on the target's hardware; the shallow 4B runs at 1.8\,ms per token there. At $k = 4$, batch 1, the speed-ups were 1.92 and 2.01 on summarisation and 2.46 on code, with the benchmark scores unchanged. Larger $K$ stopped helping, and summarisation was best at $K = 3$.
+\sfield{What superseded it} As for Leviathan and colleagues: drafts that share the target's work.
+\sfield{A small reproduction} \Cref{lst:inf:speculative-decoding:chi} checks the distribution claim on one position; \cref{exo:inf:speculative-decoding:8} uses the target as its own draft and finds what ``within numerics'' means here. The Chinchilla results were not reproduced.
+\end{paperfile}
+
+\section{A draft with no model}
+
+If calls are what cost, a draft that makes no call is the fix. Leviathan and colleagues report $\alpha \approx 0.2$ for a bigram draft of T5-XXL. Our corpus is small and our models are weak, so plain counts may guess nearly as well as SMALL. \texttt{lab.speculative} has two such drafts. \texttt{NgramDraft(tokens, n)} proposes, greedily, the most frequent continuation of the last $n - 1$ tokens in a token list, backing off to shorter contexts; its table is a dictionary built once. \texttt{PromptLookup(n)} finds the text's last few tokens earlier in the text itself and proposes what followed them there.
+
+\begin{definition}[Prompt-lookup decoding]\label{def:inf:speculative-decoding:lookup}
+\emph{Prompt-lookup decoding}\index{prompt-lookup decoding} is \omterm{def:inf:speculative-decoding:speculative}{speculative decoding} whose draft copies from the text so far: it finds the most recent earlier occurrence of the text's last $n - 1$ tokens, or fewer if there is none, and proposes the tokens that followed that occurrence.
+\end{definition}
+
+\omcode{code/inference/06-speculative-decoding/steps/s14_ngram_draft.py}{1}{18}{A new file: the 4-gram table of the training text, and three drafts.}\label{lst:inf:speculative-decoding:ngram1}
+
+\omcode{code/inference/06-speculative-decoding/steps/s14_ngram_draft.py}{19}{43}{Add to the file of \cref{lst:inf:speculative-decoding:ngram1}: each draft at $k = 4$, greedy, beside plain decoding, best of three rounds.}\label{lst:inf:speculative-decoding:ngram2}
+\omoutput{code/inference/06-speculative-decoding/outputs/s14_ngram_draft.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: 4-gram counts guess as well as SMALL and make generation faster; prompt lookup guesses less often and still gains.}
+
+The 4-gram table, built in under a second from 3.7 million tokens, guesses as well as SMALL: the same 2.19 tokens per target call, and the same acceptance. Its guesses cost a dictionary lookup instead of a model call, so the same 2.19 tokens per call now make generation faster than plain decoding. Prompt lookup proposes nothing when the text has no repeat, so it drafts fewer tokens, and the ones it drafts are kept more often; it gains too. On this laptop the draft's quality hardly mattered. Its cost decided everything.
+
+Does it last? Speculation's two variables are the temperature and the text.
+
+\omcode{code/inference/06-speculative-decoding/steps/s15_temperature.py}{1}{26}{A new file: tokens per target call at $k = 4$, for SMALL and for prompt lookup, on the prompts and on prompts that say their first 12 tokens twice, at four temperatures.}\label{lst:inf:speculative-decoding:temperature}
+\omoutput{code/inference/06-speculative-decoding/outputs/s15_temperature.txt}{Exact for these models and seeds: SMALL's rounds grow longer as the temperature rises; prompt lookup's collapse to one token per call as soon as it is above 0.}
+
+The two drafts move in opposite directions. Prompt lookup proposes a single token with certainty, a one-hot $q$, so its guess is kept with probability $p(d)$, the target's probability for that token, which falls as soon as the target samples. SMALL samples from a $q$ of its own, and $\sum_x \min(p, q)$ grows when both distributions are flattened by the same temperature, because flatter distributions overlap more. The repeated prompts help prompt lookup at temperature 0, 1.99 tokens per call against 1.73, and not otherwise; BASE's greedy text repeats itself enough to feed lookup on any prompt. The papers' finding that greedy decoding speculates better holds for their drafts and only for one of ours.
+
+One number about one draft deserves a check: is 2.19 a property of SMALL, or of the run that trained it?
+
+\omcode{code/inference/06-speculative-decoding/steps/s16_second_draft.py}{1}{19}{A new file: SMALL as Book~5 trained it, and SMALL trained the same way with seed 2, each as a draft, greedy and at temperature 1 with three seeds.}\label{lst:inf:speculative-decoding:second}
+\omoutput{code/inference/06-speculative-decoding/outputs/s16_second_draft.txt}{Exact for these models and seeds: the two drafts agree to 0.02 tokens per call when greedy; at temperature 1 the sampling seed moves the number by as much as the draft does.}
+
+Greedy, the second SMALL gives 2.21 tokens per call against 2.19. Sampled, three seeds spread the number over 0.09 for one draft and 0.16 for the other, about as far as the drafts are apart. A greedy acceptance from eight prompts is a property of the draft; a sampled one needs several seeds before it says anything about the draft at all.
+
+\section{When it does not help}
+
+Speculation trades extra work for fewer serial steps, so it helps only where serial steps are what cost. This chapter measured the three ways it can fail on one machine: a draft call that costs too much of a target call ($c$ near 0.45, from fixed overhead per block), a check of $k+1$ tokens that costs more than one, and bookkeeping that costs as much as a model call. Each of the three is small where a target call reads billions of weights; none is small here. The fourth way is ahead, in chapter~9: a server batching many requests makes each target call compute-bound, so $r(k)$ grows towards $k+1$ and the extra work stops being free. That is why the published gains are at batch 1, and why vLLM's own documentation recommends speculation at medium to low load.
+
+Later methods keep the rule and change the draft: Medusa trains extra heads on the target to guess several tokens at once, and EAGLE drafts from the target's own top-layer features; both report over two times on GPUs. They do not change this chapter's arithmetic: a draft must cost little against a target call, and checking must cost little against generating.
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here, for these models.} Greedy speculation reproduces greedy decoding token for token, for eight prompts at four values of $k$, and a cache left unrolled breaks it at once. SMALL's first guess is kept about half the time, later guesses more often once the first is kept; a round of 4 makes 2.19 tokens per target call. The plausible rule passes every greedy test and is rejected by a chi-squared test; the $\min(1, p/q)$ rule with the residual passes. A 4-gram table guesses as well as SMALL. A second SMALL agrees with the first to 0.02 tokens per call.
+\item \textbf{Measured, and only on this laptop.} SMALL costs 0.4 to 0.45 of a target call, checking five tokens costs more than one call on one, and speculation with SMALL is slower than plain decoding at every $k$; a report without the draft's time makes it look faster. The drafts with no model make generation faster.
+\item \textbf{Not measured here.} Any accelerator, any batch, any model of the papers' size; the published speed-ups in the dated box.
+\end{itemize}
+
+\begin{omsources}
+\item Y.~Leviathan, M.~Kalman and Y.~Matias, ``Fast inference from transformers via \omterm{def:inf:speculative-decoding:speculative}{speculative decoding}'', ICML 2023, arXiv 2211.17192, sections~2 to~4 and tables~2 and~3.
+\item C.~Chen, S.~Borgeaud, G.~Irving, J.-B.~Lespiau, L.~Sifre and J.~Jumper, ``Accelerating large language model decoding with speculative sampling'', 2023, arXiv 2302.01318, read in full.
+\item A.~Saxena, \emph{prompt-lookup-decoding}, GitHub repository, 2023, README, accessed 2026-11-07.
+\item T.~Cai et al., ``Medusa: simple LLM inference acceleration framework with multiple decoding heads'', 2024, arXiv 2401.10774, abstract.
+\item Y.~Li, F.~Wei, C.~Zhang and H.~Zhang, ``EAGLE: speculative sampling requires rethinking feature uncertainty'', 2024, arXiv 2401.15077, abstract.
+\item vLLM documentation, ``\omterm{def:inf:speculative-decoding:speculative}{Speculative decoding}'', accessed 2026-11-07.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:speculative-decoding:1}
+With independent acceptances at $\alpha = 0.51$, compute the expected tokens per round for $k = 1, 2, 4, 6$, and compare with \cref{lst:inf:speculative-decoding:stats}'s output. Which way is the difference, and which column of that output explains it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:speculative-decoding:2}
+For the biased rule of \cref{brk:inf:speculative-decoding:biased}, compute the chance that the drafted token is kept, $\sum_x q(x)\,p(x)$, and the distribution $P(x)$ the failure box derived, for the prompt of \cref{lst:inf:speculative-decoding:wrong}. Compare with the frequencies drawn, and with the chance of keeping the guess under the correct rule.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:speculative-decoding:3}
+Take $k = 1$, a draft call costing $c = 0.4$ target calls, checking two tokens costing $r(1) = 1.2$ calls, and bookkeeping of $b = 0.3$ calls per round. Above which \omterm{def:inf:speculative-decoding:acceptance}{acceptance rate} does speculation pay? What if $r(1) = 1$ and $b = 0$?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:speculative-decoding:4}
+Suppose a round that keeps all $k$ guesses did not add the target's own token after them. With independent acceptances at rate $\alpha$, how many tokens does a round make on average? How much does that lose at $k = 4$ and $\alpha = 0.51$, and why is the extra token free?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:speculative-decoding:5}
+Make the round's length adaptive: the draft stops guessing as soon as its own top probability falls below a threshold, after at least one guess. With $k$ at most 6, greedy, measure tokens per target call and draft calls per token for thresholds 0 to 0.9. With $c = 0.4$ and flat verification, which threshold would you pick?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:speculative-decoding:6}
+Let the draft sample at temperature 0.7 while the target samples at 1. Show, by the proof of this chapter, that the output keeps the target's distribution, then check it on two prompts with 20\,000 draws each. Does the colder draft get its guesses kept more often or less?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:speculative-decoding:7}
+How much context should a draft without a model match? Measure n-gram counts and prompt lookup for $n$ from 2 to 6, $k = 4$, greedy: acceptance, tokens per target call and tokens proposed. Explain why the two drafts behave differently as $n$ grows.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:speculative-decoding:8}
+Use BASE as its own draft, $k = 4$, greedy and at temperature 1. Every guess should be kept: is it? What does the answer say about ``identical outputs'' and ``within hardware numerics'', and what would this draft cost?
+\end{exercise}
+
+\section{Problem: A speculation budget}
+
+\begin{problem}[{Weekend problem --- A speculation budget}]\label{pb:inf:speculative-decoding:1}
+We decide whether to speculate, and how far, for a \omterm{def:inf:speculative-decoding:speculative}{target model} on a machine we have measured, from the costs of its calls and a draft's acceptance by position to a named result: the best $k$ and its expected speed-up, including the answer $k = 0$. \texttt{pb\_budget.py} prints the arithmetic.
+
+The machine. One target call on $n$ new tokens takes $t(n) = 20 + 0.6\,(n - 1)$\,ms for $n \le 9$. A draft call takes 2\,ms. Each round also costs 0.5\,ms of bookkeeping. The draft's guesses are kept, given the ones before them, with probabilities 0.70, 0.80, 0.80, 0.85, 0.85, 0.90, 0.90, 0.90 at positions 1 to 8.
+
+\medskip\noindent\textbf{Part I --- One round.}
+\begin{enumerate}
+\item What are $c$ and $r(k)$ for $k = 1$ to 8?
+\item What is the probability that a round of $k = 4$ keeps exactly $j$ guesses, for $j = 0$ to 4? How many tokens does it make on average?
+\item Compute the expected tokens per round for every $k$ from 1 to 8.
+\item What does a round cost, in milliseconds, for each $k$? Which $k$ gives the lowest time per token, and what is the speed-up over plain decoding at 20\,ms per token?
+\item Replace the conditional probabilities by one constant $\alpha$ equal to the first, 0.70. Which $k$ does the formula now choose, and how wrong is its speed-up?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- When the answer is $k = 0$.}
+\begin{enumerate}[resume]
+\item A batch makes each call compute-bound: $t(n) = 20\,n$\,ms. Show that no $k \ge 1$ pays, whatever the acceptances.
+\item With flat verification again, how large can the draft's time per call be before the best $k$ is 0? Answer to 0.1\,ms.
+\item How large can the bookkeeping be before the best $k$ is 0, with the 2\,ms draft?
+\item This laptop, rounded: $c = 0.4$, $r(k) = 1 + 0.1\,k$, and the acceptances of \cref{lst:inf:speculative-decoding:stats}'s output for $k = 6$, 0.51, 0.73, 0.64, 0.48, 0.55 and 0.33. What is the best $k$ up to 6, before bookkeeping, and its speed-up? Then add bookkeeping of 0.6 target calls per round, well below the gap \cref{lst:inf:speculative-decoding:why} measured. What is it now?
+\item A draft with no model: $c = 0$, but it proposes only when the text has a repeat, in 60\,\% of rounds, and its guesses are kept with probability 0.6 each, independently. What is its expected speed-up on the machine of Part~I at $k = 4$?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The decision.}
+\begin{enumerate}[resume]
+\item The machine of Part~I serves one user at a time half the day and a batch of 32 the other half, where each call is compute-bound, $t(n) = 20\,n$\,ms. Should the server speculate in each half, and with what $k$?
+\item A colleague proposes switching speculation on with $k = 8$ everywhere, citing a published 3 times. List the three numbers you would measure before agreeing, and the tool from this chapter that measures each.
+\item The acceptance at temperature 1 is 0.1 lower at every position than at temperature 0. Recompute the best $k$ and speed-up of Part~I.
+\item A new draft is kept with probability 0.85 at every position but costs 6\,ms per call. Is it better than the old one on the machine of Part~I?
+\item Which test would you run first on any new implementation, and which second? What does each catch that the other cannot?
+\item Which numbers in your answers are exact, which are measured on this laptop, and which are assumptions of the problem?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, research}]\label{iq:inf:speculative-decoding:1}
+Why does speculative sampling leave the output distribution unchanged? Give the rule and the one-line proof.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:speculative-decoding:2}
+In a speculative decoder with \omterm{def:inf:the-kv-cache:cache}{KV caches}, what has to happen to the caches when the target rejects a guess, and how would you test that it does?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:speculative-decoding:3}
+\omterm{def:inf:speculative-decoding:speculative}{Speculative decoding} made your service slower. Which three quantities do you measure, and what does each tell you?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:speculative-decoding:4}
+Why does speculation help less as the batch grows, and what would you do about it in a server with variable load?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, evals}]\label{iq:inf:speculative-decoding:5}
+A colleague's speculative decoder passes all greedy tests. Is it correct? What would you add?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:speculative-decoding:6}
+How do you choose the \omterm{def:inf:speculative-decoding:speculative}{speculation length}, and when should a server stop speculating for a request?
+\end{interviewq}

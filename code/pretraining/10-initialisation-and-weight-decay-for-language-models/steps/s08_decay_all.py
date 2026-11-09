@@ -1,0 +1,51 @@
+import random
+import sys
+
+import lab.base_model
+import torch
+from lab.base_model import TrainRecipe, full_loss, train_gpt
+from lab.corpus import Corpus, load_corpus, load_documents
+from lab.gpt import GPT, GPTConfig
+from torch import nn
+
+sys.stdout.reconfigure(line_buffering=True)
+corpus = load_corpus("base")
+held = [p for _, _, text in load_documents("base", "val") for p in text.split("\n\n") if p]
+random.Random(0).shuffle(held)  # so that the held-out tokens come from every domain
+real_val = torch.tensor([i for p in held for i in corpus.tok.encode(p + "\n\n")])[:65536]
+G3 = GPTConfig(corpus.tok.vocab_size, d=64, heads=4, layers=2, block_size=64)
+RECIPE = TrainRecipe(steps=2000, batch_size=16, lr=2e-3, warmup=100, weight_decay=0.1)  # G3's, decay 0.1
+
+
+def everything(model, weight_decay):
+    """One group: every parameter decays, the norms' gains and the embedding tables included."""
+    return [{"params": list(model.parameters()), "weight_decay": weight_decay}]
+
+
+@torch.no_grad()
+def sizes(model):
+    """The size of each kind of parameter: norm gains, biases, rows of the token table, rows of linear weights."""
+    linear = [m for m in model.modules() if isinstance(m, nn.Linear)]
+    return {"norm gains, mean": torch.cat([m.weight for m in model.modules() if isinstance(m, nn.LayerNorm)]).mean(),
+            "biases, mean |b|": torch.cat([m.bias for m in model.modules() if getattr(m, "bias", None) is not None])
+            .abs().mean(),
+            "token rows, mean norm": model.token.weight.norm(dim=1).mean(),
+            "linear rows, mean norm": torch.cat([m.weight.norm(dim=1) for m in linear]).mean()}
+
+
+def train(groups, recipe=RECIPE, seed=1):
+    """G3 trained with the recipe, AdamW's groups made by groups(model, weight_decay); its held-out loss."""
+    lab.base_model.decay_groups = groups  # train_gpt asks this function for its parameter groups
+    torch.manual_seed(seed)
+    model = GPT(G3)
+    train_gpt(model, Corpus(corpus.tok, corpus.train, real_val), recipe)
+    return model, full_loss(model, real_val)
+
+
+torch.manual_seed(1)
+before = sizes(GPT(G3))
+model, loss = train(everything)
+print(f"{'':<24}{'untrained':>10}{'decayed, 0.1':>14}")
+for kind, value in sizes(model).items():
+    print(f"{kind:<24}{before[kind]:10.3f}{value:14.3f}")
+print(f"held-out loss {loss:.3f}")

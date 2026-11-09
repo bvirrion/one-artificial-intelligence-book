@@ -1,0 +1,25 @@
+from lab.chat import load_tokenizer
+from lab.sft import score_tasks, train_writer, write_tasks
+from lab.tasks import make_tasks, parse_task
+
+# SMALL learns 3000 real tasks twice over: to answer each one, and to write it when the user
+# says "New task".
+tok = load_tokenizer()
+model = train_writer(make_tasks(3000, seed=101), seed=1)
+suite = make_tasks(300, seed=1)
+print(f"suite score of the writer: {score_tasks(model, tok, suite).score:.2f}")
+
+# It writes 3000 tasks at temperature 1 and answers each one greedily. The checker reads every
+# prompt back.
+items = write_tasks(model, tok, 3000, seed=1000)
+
+
+def verdict(it):
+    task = parse_task(it["prompt"]) if it["stopped"] else None
+    if task is None:
+        return "malformed"
+    return "right" if it["reply"].strip() == task.answer else f"wrong, is {task.answer}"
+
+
+for it in items[:10]:
+    print(f"{it['prompt']!r:36} -> {it['reply']!r:12} {verdict(it)}")

@@ -1,0 +1,485 @@
+\chapter{Why Parallel Training Is Hard}\label{ch:dt:why-parallel-training-is-hard}
+
+Four processes train the same model on the same global batch. Each takes a quarter of the batch, so each step should take a quarter
+of the time. On the laptop this book runs on, the step gets about twice as fast, not four times. Communication is the first suspect,
+and it is part of the answer, but only a part: the forward and backward passes themselves, which every worker runs on a quarter of
+the data, did not shrink by four either.
+
+This chapter finds out where the time went. We time one step by phase, then the same step on two and four workers. We fit the oldest
+law of parallel computing to the result and test it on a second point. Then we stage the two mistakes that make scaling claims look
+better than they are, and end with a way of stating such a claim that a reader can check. Every worker in this book is a process on one
+machine, with one thread. The scaling of a real cluster has the same anatomy at a larger size, and later chapters measure its parts.
+
+\section{A step, timed by phase}\label{sec:dt:why-parallel-training-is-hard:step}
+
+Our model is the small \texttt{TinyGPT} of One Artificial Intelligence Book~5, chapter~7, on its corpus, at a width of 128. That gives
+184\,832 parameters, enough for computing to dominate a step. A training step has three phases: draw a batch, run the forward and
+backward passes, and let the optimiser update the weights. We time each one with \texttt{time.perf\_counter} and keep the median over
+40 steps, after five steps of warm-up that we throw away. A median ignores the odd step that the operating system slowed down.
+
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s01_phases.py}{1}{39}{A new file: one process, one global batch of 128 windows, and a clock around each phase.}\label{lst:dt:why-parallel-training-is-hard:phases}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s01_phases.txt}{Median times of each phase on the laptop. Your machine will print other numbers; their proportions are what matters.}
+
+Every timing in this chapter comes from a laptop that other programs were using at the same time, so the digits move by a few percent
+from one run to the next, and sometimes by more. We therefore read ratios, and we never build an argument on a small difference.
+The medians of the phases also do not add up exactly to the median of the step, since each comes from its own slowest and fastest
+steps.
+
+The forward and backward passes take nearly all of the step. Next we print each phase's share, and the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} that a quick reader
+would predict from it: if only the forward and backward passes are split between workers, and the rest stays as it is.
+
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s02_share.py}{38}{43}{Replace the last two lines of the previous file by these: the share of each phase, and a naive prediction.}\label{lst:dt:why-parallel-training-is-hard:share}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s02_share.txt}{On the laptop. The forward and backward passes hold almost all of the step, so the naive prediction is close to linear.}
+
+That prediction says that four workers should give a \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} well above 3. Keep it in mind.
+
+\section{Speedup and efficiency}\label{sec:dt:why-parallel-training-is-hard:speedup}
+
+Now we split the batch. Each worker is a process. The workers run the code of the previous step on their own slice of one global batch,
+and before the optimiser they average their gradients with \texttt{all\_reduce\_mean} from the running project's \texttt{lab/ddp.py}.
+Chapter~2 builds such collectives and chapter~7 builds this one; for now it is a function that every worker calls, and that returns
+once every worker holds the mean of all the gradients. Every rank draws the same global batch from the same generator and keeps its
+own quarter, so the four workers together train the model of one process, up to the order of the floating-point additions.
+
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s03_world.py}{1}{19}{A new file. The imports and constants; the workers will use ports from 29520 upwards.}\label{lst:dt:why-parallel-training-is-hard:worldhead}
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s03_world.py}{21}{43}{The worker: the same step as before on a slice of the batch, with a fourth phase, the all-reduce. Each worker sends its medians to the parent through a queue.}\label{lst:dt:why-parallel-training-is-hard:worldworker}
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s03_world.py}{46}{62}{The rest of the file: start a world of workers, collect rank 0's medians, and print one row per world.}\label{lst:dt:why-parallel-training-is-hard:worldrun}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s03_world.txt}{The same training at one, two and four workers, on the laptop.}
+
+Three things stand out. The step does get shorter, but at four workers it is far from a quarter. The column \texttt{all-reduce}
+grows with the world, and at four workers it holds several milliseconds where the naive prediction had none. And the forward and
+backward passes, which do a quarter of the work at four workers, take more than a quarter of their time on one. We need names
+for what we just measured.
+
+\begin{definition}[Speedup and parallel efficiency]\label{def:dt:why-parallel-training-is-hard:speedup}
+Let $t(P)$ be the time that $P$ workers take to do a fixed amount of work, here one step on one global batch. The \emph{speedup}\index{speedup}
+is $S(P) = t(1) / t(P)$, and the \emph{parallel efficiency}\index{parallel efficiency} is $E(P) = S(P) / P$.
+\end{definition}
+
+A \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} of 4 on four workers is an efficiency of 1, which is the ideal. The definition insists on a fixed amount of work: the
+four workers do the same steps on the same batches as one worker, and end with the same model. \Cref{sec:dt:why-parallel-training-is-hard:weak}
+shows what happens when that clause is quietly dropped.
+
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s04_speedup.py}{63}{67}{Add these lines at the end of the file: \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} and efficiency from the step times.}\label{lst:dt:why-parallel-training-is-hard:speedupcode}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s04_speedup.txt}{On the laptop. The workers are started again, so the first table moves a little. Four workers buy about half their ideal.}
+
+\section{Amdahl's law, fitted and tested}\label{sec:dt:why-parallel-training-is-hard:amdahl}
+
+In 1967 Gene Amdahl argued against building ever more parallel machines. Part of every program, he wrote, is sequential
+``housekeeping'', which in production runs of his day took about 40\,\% of the instructions, and this part alone would cap the gain
+from any amount of parallel hardware at five to seven times. His paper states this in words, with no equations. The formula that
+carries his name is a later restatement of the same argument.
+
+\begin{definition}[Serial fraction and Amdahl's law]\label{def:dt:why-parallel-training-is-hard:amdahl}
+Split the work of one worker into a share $\sigma$ that does not divide between workers, the \emph{serial fraction}\index{serial fraction},
+and a share $1 - \sigma$ that divides perfectly. \emph{Amdahl's law}\index{Amdahl's law} is the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} that follows,
+\[
+S(P) = \frac{1}{\sigma + (1 - \sigma)/P} .
+\]
+\end{definition}
+
+\begin{proposition}[The ceiling]\label{prop:dt:why-parallel-training-is-hard:ceiling}
+Under \omterm{def:dt:why-parallel-training-is-hard:amdahl}{Amdahl's law} with $0 < \sigma < 1$, the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} increases with $P$ and stays below $1/\sigma$, which it approaches as $P$ grows.
+The efficiency decreases with $P$ and tends to $0$.
+\end{proposition}
+
+\begin{proof}
+With $t(1) = 1$ we have $t(P) = \sigma + (1 - \sigma)/P$, which decreases strictly towards $\sigma$, so $S(P) = 1/t(P)$ increases strictly
+towards $1/\sigma$. For the efficiency, $E(P) = 1/(P\sigma + 1 - \sigma)$, whose denominator grows without bound.
+\end{proof}
+
+A \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} of 5\,\% caps the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} at 20, whatever the number of workers. That is the law's whole message, and it is a sobering one.
+We now test it. \omterm{def:dt:why-parallel-training-is-hard:amdahl}{Amdahl's law} has one free parameter, so one measurement fixes it: solving $S(P) = 1/(\sigma + (1 - \sigma)/P)$ for
+$\sigma$ gives $\sigma = (P/S - 1)/(P - 1)$. We fit $\sigma$ at two workers, predict four, and compare.
+
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s05_amdahl.py}{68}{81}{Add these lines at the end of the file: fit the \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} at two workers, predict four, and fit again at four.}\label{lst:dt:why-parallel-training-is-hard:amdahlcode}
+\omoutput[1-1,7-13]{code/distributed/01-why-parallel-training-is-hard/outputs/s05_amdahl.txt}{On the laptop. Only the end of the output: the phase table is as before. The law, fitted at two workers, promises more than four workers deliver.}
+
+The prediction is too optimistic, and the \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} fitted at four workers is larger than at two. Of five runs of this file on the
+busy laptop, four behaved like this one, and in the fifth the prediction fell within 0.05 of the measurement.
+A \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} that changes with the number of workers is not the constant the law assumes. Something in the step grows with the world.
+
+A result true at one point is not a rule, so we try a second point: the same experiment with a model of width 32, about a quarter as
+much computing per step for the same batch.
+
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s06_second_point.py}{11}{11}{Change this line: a width of 32, and ports of its own.}\label{lst:dt:why-parallel-training-is-hard:second}
+\omoutput[1-1,7-13]{code/distributed/01-why-parallel-training-is-hard/outputs/s06_second_point.txt}{On the laptop. The narrower model, the end of the output.}
+
+The narrow model's \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} is larger than the wide model's. Its computing shrank by about three, while its batch, its optimiser's
+bookkeeping and above all the waiting at each exchange shrank much less. Over four runs of each file, the fraction fitted at four workers
+lay between 0.34 and 0.61 at width 32, and between 0.24 and 0.31 at width 128. A \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} therefore belongs to a configuration,
+a model on a batch on a machine, and not to a program. Such a fit is also unsteady: over seven runs of each file, the fraction fitted at two workers
+ranged from 0.10 to 0.26 at width 128 and from 0.21 to 0.64 at width 32, where a millisecond of noise is a large share of a
+step that lasts a dozen. At width 32, Amdahl's prediction for four workers was too high in some runs and too low in others.
+\Cref{exo:dt:why-parallel-training-is-hard:5} asks you to measure the spread on your own machine.
+\Cref{fig:dt:why-parallel-training-is-hard:speedup} draws both widths against the ideal.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=6cm,xmin=0.8,xmax=4.2,ymin=0.8,ymax=4.2,xtick={1,2,4},ytick={1,2,3,4},
+  xlabel={workers $P$},ylabel={speedup $S(P)$},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west,fill=white,draw=none},table/col sep=comma]
+\addplot[gray,dashed,thick] table[x=world,y=ideal]{figdata/distributed/01-why-parallel-training-is-hard/speedup.csv};
+\addplot[omDef,very thick,mark=*] table[x=world,y=d128]{figdata/distributed/01-why-parallel-training-is-hard/speedup.csv};
+\addplot[omThm,very thick,mark=square*] table[x=world,y=d32]{figdata/distributed/01-why-parallel-training-is-hard/speedup.csv};
+\legend{ideal,width 128,width 32}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{\omterm{def:dt:why-parallel-training-is-hard:speedup}{Speedup} against the number of workers on the laptop, for one global batch of 128 windows. Three worlds only, so this is a measurement and not a curve. Data: the outputs of \cref{lst:dt:why-parallel-training-is-hard:amdahlcode,lst:dt:why-parallel-training-is-hard:second}, through \texttt{fig\_all.py}.}\label{fig:dt:why-parallel-training-is-hard:speedup}
+\end{omfigure}
+
+\section{What the law leaves out}\label{sec:dt:why-parallel-training-is-hard:leaves}
+
+\omterm{def:dt:why-parallel-training-is-hard:amdahl}{Amdahl's law} has two kinds of work: work that divides perfectly and work that does not divide at all. The table of
+\cref{lst:dt:why-parallel-training-is-hard:worldrun} shows a third kind. The data and optimiser phases behave like serial work: each
+worker draws its windows and updates every weight, whatever the world, so these phases do not shrink. The all-reduce is new work that one
+worker never did, and it grows with the world. And the forward and backward passes, which should divide perfectly, did not.
+
+A sentence that begins ``because'' is a claim, so before we explain the forward and backward passes we measure. There are two
+candidate reasons. Perhaps a quarter of the batch is not a quarter of the work: small matrix products use the processor less well
+than large ones. Or perhaps the work divides, but four processes slow each other down when they run at the same time. The next file
+tells them apart. It runs the forward and backward passes with no communication at all: once on the whole batch, once on a quarter of
+it alone, and then on four quarters in four processes at once.
+
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s07_contention.py}{1}{34}{A new file. Each process computes the forward and backward passes on its own windows, with no communication.}\label{lst:dt:why-parallel-training-is-hard:contention}
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s07_contention.py}{37}{52}{The rest of the file: run several such processes side by side, and print the fastest and the slowest.}\label{lst:dt:why-parallel-training-is-hard:contentionrun}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s07_contention.txt}{On the laptop. Alone, a quarter of the batch takes about a quarter of the time. Side by side, four quarters take longer.}
+
+The first reason is ruled out: alone, 32 windows take about a quarter of the time of 128, so the work does divide. The second is what
+we see: with three neighbours computing at the same time, even the fastest of the four processes is slower than a quarter alone.
+The processes share the processor's caches, its path to memory and its power budget, and a laptop runs its cores more slowly when more
+of them are busy. This experiment cannot tell those causes apart. One Artificial Intelligence Book~7 measures them: chapter~5 the
+bandwidth of memory and why a processor waits on it, and chapter~23 where processes run and how pinning them to cores changes that.
+What matters here is the lesson for a scaling study: \emph{workers that share a machine are not independent}, and the honest baseline for
+``a quarter of the work'' is that quarter, run beside its neighbours.
+
+The all-reduce column needs the same care, because it measures more than communication. Rank 0's clock starts the all-reduce as soon as its
+own backward pass ends, and the all-reduce cannot end before the slowest worker has sent its gradient. So the column holds the time spent
+waiting for the others, plus the time spent moving bytes. \Cref{sec:dt:why-parallel-training-is-hard:unplanned} separates the two.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[ybar stacked,width=9.5cm,height=6cm,bar width=16pt,xmin=0.3,xmax=3.7,xtick={1,2,3},xticklabels={1 worker,2 workers,4 workers},
+  ymin=0,ymax=62,ylabel={median ms per step},tick label style={font=\small},label style={font=\small},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.98,0.97)},anchor=north east,fill=white,draw=none},
+  table/col sep=comma,reverse legend]
+\addplot[fill=gray!40,draw=gray] table[x expr=\coordindex+1,y=data]{figdata/distributed/01-why-parallel-training-is-hard/phases.csv};
+\addplot[fill=omDef!55,draw=omDef] table[x expr=\coordindex+1,y=fwdbwd]{figdata/distributed/01-why-parallel-training-is-hard/phases.csv};
+\addplot[fill=omThm!55,draw=omThm] table[x expr=\coordindex+1,y=allreduce]{figdata/distributed/01-why-parallel-training-is-hard/phases.csv};
+\addplot[fill=omMeth!55,draw=omMeth] table[x expr=\coordindex+1,y=optimiser]{figdata/distributed/01-why-parallel-training-is-hard/phases.csv};
+\legend{data,forward and backward,all-reduce (with waiting),optimiser}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The phases of a step as rank 0 sees them, from the output of \cref{lst:dt:why-parallel-training-is-hard:worldrun}. The forward and backward passes shrink, but not by the number of workers; the all-reduce appears and grows. Data: \texttt{fig\_all.py}.}\label{fig:dt:why-parallel-training-is-hard:phases}
+\end{omfigure}
+
+\section{Strong and weak scaling}\label{sec:dt:why-parallel-training-is-hard:weak}
+
+So far the global batch stayed at 128 windows, whatever the number of workers. There is another way to use more workers: give each one
+the batch that one worker had, so that the global batch grows with the world.
+
+\begin{definition}[Strong and weak scaling]\label{def:dt:why-parallel-training-is-hard:scaling}
+\emph{Strong scaling}\index{strong scaling} adds workers to a fixed problem: the total work stays the same and each worker does less of it.
+\emph{Weak scaling}\index{weak scaling} adds workers with a fixed amount of work for each: the total work grows with the number of workers.
+\end{definition}
+
+\omterm{def:dt:why-parallel-training-is-hard:scaling}{Weak scaling} is not a trick. Two decades after Amdahl, John Gustafson and his colleagues at Sandia National Laboratories reported
+\omterm{def:dt:why-parallel-training-is-hard:speedup}{speedups} of 1\,021, 1\,020 and 1\,016 on a 1\,024-processor machine, for three programs whose serial share was below one percent. They
+did it by growing each problem with the machine, as scientists actually do: a larger machine runs a finer simulation in the same time,
+not the same simulation faster. Gustafson's note credits the formula to his colleague E.~Barsis.
+
+\begin{definition}[Gustafson's law]\label{def:dt:why-parallel-training-is-hard:gustafson}
+Let $\sigma'$ be the serial share of the time of a run on $P$ workers, where each worker has a fixed amount of parallel work.
+One worker would need $\sigma' + (1 - \sigma')P$ times as long to do the same total work. \emph{Gustafson's law}\index{Gustafson's law}
+calls this the scaled \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup}, $S_{\mathrm{scaled}}(P) = \sigma' + (1 - \sigma')P = P - (P - 1)\sigma'$.
+\end{definition}
+
+The scaled \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} is a line, and it never hits a ceiling. Both laws are right: they answer different questions. Amdahl's asks how much
+faster a fixed job gets; Gustafson's asks how much more work fits in the same time. Training has a fixed job too, which is to reach a
+given loss, and the next failure shows what goes wrong when one question is answered with the other's number.
+
+\begin{failure}{wrong}{A run that is more than twice as fast, and barely faster}\label{brk:dt:why-parallel-training-is-hard:weak}
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s08_weak.py}{1}{35}{A new file: 32 windows per worker, so the global batch grows with the world. Every 25 steps every rank evaluates, with the clock stopped.}\label{lst:dt:why-parallel-training-is-hard:weak}
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s08_weak.py}{38}{59}{The rest of the file: three worlds, then two \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedups}, one from throughput and one from the time to reach a loss.}\label{lst:dt:why-parallel-training-is-hard:weakrun}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s08_weak.txt}{\omterm{def:dt:why-parallel-training-is-hard:scaling}{Weak scaling} on the laptop. The left \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} is the one that gets reported; the right one is the one that matters.}
+By examples per second, four workers are well over twice as fast as one, and a report would say so. But they do not reach the loss that
+one worker reaches any sooner by anything like that factor. With four times the batch, a step's gradient is a better estimate, but not
+four times as useful, so the run needs about half the steps, not a quarter, and each of those steps costs more. The throughput is real,
+and it is the answer to Gustafson's question, how many more examples go through in a second. Nobody training a model asked that question.
+\end{failure}
+
+Chapter~8 asks how the learning rate should change with the batch, which recovers part of the lost factor. The defence against the claim
+itself is simpler: a \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} for training is a ratio of times to the \emph{same} loss, or of times for the \emph{same} steps on the
+\emph{same} batches, which is the \omterm{def:dt:why-parallel-training-is-hard:scaling}{strong scaling} of the earlier sections.
+
+\section{The communication you did not plan for}\label{sec:dt:why-parallel-training-is-hard:unplanned}
+
+Real trainers do more than train. Rank 0 usually also logs, evaluates and saves, while the others wait. We add an evaluation on rank 0
+every ten steps, as most training scripts do, and time it two ways: with a timer around the training step only, which is where most people
+put one, and with the evaluations included.
+
+\begin{failure}{wrong}{Two honest speedups that disagree}\label{brk:dt:why-parallel-training-is-hard:eval}
+\omcodes{code/distributed/01-why-parallel-training-is-hard/steps/s09_rank0_eval.py}{9-9,12-12,28-28,41-50,62-62,66-71}{Change the file of \cref{lst:dt:why-parallel-training-is-hard:speedupcode} at these lines: import \texttt{evaluate}, evaluate on rank 0 every ten steps, keep two clocks, return every rank's results, and replace the printing at the end.}\label{lst:dt:why-parallel-training-is-hard:evalcode}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s09_rank0_eval.txt}{On the laptop. The same runs, timed two ways.}
+Both columns are honest measurements of something, and they give different \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedups}. The left one leaves out a pause that the other
+ranks spend waiting, and so reports a run that does not exist. Evaluation is serial work: rank 0 evaluates the whole validation set
+whatever the world, so it adds to the \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} exactly as Amdahl's housekeeping did.
+\end{failure}
+
+The fix is to time what the user waits for, the wall clock from the first step to the last, and to report it. If the evaluation must stay,
+it can be split across ranks like the training, or run less often; \cref{exo:dt:why-parallel-training-is-hard:6} measures how much each
+choice buys.
+
+Logging has a cost of the same kind. To print the mean loss over all ranks, a trainer must average it, which means one more all-reduce
+per step, this time of one number. We add it just before the gradients' all-reduce, with a small helper that borrows \texttt{all\_reduce\_mean}.
+
+\omcodes{code/distributed/01-why-parallel-training-is-hard/steps/s10_scalar.py}{12-12,21-26,43-44,50-50}{Change the file of \cref{lst:dt:why-parallel-training-is-hard:speedupcode} at these lines: a helper, and a new phase, \texttt{log loss}, an all-reduce of the loss alone.}\label{lst:dt:why-parallel-training-is-hard:scalar}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s10_scalar.txt}{On the laptop. The all-reduce of one number costs more than that of 184\,832, and the step is no slower.}
+
+This output resolves the question that \cref{sec:dt:why-parallel-training-is-hard:leaves} left open. The new all-reduce of one number
+takes several milliseconds at four workers, while the gradients' all-reduce right after it, which moves 739\,kB from each worker, drops to
+a few. A message of 4 bytes cannot cost milliseconds on one machine. What the first all-reduce absorbs is the wait for the slowest worker,
+and the second one, starting when every worker is ready, measures the moving of bytes alone. So most of the \texttt{all-reduce} column
+of our first table was waiting. The step did not get slower, because the wait was already there; it only moved.
+
+That gives the rule for reading any profile of a distributed step: \emph{the first collective after uneven work pays for the
+unevenness}. To see the effect plainly, we make the work uneven on purpose, giving the last rank twice the windows of the others.
+
+\begin{definition}[Load imbalance]\label{def:dt:why-parallel-training-is-hard:imbalance}
+When workers synchronise at every step, the step lasts as long as its slowest worker. \emph{Load imbalance}\index{load imbalance} is the
+difference between the slowest worker's time and the mean worker's time, often given as a fraction of the mean.
+\end{definition}
+
+\omcodes{code/distributed/01-why-parallel-training-is-hard/steps/s11_imbalance.py}{32-33,57-57,60-64}{Change the file of \cref{lst:dt:why-parallel-training-is-hard:speedupcode} at these lines: the last rank computes on its windows twice, and we print every rank at four workers.}\label{lst:dt:why-parallel-training-is-hard:imbalance}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s11_imbalance.txt}{On the laptop. One slow rank sets the step for all four. The other three spend the difference in the all-reduce.}
+
+Every rank's step takes the same time, which is the slow rank's time. The fast ranks did not do less, they waited, and their all-reduce
+column says so. \Cref{fig:dt:why-parallel-training-is-hard:timeline} draws one such step. With a thousand workers the same logic gets
+worse, not better: even when every worker gets the same work, each step waits for whichever worker was unlucky this time, and
+\cref{exo:dt:why-parallel-training-is-hard:8} computes how much that costs. Chapter~18 hunts the worker that is slow every time.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=0.17cm,y=0.75cm]
+\foreach \r/\c in {0/15,1/15,2/17.5,3/31} {
+  \node[anchor=east] at (-0.6,-\r) {rank \r};
+  \fill[omDef!50] (0,-\r-0.28) rectangle (\c,-\r+0.28);
+  \pgfmathsetmacro{\w}{31-\c}
+  \ifdim \w pt>0.5pt \fill[pattern=north east lines,pattern color=omThm] (\c,-\r-0.28) rectangle (31,-\r+0.28); \fi
+  \fill[omThm!70] (31,-\r-0.28) rectangle (33.5,-\r+0.28);
+  \fill[omMeth!55] (33.5,-\r-0.28) rectangle (35.5,-\r+0.28);
+}
+\draw[->] (0,-3.75) -- (38,-3.75) node[right] {time};
+\draw[dashed,gray] (31,0.5) -- (31,-3.55);
+\node[anchor=south] at (31,0.45) {the slowest rank is ready};
+\begin{scope}[x=1cm,y=1cm,shift={(0,-3.55)}]
+\fill[omDef!50] (0,-0.32) rectangle (0.35,-0.12); \node[anchor=west] at (0.4,-0.22) {forward and backward};
+\fill[pattern=north east lines,pattern color=omThm] (3.9,-0.32) rectangle (4.25,-0.12); \node[anchor=west] at (4.3,-0.22) {waiting};
+\fill[omThm!70] (5.8,-0.32) rectangle (6.15,-0.12); \node[anchor=west] at (6.2,-0.22) {exchange};
+\fill[omMeth!55] (7.9,-0.32) rectangle (8.25,-0.12); \node[anchor=west] at (8.3,-0.22) {optimiser};
+\end{scope}
+\end{tikzpicture}
+
+\omcaption{One step of \cref{lst:dt:why-parallel-training-is-hard:imbalance} across four ranks, drawn to the scale of its medians. The waiting is booked as all-reduce time by every profiler that times the call. Schematic.}\label{fig:dt:why-parallel-training-is-hard:timeline}
+\end{omfigure}
+
+\section{Stating a scaling claim honestly}\label{sec:dt:why-parallel-training-is-hard:honest}
+
+Four workers are all this laptop can show. To think about a thousand we need a model, and we label it as one. Write the time of a step as
+\[
+t(P) = s + \frac{p}{P} + c(P),
+\]
+where $s$ is the work that does not divide, $p$ the work that does, and $c(P)$ the cost of the exchange, zero for one worker. \omterm{def:dt:why-parallel-training-is-hard:amdahl}{Amdahl's law}
+is the case $c = 0$. Chapter~2 shows that the cost of an exchange depends on its algorithm: roughly constant in $P$ for the best ones on
+large messages, growing like $\log_2 P$ for a tree, and like $P$ when one rank receives from all the others in turn, as \texttt{lab/ddp.py}
+does. We take $s$, $p$ and $c$ from the first table, rounded, and compute the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} up to $P = 1\,024$ for all three shapes.
+
+\omcode{code/distributed/01-why-parallel-training-is-hard/steps/s12_project.py}{1}{24}{A new file: a model of the step, not a measurement.}\label{lst:dt:why-parallel-training-is-hard:project}
+\omoutput{code/distributed/01-why-parallel-training-is-hard/outputs/s12_project.txt}{Simulated \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedups} for three costs of the exchange. Only the first three rows were ever measured, and the model already overestimates them.}
+
+At four workers the model predicts more than we measured, because it leaves out the slowing of neighbours and the waiting. Beyond four it
+says something the measurements cannot: when the exchange grows with $P$, there is a world size past which more workers make each step
+\emph{slower}. The weekend problem finds that size in closed form. \Cref{fig:dt:why-parallel-training-is-hard:model} draws the three curves.
+One Artificial Intelligence Book~7, chapter~24 builds such performance models from the hardware up, and chapters~2 and~18 of this book
+measure the terms that this one guesses.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=6cm,xmode=log,log basis x=2,xmin=1,xmax=1024,ymin=0,ymax=19,xtick={1,4,16,64,256,1024},
+  xticklabels={1,4,16,64,256,1\,024},xlabel={workers $P$ (log scale)},ylabel={simulated speedup},tick label style={font=\small},
+  label style={font=\small},grid=major,grid style={gray!25},legend cell align=left,
+  legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west,fill=white,draw=none},table/col sep=comma]
+\addplot[omDef,very thick] table[x=world,y=constant]{figdata/distributed/01-why-parallel-training-is-hard/model.csv};
+\addplot[omMeth,very thick,densely dashed] table[x=world,y=logp]{figdata/distributed/01-why-parallel-training-is-hard/model.csv};
+\addplot[omThm,very thick,dotted] table[x=world,y=linear]{figdata/distributed/01-why-parallel-training-is-hard/model.csv};
+\legend{$c$ constant,$c \log_2 P$,$c\,(P - 1)$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Simulated \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} of the step of \cref{lst:dt:why-parallel-training-is-hard:project}, with $s = 1.7$, $p = 53$ and $c = 1.5$ milliseconds. With a constant exchange the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} approaches $(s + p)/(s + c)$; with a growing one it peaks and falls. Simulated, not measured. Data: \texttt{fig\_all.py}.}\label{fig:dt:why-parallel-training-is-hard:model}
+\end{omfigure}
+
+Public scaling claims deserve the same reading as our own. Here is a well-known one.
+
+\begin{dated}{2026-11}{A published scaling record (not reproduced)}\label{dat:dt:why-parallel-training-is-hard:megatron}
+In 2019 Shoeybi et al.\ at NVIDIA reported Megatron-LM, which trained language models of up to 8.3 billion parameters on 512 GPUs. The abstract
+says that the run sustained 15.1 PetaFLOPs ``with 76\,\% scaling efficiency'' against a single-GPU baseline that sustains 39 TeraFLOPs, 30\,\%
+of that GPU's peak. The paper's scaling section says it uses \omterm{def:dt:why-parallel-training-is-hard:scaling}{weak scaling}, growing the model from 1.2 billion parameters on one GPU, and gives
+74\,\% for the 512-GPU case. We have not reproduced any of this.
+\end{dated}
+
+Read it with this chapter's questions. The efficiency is one of throughput, operations per second, and not of time to a loss. The scaling is
+weak: the 512 GPUs train a bigger model than the one GPU did, and that is exactly the paper's purpose, since the bigger model does not fit
+on one GPU at all. The baseline is strong, which is to the authors' credit: an efficiency against a slow baseline is easy. And the paper gives two figures,
+76 and 74, for what looks like the same run; \cref{exo:dt:why-parallel-training-is-hard:7} asks how that can be. None of this is a criticism of the paper,
+which says what it measured. It is a reminder that ``76\,\% efficient'' means nothing until you know of what, against what, at what size.
+
+So a scaling claim that a reader can check states:
+\begin{itemize}
+\item \textbf{The work held fixed.} Strong or weak, and in \omterm{def:dt:why-parallel-training-is-hard:scaling}{weak scaling} what grew: the batch, the model, the data.
+\item \textbf{The measure.} Time to the same loss, time for the same steps, or throughput; and for training, preferably the first.
+\item \textbf{The baseline.} The one-worker time, measured with the same code on the same kind of machine, not a run from another paper.
+\item \textbf{The clock.} Wall-clock time of the whole run, evaluation, logging and saving included, or a statement of what was left out.
+\item \textbf{The points.} Every world size measured, with its spread over repeated runs; a model fitted at one point is a guess at the next.
+\end{itemize}
+
+\begin{omsources}
+\item G.~M.~Amdahl, ``Validity of the single processor approach to achieving large scale computing capabilities'', AFIPS Spring Joint Computer Conference, 1967.
+\item J.~L.~Gustafson, ``Reevaluating Amdahl's law'', \emph{Communications of the ACM} 31(5), 1988.
+\item M.~Shoeybi et al., ``Megatron-LM: training multi-billion parameter language models using model parallelism'', arXiv:1909.08053, 2019.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:dt:why-parallel-training-is-hard:1}
+A run measures step times of 120\,ms, 70\,ms and 50\,ms on one, two and four workers, for the same global batch. Compute the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} and the
+efficiency at each world size. Fit Amdahl's \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} at two workers, predict the time at four, and compare with the measurement.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:why-parallel-training-is-hard:2}
+A program has a \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} of 5\,\%. What \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} does \omterm{def:dt:why-parallel-training-is-hard:amdahl}{Amdahl's law} give at 16 and at 1\,000 workers, and what is its ceiling? How many
+workers reach 80\,\% of the ceiling, and what is their efficiency?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:dt:why-parallel-training-is-hard:3}
+For each claim, say whether it is about strong or \omterm{def:dt:why-parallel-training-is-hard:scaling}{weak scaling}, and what you would ask before believing it.
+(a) ``Our trainer processes 3.9 times as many tokens per second on four GPUs as on one.''
+(b) ``Doubling the GPUs halved our time to the target loss.''
+(c) ``We trained a model eight times larger on eight times the GPUs in the same time.''
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:why-parallel-training-is-hard:4}
+Show that the \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} fitted at $P$ workers can be read off the efficiency: $\sigma = (1/E(P) - 1)/(P - 1)$. Then take
+$t(P) = s + p/P + c(P)$ with $c(1) = 0$, and show that the fitted value is
+\[
+\sigma(P) = \frac{s + P\,c(P)/(P - 1)}{s + p} .
+\]
+For which $c(P)$ is it the same at every $P$? Does it grow or shrink with $P$ when $c$ is constant, grows like $\log_2 P$, or grows like
+$P - 1$? Which of these agrees with \cref{lst:dt:why-parallel-training-is-hard:amdahlcode}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:why-parallel-training-is-hard:5}
+Run the step of \cref{lst:dt:why-parallel-training-is-hard:second} three times, and the step of \cref{lst:dt:why-parallel-training-is-hard:amdahlcode}
+three times. How far does the fitted \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} move between runs at each width? What does this say about a law fitted at one point, and
+how would you report a \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:dt:why-parallel-training-is-hard:6}
+Treat rank 0's evaluation as serial work. From the output of \cref{lst:dt:why-parallel-training-is-hard:evalcode}, estimate the cost of one
+evaluation, and predict the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} at four workers if rank 0 evaluates every 5, 10 and 50 steps. Then run
+\texttt{exercises/eval\_every.py} and compare. What would splitting the evaluation across the four ranks buy?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:why-parallel-training-is-hard:7}
+Using \cref{dat:dt:why-parallel-training-is-hard:megatron}, compute the efficiency that 15.1 PetaFLOPs on 512 GPUs represents against 39 TeraFLOPs
+on one. Why can it not be compared with the efficiencies of this chapter? Suggest how the 74\,\% of the paper's scaling section can differ
+from the 76\,\% of its abstract, and say what you would look for in the paper to settle it.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:dt:why-parallel-training-is-hard:8}
+Each worker's compute time per step is random, independent of the others, with mean $\mu$ and standard deviation $0.05\mu$. The step waits
+for the slowest worker. Run \texttt{exercises/jitter.py}, which simulates the expected step time for $P$ from 1 to 1\,024 with normal
+times, and compare it with the approximation $\mu + 0.05\mu\sqrt{2\ln P}$. What efficiency does the jitter alone leave at 1\,024 workers?
+What two things could a trainer do about it?
+\end{exercise}
+
+\section{Problem: The 1,000-worker budget}
+
+\begin{problem}[{Weekend problem --- The 1,000-worker budget}]\label{pb:dt:why-parallel-training-is-hard:1}
+You are offered a thousand workers for a training run whose step you have measured on one. The step has $s = 1.7$\,ms of work that does not
+divide, $p = 53$\,ms that does, and an exchange of $c = 1.5$\,ms in its smallest form, the values of \cref{lst:dt:why-parallel-training-is-hard:project}.
+Should you use all thousand?
+
+\medskip\noindent\textbf{Part I --- No exchange.} Take $c(P) = 0$, so that $t(P) = s + p/P$.
+\begin{enumerate}
+\item Compute the \omterm{def:dt:why-parallel-training-is-hard:amdahl}{serial fraction} $\sigma$ of this step.
+\item Compute the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} at $P = 4$ and at $P = 1\,000$, and the ceiling. What is the efficiency at $P = 1\,000$?
+\item Our four workers measured a \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} of about 2. Name two reasons, from this chapter, why the model of question~2 promises more.
+\item Why do the data and optimiser phases count as serial here, although each worker runs them? Which later idea of this book could
+make the optimiser divide?
+\item Now let every worker keep its full batch, so that the work grows with $P$. Compute Gustafson's scaled \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} at $P = 1\,000$ with
+the serial share $\sigma'$ of the run on $P$ workers. Why does this not contradict question~2?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- An exchange that grows like $P$.} Take $c(P) = c\,(P - 1)$.
+\begin{enumerate}[resume]
+\item Which way of exchanging gradients costs this, and why?
+\item Show that $t(P)$ is smallest at $P^\ast = \sqrt{p/c}$, treating $P$ as a real number. Evaluate it.
+\item Compute $t(P^\ast)$ and the best \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup}, and compare with the integer answer of \cref{lst:dt:why-parallel-training-is-hard:project}.
+\item Compute the step time and the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} at $P = 1\,000$. What has happened?
+\item Find the largest world whose efficiency is at least 50\,\%.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- An exchange that grows like $\log_2 P$.} Take $c(P) = c\log_2 P$.
+\begin{enumerate}[resume]
+\item Show that $t(P)$ is smallest at $P^\ast = p\ln 2 / c$. Evaluate it.
+\item Compute the best \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup}, and compare it with that of \cref{lst:dt:why-parallel-training-is-hard:project}.
+\item Show that $P^\ast$ does not depend on $s$ in either model. Explain this without calculus.
+\item Halve $c$, or halve $s$: which raises the best \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} more in this model? Compute both.
+\item With a constant exchange $c(P) = c$ for $P > 1$, find the ceiling of the \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup}, and compare with Part~I.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The budget.} The cost of a step is $P\,t(P)$ worker-milliseconds.
+\begin{enumerate}[resume]
+\item In the logarithmic model, compute the cost of a step at $P = 1$, at $P^\ast$ and at $P = 1\,000$.
+\item You must use all thousand workers, but may split them into $k$ independent runs of $1\,000/k$ workers each, for instance to try $k$
+learning rates. Which $k$ among 1, 10, 40, 100 and 1\,000 gives the most steps per second in total?
+\item State the \emph{break-even world size}: the size beyond which an added worker makes the step slower, for both models, as formulas in
+$p$ and $c$. How does each move when the model is made four times wider, so that $p$ grows fourfold and $c$, which moves the gradient, also
+grows fourfold?
+\item The break-even size is not the size to buy. At $P^\ast$ in the logarithmic model, what is the efficiency? Find the world size at
+which the efficiency is 50\,\%, and compare its \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} with the best.
+\item Before accepting the thousand workers, which three measurements would you make on the real cluster, and how many world sizes would
+each need?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:dt:why-parallel-training-is-hard:1}
+Your training step runs 5.5 times as fast on eight GPUs as on one. What is the efficiency, and what would you look at first to improve it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, pretraining}]\label{iq:dt:why-parallel-training-is-hard:2}
+A colleague reports linear scaling to 512 workers. What do you ask before you believe it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:why-parallel-training-is-hard:3}
+You measure a \omterm{def:dt:why-parallel-training-is-hard:speedup}{speedup} of 1.8 on two workers. Predict four workers with \omterm{def:dt:why-parallel-training-is-hard:amdahl}{Amdahl's law}, and say why the prediction is likely to be too high.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:dt:why-parallel-training-is-hard:4}
+In your trainer, rank 0 logs, evaluates and saves checkpoints while the other ranks train. What does this cost at 256 workers, and how
+would you change it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:dt:why-parallel-training-is-hard:5}
+A profile of your data-parallel step shows that the all-reduce takes 40\,\% of the time. Your colleague wants to buy a faster network.
+What do you check first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:dt:why-parallel-training-is-hard:6}
+You have one day of a cluster to decide how many workers a new training job should use. Design the scaling study: which runs, which
+numbers, and how you present them.
+\end{interviewq}

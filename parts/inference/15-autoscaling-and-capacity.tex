@@ -1,0 +1,356 @@
+\chapter{Autoscaling and Capacity}\label{ch:inf:autoscaling-and-capacity}
+
+A service's demand is not flat. It climbs in the morning, peaks in the afternoon, falls at night and at the weekend, and jumps for minutes at a time when something happens. A fleet sized for the peak pays for idle machines most of the day; a fleet sized for the mean is late every afternoon. The answer is to change the fleet's size as demand changes, and the obvious way to decide when is to watch how busy the machines are. Our workers read as fully busy the moment they hold one request, so a scaler that watches that number buys machines at noon and at midnight alike. And when demand really jumps, a new machine takes minutes to load its model and start serving: a short spike is over before the capacity arrives, and the bill for it comes afterwards. The chapter measures the queueing behind all of this on the laptop, builds autoscalers in chapter~14's fleet simulator, and ends with a plan for a fleet over a generated fortnight.
+
+\section{Demand over a day}
+
+There is no traffic file in this book. The demand of the chapter is generated. The function \texttt{lab.trace.diurnal\_rate} gives a rate multiplier by hour, a daily cosine peaking at 14:00 with a swing of 60\,\% around its mean and weekend days at 70\,\%, and the step adds bursts that double the rate for about ten minutes, about twice a day, at random. The shape is chosen to resemble what public traces report, not taken from any of them:
+
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s01_day.py}{1}{36}{A new file: a generated fortnight of demand, minute by minute, from a Monday, with a mean of 40 requests a second; its peaks, its weekend, and how it correlates with itself an hour, a day and a week later.}\label{lst:inf:autoscaling-and-capacity:day}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s01_day.txt}{Exact: the busiest minute is 3.4 times the mean and the quietest 0.3 times; an hour of demand looks like the same hour a week before, with a correlation of 0.99.}
+
+The busiest hour is twice the mean and the busiest minute 3.4 times, so a fleet sized for the peak minute would sit at under a third of its capacity on average. A fifth of the minutes are above 1.5 times the mean. The hourly rate correlates at 0.92 with the same hour a day earlier and at 0.99 with the same hour a week earlier: what happened yesterday at this time is a good guess for today, and last week's same day better still. That regularity is what a forecast can use; the bursts are what it cannot. \Cref{fig:inf:autoscaling-and-capacity:demand} shows the fortnight.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=4.8cm,xlabel={hours from Monday 0:00},ylabel={requests a second},xmin=0,xmax=336,
+  ymin=0,ymax=90,xtick={0,48,96,144,192,240,288,336},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[omDef,thick,const plot mark mid] table[x=hour,y=rate]{figdata/inference/15-autoscaling-and-capacity/demand.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the generated demand of \cref{lst:inf:autoscaling-and-capacity:day}, hour by hour over two weeks: a daily cycle, two quieter weekends from hour 120 and from hour 288, and bursts that lift single hours. Made up, from a seeded generator. Data: \texttt{fig\_capacity.py}.}\label{fig:inf:autoscaling-and-capacity:demand}
+\end{omfigure}
+
+\begin{dated}{2026-11}{What a public serving trace shows}\label{dat:inf:autoscaling-and-capacity:traces}
+Accessed 2026-11-07. BurstGPT (Wang et al., arXiv 2401.17644, v5 of 2025) describes 10.31 million requests to regional Azure OpenAI GPT services over 213 days, recording for each its start time, the lengths of the request and the response in tokens, whether it came through the API or a conversation service, the model, and failures. The authors report that conversation traffic peaks on weekdays, falls at weekends, and is high in working hours and low at night, while API traffic follows no period and comes in bursts. This book uses no trace file: the shapes of this chapter are generated, and the trace is cited for its published description only.
+\end{dated}
+
+\section{Utilisation against latency}
+
+Before sizing a fleet we need to know how full a worker may be. Take the simplest server there is: one worker serving one request at a time, requests arriving at random. In Kendall's notation, M/M/1: Poisson arrivals, exponential service times, one server (source ledger). With arrival rate $\lambda$ and service rate $\mu$, the \omterm{def:inf:continuous-batching:goodput}{utilisation} is $\rho = \lambda / \mu$, and the mean time a request waits before its service starts is
+\[
+W_q = \frac{\rho}{\mu - \lambda} = \frac{1}{\mu} \cdot \frac{\rho}{1 - \rho}.
+\]
+At half load a request waits one service time on average; at 0.8, four; at 0.9, nine; at 0.99, ninety-nine. The wait does not grow in proportion to the load: it bends upwards and goes to infinity as $\rho$ approaches 1. The exponential distribution (Book~1, chapter~17) is what makes the formula this simple, but the bend is there for any random service.
+
+The laptop can check it. One slot of chapter~9's Python engine, serving BASE: an 8-token prompt and an output of $1 + X$ tokens with $X$ exponential of mean 23, so that the service time is close to exponential. A calibration run gives $\mu$, then each load runs for 90 seconds, through the formula, through \texttt{lab.servesim} with the calibrated costs, and through the engine on the same arrivals:
+
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s02_knee.py}{1}{25}{A new file: BASE, a trace whose service times are nearly exponential, and the mean wait of a run.}\label{lst:inf:autoscaling-and-capacity:kneehead}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s02_knee.py}{26}{49}{The rest of the file: calibrate mu on requests that never wait, then five loads by formula, simulator and engine; for the engine, also its own service time and the \omterm{def:inf:continuous-batching:goodput}{utilisation} it really ran at.}\label{lst:inf:autoscaling-and-capacity:knee}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s02_knee.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the formula and the simulator bend upwards with the load; the engine's own service time moves with the load, and its waits follow the formula at the \omterm{def:inf:continuous-batching:goodput}{utilisation} it really ran at.}
+
+The formula and the simulator agree to within a quarter: the simulator waits a little less at most loads because the service time, a fixed prefill plus an exponential number of decode steps, varies a little less than an exponential does. The engine is another matter, and the reason is not queueing. Its own service time, measured on each run, is not the calibrated one: in the run printed here it falls from 41\,ms a request at the lightest load to 31\,ms at the heaviest, because a processor that never idles holds a higher clock. So while the nominal load rises to 0.9, the engine really runs at 0.71, and it waits what the formula gives at 0.71. In an earlier run on the same laptop, with other jobs on the machine, the loaded engine was a quarter slower than its calibration instead; at a nominal 0.9 it ran above 1, and its queue grew for the whole 90 seconds. Both runs say the same thing. A capacity measured on an idle machine is not the capacity under load, and at half load an error of a fifth in it is harmless, while near the knee it decides whether the queue is short or endless.
+
+\begin{definition}[Utilisation knee]\label{def:inf:autoscaling-and-capacity:knee}
+The \emph{utilisation knee}\index{utilisation knee} of a server is the range of \omterm{def:inf:continuous-batching:goodput}{utilisation} beyond which its waiting time grows much faster than its load: for one server with random arrivals and service, the mean wait is $\rho/(1-\rho)$ service times, so it passes one service time at $\rho = 0.5$ and four at $0.8$; a fleet sized to run near or beyond its knee meets latency targets only by luck.
+\end{definition}
+
+\Cref{fig:inf:autoscaling-and-capacity:knee} shows the formula, the simulator with chapter~9's constants for BASE on this laptop, and the engine's measured points placed at the \omterm{def:inf:continuous-batching:goodput}{utilisation} each run really had.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xlabel={utilisation $\rho$},ylabel={mean wait (ms)},xmin=0,xmax=1,ymin=0,
+  ymax=700,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.03,0.97)},anchor=north west},legend cell align=left]
+\addplot[omDef,thick] table[x=rho,y=formula_ms]{figdata/inference/15-autoscaling-and-capacity/knee.csv};
+\addlegendentry{M/M/1 formula}
+\addplot[ocBlue,thick,dashed,mark=square*,mark size=1.2pt] table[x=rho,y=sim_ms]{figdata/inference/15-autoscaling-and-capacity/knee.csv};
+\addlegendentry{simulator}
+\addplot[ocRed,only marks,mark=*,mark size=2pt] table[x=own_rho,y=engine_ms]{figdata/inference/15-autoscaling-and-capacity/measured_knee.csv};
+\addlegendentry{engine, measured}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the mean wait in front of one slot against its \omterm{def:inf:continuous-batching:goodput}{utilisation}: the formula, the simulator on 3000 seconds of the trace of \cref{lst:inf:autoscaling-and-capacity:kneehead} with chapter~9's laptop constants, and the engine serving BASE for a minute at each of seven loads, each point at the \omterm{def:inf:continuous-batching:goodput}{utilisation} the run had by its own service time. Engine points measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_knee.py}); the rest exact (\texttt{fig\_capacity.py}).}\label{fig:inf:autoscaling-and-capacity:knee}
+\end{omfigure}
+
+Our workers are not one-at-a-time servers: they batch. Chapter~13's 6.7B model on one A100 with 32 slots, in the simulator, at rising loads; for each, the share of the time the worker holds any request, which is what a GPU's busy meter shows, the share of the slots in use, the mean number of requests waiting by Little's law (Book~8, chapter~10), and the 99th percentile of the time to the first token:
+
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s03_batch_knee.py}{1}{28}{A new file: one batching worker of 32 slots under chat requests at nine loads; the busy share, the slots used, the queue and the tail.}\label{lst:inf:autoscaling-and-capacity:batch}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s03_batch_knee.txt}{Exact: the worker reads as busy all the time from 4 requests a second; the slots used rise smoothly and the tail turns up between 6 and 7 requests a second.}
+
+The busy share says nothing useful. At 2 requests a second the worker already holds a request 98\,\% of the time, while it uses 12\,\% of its slots; from 4 requests a second it reads 100\,\% whatever the load. A batching engine is busy whenever it holds one request and costs only a little more for thirty-two (chapter~9). The knee is in the slots: at 6 requests a second, 49\,\% of the slots are in use and the tail is 0.14\,s; at 7, 63\,\% and 0.51\,s; at 8, 80\,\% and 1.6\,s; at 9.5 the queue holds 71 requests on average and the tail is 22\,s. For the rest of the chapter one worker takes 6 requests a second within a target of 0.45\,s on the time to the first token: its capacity, below its knee.
+
+\section{Which signal to scale on}
+
+\begin{definition}[Autoscaling]\label{def:inf:autoscaling-and-capacity:autoscaling}
+\emph{Autoscaling}\index{autoscaling} changes the number of workers serving a model while it runs: a controller reads a signal at regular intervals, computes a target number of workers, starts workers when the target is above the current number and stops some when it is below.
+\end{definition}
+
+\begin{definition}[Reactive scaling]\label{def:inf:autoscaling-and-capacity:reactive}
+\emph{Reactive scaling}\index{reactive scaling} computes the target from what the fleet shows now, such as its busy share, its queue or its latency, and so acts only after demand has changed.
+\end{definition}
+
+The fleet simulator's router sees every worker, so an autoscaler can be a router: it routes each arrival to the least loaded serving worker, and every ten seconds it reads its signal and resizes the fleet, up to sixteen workers. Workers it asks for serve after a lag, here none; a worker it lets go takes no new request and finishes what it holds. The demand is a day's shape squeezed into 40 minutes, from 3 requests a second to 30 and back.
+
+\begin{failure}{wrong}{Scaling on the busy meter}\label{brk:inf:autoscaling-and-capacity:busy}
+The common rule keeps a \omterm{def:inf:continuous-batching:goodput}{utilisation} at a target: if 90\,\% of the workers read busy and the target is 60\,\%, ask for 1.5 times as many. The rule a cloud autoscaler applies to CPU or GPU use, on the busy share of \cref{lst:inf:autoscaling-and-capacity:batch}:
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s04_wrong_signal.py}{1}{19}{A new file: chapter 13's public constants, at most sixteen workers, and 40 minutes of demand from 3 requests a second to 30 and back.}\label{lst:inf:autoscaling-and-capacity:busyhead}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s04_wrong_signal.py}{20}{51}{The file continues: an autoscaler that routes to the least loaded serving worker and every ten seconds sets a target from its signal, here the share of serving workers that hold any request, kept at 60\,\%.}\label{lst:inf:autoscaling-and-capacity:scaler}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s04_wrong_signal.py}{53}{81}{The rest of the file: hooks for a launch, a release and the bill, and a table every five minutes of demand, workers and the tail.}\label{lst:inf:autoscaling-and-capacity:busyrun}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s04_wrong_signal.txt}{Exact: the fleet grows to its maximum of sixteen within ten minutes and stays near it until the end; no request is late, and the run costs 9.4 worker-hours.}
+At 4 requests a second, which one worker serves easily, the scaler holds nine workers; from 12 requests a second to the end of the busy hours it holds all sixteen. Every worker that holds one request reads busy, the scaler adds more, and least loaded routing spreads the requests over the new ones so that they read busy too. The meter falls only when each worker's share of the demand is so small that it is often empty, at the quietest ends of the day. Nothing is late, so no alarm fires; the failure shows only on the bill.
+\end{failure}
+
+Scaling on what the knee is made of works better: the requests a worker holds, waiting or running. Half the slots per worker is below the knee of \cref{lst:inf:autoscaling-and-capacity:batch}:
+
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s05_queue_signal.py}{66}{70}{Add, after the autoscaler, a scaler whose target is the requests held over half the slots of a worker.}\label{lst:inf:autoscaling-and-capacity:queue}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s05_queue_signal.py}{88}{88}{Replace the last line: run it.}\label{lst:inf:autoscaling-and-capacity:queuerun}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s05_queue_signal.txt}{Exact: the fleet follows the demand from one worker to five and back; 0.39\,\% of the requests are late, and the run costs 2.1 worker-hours.}
+
+One worker at the ends, five at the peak, 2.1 worker-hours against 9.4. The price is 0.39\,\% of requests over 0.45\,s, in the minutes where demand climbs fastest and the scaler's ceiling rounds to just enough. The signal says how much work the fleet holds, so it moves with demand in both directions. The SRE book's chapter on overload makes the general point: queries per second are a poor measure of capacity because requests differ in cost, and capacity is better measured in the resource that runs out, CPU for most of Google's services (source ledger). For a batching engine the resource that runs out is slots and their memory, not time.
+
+\section{The lag}
+
+\begin{definition}[Scale-up lag]\label{def:inf:autoscaling-and-capacity:lag}
+The \emph{scale-up lag}\index{scale-up lag} is the time from the moment an autoscaler asks for a worker to the moment the worker serves its first request: finding a machine, starting it, starting the program, loading the model's weights into memory and passing a readiness check.
+\end{definition}
+
+On the laptop a worker is a process. It imports the library, loads BASE's weights from a file and listens on a port; the router starts it and sends a request:
+
+\begin{failure}{crashes}{Traffic before the model is loaded}\label{brk:inf:autoscaling-and-capacity:notready}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s06_not_ready.py}{1}{30}{A new file: a worker program that loads its weights, then answers each connection with the next token of the prompt it receives.}\label{lst:inf:autoscaling-and-capacity:worker}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s06_not_ready.py}{31}{53}{The rest of the file: start a worker on a fresh copy of BASE's weights and send it a request at once.}\label{lst:inf:autoscaling-and-capacity:notready}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s06_not_ready.txt}{Exact: the connection is refused.}
+The process exists, so a scheduler that counts processes counts it as capacity, but nothing listens on its port for the second it takes to import and load. A router that sends traffic to it gets a refused connection; one that retries elsewhere puts that request back on the busy workers at the worst moment. A worker that listened before loading would be worse: the connection would be accepted and the request would wait, silently, until the model was there (\cref{exo:inf:autoscaling-and-capacity:6}).
+\end{failure}
+
+The fix is a readiness check: before a worker gets traffic, a real one-token request must come back from it. Then the lag can be measured, from the launch to the first answer, for BASE and for an untrained model of 27 times BASE's weights:
+
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s07_ready.py}{1}{25}{Replace the head of the file of \cref{lst:inf:autoscaling-and-capacity:worker}: the worker builds a model of any shape it is given.}\label{lst:inf:autoscaling-and-capacity:readyhead}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s07_ready.py}{37}{40}{Replace the launcher: pass the model's shape.}\label{lst:inf:autoscaling-and-capacity:readylaunch}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s07_ready.py}{50}{84}{Replace the end of the file: a readiness check that retries a real request, then the time from launch to ready and of one request after it, five times each for BASE and a model of $d = 512$ and 8 layers.}\label{lst:inf:autoscaling-and-capacity:ready}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s07_ready.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: about a second and a quarter to ready for BASE, a few tenths more for the 103-megabyte model.}
+
+On the laptop the lag is a second or so, most of it importing the library, as in chapter~14's \omterm{def:inf:routing-and-multi-model-serving:coldstart}{cold start}; 27 times the weights adds a few tenths. For a model of tens of gigabytes on a GPU machine, the weights must reach the machine and its GPU memory, and the machine itself may have to be found and started: providers do not state a start time for GPU instances in the documentation read for this chapter, and engineering reports speak of minutes. The rest of the chapter simulates lags of one, five and fifteen minutes.
+
+The spike: 5 requests a second, four times that from minute 10 to minute 20, then 5 again. The queue scaler of \cref{lst:inf:autoscaling-and-capacity:queue}, with its new workers serving after each lag:
+
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s08_lag.py}{88}{113}{Replace the last line of \cref{lst:inf:autoscaling-and-capacity:queuerun}: the spike, the late requests and the bill of a run, and a table of four lags.}\label{lst:inf:autoscaling-and-capacity:lagrun}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s08_lag.txt}{Exact: with no lag 0.8\,\% of the spike is late; with one minute 11.5\,\%, with five 51\,\%, with fifteen nearly all of it, and each lag costs more worker-hours, not fewer.}
+
+With a minute's lag a tenth of the spike's requests are late; with five minutes half; with fifteen, all of them, and 16\,\% of the requests after the spike too, which wait behind the queue it left. The bill grows with the lag: 1.15 worker-hours with none, 6.9 with fifteen minutes. A lagging scaler sees the queue grow for as long as nothing arrives, keeps asking for more, and gets them after the spike, when they drain a backlog that should not have formed and then idle. A request queued at a worker stays there: new workers take only new arrivals. \Cref{fig:inf:autoscaling-and-capacity:lag} gives the whole curve.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[name=left,width=6.8cm,height=5cm,xlabel={scale-up lag (min)},ylabel={late, in the spike (\%)},xmin=0,
+  xmax=15,ymin=0,ymax=105,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma]
+\addplot[ocRed,thick,mark=*,mark size=1.3pt] table[x=lag_min,y=late_spike]{figdata/inference/15-autoscaling-and-capacity/lag.csv};
+\end{axis}
+\begin{axis}[at={(left.east)},anchor=west,xshift=1.8cm,width=6.8cm,height=5cm,xlabel={scale-up lag (min)},
+  ylabel={worker-hours},xmin=0,xmax=15,ymin=0,ymax=8,tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[omDef,thick,mark=square*,mark size=1.2pt] table[x=lag_min,y=hours]{figdata/inference/15-autoscaling-and-capacity/lag.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot, left, the share of the spike's requests later than 0.45\,s against the \omterm{def:inf:autoscaling-and-capacity:lag}{scale-up lag}, for the queue scaler of \cref{lst:inf:autoscaling-and-capacity:queue}; right, the worker-hours of the 40-minute run. Simulated A100 workers of 32 slots. Exact. Data: \texttt{fig\_capacity.py}.}\label{fig:inf:autoscaling-and-capacity:lag}
+\end{omfigure}
+
+\section{Flapping}
+
+A scaler that drops workers the moment its target falls can lose them just before it needs them again.
+
+\begin{failure}{wrong}{Scaling down after every dip}\label{brk:inf:autoscaling-and-capacity:flap}
+Work that comes in waves, 20 requests a second for three minutes and 4 for two, with a lag of one minute; the queue scaler, against one that scales down only to the largest target it has computed in the last five minutes:
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s09_flap.py}{111}{134}{Replace the end of the file of \cref{lst:inf:autoscaling-and-capacity:lagrun}: a patient scaler, waves of work, and the two scalers on them.}\label{lst:inf:autoscaling-and-capacity:flap}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s09_flap.txt}{Exact: scaling down at once makes 31\,\% of the requests late with 129 launches; waiting five minutes makes 4\,\% late with 15 launches, and costs less.}
+In every quiet two minutes the first scaler lets three workers go; when the next wave comes it asks for them again and waits a minute for each, so every wave starts with a minute of overload, and the queue it builds then inflates the next targets. Its 129 launches in 40 minutes are the symptom to look for. The patient scaler keeps the wave's workers through the dips: fewer late requests and a lower bill, 4.0 against 5.1 worker-hours, because the overload it avoids would have bought workers too.
+\end{failure}
+
+Holding a scale-down for a while is what Kubernetes' horizontal autoscaler does by default: before scaling down it takes the highest recommendation of the last five minutes, while it scales up at once (source ledger). The window should be at least the lag: a worker given back costs a lag to get again.
+
+\section{Warm capacity}
+
+\begin{definition}[Warm pool]\label{def:inf:autoscaling-and-capacity:warm}
+A \emph{warm pool}\index{warm pool} is a set of workers kept started, with their model loaded, that serve no traffic: a scale-up takes from it at once instead of waiting the \omterm{def:inf:autoscaling-and-capacity:lag}{scale-up lag}, and the pool is refilled behind it; its machines are paid while they wait.
+\end{definition}
+
+The spike again, with a lag of five minutes, and pools of zero to four warm workers. A worker scaled away goes back to the pool if the pool is short, instead of a replacement being started:
+
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s10_warm_pool.py}{111}{140}{Replace the end of the file of \cref{lst:inf:autoscaling-and-capacity:lagrun}: a scaler that keeps warm workers, takes them first and refills the pool behind them, and a table of five pool sizes.}\label{lst:inf:autoscaling-and-capacity:warm}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s10_warm_pool.txt}{Exact: one warm worker changes little; two make the spike's late share fall from 51\,\% to 0.6\,\% and the bill from 3.5 to 2.5 worker-hours; more add cost and nothing else.}
+
+The spike needs four workers where one served; one warm worker covers one of the three missing, and the queue still builds. Two warm workers and the first worker cover the spike's first minutes, and the third extra worker arrives five minutes later; the late share falls to 0.6\,\%. The bill falls too, from 3.47 to 2.52 worker-hours, because there is no backlog to drain. A third and a fourth warm worker only wait. The size that pays is the jump the fleet must absorb within one lag, not the peak.
+
+\begin{dated}{2026-11}{Autoscaler settings in public documentation}\label{dat:inf:autoscaling-and-capacity:autoscalers}
+Accessed 2026-11-07. Kubernetes' HorizontalPodAutoscaler sets $\lceil \text{current replicas} \times \text{current metric} / \text{desired metric} \rceil$ replicas, checks every 15 seconds by default, ignores ratios within 10\,\% of 1, and scales down only to the highest recommendation of a 300-second window, while scaling up has no window. Amazon EC2 Auto Scaling's \omterm{def:inf:autoscaling-and-capacity:warm}{warm pools} keep pre-initialised instances beside a group, stopped, hibernated or running; stopped ones are billed only for their volumes and addresses; by default instances are terminated at scale-in and new ones launched into the pool, unless a reuse policy returns them. Its \omterm{def:inf:autoscaling-and-capacity:predictive}{predictive scaling} needs 24 hours of history, uses up to 14 days, forecasts hourly for the next 48 hours, updates every 6 hours, never scales in, and can launch ahead of the forecast hour.
+\end{dated}
+
+\section{Forecasting}
+
+\begin{definition}[Predictive scaling]\label{def:inf:autoscaling-and-capacity:predictive}
+\emph{Predictive scaling}\index{predictive scaling} asks for workers a lag ahead of the demand a forecast expects, so that they serve when that demand arrives; it is combined with \omterm{def:inf:autoscaling-and-capacity:reactive}{reactive scaling}, which covers what the forecast misses.
+\end{definition}
+
+The fleet simulator takes tens of seconds for 40 minutes; a fortnight needs a coarser model. Minute by minute, a fleet of $n$ workers serves $6n$ requests a second, the capacity of \cref{lst:inf:autoscaling-and-capacity:batch}, and the demand above it is late. A scale-down is immediate; a worker asked for at minute $t$ serves from minute $t + L$. The reactive rule asks for what the last minute seen needs, plus a \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom}.
+
+\begin{definition}[Headroom]\label{def:inf:autoscaling-and-capacity:headroom}
+\emph{Headroom}\index{headroom} is the capacity a fleet keeps above the demand it expects, as a share of that demand: with a headroom of 30\,\%, a fleet expecting 60 requests a second is sized for 78.
+\end{definition}
+
+The forecast is the simplest that uses the day's regularity: the same minute yesterday, scaled by how the last hour seen compares with the same hour yesterday. It is the seasonal naive forecast of Book~15, chapter~24, with a level correction. At each minute it asks for what the minute a lag ahead will need, and never for less than the reactive rule:
+
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s11_seasonal.py}{1}{6}{Replace the head of the file of \cref{lst:inf:autoscaling-and-capacity:day}: the lag in minutes and a worker's capacity.}\label{lst:inf:autoscaling-and-capacity:minutehead}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s11_seasonal.py}{20}{32}{Add, after the demand: the workers serving each minute when scaling up takes the lag, and a score of a fleet over some days.}\label{lst:inf:autoscaling-and-capacity:minute}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s11_seasonal.py}{35}{60}{The rest of the file: the reactive rule, the seasonal forecast, and both over the second week at three lags.}\label{lst:inf:autoscaling-and-capacity:seasonal}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s11_seasonal.txt}{Exact: at a lag of 5 minutes the forecast changes nothing; at 60 minutes and no \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} it cuts the demand above capacity from 3.2\,\% to 1.1\,\%; with a \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} of 10\,\% most of the gain is gone.}
+
+At a lag of five minutes the forecast buys nothing: the daily cycle climbs by about 1\,\% of the mean in five minutes, and the reactive rule's last minute is already a good guess. What is above capacity at that lag, about 0.5\,\%, is the bursts, which no forecast from yesterday sees (\cref{exo:inf:autoscaling-and-capacity:1} removes them). At a lag of an hour the afternoon climb outruns the reactive rule, which is 3.2\,\% short; the forecast cuts that to 1.1\,\% for 5\,\% more worker-hours. A \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} of 10\,\% does most of the same for the reactive rule. A forecast pays when the lag is long against how fast demand moves.
+
+\begin{failure}{wrong}{A plan tuned on the week it reports}\label{brk:inf:autoscaling-and-capacity:lookahead}
+A target: at most 0.5\,\% of requests above capacity, with workers that take half an hour. Pick the smallest \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} that meets it on the second week, and report what it does on that week:
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s12_lookahead.py}{53}{82}{Replace the end of the file: the least \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} meeting the target, chosen on the week it then reports, then the same \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} on ten fortnights it has not seen, and the honest choice, made on ten past fortnights.}\label{lst:inf:autoscaling-and-capacity:lookahead}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s12_lookahead.txt}{Exact: tuned on its own week, the plan reports 0.47\,\% and costs 1\,703 worker-hours; on fresh fortnights it misses the target 8 times in 10; chosen on past fortnights it meets it every time for 2\,094.}
+The bursts are random: a \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} chosen as the least that works on one week is chosen partly for that week's luck, and on new weeks it is above the target on average, 0.66\,\%, and up to 1.07\,\%. The plan was optimistic by 23\,\% of its cost: an honest choice, made on ten fortnights already gone and checked on ten new ones, needs a \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} of 80\,\%, not 45\,\%, and 2\,094 worker-hours a week. The same mistake, fitting any parameter of a forecast on the days it is then scored on, makes every forecast look better than it is; Book~15, chapter~24 backtests forecasts properly.
+\end{failure}
+
+\section{Planning a fleet}
+
+\begin{definition}[Capacity plan]\label{def:inf:autoscaling-and-capacity:plan}
+A \emph{capacity plan}\index{capacity plan} fixes, for a service and a latency target, the rule that sizes its fleet over time, its \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom}, its \omterm{def:inf:autoscaling-and-capacity:warm}{warm pool} and its limits, chosen on past demand and checked on demand it was not chosen on, together with what it costs and how far it degrades when demand exceeds the forecast.
+\end{definition}
+
+The plan searches \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} and \omterm{def:inf:autoscaling-and-capacity:warm}{warm pool} together, on the ten past fortnights, keeps the cheapest that meets the target on all of them, and reports it on the fresh ones, as forecast and with 30\,\% more demand; then a fixed fleet chosen the same way. The \omterm{def:inf:autoscaling-and-capacity:warm}{warm pool} in the minute model covers any rise up to its size at once and is paid all week:
+
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s13_plan.py}{20}{26}{Replace the serving function of \cref{lst:inf:autoscaling-and-capacity:minute}: up to warm workers more serve at once.}\label{lst:inf:autoscaling-and-capacity:planserving}
+\omcode{code/inference/15-autoscaling-and-capacity/steps/s13_plan.py}{55}{87}{Replace the end of the file of \cref{lst:inf:autoscaling-and-capacity:lookahead}: the cheapest \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} and pool on past fortnights, the plan on fresh ones with and without a surprise, and the fixed fleet.}\label{lst:inf:autoscaling-and-capacity:plan}
+\omoutput{code/inference/15-autoscaling-and-capacity/outputs/s13_plan.txt}{Exact: the plan is 80\,\% \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} and no pool, 2\,094 worker-hours a week; 30\,\% more demand costs 596 more hours and barely moves the misses; a fixed fleet needs 19 workers, 3\,192 hours, and misses the target under the surprise.}
+
+The plan runs 4 to 23 workers, 12.4 on average, for 2\,094 worker-hours a week; the fixed fleet that meets the same target needs 19 workers all week, 3\,192 hours, 52\,\% more. A \omterm{def:inf:autoscaling-and-capacity:warm}{warm pool} is not worth it here: it is paid all week to cover rises up to its size, while the bursts it would cover double a demand of 40 requests a second, seven workers or more at a time, and \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} grows with demand where a pool does not (\cref{exo:inf:autoscaling-and-capacity:7} prices a pool of stopped machines). Under 30\,\% more demand than any past fortnight, the autoscaled plan follows the demand: 596 more worker-hours, and the share above capacity moves from 0.17 to 0.21\,\%. The fixed fleet has nothing to follow with; it goes to 0.52\,\%, over the target. \Cref{fig:inf:autoscaling-and-capacity:day} shows one day of the plan.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=5.4cm,xlabel={hour of a Tuesday},ylabel={workers},xmin=0,xmax=24,ymin=0,ymax=30,
+  xtick={0,3,6,9,12,15,18,21,24},tick label style={font=\small},label style={font=\small},grid=major,
+  grid style={gray!25},table/col sep=comma,legend style={font=\small,at={(0.5,1.03)},anchor=south},
+  legend cell align=left,legend columns=3]
+\addplot[black,thin] table[x=hour,y=need]{figdata/inference/15-autoscaling-and-capacity/day.csv};
+\addlegendentry{demand, in workers}
+\addplot[omDef,thick,const plot] table[x=hour,y=planned]{figdata/inference/15-autoscaling-and-capacity/day.csv};
+\addlegendentry{the plan}
+\addplot[ocRed,thick,dashed,const plot] table[x=hour,y=reactive]{figdata/inference/15-autoscaling-and-capacity/day.csv};
+\addlegendentry{reactive alone}
+\addplot[ocBlue,thick,dotted] coordinates {(0,19) (24,19)};
+\addlegendentry{fixed fleet}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot one generated weekday of a fresh fortnight: the demand divided by a worker's capacity, the workers serving under the plan of \cref{lst:inf:autoscaling-and-capacity:plan}, under the reactive rule alone with the same 80\,\% \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} and 30-minute lag, and the fixed fleet of 19. Five-minute samples. Exact, from the minute model. Data: \texttt{fig\_capacity.py}.}\label{fig:inf:autoscaling-and-capacity:day}
+\end{omfigure}
+
+On this Tuesday the plan runs from 6 workers at night to 21 at the peak, 13.5 on average, for a demand that needs 7.2: the 80\,\% \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom} is paid every minute against bursts this day did not have. The forecast leads the reactive rule by one or two workers through the morning climb, from 3:00 to about 13:00, where a 30-minute lag leaves the rule behind, and the two agree in the afternoon, when demand falls. The fixed fleet of 19 is above the plan most of the day and below it for five hours around the peak. One caution about all these hours: the minute model takes a worker's capacity from one worker alone, and a fleet that routes to the least loaded worker shares its queues and takes about a quarter more per worker before it is late (\cref{pb:inf:autoscaling-and-capacity:1} measures it). The plan's hours are an upper bound; its rules, not its digits, are what carry over.
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Measured on the laptop.} The mean wait in front of one slot serving BASE at five loads, against the formula and the simulator (\cref{lst:inf:autoscaling-and-capacity:knee}), and at seven for \cref{fig:inf:autoscaling-and-capacity:knee}. The time from a worker's launch to its first answer, for BASE and a model 27 times larger (\cref{lst:inf:autoscaling-and-capacity:ready}).
+\item \textbf{Exact, in the simulators.} Everything else: the batching knee and the busy meter, the scalers on the busy share and on the queue, the lags, flapping and the \omterm{def:inf:autoscaling-and-capacity:warm}{warm pool} in the fleet simulator with idealised A100 workers; the forecast, the look-ahead and the plan in the minute model, whose capacity of 6 requests a second per worker comes from the fleet simulator's knee. The demand is generated and its bursts are random; the numbers rank rules for this demand, they do not size a real service.
+\item \textbf{Not measured here.} Any GPU machine's start time or model load, any real autoscaler, any public trace.
+\end{itemize}
+
+\begin{omsources}
+\item D.~G.~Kendall, ``Stochastic processes occurring in the theory of queues and their analysis by the method of the imbedded Markov chain'', Annals of Mathematical Statistics 24(3), 1953, record only, not read.
+\item A.~Forero Cuervo, ``Handling overload'', chapter 21 of Google's \emph{Site Reliability Engineering}, read, accessed 2026-11-07.
+\item Kubernetes documentation, Horizontal Pod \omterm{def:inf:autoscaling-and-capacity:autoscaling}{Autoscaling}; AWS documentation, Amazon EC2 Auto Scaling \omterm{def:inf:autoscaling-and-capacity:warm}{warm pools} and \omterm{def:inf:autoscaling-and-capacity:predictive}{predictive scaling}; all read, accessed 2026-11-07.
+\item Y.~Wang, Y.~Chen, Z.~Li and others, ``BurstGPT: a real-world workload dataset to optimize LLM serving systems'', arXiv 2401.17644 v5, 2025, abstract and workload sections read; no data file fetched.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:autoscaling-and-capacity:1}
+Run the table of \cref{lst:inf:autoscaling-and-capacity:seasonal} on the same fortnight without its bursts (\texttt{ex1\_no\_bursts.py}). How much of the demand above capacity was the bursts, at each lag? What does that say about where a forecast's value lies?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:autoscaling-and-capacity:2}
+The queue scaler of \cref{lst:inf:autoscaling-and-capacity:queue} aims at 16 requests held per worker. Run it aiming at 8, 12, 20, 24 and 28 on the trace of \cref{lst:inf:autoscaling-and-capacity:busyhead} (\texttt{ex2\_target.py}). Where does the late share turn up, and how does that place compare with the knee of \cref{lst:inf:autoscaling-and-capacity:batch}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:autoscaling-and-capacity:3}
+By the M/M/1 formula, at what \omterm{def:inf:continuous-batching:goodput}{utilisation} does the mean wait reach one, four and nine service times? Requests arrive at 100 a second at workers that each serve 25 a second, one at a time, each with its own queue fed a fair share: what is the mean wait with 5, 6, 7 and 8 workers (\texttt{ex3\_formula.py})? What does the fifth worker buy, and the eighth?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:autoscaling-and-capacity:4}
+The scalers look every ten seconds. On the spike of \cref{lst:inf:autoscaling-and-capacity:lagrun} with a lag of one minute, look every 1, 10, 30 and 60 seconds (\texttt{ex4\_period.py}). Which costs more, looking rarely or waiting for machines, and why does looking every second not remove the lateness?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:autoscaling-and-capacity:5}
+Run the patient scaler of \cref{lst:inf:autoscaling-and-capacity:flap} on the waves with holds of 0, 60, 120, 180, 300 and 900 seconds (\texttt{ex5\_hold.py}). Relate the best hold to the waves' period and to the lag, and say what a hold too long costs.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:autoscaling-and-capacity:6}
+Move the worker's \texttt{create\_server} line of \cref{lst:inf:autoscaling-and-capacity:readyhead} above the model's loading, and check readiness only by opening a connection, as many health probes do (\texttt{ex6\_port\_open.py}). When does the check say ready, and when does the first answer come? What happens to the requests routed in between?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:autoscaling-and-capacity:7}
+In \cref{lst:inf:autoscaling-and-capacity:plan} a warm worker costs as much as a serving one. Keep the pool stopped instead, paid a quarter, a tenth, or nothing of a running worker, allow pools up to 40, and find the cheapest plan again (\texttt{ex7\_stopped\_pool.py}). When does a pool replace \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom}, and what does the minute model leave out that would make you distrust the cheapest answer?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:autoscaling-and-capacity:8}
+Scale the fresh fortnights' demand by 0.8 to 1.6 and run the plan of \cref{lst:inf:autoscaling-and-capacity:plan} and the fixed fleet of 19 on each (\texttt{ex8\_surprise.py}). Where does each stop meeting the target, and what does each surprise cost in worker-hours? Why is the autoscaled plan's share above capacity almost flat?
+\end{exercise}
+
+\section{Problem: A fleet for a day}
+
+\begin{problem}[{Weekend problem --- A fleet for a day}]\label{pb:inf:autoscaling-and-capacity:1}
+We go from one worker's capacity to a named result: the worker-hours of the cheapest fleet that meets a target for one generated weekday, by a fixed fleet, by \omterm{def:inf:autoscaling-and-capacity:reactive}{reactive scaling} and by the plan, with the cost of a 30\,\% surprise; then we check the minute model against the fleet simulator at the day's peak. \texttt{pb\_fleet\_day.py} does each step.
+
+\medskip\noindent\textbf{Part I --- A worker's capacity.}
+\begin{enumerate}
+\item In the simulator, find the highest rate one A100 worker of 32 slots takes with a 99th percentile time to the first token within 0.45\,s, on ten minutes of chat requests, in steps of a quarter request a second. Is the chapter's capacity of 6 requests a second cautious or not?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The day.}
+\begin{enumerate}[resume]
+\item For the Tuesday of a fresh fortnight's second week, give the mean and peak demand, and the workers they need. Size a fixed fleet for the peak minute: worker-hours and demand above capacity.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Scaled fleets.}
+\begin{enumerate}[resume]
+\item The same day under the reactive rule with a 5-minute lag and 10\,\% \omterm{def:inf:autoscaling-and-capacity:headroom}{headroom}, with a 30-minute lag and 80\,\%, and under the plan of \cref{lst:inf:autoscaling-and-capacity:plan}: worker-hours and share above capacity.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- A surprise.}
+\begin{enumerate}[resume]
+\item The day with 30\,\% more demand, under the plan and under the fixed fleet.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part V --- The model against the simulator.}
+\begin{enumerate}[resume]
+\item Run the twenty minutes around the day's peak in the fleet simulator, routing to the least loaded, with the plan's workers, the reactive rule's, and the need rounded down less 0 to 3 workers. Compare the share of late requests with the minute model's share above capacity, and say which of the minute model's simplifications the difference comes from.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part VI --- The result.}
+\begin{enumerate}[resume]
+\item State the result: the worker-hours for the day of each fleet, what the surprise costs each, and the assumptions it rests on.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:inf:autoscaling-and-capacity:1}
+Your LLM serving fleet autoscales on GPU \omterm{def:inf:continuous-batching:goodput}{utilisation} at a 60\,\% target and runs at its maximum size day and night. Why, and what would you scale on instead?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:autoscaling-and-capacity:2}
+New replicas of your model take eight minutes to become ready. Traffic doubles for ten minutes several times a day. What are your options, and what does each cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:inf:autoscaling-and-capacity:3}
+Why does latency grow so sharply as a server approaches full \omterm{def:inf:continuous-batching:goodput}{utilisation}? How full would you run one, and how would you find out for your own service?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:inf:autoscaling-and-capacity:4}
+Your autoscaler adds and removes replicas every few minutes and latency is worse than with a fixed fleet. Diagnose it and fix it.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:autoscaling-and-capacity:5}
+A colleague's \omterm{def:inf:autoscaling-and-capacity:plan}{capacity plan} claims the fleet meets its latency target 99.5\,\% of the time at 20\,\% lower cost. What do you ask before you believe it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:inf:autoscaling-and-capacity:6}
+A new replica is marked healthy and requests to it fail or hang for a minute. What is wrong with its health check?
+\end{interviewq}

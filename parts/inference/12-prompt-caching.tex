@@ -1,0 +1,346 @@
+\chapter{Prompt Caching}\label{ch:inf:prompt-caching}
+
+The same system prompt arrives a thousand times an hour, and each time the server computes its keys and values again. Chapter~10 kept a finished request's blocks in the pool and found them by a hash of their prefix; this chapter turns that into a cache with its own rules. A dictionary from prefixes to saved state gets a large share of the prompt tokens back in an afternoon, until a clock in the first line of the prompt sends the hit rate near zero, or a hash of each block on its own hands one request the keys and values of another's context. Then come the questions a provider has to answer: how long to keep the state, where to keep it, what to charge for a hit, and who may share it.
+
+\section{Reuse at the request level}
+
+A prompt's keys and values depend only on its tokens and the model's weights. A server that has computed them once can keep them, and a later prompt that starts with the same tokens can copy them in and prefill only the rest.
+
+\begin{definition}[Prompt caching]\label{def:inf:prompt-caching:prompt}
+\emph{Prompt caching}\index{prompt caching} keeps the keys and values a server computed for the start of a prompt after the request has finished, and reuses them for a later request whose prompt starts with the same tokens, which then prefills only its remaining tokens.
+\end{definition}
+
+The smallest version is a dictionary from the tokens of a system prompt to their keys and values:
+
+\omcode{code/inference/12-prompt-caching/steps/s01_hit_by_hand.py}{1}{40}{A new file: a dictionary from a system prompt's tokens to their keys and values, a first token computed cold and then warm from the saved prefix, and the median time of each.}\label{lst:inf:prompt-caching:hand}
+\omoutput{code/inference/12-prompt-caching/outputs/s01_hit_by_hand.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the warm request skips the 92 tokens of the prefix and gets its first token in under half the time.}
+
+The warm request prefills 12 tokens instead of 104 and writes the same next token. Its logits differ in the sixth decimal, because a forward of 12 rows and one of 104 sum their products in different orders; chapter~25 asks when such differences matter. The gain grows with the prefix, and the warm time hardly moves:
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.4cm,xlabel={tokens of the saved prefix},ylabel={TTFT (ms)},xmin=8,xmax=120,ymin=0,ymax=8,
+  xtick={16,32,48,64,80,96,112},tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.03,0.97)},anchor=north west},legend cell align=left]
+\addplot[ocRed,thick,mark=square*,mark size=1.2pt] table[x=prefix,y=cold_ms]{figdata/inference/12-prompt-caching/measured_ttft.csv};
+\addlegendentry{cold: the whole prompt}
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=prefix,y=warm_ms]{figdata/inference/12-prompt-caching/measured_ttft.csv};
+\addlegendentry{warm: the prefix copied in}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the time to the first token against the length of the saved prefix, with 16 tokens of question after it: cold, the time grows with every prefix token; warm, it stays near the cost of one forward of 16 tokens. Measured on the laptop's Core Ultra 7 155H, one thread, median of 21 runs. Data: \texttt{bench\_prompt\_cache.py}.}\label{fig:inf:prompt-caching:ttft}
+\end{omfigure}
+
+\section{Hashing a prefix}
+
+A dictionary keyed by the whole system prompt finds nothing when two prompts share only part of it, and chapter~10's pool works in blocks of 16 tokens anyway. Key each block instead, and copy in every block that is found. A first key, which the next section shows is wrong, uses the block's place in the prompt and its own tokens:
+
+\omcode{code/inference/12-prompt-caching/steps/s02_blocks.py}{1}{33}{A new file: a key per block of 16 tokens from its place and its tokens, and a cache that copies in every stored block of a prompt and computes the others, storing them.}\label{lst:inf:prompt-caching:blocks}
+\omcode{code/inference/12-prompt-caching/steps/s02_blocks.py}{36}{54}{The rest of the file: greedy tokens after the cache, and three questions behind one system prompt, each compared with the prompt computed alone.}\label{lst:inf:prompt-caching:blocks2}
+\omoutput{code/inference/12-prompt-caching/outputs/s02_blocks.txt}{Exact: the second question finds the five full blocks of the system prompt, the repeated question finds all six of its blocks, and every reply is the one computed alone.}
+
+The system prompt is 92 tokens, five full blocks and 12 tokens more, so another question finds 80 tokens: the sixth block mixes the end of the system prompt with the question. The same question again finds all six full blocks, 96 tokens. Every reply equals the prompt computed alone, which on these three prompts proves less than it seems.
+
+\section{Chained hashes}
+
+A block's keys in the first layer depend only on its tokens and their positions, but every later layer mixes in the tokens before it. A key made of the block's own tokens forgets that. Two prompts with different instructions of 32 tokens, then the same passage:
+
+\begin{failure}{wrong}{A block key that ignores what came before}\label{brk:inf:prompt-caching:unchained}
+\omcode{code/inference/12-prompt-caching/steps/s03_unchained.py}{45}{66}{Replace the end of the file: two instructions of two blocks each before one passage of two blocks, the replies against the prompts computed alone, and the passage's stored keys against its true keys, layer by layer.}\label{lst:inf:prompt-caching:unchained}
+\omoutput{code/inference/12-prompt-caching/outputs/s03_unchained.txt}{Exact: the second request takes the passage's blocks computed after the first instruction, and writes another reply; the keys agree in the first layer only.}
+The second request finds the passage's two blocks, at the same places, with the same tokens, and copies in keys and values computed after the first instruction. Its reply is fluent and differs from the prompt computed alone from the first token. The keys show why: in layer 0 they are exact, in layers 1 to 3 they differ by up to 1.07, because attention there has already mixed in the instruction. Nothing raises, and the hit rate looks better than the honest one. Chapter~10's \cref{exo:inf:kv-memory:5} moved a block to another place; here the block stays at its place and the context before it changes. Only a parity test, the cached reply against the prompt computed alone on prompts that share a block but not its prefix, finds it.
+\end{failure}
+
+\begin{definition}[Chained prefix hash]\label{def:inf:prompt-caching:chained}
+A \emph{chained prefix hash}\index{chained prefix hash} keys block $i$ of a prompt by $h_i = H(h_{i-1}, b_i)$, the hash of the previous block's key and the block's own tokens $b_i$, with $h_{-1}$ a fixed seed. Two prompts have the same $h_i$ only if their first $i + 1$ blocks are equal, so a key stands for its block and every token before it.
+\end{definition}
+
+The key changes; nothing else does:
+
+\omcode{code/inference/12-prompt-caching/steps/s04_chained.py}{11}{17}{Replace the key of \cref{lst:inf:prompt-caching:blocks}: the hash of the previous block's key and this block's tokens, from a seed that is empty for now.}\label{lst:inf:prompt-caching:chained}
+\omcode{code/inference/12-prompt-caching/steps/s04_chained.py}{65}{69}{Add at the end of the file: one token changed at the start of a prompt of four blocks and in its third block, and which keys change.}\label{lst:inf:prompt-caching:mutant}
+\omoutput{code/inference/12-prompt-caching/outputs/s04_chained.txt}{Exact: the passage is no longer found after another instruction, both replies equal the prompts computed alone, and a changed token changes its block's key and every later one.}
+
+The second request now finds nothing and is right. A changed token changes the key of its own block and of every block after it, and never one before: the property that makes a hit safe is the one that makes a hit fragile, as the next section shows. \texttt{lab.trace} has carried chained hashes since chapter~9, which is why chapter~10's hit rates were safe to count.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small,blk/.style={draw,fill=omDef!20,minimum width=1.5cm,minimum height=0.75cm,align=center}]
+\node[blk] (a) at (0,0) {$b_0$\\[-1pt]\scriptsize system};
+\node[blk] (b) at (2.4,0) {$b_1$\\[-1pt]\scriptsize system};
+\node[blk] (c) at (4.8,0) {$b_2$\\[-1pt]\scriptsize system};
+\node[blk,fill=ocBlue!15] (d1) at (7.2,0.75) {$b_3$\\[-1pt]\scriptsize user A};
+\node[blk,fill=ocBlue!15] (e1) at (9.5,0.75) {$b_4$\\[-1pt]\scriptsize user A};
+\node[blk,fill=ocRed!15] (d2) at (7.2,-0.75) {$b_3'$\\[-1pt]\scriptsize user B};
+\draw[->,thick] (a) -- (b); \draw[->,thick] (b) -- (c); \draw[->,thick] (c) -- (d1); \draw[->,thick] (d1) -- (e1);
+\draw[->,thick] (c) -- (d2);
+\node[below=1pt of a,font=\scriptsize] {$h_0 = H(s, b_0)$};
+\node[below=1pt of b,font=\scriptsize] {$h_1 = H(h_0, b_1)$};
+\node[below=1pt of c,font=\scriptsize] {$h_2 = H(h_1, b_2)$};
+\node[above=1pt of d1,font=\scriptsize] {$H(h_2, b_3)$};
+\node[below=1pt of d2,font=\scriptsize] {$H(h_2, b_3')$};
+\node[above=1pt of e1,font=\scriptsize] {$H(H(h_2, b_3), b_4)$};
+\draw[decorate,decoration={brace,amplitude=4pt,mirror}] (-0.75,-1.3) -- (5.55,-1.3) node[midway,below=4pt,font=\scriptsize] {a shared trunk: one copy in the cache, found by both};
+\end{tikzpicture}
+
+\omcaption{Compare the keys of two prompts that share a system prompt of three blocks: the trunk's keys are equal and stored once, and each key after the fork depends on its branch and on the whole trunk, so a block equal to another one after a different trunk has a different key; $s$ is the chain's seed. A schematic.}\label{fig:inf:prompt-caching:chain}
+\end{omfigure}
+
+\section{What breaks a hit}
+
+Before asking what breaks a hit, count hits in the unit that pays. On the generated traces of chapter~10, with an unlimited cache:
+
+\omcode{code/inference/12-prompt-caching/steps/s05_trace_hits.py}{1}{26}{A new file: an unlimited cache over five generated traces of 30 minutes, chat sessions with several turn counts and system prompts and agent sessions, counting hits in requests and in prompt tokens.}\label{lst:inf:prompt-caching:traces}
+\omoutput{code/inference/12-prompt-caching/outputs/s05_trace_hits.txt}{Exact: nearly every request finds something, while the share of prompt tokens found runs from a third to two thirds, by the generator's parameters.}
+
+\begin{definition}[Cache hit rate]\label{def:inf:prompt-caching:hitrate}
+A prompt cache's \emph{cache hit rate}\index{cache hit rate} is the share of prompt tokens served from the cache over a period: the tokens found, each counted once per request that finds it, over all prompt tokens sent. A share of requests with at least one hit is a different and weaker number.
+\end{definition}
+
+\begin{failure}{wrong}{A hit rate counted in requests}\label{brk:inf:prompt-caching:requests}
+Every row of \cref{lst:inf:prompt-caching:traces} has 99.7 to 100\,\% of its requests hitting, because every chat request starts with one of three system prompts and every agent step with its session's context. The tokens tell another story: with one system prompt of 96 tokens and single-turn sessions, a third of the prompt tokens are found, and two thirds are computed as if there were no cache. A dashboard of requests with a hit reads 100\,\% on every trace and cannot tell a cache that saves a third of the prefill from one that saves two thirds. The hit rate depends on the traffic, not on the cache: these traces are generated, and changing the generator's turns from 1 to 6 moves it from 55.5 to 63.4\,\%; a real server measures its own.
+\end{failure}
+
+A hit requires every block before it to hit, so anything that varies early in a prompt costs every block after it. A clock in the system prompt is the classic case:
+
+\begin{failure}{wrong}{A clock at the top of the prompt}\label{brk:inf:prompt-caching:date}
+\omcode{code/inference/12-prompt-caching/steps/s06_date_string.py}{1}{39}{A new file: chained keys of rendered chat prompts, two requests a second apart with the time in the first or the last line of the system prompt, and the generated chat trace with every key made to depend on the second of arrival.}\label{lst:inf:prompt-caching:date}
+\omoutput{code/inference/12-prompt-caching/outputs/s06_date_string.txt}{Exact: a time in the first line leaves no block shared; on the trace, the share of prompt tokens found falls from 60.4 to 7.4\,\%.}
+With the time in the first line, two requests a second apart share no block; in the last line, they share five of six. On the trace, keys that depend on the second of arrival take the tokens found from 60.4 to 7.4\,\%, what is left being requests that happen to arrive in the same second as another with the same system prompt. Latency rises, the bill rises, and every request still succeeds, with the same request count and the same token count as before; only the cache's hit rate, counted in tokens, shows the cause. Whatever changes from request to request goes after what does not: the time, a request number, the user's name.
+\end{failure}
+
+Bytes that differ in meaning are not the only danger: bytes that differ without meaning break a hit too. Two clients of one application render the same tools in their system prompts:
+
+\omcode{code/inference/12-prompt-caching/steps/s07_template.py}{1}{5}{Replace the imports of \cref{lst:inf:prompt-caching:date}: JSON as well, and from the trace module only the block size.}\label{lst:inf:prompt-caching:templateimports}
+\omcode{code/inference/12-prompt-caching/steps/s07_template.py}{21}{50}{Replace the end of the file: the blocks two system prompts share, the same two tools sent in another order, with compact JSON or with their fields reordered, and one canonical rendering for all.}\label{lst:inf:prompt-caching:template}
+\omoutput{code/inference/12-prompt-caching/outputs/s07_template.txt}{Exact: each harmless difference in the rendering halves the blocks shared; one canonical rendering restores them all.}
+
+The tools come after the rules here, so the rules' blocks survive and the rest is lost; an API that puts the tools first, as the dated box below records for one provider, loses everything after them. The cure is one rendering per meaning: tools in a fixed order, keys sorted, fixed separators, one template version per deployment. A test that renders the same request twice and compares the bytes catches the next regression.
+
+\begin{definition}[Cache breakpoint]\label{def:inf:prompt-caching:breakpoint}
+A \emph{cache breakpoint}\index{cache breakpoint} is a position in a prompt up to which the prefix is written to the cache. Content that stays the same across requests goes before the breakpoint, content that varies after it.
+\end{definition}
+
+\begin{dated}{2026-11}{How two APIs mark and keep a cached prefix}\label{dat:inf:prompt-caching:apis}
+Anthropic's \omterm{def:inf:prompt-caching:prompt}{prompt caching} page (accessed 2026-11-07): a prompt is cached up to a marked block, with up to four breakpoints; the cached prefix runs over tools, then system, then messages, and a change at one level invalidates that level and every later one; the minimum cacheable length is 512 tokens for its newest models and up to 4\,096 for some earlier ones, and a shorter prompt is processed without caching and without an error; an entry lives 5 minutes, refreshed at no cost on each use, or 1 hour as an option. OpenAI's \omterm{def:inf:prompt-caching:prompt}{prompt caching} page (accessed 2026-11-07): caching is automatic from 1\,024 tokens for its newest models; an entry lives at least 30 minutes by default, or 12 hours on request, for those models; requests are routed to machines by a hash of the prompt's first tokens, and above about 15 requests a minute for one prefix some overflow to machines without the cache.
+\end{dated}
+
+\section{Time to live}
+
+A cache that keeps everything runs out of memory; a provider keeps each entry for a time instead.
+
+\begin{definition}[Cache time to live]\label{def:inf:prompt-caching:ttl}
+A cache entry's \emph{cache time to live}\index{cache time to live} is how long it is kept after its last use; a hit within that time finds it and restarts the clock, and after it the entry is dropped.
+\end{definition}
+
+The memory an entry holds is the price of its time to live. On the two generated traces, with the keys and values of BASE and of chapter~10's 6.7-billion-parameter model in 16-bit:
+
+\omcode{code/inference/12-prompt-caching/steps/s08_ttl.py}{1}{27}{A new file: every block kept until a time to live after its last use, on the chat and agent traces of \cref{lst:inf:prompt-caching:traces}; prompt tokens found, and the mean blocks held, in bytes for BASE and for the 6.7-billion-parameter model.}\label{lst:inf:prompt-caching:ttl}
+\omoutput{code/inference/12-prompt-caching/outputs/s08_ttl.txt}{Exact: five minutes find everything the chat trace repeats; longer times only hold more memory.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.4cm,xmode=log,xlabel={time to live (s)},ylabel={prompt tokens found (\%)},ymin=0,ymax=70,
+  xtick={1,10,60,300,1800},xticklabels={1,10,60,300,1\,800},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,legend style={font=\small,at={(0.97,0.03)},anchor=south east},legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=seconds,y=chat]{figdata/inference/12-prompt-caching/ttl.csv};
+\addlegendentry{chat sessions, think time 20\,s}
+\addplot[ocRed,thick,mark=square*,mark size=1.2pt] table[x=seconds,y=agent]{figdata/inference/12-prompt-caching/ttl.csv};
+\addlegendentry{agent sessions, tools of 1\,s}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the share of prompt tokens found against the time to live on the two generated traces: the curve rises until the time to live passes the gaps between a session's requests, about a minute for chat with a mean think time of 20 seconds, a few seconds for agents whose tools take a second. Exact. Data: \texttt{fig\_prompt\_cache.py}.}\label{fig:inf:prompt-caching:ttlfig}
+\end{omfigure}
+
+The right time to live is set by the gaps in the traffic. The chat trace's turns come a mean of 20 seconds apart, so 30 seconds find 53.7\,\% of the tokens and five minutes find all 60.4\,\% the trace repeats; the agent trace's tools return in about a second, and 5 seconds already find 53.9\,\%. Past the gaps, a longer time buys nothing and holds more: at five minutes the chat trace keeps a mean of 8\,522 blocks, 0.5\,GiB at BASE's shape and 67\,GiB for the 6.7-billion-parameter model, most of an 80\,GB GPU's memory for a trace of two requests a second. An hour, which in a trace of 30 minutes keeps everything, holds 207\,GiB. \Cref{exo:inf:prompt-caching:6} compares a time to live with a fixed size.
+
+\section{Price of a hit}
+
+A provider that keeps state for you pays for the memory, and passes the cost on as a price per token written to the cache and a lower price per token read from it.
+
+\begin{definition}[Cache write premium]\label{def:inf:prompt-caching:premium}
+A \emph{cache write premium}\index{cache write premium} is the ratio $w$ of the price of an input token written to a prompt cache to the price of an uncached input token; a token read from the cache costs a ratio $r < 1$. A prefix written once and read $k$ times within its time to live costs $w + kr$ times its uncached price, against $1 + k$ without the cache, and the write pays off once $k > (w - 1)/(1 - r)$.
+\end{definition}
+
+\begin{dated}{2026-11}{Two price lists for cached tokens}\label{dat:inf:prompt-caching:prices}
+Anthropic (accessed 2026-11-07): a write costs 1.25 times the base input price for 5 minutes, 2 times for 1 hour; a read costs 0.1 times, 0.05 for two of its newest models and 0.025 for two others. OpenAI (accessed 2026-11-07), for its newest models: a write costs 1.25 times the uncached input rate for the default 30 minutes and 2.5 times for 12 hours; a read 0.1 times; earlier models had no write charge and up to 95\,\% off cached reads.
+\end{dated}
+
+Those multipliers on the two traces, with every full block of every prompt written, as an automatic cache does:
+
+\omcode{code/inference/12-prompt-caching/steps/s09_economics.py}{22}{39}{Replace the end of the file of \cref{lst:inf:prompt-caching:ttl}: the input bill with caching over the bill without, a read refreshing the time to live, and the reuses at which a write breaks even, for four sets of prices.}\label{lst:inf:prompt-caching:economics}
+\omoutput{code/inference/12-prompt-caching/outputs/s09_economics.txt}{Exact: at a write premium of 1.25 one reuse pays, and both traces cost 55\,\% of their uncached bill; a long time to live at 2.5 costs more than no cache.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.4cm,xlabel={write premium $w$},ylabel={reuses to break even},xmin=1,xmax=3,ymin=0,ymax=2.6,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.03,0.97)},anchor=north west},legend cell align=left]
+\addplot[omDef,thick] table[x=write,y=read05]{figdata/inference/12-prompt-caching/breakeven.csv};
+\addlegendentry{read at 0.05}
+\addplot[ocRed,thick,dashed] table[x=write,y=read10]{figdata/inference/12-prompt-caching/breakeven.csv};
+\addlegendentry{read at 0.1}
+\addplot[omProp,thick,dotted] table[x=write,y=read25]{figdata/inference/12-prompt-caching/breakeven.csv};
+\addlegendentry{read at 0.25}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the reuses a written prefix needs to break even, $(w - 1)/(1 - r)$, against the write premium for three read prices: the write premium sets the count almost alone, and any premium up to 1.9 pays back with one reuse at a read price of 0.1. Exact, from the formula. Data: \texttt{fig\_prompt\_cache.py}.}\label{fig:inf:prompt-caching:breakeven}
+\end{omfigure}
+
+A write premium of 1.25 pays back with one reuse, and on both traces the input bill falls to 55\,\%, 52\,\% when reads cost 0.05. The long time to live at a premium of 2 needs two reuses and saves only 16\,\%, and at 2.5 it costs more than no cache: on these traces every reuse comes within five minutes, so the hour is paid for and never used. The premium is a bet on the traffic, and the weekend problem turns the bet into a hit rate to beat.
+
+\section{Who shares a cache}
+
+A cache shared by every \omterm{def:inf:scheduling:tenant}{tenant} finds the most, and a hit is faster than a miss. A \omterm{def:inf:scheduling:tenant}{tenant} that can time its own requests can therefore tell whether someone else sent a prompt.
+
+\begin{definition}[Cache-timing side channel]\label{def:inf:prompt-caching:side}
+A \emph{cache-timing side channel}\index{cache-timing side channel} is the leak of information through the time a cache takes to answer: a request whose prefix is cached returns its first token sooner, so a party that times its own requests learns whether another party sent that prefix recently.
+\end{definition}
+
+The attack on the chapter's own cache, so that the defence can be tested: a victim sends one of four notes that differ in a project's name, and the attacker, who shares the store, times one request for each candidate and guesses the fastest. Then the chain's seed becomes the \omterm{def:inf:scheduling:tenant}{tenant}'s name:
+
+\omcode{code/inference/12-prompt-caching/steps/s10_isolation.py}{1}{7}{Replace the imports of the file of \cref{lst:inf:prompt-caching:chained}: random and time as well, and no greedy reference.}\label{lst:inf:prompt-caching:isolationimports}
+\omcode{code/inference/12-prompt-caching/steps/s10_isolation.py}{51}{82}{Replace the end of the file of \cref{lst:inf:prompt-caching:chained}: four candidate notes, a victim and an attacker whose caches share one store, 20 trials of the attack, without and then with the \omterm{def:inf:scheduling:tenant}{tenant}'s name as the seed of every chain.}\label{lst:inf:prompt-caching:isolation}
+\omoutput{code/inference/12-prompt-caching/outputs/s10_isolation.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: with a shared cache the attacker names the victim's note every time; with a salt per \omterm{def:inf:scheduling:tenant}{tenant} it does no better than a guess.}
+
+The victim's note is cached, the three others are not, and a hit costs a fraction of a miss: the attacker is right 20 times in 20. With the \omterm{def:inf:scheduling:tenant}{tenant}'s name as the chain's seed, the attacker's keys never equal the victim's, all four candidates are misses, and its guesses are right about one time in four, as chance gives. The salt costs the hits that \omterm{def:inf:scheduling:tenant}{tenants} would have found in each other's prompts; \cref{exo:inf:prompt-caching:5} measures how little that is when \omterm{def:inf:scheduling:tenant}{tenants} share only system prompts, and \cref{exo:inf:prompt-caching:8} how short a secret this cache still betrays without it.
+
+\begin{dated}{2026-11}{Who shares a cache at two providers}\label{dat:inf:prompt-caching:shared}
+Gu and others (arXiv 2502.07776, ICML 2025, abstract read) audited API providers by timing and detected caches shared globally across users at seven of them, OpenAI among them, with possible leakage of users' prompts. The two \omterm{def:inf:prompt-caching:prompt}{prompt caching} pages of the earlier box (accessed 2026-11-07) now state that caches are not shared across organizations; Anthropic's also isolates workspaces within an organization on its own API.
+\end{dated}
+
+\section{Where the state lives}
+
+A cache in GPU memory competes with the running requests for the same blocks. A slower tier, host memory or a disk, holds more for less, if reading it back beats recomputing:
+
+\omcode{code/inference/12-prompt-caching/steps/s11_tier.py}{1}{20}{A new file: the system prompt's keys and values computed once and written to a file in a temporary directory.}\label{lst:inf:prompt-caching:tier}
+\omcode{code/inference/12-prompt-caching/steps/s11_tier.py}{23}{46}{The rest of the file: the prefix read back from the file, with the file's pages in the kernel's cache or dropped first, against a copy in memory and a recomputation.}\label{lst:inf:prompt-caching:tier2}
+\omoutput{code/inference/12-prompt-caching/outputs/s11_tier.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: memory and the page cache answer in microseconds, the disk in under a millisecond, the prefill in several.}
+
+On this laptop every tier beats the prefill: reading 368\,KiB from a disk whose pages were dropped takes a sixth of the recomputation, and the kernel's page cache makes a second read nearly as fast as memory. BASE is small; the ratio is what carries over. Recomputing costs about $2N$ operations per token for $N$ parameters, reading costs the bytes of keys and values per token over the tier's bandwidth, and for chapter~10's 6.7-billion-parameter model, 524\,288 bytes a token, a disk must deliver 524\,288 bytes in the time a GPU computes $2 \times 6.7 \times 10^{9}$ operations, about 43\,$\mu$s at the A100's peak rate of chapter~9: 12\,GB/s, more than most single disks give. \Cref{exo:inf:prompt-caching:7} adds the other question a fleet faces: which replica holds the state, and how requests find it.
+
+A slower tier keeps state longer, across restarts and deployments, which brings a new way to be wrong:
+
+\begin{failure}{crashes}{Keys and values from another model}\label{brk:inf:prompt-caching:stale}
+\omcode{code/inference/12-prompt-caching/steps/s12_stale.py}{1}{28}{A new file: a slow tier that stores each prefix with the digest of the model that wrote it, and a restore that refuses state from another model.}\label{lst:inf:prompt-caching:stale}
+\omcode{code/inference/12-prompt-caching/steps/s12_stale.py}{31}{44}{The rest of the file: yesterday's prefix restored for today's 4-bit build of the same model, without the check and then with it.}\label{lst:inf:prompt-caching:stale2}
+\omoutput{code/inference/12-prompt-caching/outputs/s12_stale.txt}{Exact: without the check today's model continues yesterday's state and writes another reply; with it, the restore refuses and names both models.}
+The prefix was written by the float model; today the server runs chapter~3's 4-bit build of it, with the same shapes. Without the check the restore succeeds, and the reply differs from the one today's model writes alone. With the digest of the weights stored beside the state, the restore raises and says which model wrote the state and which one asked for it. Putting the digest in the chain's seed, as \cref{lst:inf:prompt-caching:isolation} did with the \omterm{def:inf:scheduling:tenant}{tenant}, gives the same protection as a miss instead of an error.
+\end{failure}
+
+\begin{dated}{2026-11}{Caches in two published systems}\label{dat:inf:prompt-caching:tiers}
+SGLang (Zheng and others, arXiv 2312.07104, sections 3 and 6 and appendix A.4 read) keeps prompts and generations in a radix tree of \omterm{def:inf:kv-memory:paged}{KV blocks}, evicts the least recently used leaf first, admits the waiting request with the longest cached prefix first, and in a data-parallel deployment routes requests by the prefix each worker holds; serving open models for a month, it reported \omterm{def:inf:prompt-caching:hitrate}{cache hit rates} of 52.4 and 74.1\,\% on two models, and first tokens 1.7 times sooner on average for one of them. Mooncake (Qin and others, arXiv 2407.00079, abstract read), which serves Moonshot AI's Kimi, keeps KV state in the CPU memory, DRAM and SSDs of its GPU cluster as one disaggregated cache.
+\end{dated}
+
+\section{What a hit saves}
+
+A last measurement puts the pieces together: the chat generator at BASE's block of 128, its requests replayed one at a time through the cache, with a fixed number of blocks. The cache of \cref{lst:inf:prompt-caching:blocks} computes each missing block in its own forward; a better one copies the leading run of hits and computes the rest in one:
+
+\omcode{code/inference/12-prompt-caching/steps/s13_report.py}{1}{9}{Replace the imports of the file of \cref{lst:inf:prompt-caching:chained}: time, an ordered dictionary, NumPy and the trace generator as well.}\label{lst:inf:prompt-caching:reportimports}
+\omcode{code/inference/12-prompt-caching/steps/s13_report.py}{53}{79}{Replace the end of the file of \cref{lst:inf:prompt-caching:chained}: a cache that copies the leading run of stored blocks, prefills the rest in one forward, and evicts the least recently used block beyond its size.}\label{lst:inf:prompt-caching:fast}
+\omcode{code/inference/12-prompt-caching/steps/s13_report.py}{81}{101}{The rest of the file: ten minutes of generated chat replayed with no cache, with the cache of \cref{lst:inf:prompt-caching:blocks}, and with the leading-run cache at four sizes.}\label{lst:inf:prompt-caching:report}
+\omoutput{code/inference/12-prompt-caching/outputs/s13_report.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the block-by-block cache finds the most and is slower than no cache; the leading-run cache saves about a fifth of the time.}
+
+The block-by-block cache finds 54\,\% of the tokens and is slower than no cache at all: each missing block pays the fixed cost of a forward pass, chapter~9's $t_a$, which on this laptop exceeds the work of 16 tokens. The leading-run cache finds a little less, because it leaves the last token's block to the forward, and cuts the mean time from 2.80 to about 2.2\,ms, a fifth, with 64 blocks, 4\,MiB at BASE's shape, as good as an unlimited cache here. A fifth of the time for half the tokens is the fixed cost again: on a GPU serving long prompts, where the prefill's time grows with its tokens, the saving follows the hit rate more closely. Chapter~16's engine carries the chained hash and the leading-run lookup, and chapter~20 returns to the cache with agents, whose contexts grow at every step.
+
+\section{What the chapter measured}
+
+\begin{itemize}
+\item \textbf{Exact here.} Reusing a saved system prompt gives the same next token as computing it, with logits within $4 \times 10^{-6}$; block keys without a chain serve one prompt's passage to another and change its reply, chained keys do not; on generated traces nearly every request hits while 34 to 63\,\% of the prompt tokens are found, by the generator's parameters; a clock in the first line takes 60.4\,\% to 7.4\,\%, a reordered tool list or a change of JSON spacing halves the blocks shared; on the chat trace five minutes of time to live find everything, 67\,GiB for a 6.7-billion-parameter model; a write premium of 1.25 brings the input bill to 55\,\%, a premium of 2.5 for twelve hours costs more than no cache; restoring state written by another model is refused by a digest check.
+\item \textbf{Measured, and only on this laptop.} A warm first token in under half the cold time; the timing channel, 20 right guesses of 20 against chance with a salt; a prefix of 368\,KiB read from disk in a sixth of its prefill; a replay saving a fifth of the time to the first token.
+\item \textbf{A model, not a measurement.} The bandwidth a disk tier needs to beat recomputation for a 6.7-billion-parameter model.
+\item \textbf{Not measured here.} Any provider's cache, any GPU, and real traffic: every trace is generated, and every hit rate here is a property of its generator.
+\end{itemize}
+
+\begin{omsources}
+\item Anthropic, \omterm{def:inf:prompt-caching:prompt}{prompt caching}; OpenAI, \omterm{def:inf:prompt-caching:prompt}{prompt caching}; both accessed 2026-11-07.
+\item C.~Gu, X.~L.~Li, R.~Kuditipudi, P.~Liang and T.~Hashimoto, ``Auditing \omterm{def:inf:prompt-caching:prompt}{prompt caching} in language model APIs'', arXiv 2502.07776 v2, ICML 2025, abstract only.
+\item L.~Zheng, L.~Yin, Z.~Xie and others, ``SGLang: efficient execution of structured language model programs'', arXiv 2312.07104 v2, sections 3 and 6 and appendix A.4 read.
+\item R.~Qin, Z.~Li, W.~He and others, ``Mooncake: a KVCache-centric disaggregated architecture for LLM serving'', arXiv 2407.00079 v5, abstract only.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:inf:prompt-caching:1}
+Chapter~9 fitted a prefill as $t_a + p\,n$ with $t_a = 1.391$\,ms and $p = 0.0743$\,ms per token. Predict the cold and warm times to the first token of \cref{lst:inf:prompt-caching:hand} and compare them with its output. Which part of the prediction is wrong, and why does the warm time hardly change with the prefix in \cref{fig:inf:prompt-caching:ttft}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:prompt-caching:2}
+A prefix of 2\,000 tokens is sent 5 times, 20 minutes apart, at a base price of 3 per million input tokens. Compute the input cost of the 5 prefixes with no cache, with a 5-minute cache at a write premium of 1.25, and with a 1-hour cache at a premium of 2, both with reads at 0.1 and a time to live refreshed by each read. What changes if the requests come 2 minutes apart?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:inf:prompt-caching:3}
+A prompt has 6 full blocks under chained keys. A request number of a few tokens sits in block 0, or in block 5. How many blocks can two requests share in each case? In \cref{lst:inf:prompt-caching:date}, why are 5 blocks of 6 shared and not 6, with the time in the last line?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:prompt-caching:4}
+On the chat trace of \cref{lst:inf:prompt-caching:traces} with an unlimited cache, compare one \omterm{def:inf:prompt-caching:breakpoint}{cache breakpoint} at the end of the system prompt with a breakpoint at the end of every message: the share of prompt tokens found, the share written, and the input bill at a write premium of 1.25 and reads at 0.1. Where would you put the breakpoints for this traffic?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:prompt-caching:5}
+Spread the chat trace's sessions over 1, 4, 16, 64 and 256 \omterm{def:inf:scheduling:tenant}{tenants} that use the same three system prompts, and salt the cache per \omterm{def:inf:scheduling:tenant}{tenant} as in \cref{lst:inf:prompt-caching:isolation}. How many prompt tokens does the salt cost in each case, and when would it cost a lot?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:inf:prompt-caching:6}
+For the times to live of \cref{lst:inf:prompt-caching:ttl} on the chat trace, compute the mean and the peak number of blocks held, then the share found by an LRU cache of chapter~10's kind whose size is the mean, and then the peak. Which is the better use of a fixed amount of memory, and what does a time to live give a provider that a size does not?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:prompt-caching:7}
+Serve the chat trace with 2, 4 and 8 replicas, each with its own unlimited cache, routed round robin, by the hash of the first block, or by the session. Report the share of prompt tokens found and the work of the busiest replica, the prompt tokens it computes, over the mean. Explain each policy's numbers, and propose a rule for a router that wants both.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:inf:prompt-caching:8}
+Repeat the attack of \cref{lst:inf:prompt-caching:isolation} against the leading-run cache of \cref{lst:inf:prompt-caching:fast}, with random secrets of 16, 32 and 64 tokens and 40 trials each. Report the right guesses and the median times of a hit and a miss. What does the result say about a secret of one block, and about a defence that adds a random delay?
+\end{exercise}
+
+\section{Problem: A cache's break-even}
+
+\begin{problem}[{Weekend problem --- A cache's break-even}]\label{pb:inf:prompt-caching:1}
+We go from a trace, a write premium and a time to live to a named result: the hit rate in tokens above which caching saves money. \texttt{pb\_breakeven.py} does each step.
+
+\medskip\noindent\textbf{Part I --- What a write is worth.}
+\begin{enumerate}
+\item On the chat trace with a time to live of 5 minutes, count how many times each written block is found before it expires. What share of writes is never read, and what is the mean number of reuses?
+\item For a write premium of 1.25 and reads at 0.1, and for 2 and 0.1 with an hour, how many reuses does a write need, and what share of writes reaches it?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The named result.}
+\begin{enumerate}[resume]
+\item Assume every token that is not found is written. Show that caching lowers the bill exactly when the hit rate in tokens exceeds $(w - 1)/(w - r)$, and evaluate it for both price sets.
+\item Which tokens break the assumption, and in which direction do they move the bill?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Against three traces.}
+\begin{enumerate}[resume]
+\item Compute the hit rate and the bill for the chat trace, the single-turn trace with one system prompt and the agent trace, under both price sets. Does the named result predict which bills are above 100\,\%?
+\item A customer's traffic looks like the single-turn trace. Which price set should it choose, and what would change your answer?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:inf:prompt-caching:1}
+Why does a prefix cache chain its block hashes instead of hashing each block's tokens?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, applied}]\label{iq:inf:prompt-caching:2}
+A team's prompt \omterm{def:inf:prompt-caching:hitrate}{cache hit rate} dropped to almost zero after a release, and nothing else changed. What do you look for first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:prompt-caching:3}
+Where would you place \omterm{def:inf:prompt-caching:breakpoint}{cache breakpoints} in an agent's prompt with tools, a system prompt, a long document and a conversation?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:prompt-caching:4}
+Several replicas each hold their own prompt cache. How should a router send requests, and what does each choice cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:inf:prompt-caching:5}
+Can \omterm{def:inf:scheduling:tenant}{tenants} share a prompt cache safely? What leaks, and what does preventing it cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:inf:prompt-caching:6}
+A provider charges more to write a cached prefix and less to read it. How do you decide whether to cache, and for how long?
+\end{interviewq}

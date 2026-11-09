@@ -1,0 +1,38 @@
+# 9. Initialisation --- brief and source ledger
+
+## Brief
+
+- **Data ruling (2026-11-05).** Fashion-MNIST (MIT, fetched at run time, `reference` tests only) and `load_digits`, plus generated seeded images from `lab/images.py`, and the text says when they are generated. EuroSAT stays out: read generated textures in its place, and rerun its probes. Print only a few samples, credit the source and licence next to the figure and in the colophon, and say they are not under the book's own licence.
+- **Kind.** lesson, 16 pp
+- **Hook.** Twenty layers, one line changed, the standard deviation of the starting weights: at one value the signal is gone by layer ten, at another it overflows, and between them is a formula.
+- **Sections.** All the same weights; Signals through depth; Deriving Xavier; Deriving Kaiming; What frameworks do by default; Dead units.
+- **Defines.** symmetry breaking; vanishing gradient; exploding gradient; gain; Xavier initialisation; Kaiming initialisation; dead ReLU.
+- **Uses (defined elsewhere).** variance, independence (B1.17); Gaussian (B1.18); activation function, ReLU, width, depth (ch. 7); forward hook (ch. 5); module (ch. 6).
+- **Listing arc.** s01 two-layer network with all weights equal: every unit stays identical through training, printed; s02 a 20-layer tanh MLP at std 0.01, per-layer activation std via forward hooks; s03 the same at std 1.0: saturation, histogram at 0 and 1; s04 gradients per layer in both cases; s05 the forward variance derivation, n*var(w) per layer, measured against predicted per layer; s06 the backward variance, and why one number cannot satisfy both; Xavier's compromise; s07 Xavier on tanh: flat profile, trained on Fashion-MNIST; s08 Xavier on ReLU, the half that vanishes; derive the factor 2, measure it; s09 Kaiming on ReLU; train at 30 and 50 layers, with Xavier beside it, several seeds; s10 read PyTorch's default for Linear from its source (kaiming_uniform with a=sqrt(5), var 1/(3 n_in): probe confirmed the source at 2.14) and what it does at depth; s11 dead ReLUs: a large negative bias, count units that never fire, the fix; s12 orthogonal starts for very deep linear networks (Saxe et al.), one comparison; the term is defined by B4.11, so use plain words or point there
+- **Staged failures.** nolearn: identical weights never separate (symmetry); the zero case is a special one; nolearn: vanishing with too small a start, deep tanh; nolearn: exploding to nan with too large a start, deep ReLU; wrong: a network with most ReLUs dead still reports a falling loss for a while; count them; wrong: re-initialising after building the optimiser with a new tensor (not in-place): the optimiser holds the old parameter, training does nothing to the new one (check it happens)
+- **Paper files.** Glorot and Bengio 2010, Understanding the difficulty of training deep feedforward neural networks; He, Zhang, Ren and Sun 2015, Delving deep into rectifiers
+- **Figures.** chart: per-layer activation std for four starts (log y); chart: activation histograms at layers 1, 5, 10, 20 for three starts; chart: per-layer gradient norm; chart: validation curves at depth 30 and 50, Xavier against Kaiming
+- **Lab components.** lab/nets.py gains init_kaiming(model), init_xavier(model)
+- **Data.** Fashion-MNIST at 14x14 or 28x28; the digits in CI. CPU: a 50-layer MLP of width 64 on 5,000 images in under 30 s. 2010 paper-scale results are not reproduced and the chapter says so.
+- **Weekend problem.** The depth budget: for a given gain per layer, how deep can a network go before the signal falls by a factor of 1000? Derive, predict, measure on a real stack. Named result: the depth budget, ln(1000) / |ln g| layers for a per-layer standard-deviation gain g, with its error against the run.
+- **Facts to verify.** Glorot and Bengio: the formula 2/(n_in+n_out), their tanh/softsign experiments, what they report; He et al.: the factor 2 and their 30-layer result, as printed; torch.nn.init documentation and the Linear source at the pinned version; Saxe, McClelland and Ganguli 2013 on orthogonal initialisation; Lu et al. 2019 on dying ReLU if cited
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Normalized initialization, eq. 16: W ~ U[-sqrt6/sqrt(n_j+n_j+1), +]; networks of one to five hidden layers of 1000 units; sigmoid, tanh, softsign; with sigmoid the top hidden layer quickly saturates at 0 and desaturates slowly around epoch 100 | Glorot, Bengio, AISTATS 2010, PMLR 9:249-256 | https://proceedings.mlr.press/v9/glorot10a.html | 2026-11-05 | PDF read: "We optimized feedforward neural networks with one to five hidden layers, with one thousand hidden units per layer"; "The top hidden layer quickly saturates at 0 (slowing down all learning), but then slowly desaturates around epoch 100." | paper file 9.3 |
+| F2 | std sqrt(2/n_l); either the forward or the backward condition alone suffices; 30-layer model converges with theirs and Xavier "completely stalls"; 22-layer both converge, theirs earlier; 30-layer 38.56/16.59 worse than 14-layer 33.82/13.34; std 0.01 makes some deeper networks stall | He, Zhang, Ren, Sun, arXiv:1502.01852 | https://arxiv.org/abs/1502.01852 | 2026-11-05 | PDF read: "a zero-mean Gaussian distribution whose standard deviation (std) is sqrt(2/n_l)"; "it is sufficient to use either Eqn.(14) or Eqn.(10) alone"; "But "Xavier" (blue) [7] completely stalls - we also verify that its gradients are all diminishing." | paper file 9.4 |
+| F3 | Xavier normal std gain*sqrt(2/(fan_in+fan_out)); Kaiming std gain/sqrt(fan_mode); fan_in preserves forward, fan_out backward; gain tanh 5/3, relu sqrt(2) | PyTorch 2.14 documentation, torch.nn.init | https://docs.pytorch.org/docs/2.14/nn.init.html | 2026-11-05 | formulas and table as stated | sections 9.3-9.5 |
+| F4 | nn.Linear default: kaiming_uniform_(a=sqrt(5)), equal to U(-1/sqrt(in), 1/sqrt(in)); bias uniform in the same bound | PyTorch 2.14 source, torch/nn/modules/linear.py, read from the installed package | https://github.com/pytorch/pytorch/blob/v2.14.0/torch/nn/modules/linear.py | 2026-11-05 | printed by s10 from inspect.getsource | section 9.5 |
+| F5 | Random orthogonal initial conditions with depth-independent learning times, in deep linear networks | Saxe, McClelland, Ganguli, arXiv:1312.6120 | https://arxiv.org/abs/1312.6120 | 2026-11-05 | "We further exhibit a new class of random orthogonal initial conditions on weights" ... "enjoys depth independent learning times." | section 9.5 |
+
+## Changed from the brief
+
+- Tanh at a large start: the gradient explodes going back (2.98 per layer, predicted 2.92), it does not vanish. The text says so and instruments the factor.
+- Symmetry: at learning rate 0.5 float32 rounding broke the symmetry of the 0.01 start (gap 0.85, 51 %). Shown, with a warning not to rely on it.
+- Xavier with the tanh gain of 5/3 was worse than gain 1 at lr 0.1 and better at 0.03: the start and the learning rate are reported together.
+- At depth 50 width 64 Kaiming does not train well (0.22 to 0.31); measured spread of one network's signal over seeds explains part of it (exercise 6). He et al.'s 30-layer model was also worse than their 14-layer one.
+- Dead units: a bias of -0.5 starts 78 % dead in layer 3 and the network revives, since earlier layers change the inputs; -0.75 kills layer 3 entirely and the loss stops at the label entropy, 2.301. "Most dead and loss still falls" is reported as a fall from 2.303 to 2.301.
+- The hourglass of the brief's s06 would hide the difference (the factors telescope); a funnel shows it.
+- Lu et al. 2019 not cited.
