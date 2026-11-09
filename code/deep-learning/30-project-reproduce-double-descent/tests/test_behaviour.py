@@ -42,7 +42,9 @@ def test_digits_are_rows_of_64_and_the_first_n():
 def test_features_are_nested_relus_of_fixed_directions():
     x = digits(20)[0]
     assert directions().shape == (64, max(KS)) and torch.equal(directions(), directions(0))
-    assert torch.equal(features(x, 500)[:, :30], features(x, 30))
+    # Equal to rounding, not bit for bit: a matrix product of 500 columns may block its sums differently from one of 30,
+    # and does on CI's processors.
+    assert torch.allclose(features(x, 500)[:, :30], features(x, 30), rtol=0, atol=1e-12)
     assert torch.allclose(features(x, 3), torch.clamp(x @ directions()[:, :3] / 8, min=0))
 
 

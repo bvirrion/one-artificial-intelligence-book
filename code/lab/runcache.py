@@ -38,6 +38,7 @@ def fingerprint(*parts) -> str:
 
 
 def _replace_atomically(path: Path, write) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)  # a fresh checkout (CI) has no .lab-cache yet
     tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
     write(tmp)
     os.replace(tmp, path)

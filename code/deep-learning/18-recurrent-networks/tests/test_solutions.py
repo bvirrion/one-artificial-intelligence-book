@@ -89,6 +89,7 @@ def test_exercise_7_gate_product():
     assert f"{1.2**100:.0e}" == "8e+07" and "$1.2^{100} \\approx 8\\times10^{7}$" in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercise_8_gru_reset_position():
     text = run("gru_by_hand.py")
     assert "reset after the product: largest gap to nn.GRU 6.0e-08" in text

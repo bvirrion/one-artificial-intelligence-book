@@ -24,6 +24,7 @@ def test_counts():
     assert 2 * 8 * 64 * 2 == 2048
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_rank_needed():
     out = run("rank_needed.py")
     for line in ("          2             1  0.47118", "          2             2  0.00000",

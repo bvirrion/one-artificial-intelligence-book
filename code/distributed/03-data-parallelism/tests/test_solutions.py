@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 HERE = Path(__file__).resolve().parents[1]
 ROOT = HERE.parents[2]
 SOL = " ".join((ROOT / "parts/distributed/solutions/03-data-parallelism.tex").read_text(encoding="utf8").split())
@@ -21,6 +23,7 @@ def test_exercise_3():
     assert "$37\\,376 \\times 4 = 149\\,504$ bytes" in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercise_4():
     text = script("accumulate.py")
     assert "loss divided by 1: |added| / |whole| = 4.0000" in text
@@ -28,6 +31,7 @@ def test_exercise_4():
     assert "ratio of norms of 4.0000" in SOL and "$2.79 \\times 10^{-9}$" in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercise_7():
     text = script("adam_first_step.py")
     assert "largest gradient difference 2.79e-09; largest update difference 2.77e-06" in text

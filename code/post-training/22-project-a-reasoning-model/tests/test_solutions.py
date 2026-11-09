@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from lab.base_model import base_model
 from lab.reasoner import prompt_ids, reply
 from lab.reasoning import AddTask
@@ -41,6 +42,7 @@ def test_longest_worked_replies():
     assert "$7 + 9 + 3 = 19$" in SOL and "$7 + 9 + 9 + 4 = 29$" in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_zero_advantage():
     out = run("zero_adv.py")
     assert "mean reward 0.83, if every sum had that chance 0.22, measured 0.36" in out
@@ -48,6 +50,7 @@ def test_zero_advantage():
     assert "0.22 to 0.34 of the time; the log measures 0.36 to 0.46" in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_intervals():
     out = run("intervals.py")
     assert "BASE final sampled 0.860 0.870 0.885" in out
@@ -65,6 +68,7 @@ def test_greedy_and_sampled_model():
     assert "$(194 \\times 0.80 + 6 \\times 0.30)/200 = 0.785$" in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_transfer():
     out = run("transfer.py")
     for text in ("rate per 1,000 samples: 0.402 0.280 0.269; median 0.280",

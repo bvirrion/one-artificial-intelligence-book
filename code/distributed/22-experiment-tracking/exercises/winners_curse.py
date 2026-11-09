@@ -24,4 +24,5 @@ def curse(runs, k, draws=2000, seed=0):
 if __name__ == "__main__":
     runs = results()
     for k in (1, 2, 5, 10, 20):
-        print(f"best of {k:2} seeds: the winner's selection number is optimistic by {curse(runs, k):+.4f}")
+        bias = round(curse(runs, k), 4) + 0.0  # + 0.0 turns a rounded -0.0 into 0.0, printed +0.0000
+        print(f"best of {k:2} seeds: the winner's selection number is optimistic by {bias:+.4f}")

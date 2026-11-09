@@ -57,6 +57,14 @@ def test_a_resume_keeps_the_saved_weights_and_the_mutant_does_not():
     zero = rz.project(sft=20, updates=4, every=2, resume="zero")
     assert right["digests"]["saved"] == right["digests"]["resumed"]
     assert zero["digests"]["saved"] == right["digests"]["saved"]
-    assert zero["digests"]["resumed"] != zero["digests"]["saved"]
+    # The mutant reloads the weights the loop started from (after stage 1), not the saved ones.
+    model, tok = rz.start_model("base", 1)
+    rz.stage1(model, tok, 2, 20, 1, "plain")
+    start = rz.digest(model)
+    assert zero["digests"]["resumed"] == start
+    # Which differs from the saved state whenever the first two updates moved the weights. They need not: if every
+    # reward of a batch is equal, there is no advantage and no step, as on CI's processors with 20 steps of stage 1.
+    if zero["digests"]["saved"] != start:
+        assert zero["digests"]["resumed"] != zero["digests"]["saved"]
     assert [p["update"] for p in right["points"]] == [0, 2, 4]
     assert set(right["probes"]) == {"subtraction", "spaces", "words", "3 digits"}

@@ -39,8 +39,9 @@ CASES = [
     ("which_tool.py", "typo+team      shows        -          -         -", "The pair shows in the config hash"),
     ("which_tool.py", "data           -            shows      -         -", "The data change shows in the data hash"),
     ("which_tool.py", "kernels        -            -          -         shows", "the threads and the kernels in the variables"),
-    ("seed_place.py", "seed in the right place: val 4.2140  weights d8db3cc0c696",
-     "the same weights, \\texttt{d8db3cc0c696}, and the same loss, 4.2140"),
+    pytest.param("seed_place.py", "seed in the right place: val 4.2140  weights d8db3cc0c696",
+                 "the same weights, \\texttt{d8db3cc0c696}, and the same loss, 4.2140",
+                 marks=pytest.mark.reference),  # a weight fingerprint: exact only on the laptop's processor
     ("split_pair.py", "typo team data threads kernels     found ['typo', 'team'], 3 runs", "delta debugging needs 3 runs"),
     ("split_pair.py", "typo data threads kernels team     found ['typo', 'team'], 9 runs", "needs 9 runs"),
     ("split_pair.py", "data typo threads team kernels     found ['typo', 'team'], 13 runs", "it needs 13"),

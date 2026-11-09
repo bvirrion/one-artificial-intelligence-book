@@ -60,12 +60,17 @@ def test_dispatch_picks_what_the_processor_reports(tmp_path):
 
 @needs_gcc
 def test_avx512_binary_dies_exactly_without_avx512(tmp_path):
+    if "avx512f" in FLAGS:
+        # The step is written for a processor without AVX-512 (the laptop's): here the binary runs, and its exit
+        # status is not a signal. Build the step's program alone and check that it computes the dot.
+        src = (STEPS / "s06_sigill.sh").read_text().split("<<'CPP'\n")[1].split("\nCPP\n")[0]
+        (tmp_path / "wide.cpp").write_text(src + "\n")
+        subprocess.run(["g++", "-O2", "-mavx512f", "-o", str(tmp_path / "wide"), str(tmp_path / "wide.cpp")], check=True)
+        assert subprocess.run([str(tmp_path / "wide")], capture_output=True, text=True, check=True).stdout == "dot 16.0\n"
+        return
     out = subprocess.run(["bash", str(STEPS / "s06_sigill.sh")], cwd=CHAPTER, capture_output=True, text=True,
                          check=True, timeout=120).stdout
-    if "avx512f" in FLAGS:
-        assert "dot 16.0" in out
-    else:
-        assert out.splitlines()[-1] == "exit status 132: signal 4, SIGILL"
+    assert out.splitlines()[-1] == "exit status 132: signal 4, SIGILL"
 
 
 @needs_gcc

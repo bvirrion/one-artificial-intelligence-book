@@ -153,7 +153,10 @@ def test_a_restart_with_no_load_fails_the_progress_test():
     good, bad = run("s04_resume.py"), run("s03_from_zero.py")
     assert wasted(good) <= 3 * 50  # each failure may repeat at most one save interval
     assert wasted(bad) > 3 * 50  # the mutant: it repeats everything
-    assert good.count("f21c2b945fe8") == bad.count("f21c2b945fe8") == 1
+    # Both reach the weights of a run with no failure, whatever their fingerprint on this processor (f21c2b945fe8 on
+    # the laptop).
+    final = [re.findall(r"weights ([0-9a-f]{12})", text) for text in (good, bad, run("s01_torchrun.py"))]
+    assert all(len(f) == 1 for f in final) and final[0] == final[1] == final[2]
 
 
 def test_shrink_continues_on_three_workers_within_rounding():

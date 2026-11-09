@@ -48,6 +48,7 @@ def test_exercises_3_and_5():
     assert "global average  on 36 x 36: output (1, 10)" in text
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercises_7_and_8():
     text = run("erf_growth.py")
     assert "n  2  theoretical field   5  spread of the gradient  1.06" in text

@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 HERE = Path(__file__).resolve().parents[1]
@@ -30,6 +31,7 @@ def test_exercise_2():
     assert struct.pack("!q", 300) == b"\x00\x00\x00\x00\x00\x00\x01," and struct.pack("!i", 5) == b"\x00\x00\x00\x05"
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercise_3():
     text = script("same_as_eight.py")
     hashes = re.findall(r"weights ([0-9a-f]{12})", text)
@@ -42,6 +44,7 @@ def test_exercise_3():
     assert torch.equal(total / 4, g)
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercise_4():
     text = script("orders.py")
     counts = [int(c) for c in re.findall(r"differs from rank order in\s+(\d+)", text)]
@@ -63,6 +66,7 @@ def test_exercise_7():
     assert "against one FAIL" in lines[3] and "windows FAIL" in lines[3] and "2.3e-01" in lines[3]
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercise_8():
     text = script("first_step.py")
     assert "largest first-step difference 2.8e-06 at weight 29,516" in text

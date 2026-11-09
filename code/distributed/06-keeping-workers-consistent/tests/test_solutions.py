@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 HERE = Path(__file__).resolve().parents[1]
 ROOT = HERE.parents[2]
 SOL = " ".join((ROOT / "parts/distributed/solutions/06-keeping-workers-consistent.tex").read_text(encoding="utf8").split())
@@ -37,6 +39,7 @@ def test_exercise_4():
     assert re.findall(r"ratio (\S+)", text) == ["1.01", "1.13", "1.09", "1.06"] and "1.01, 1.13, 1.09 and 1.06" in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercise_5():
     text = script("epochs.py")
     v = [float(x) for x in re.findall(r"loss (\d\.\d+)", text)]

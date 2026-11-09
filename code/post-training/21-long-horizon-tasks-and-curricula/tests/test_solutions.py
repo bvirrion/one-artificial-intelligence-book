@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from lab import reasoning as r
 
 HERE = Path(__file__).resolve().parents[1]
@@ -47,6 +48,7 @@ def test_checks():
             " with probability 0.03") in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_rewards():
     out = run("rewards.py")
     assert ("seed 1, solved at the start: 0 carries=0.99 1 carry=0.97 2 carries=0.73"
@@ -62,6 +64,7 @@ def test_rewards():
         assert text in SOL, text
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_breakeven():
     out = run("breakeven.py")
     for r_, f in (("1.00", "1.00"), ("1.25", "0.80"), ("1.50", "0.67"), ("2.00", "0.50"),

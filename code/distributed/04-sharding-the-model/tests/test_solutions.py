@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 HERE = Path(__file__).resolve().parents[1]
 ROOT = HERE.parents[2]
 SOL = " ".join((ROOT / "parts/distributed/solutions/04-sharding-the-model.tex").read_text(encoding="utf8").split())
@@ -29,6 +31,7 @@ def test_exercises_1_to_3():
     assert "$311\\,256 = 24 + 112\\,320 + 198\\,912$" in SOL and "$1\\,538\\,304$" in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercise_4():
     text = script("same_sums.py")
     assert "after   1 steps: two halves 1.72e-05" in text and "after  40 steps: two halves 8.66e-03" in text
@@ -36,6 +39,7 @@ def test_exercise_4():
     assert "$7.66 \\times 10^{-2}$ after 100" in SOL and "$4.74 \\times 10^{-2}$" in SOL and "($5.2933$)" in SOL
 
 
+@pytest.mark.reference  # exact rounding or training digits: they differ on CI's processors
 def test_exercise_5():
     text = script("tp_partial.py")
     assert "2.05e-05" in text and "of 7.77e-04" in text and "largest |sum - whole| 1.46e-11" in text
