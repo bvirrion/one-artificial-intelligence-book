@@ -76,7 +76,7 @@ A solution that gives the fit's unrounded value after doing its arithmetic with 
 - `tools/check_outputs.py <prefix>` takes a prefix under `code/`, and `--help` prints its usage.
 - A captured traceback cites line numbers. An edit that moves lines in a step or a lab module makes its output stale.
 - **CI is a fresh checkout on another processor** (first tagged run, v0.0.1, 2026-11-09: 4 of 10 code jobs red, all green on the laptop).
-  - GitHub's runners are AMD EPYC (7763, 9V45, 9V74). A test that compares a rounding residual, a weight fingerprint or a trained number to its printed digits is a `reference` test. 22 were not marked.
+  - GitHub's runners are AMD EPYC (7763, 9V45, 9V74). A test that compares a rounding residual, a weight fingerprint or a trained number to its printed digits is a `reference` test. 25 were not marked (three surfaced only on the second tagged run, v0.0.2, once Distributed ch. 24 got past collection).
   - There is no `.lab-cache/` and no `.data-cache/`. Anything that writes into the cache must create its folder (`lab.runcache` now does); nothing a fast test imports may need a downloaded dataset.
   - pytest collects only `tests/test_*.py` (`pytest.ini`). Its default also took steps named `*_test.py` as tests, imported them, and so ran them.
   - A behaviour test must not depend on a tiny run learning something: 20 steps that learn on one processor may draw rewards that are all equal on another, and leave the weights unchanged.

@@ -51,9 +51,10 @@ CASES = [
     ("residual_check.py", "no residual around attention  fails", "the lost residual, which the test was written for"),
     ("residual_check.py", "mask hides the token itself   fails", "and the mask that hides the diagonal"),
     ("residual_check.py", "no mask                       passes", "two mutants fail"),
-    ("golden_tolerance.py", "relative gap 7.7e-09", "$7.7 \\times 10^{-9}$ after 20 steps"),
-    ("golden_tolerance.py", "relative gap 2.2e-07", "$2.2 \\times 10^{-7}$ after 60"),
-    ("golden_tolerance.py", "relative gap 2.0e-05", "$2.0 \\times 10^{-5}$ after 200"),
+    # Rounding gaps: exact only on the laptop's processor (test_golden_gap_grows checks them on any machine).
+    pytest.param("golden_tolerance.py", "relative gap 7.7e-09", "$7.7 \\times 10^{-9}$ after 20 steps", marks=pytest.mark.reference),
+    pytest.param("golden_tolerance.py", "relative gap 2.2e-07", "$2.2 \\times 10^{-7}$ after 60", marks=pytest.mark.reference),
+    pytest.param("golden_tolerance.py", "relative gap 2.0e-05", "$2.0 \\times 10^{-5}$ after 200", marks=pytest.mark.reference),
     ("differential.py", "heads split wrongly           differs", "including the heads split wrongly"),
     ("differential.py", "no residual around attention  agrees", "It still agrees with the model whose residual is lost"),
     ("differential.py", "positions ignored             agrees", "and whose positions are ignored"),
@@ -87,3 +88,10 @@ def test_case(name, printed, phrase):
 def test_one_retry_multiplies_the_budget_by_more_than_a_hundred():
     assert 1.00e-2 / 1.00e-4 >= 100 and 3.17e-3 / 1.01e-5 > 100 and 1.42e-3 / 2.01e-6 > 100
     assert "multiplies the affordable flake rate by more than a hundred" in SOL
+
+
+def test_golden_gap_grows():
+    """The solution's point on any processor: the gap between vector and plain sums grows with the steps, and stays
+    far below a golden file's tolerance."""
+    gaps = [float(g) for g in re.findall(r"relative gap (\S+)", script("golden_tolerance.py"))]
+    assert len(gaps) == 3 and gaps[0] < gaps[1] < gaps[2] < 1e-4
