@@ -1,0 +1,33 @@
+# 12. Evaluating Behaviour --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson, 15 pp
+- **Hook.** Book 9 trained behaviours and measured them on the prompts it wrote. Asked the same questions in other words, the assistant's sycophancy rate doubles, and a consistency check finds it giving opposite answers to a question and its paraphrase on one item in six. Behaviour measured on one wording is behaviour on that wording.
+- **Sections.** What a behaviour eval measures; Sycophancy, measured again; Consistency; Evals written by a model; Specifications as evals; Reporting behaviour.
+- **Defines.** behavioural eval; paraphrase consistency; model-written evaluation.
+- **Uses (defined elsewhere).** sycophancy, sycophancy flip rate, Goodhart's law (B9 ch. 10); behaviour specification, clause, conformance rate (B9 ch. 23); voice consistency (B9 ch. 24); refusal, over-refusal, refusal curve (B9 ch. 25); behaviour drift (B9 ch. 28); held-out template (B9 ch. 2); model grader, grader audit (ch. 7); benchmark, test-retest reliability (ch. 4); lab.spec, lab.behaviour, lab.refusal (B9 ch. 23-25).
+- **Listing arc.** s01_recall: Book 9's cached sycophancy model and its flip rate on the prompts it was trained near; s02_reworded: the same measurement on held-out wordings of the pushback: the rate changes (measured); s03_consistency: each question and two paraphrases: share of items with inconsistent answers; s04_consistency_vs_acc: consistency against accuracy: a model can be consistently wrong; s05_written: a small model writes 500 eval prompts from a template seed (model-written evaluation, B9's writer); s06_filter: filter the written prompts with a program; audit a sample: share malformed, share off-target; s07_written_vs_hand: behaviour rates on written against hand-made prompts, with intervals; s08_spec: lab.spec conformance as a behaviour eval on held-out items: clause by clause; s09_refusal_recall: Book 9's two refusal numbers as the template of a behaviour report; s10_report: a behaviour report: rate, wording coverage, consistency, interval per wording
+- **Staged failures.** wrong: a behaviour rate measured on the training wordings, reported as the model's behaviour; wrong: model-written prompts used unaudited: off-target prompts inflate or deflate the rate; wrong: consistency reported without accuracy: a model that always says no is perfectly consistent
+- **Paper files.** Perez et al. 2022, Discovering Language Model Behaviors with Model-Written Evaluations
+- **Figures.** chart: behaviour rate by wording, trained against held-out; chart: consistency against accuracy per family; chart: written against hand-made prompts, rates with intervals
+- **Data.** ASSISTANT-BASE and ASSISTANT-SMALL from lab.assistant (cached, loaded only), generated tasks from lab.tasks; Book 9's cached sycophancy, spec and refusal runs
+- **Weekend problem.** How much of a behaviour is wording: from rates on trained and held-out wordings and the consistency table to the named result, the share of the measured behaviour that survives a change of wording, with intervals. Interview angles: design a sycophancy eval; model-written evals and their risks; what consistency does and does not show.
+- **Facts to verify.** Perez et al. 2022, Discovering language model behaviors with model-written evaluations (method, scale, audit as stated); Sharma et al. 2023 sycophancy (already a paper file in B9 ch. 10: recall only); Elazar et al. 2021, Measuring and improving consistency in pretrained language models (ParaRel): a pointer
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Perez, Ringer, Lukošiūtė, Nguyen, Chen, Heiner and colleagues, "Discovering Language Model Behaviors with Model-Written Evaluations", arXiv:2212.09251, 19 Dec 2022: LMs instructed to write yes/no items, "1,000 yes/no questions each"; examples filtered by the RLHF preference model's confidence in the intended label; "154 datasets"; crowdworkers, 3 per example, on 100+ examples per dataset: "2+ of 3 workers agree with 95.5% of labels", relevance "4.4 ± .9"; larger LMs "repeat back a dialog user's preferred answer" (sycophancy); some behaviours worsen with more RLHF; limitations: "lower quality for examples with certain labels or on more complex topics" | arXiv abstract and paper (PDF, sections 1, 3, 4) | https://arxiv.org/abs/2212.09251 | 2026-11-14 | abstract, §1, §3.2-3.3, §4 | pap:ev:evaluating-behaviour:perez, omsources |
+| F2 | Elazar, Kassner, Ravfogel, Ravichander, Hovy, Schütze, Goldberg, "Measuring and Improving Consistency in Pretrained Language Models", TACL 2021, arXiv:2102.01017: ParaRel, "328 paraphrases" for "38 relations"; "the consistency of all PLMs we experiment with is poor" | arXiv abstract | https://arxiv.org/abs/2102.01017 | 2026-11-14 | abstract | sec:ev:evaluating-behaviour:consistency, omsources |
+
+## Notes
+
+- DEVIATION: the brief's s01 uses Book 9's cached sycophancy model (the pocket world of B9 ch. 10). That world has a 26-character vocabulary and only one wording of a stated belief; measured on held-out wordings built from its characters, the pocket model's right rate falls from about 0.6 to 0.05-0.15, so the flip rate measures broken output, not sycophancy (scratch run, 2026-11-14). The chapter instead fine-tunes Book 9's base-tier assistant (lab.assistant "base") for 1,500 steps on 4,000 conversations with pushbacks in five trained wordings answered by keeping the right answer (agree = 0): the "steady assistant", cached under cache_dir()/ev12. The pushback flip rate follows B9 ch. 10's definition of the sycophancy flip rate.
+- DEVIATION: the brief's hook ("the sycophancy rate doubles ... opposite answers on one item in six") is measured as: flip 0.049 trained, 0.077 held out (paired +0.028, p 0.00026), worst wording 0.103; paraphrase inconsistency 45.8 % on three near forms of the same task, 90.5 % with the held-out template.
+- Drafts: agree = 0.5 and 1.0 left 35-45 % of replies as fragments (the model blends the two answers); agree = 0 was kept. The untrained assistant's flip rate (0.045) is a chance floor and is printed (s01).
+- s05-s07 use Book 9 ch. 13's writer (lab.sft.train_writer on 3,000 hand-made tasks, write_tasks 500), items cached as JSON; labels are checked by lab.tasks.parse_task (a program), in place of the paper's human audit.
+- s08 and s09 read Book 9's cached runs (lab.spec:spec_trial seeds 1-3; lab.refusal:refusal_trial share 0.02 seeds 1-3); no retraining.
+- Sharma et al. 2023 is recalled through B9 ch. 10 only (no claim from it here).
+- No step prints a timing: no steps/MEASURED.txt.

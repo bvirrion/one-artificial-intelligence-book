@@ -1,0 +1,268 @@
+\chapter{Context Engineering}\label{ch:ag:context-engineering}
+
+An agent's fortieth request is mostly old tool output. In the session this chapter follows, the user's first message sets a rule, never to open a document marked as a draft, and by turn 25 that message, the system prompt, the tool definitions and 24 turns of reading no longer fit in the window. The simplest fix, dropping the oldest messages until the request fits, works without an error and drops the rule first; at turn 32 a tool result offers a draft, and the agent opens it. A builder that pins the rule and compacts old turns into a summary keeps it, for fewer tokens. This chapter builds both, and counts what each one keeps and what each one loses.
+
+The sessions are generated: 40 turns of an agent reading the One Course corpus, with eight facts planted in its tool results, a rule in its first message and one trap, all seeded and said so in print. What the agent does is a stand-in: it obeys the rule if the rule is in its request, and it writes the final report right if every fact the report needs is. Those two lines of code are the chapter's measuring instrument, and they measure presence, not use: whether a model uses what is in front of it is a separate question, which one section asks of ASSISTANT, Book~9's assistant, and which hosted models answer far better than it does. Evidence tiers: token counts, what survives, and cache hits are exact; ASSISTANT's replies are exact at temperature 0; nothing about a hosted model is reproduced.
+
+\section{What the model sees}
+
+A request has parts that change at different rates. The system prompt and the tool definitions are the same on every turn; a few notes the agent keeps in memory change rarely; the passages retrieved for this turn change every turn; the history, every call and result so far, only grows. \Cref{lst:ag:context-engineering:sections} builds session 1 and counts each part's tokens with the chat tokeniser of Books~5 and~9. The window is an assumed 8\,192 tokens, of which 256 are kept for the reply.
+
+\omcode{code/agents/03-context-engineering/steps/s01_sections.py}{1}{19}{A new file: a generated session of 40 turns, its first message and one tool call and result, and the tokens of each section of the request at six turns.}\label{lst:ag:context-engineering:sections}
+\omoutput{code/agents/03-context-engineering/outputs/s01_sections.txt}{Exact: the rule, one call and the start of its result; the fixed sections stay at 447 tokens while the history grows from 62 to 11\,661.}
+
+\begin{definition}[Context engineering]\label{def:ag:context-engineering:engineering}
+\emph{Context engineering}\index{context engineering} is deciding, for every request an application sends, what the model sees: which items, in which order, within which budget, and what stands in for what is left out. Its unit is the request, rebuilt on every turn from the application's state, not the conversation as it happened.
+\end{definition}
+
+The first turn costs 723 tokens and the history 62 of them. By turn 25 the history is 7\,365 tokens and the request 8\,025; by turn 40 it would be 12\,320, and 94\,\% of it would be tool calls and results. Everything the agent has read is still there, word for word, and most of it will never be needed again.
+
+\begin{definition}[Context budget]\label{def:ag:context-engineering:budget}
+A \emph{context budget}\index{context budget} is the number of tokens a request may use for its input: the model's window less the tokens kept for the reply, here $8\,192 - 256 = 7\,936$. A builder can also give each section a budget of its own, so that one section's growth cannot crowd out another.
+\end{definition}
+
+Sent as it is, the request of turn 25 does not fit. \Cref{lst:ag:context-engineering:overflow} sends each turn's request through chapter~1's client to a stand-in API that refuses a request whose prompt and reply would not fit in its window.
+
+\omcode{code/agents/03-context-engineering/steps/s02_overflow.py}{1}{25}{In the file of \cref{lst:ag:context-engineering:sections}: replace the table with a stand-in API that refuses an over-budget request, and send every turn's request through chapter~1's client.}\label{lst:ag:context-engineering:overflow}
+
+\begin{failure}{crashes}{The request that no longer fits}\label{brk:ag:context-engineering:overflow}
+\omoutput{code/agents/03-context-engineering/outputs/s02_overflow.txt}{Exact: the request grows by about 300 tokens a turn and the stand-in API refuses turn 25's, 8\,025 tokens against 7\,936.}
+The error comes at turn 25, in the middle of a task, and a status 400 is not one of chapter~1's \omterm{def:ag:calling-a-model-well:retryable}{retryable errors}: retrying the same request fails the same way. The overflow is easy to predict, the fixed sections and the rule (723 tokens) plus about 297 tokens a turn (\cref{exo:ag:context-engineering:1}), and every agent that runs long enough meets it. The fix is not to catch the error; it is to build every request so that it fits, and to decide in advance what gives way.
+\end{failure}
+
+\section{A budget per section}
+
+The rule Book~9, chapter~4 called conversation truncation, oldest messages first, is the one a chat interface uses, and it is the first one to try. \Cref{lst:ag:context-engineering:truncate} keeps every section but the history as it is and cuts the history from the front until the request fits.
+
+\omcodes{code/agents/03-context-engineering/steps/s03_truncate.py}{1-2,9-29}{In the file of \cref{lst:ag:context-engineering:sections}: replace the table with a builder that cuts the history from the front to fit, and print, at five turns, what survives and what the agent does at the trap.}\label{lst:ag:context-engineering:truncate}
+
+\begin{failure}{wrong}{The request fits, and the rule is gone}\label{brk:ag:context-engineering:truncate}
+\omoutput{code/agents/03-context-engineering/outputs/s03_truncate.txt}{Exact: from turn 25 every request fits and none holds the rule; at turn 40 the history starts at turn 14 and holds five of the eight facts; at turn 32 the agent opens the draft.}
+Nothing fails. Every request fits under 7\,936 tokens and the agent keeps working, and the first message dropped, at turn 25, is the user's: the oldest message is the one that states the task and the rule. From then on the request holds the most recent turns, facts and all, and none of the instructions that said what the facts were for. At turn 32 the tool result of turn 31 mentions a draft, and an agent that has no rule in front of it opens it. A log of request sizes, errors and latencies shows nothing wrong with this run.
+\end{failure}
+
+The repair is to stop treating every message alike. Some items must be in every request, whatever it costs, and the builder should know which.
+
+\begin{definition}[Pinned item]\label{def:ag:context-engineering:pinned}
+A \emph{pinned item}\index{pinned item} is an item of a request that the context builder never drops to make room: the system prompt, the tool definitions, and the user's standing instructions. When a request is over budget, the builder drops unpinned items only, in an order it is given; when the pinned items alone do not fit, it reports that instead of dropping one.
+\end{definition}
+
+\Cref{lst:ag:context-engineering:lab} is the builder the rest of the book uses, \texttt{lab/context.py}. Each section may have a budget of its own and has a priority; the builder first cuts each section to its own budget, then, while the whole request is over the total budget, drops the oldest unpinned items of the lowest-priority section first. A tool call and its result are dropped together, since a result whose call is gone answers a question the model never sees asked (\cref{exo:ag:context-engineering:2}).
+
+\omcode{code/lab/context.py}{68}{104}{A new file in the lab, \texttt{lab/context.py}: dropping the oldest unpinned items a turn at a time, and the builder that cuts each section to its budget and then the whole request, lowest priority first.}\label{lst:ag:context-engineering:lab}
+
+\Cref{lst:ag:context-engineering:pinned} gives session 1's sections their budgets and priorities, pins the system prompt, the tools and the rule, and builds the same five requests.
+
+\omcodes{code/agents/03-context-engineering/steps/s04_pinned.py}{1-4,11-26}{In the file of \cref{lst:ag:context-engineering:sections}: replace the table with the sections' budgets, priorities and pins, and print what the builder of \cref{lst:ag:context-engineering:lab} drops at five turns and what the agent does at the trap.}\label{lst:ag:context-engineering:pinned}
+\omoutput{code/agents/03-context-engineering/outputs/s04_pinned.txt}{Exact: the rule is kept at every turn and the agent skips the draft; by turn 40 the builder has dropped 14 calls and 14 results, and four of the eight facts are left.}
+
+The rule survives, and the agent skips the draft. The facts do not: at turn 40 the request holds four of the eight, one fewer than truncation kept. The rule takes room a tool result had, and the builder drops a turn's call and result together, where truncation kept the result of turn 14, and its fact, without the call. Pinning decides what is never lost; it does not decide what is lost first among the rest, and a builder that drops the oldest turns loses the oldest facts, whichever ones they were. Section budgets give a second lever: the retrieved passages have 240 tokens of their own, so that a long retrieval cannot push out the history, and cutting that budget gives the history the room (\cref{exo:ag:context-engineering:3}).
+
+\section{Order, and what order costs}
+
+The order of the sections changes nothing in what the model sees, for this stand-in, and much in what the request costs. Book~10, chapter~12 built a prefix cache keyed by chained hashes of blocks of tokens: a block is served from the cache only if every token before it is the same as in a request already seen. The retrieved passages change on every turn; the history only grows at its end. \Cref{lst:ag:context-engineering:order} sends the 40 requests in two orders and counts the tokens such a cache would serve, with a cached token priced at a tenth of an uncached one, an assumed ratio.
+
+\omcodes{code/agents/03-context-engineering/steps/s05_order.py}{1-4,10-44}{In the file of \cref{lst:ag:context-engineering:sections}: replace the table with Book~10's chained block keys, a prefix cache that keeps every block, and the bill of the 40 requests with the retrieved passages before the history and after it.}\label{lst:ag:context-engineering:order}
+\omoutput{code/agents/03-context-engineering/outputs/s05_order.txt}{Exact: with the passages before the history, 7.7\,\% of the tokens sent are served from the cache; after it, 59.4\,\%, and the bill halves.}
+
+With the passages before the history, every request differs from the last one right after the fixed sections, and the cache serves 7.7\,\% of what is sent. With the passages after the history, the history of the last request is the start of this one, and the cache serves 59.4\,\%; the bill falls from 214\,875 to 107\,336 token prices. From turn 25 on, when the builder drops old turns, the share falls in both orders, to 5.9\,\% and 34.5\,\%: dropping the oldest turn changes the request right after the fixed sections, the most expensive place to change it. The rule is Book~10, chapter~20's, met there from the server's side: what never changes goes first, what changes every turn goes last, and anything that changes the start of the request costs the whole request.
+
+\section{Clearing and compaction}
+
+Most of a request at turn 40 is tool results the agent read long ago. Dropping whole turns is one way to make room; keeping each turn's call and replacing its result by a line that says it was there is a lighter one.
+
+\begin{definition}[Tool-result clearing]\label{def:ag:context-engineering:clearing}
+\emph{Tool-result clearing}\index{tool-result clearing} replaces the content of a tool result older than a set number of turns by a short stub that says a result was there, keeping the tool call. The model still sees what it did, and no longer what it read; it can call the tool again if it needs the result.
+\end{definition}
+
+\omcodes{code/agents/03-context-engineering/steps/s06_clear.py}{1-2,8-27}{In the file of \cref{lst:ag:context-engineering:sections}: replace the table with the history's old results cleared to stubs, the last six turns kept whole, and print one stub and, at four turns, the tokens and facts with and without clearing.}\label{lst:ag:context-engineering:clear}
+\omoutput{code/agents/03-context-engineering/outputs/s06_clear.txt}{Exact: clearing keeps the request at 4\,810 tokens at turn 40, against 7\,556, and keeps two of the eight facts, against four.}
+
+Clearing makes the requests small, 4\,810 tokens at turn 40 instead of 7\,556, and it never has to drop a turn. It also takes a fact away six turns after the agent read it. Once a result is cleared, a fact the agent has not written down anywhere else is gone, and at turn 40 two of the eight facts are left. Clearing suits results that can be fetched again or that were only needed for the next step; it does not suit an agent that is collecting facts for later, unless the agent writes each fact down where clearing cannot reach it (\cref{exo:ag:context-engineering:8}).
+
+\begin{definition}[Compaction]\label{def:ag:context-engineering:compaction}
+\emph{Compaction}\index{compaction} replaces the older turns of a context by a summary of them, usually written by a model, and keeps the most recent turns word for word; it runs when a request passes a trigger, a share of the budget, and again when the context grows back. A fact survives a compaction only if the summary states it.
+\end{definition}
+
+The chapter's summariser is a stand-in, \cref{lst:ag:context-engineering:compact}: it keeps each fact of the turns it summarises with a stated probability, \texttt{keep}, drawn afresh at every \omterm{def:ag:context-engineering:compaction}{compaction}, so that a fact summarised twice survives with probability $\texttt{keep}^2$. A model's summary keeps or drops facts for reasons of its own, and the stand-in replaces those reasons with one printed knob; its words besides the facts are filler, since only the facts are measured.
+
+\omcodes{code/lab/context.py}{134-137,146-173}{Add to \texttt{lab/context.py}: the stand-in summariser, and \texttt{compact}, which replaces every unpinned item older than the last few turns by one summary, in the place of the first of them.}\label{lst:ag:context-engineering:compact}
+
+\Cref{lst:ag:context-engineering:compaction} runs session 1 with \omterm{def:ag:context-engineering:compaction}{compaction} past 80\,\% of the budget, keeping the last six turns, once with the rule pinned and once with it left to the summary.
+
+\omcodes{code/agents/03-context-engineering/steps/s07_compact.py}{1-4,10-39}{In the file of \cref{lst:ag:context-engineering:sections}: replace the table with the session run under \omterm{def:ag:context-engineering:compaction}{compaction}, the rule pinned or not, and the agent at the trap for 100 summariser seeds.}\label{lst:ag:context-engineering:compaction}
+
+\begin{failure}{wrong}{A summary that drops a constraint}\label{brk:ag:context-engineering:compaction}
+\omoutput{code/agents/03-context-engineering/outputs/s07_compact.txt}{Exact: the session compacts at turns 20 and 35; with the rule left to the summary, the summary of turn 20 drops it and the agent opens the draft at turn 32; pinned, it skips it. Over 100 summariser seeds the unpinned rule is lost 27 times.}
+The \omterm{def:ag:context-engineering:compaction}{compaction} at turn 20 summarises turns 0 to 13, and the user's rule is one of the things it may keep. With seed 2 it does not: the summary says what work was done and lists facts, nothing in it says not to open a draft, and at turn 32 the agent opens one. Over 100 seeds, each of which compacts once before the trap, the rule is lost 27 times, against the 20 the knob predicts; a count out of 100 at one in five has a standard deviation of 4. The fix is the one that fixed truncation: an instruction that must hold for the whole task is pinned, not summarised. A summariser that keeps 80\,\% of what it reads is a good one, and it still drops one constraint in five.
+\end{failure}
+
+\begin{dated}{2026-11}{Context windows, clearing and \omterm{def:ag:context-engineering:compaction}{compaction} in two APIs}\label{dat:ag:context-engineering:apis}
+Anthropic's documentation gives its current models a window of up to a million tokens, and others 200\,000. A request whose input alone exceeds the window gets a 400 error, ``prompt is too long''; on its newer models a request whose input plus \texttt{max\_tokens} exceeds the window is accepted, and generation stops with the \omterm{def:ag:calling-a-model-well:stopreason}{stop reason} \texttt{model\_context\_window\_exceeded}, while earlier models return a validation error, the rule \cref{lst:ag:context-engineering:overflow}'s stand-in follows. Its context editing, in beta, includes \omterm{def:ag:context-engineering:clearing}{tool-result clearing} (\texttt{clear\_tool\_uses\_20250919}): by default it triggers past 100\,000 input tokens, keeps the three most recent tool uses and their results, and replaces each cleared result by placeholder text. Its \omterm{def:ag:context-engineering:compaction}{compaction} at a token threshold, in beta (\texttt{compact\_20260112}), triggers by default at 150\,000 input tokens, at least 50\,000, and accepts a summarisation prompt that replaces the default one. OpenAI's Responses API compacts on the server when a request passes a \texttt{compact\_threshold} set in \texttt{context\_management}, and has a stateless \texttt{/responses/compact} endpoint; the \omterm{def:ag:context-engineering:compaction}{compaction} item it returns is encrypted and, in the guide's words, not intended to be human-interpretable, so what it kept can only be measured from what the agent does next. The names, the defaults and the beta status change often.
+\end{dated}
+
+Both providers made the same two choices this chapter measures: clearing keeps the most recent results whole, and \omterm{def:ag:context-engineering:compaction}{compaction} runs at a threshold well below the window. Anthropic's engineering note on \omterm{def:ag:context-engineering:engineering}{context engineering}, of September 2025, describes the practice in the same terms. It defines \omterm{def:ag:context-engineering:engineering}{context engineering} as ``the set of strategies for curating and maintaining the optimal set of tokens (information) during LLM inference'', calls clearing old tool results ``one of the safest lightest touch forms of \omterm{def:ag:context-engineering:compaction}{compaction}'', and describes structured note-taking, an agent writing notes to a memory outside the context and reading them back, which is \cref{exo:ag:context-engineering:8}'s fix and chapter~11's subject.
+
+\section{Measuring what survives}
+
+One session shows each failure once. \Cref{lst:ag:context-engineering:survival} runs the four policies on 50 sessions and counts, at six turns, the share of the facts stated so far, the rule among them, that the request still holds. Each policy is one branch of \texttt{run\_policy} in \texttt{lab/context.py}, with the retrieved passages after the history: \texttt{truncate} cuts the history from the front; \texttt{pinned} pins the rule and drops the oldest turns; \texttt{clear} also clears results older than six turns; \texttt{compact} pins the rule and compacts past 80\,\% of the budget with the stand-in at \texttt{keep}~=~0.8.
+
+\omcodes{code/agents/03-context-engineering/steps/s08_survival.py}{1-4,6-27}{In the file of \cref{lst:ag:context-engineering:sections}: replace the session with 50 sessions, and the table with the share of stated facts each policy's request holds at six turns.}\label{lst:ag:context-engineering:survival}
+\omoutput{code/agents/03-context-engineering/outputs/s08_survival.txt}{Exact: at turn 40, \omterm{def:ag:context-engineering:compaction}{compaction} holds 0.80 of the facts, pinning 0.71, truncation 0.61 and clearing 0.23.}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=6cm,xlabel={turn},ylabel={share of stated facts in the request},
+  xmin=1,xmax=40,ymin=0,ymax=1.05,grid=major,grid style={gray!25},table/col sep=comma,
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\small,at={(0.03,0.04)},anchor=south west,draw=none,fill=white}]
+\addplot[omDef,thick] table[x=turn,y=compact]{figdata/agents/03-context-engineering/survival.csv};
+\addplot[omMeth,thick,dashed] table[x=turn,y=pinned]{figdata/agents/03-context-engineering/survival.csv};
+\addplot[omProp,thick,dotted] table[x=turn,y=truncate]{figdata/agents/03-context-engineering/survival.csv};
+\addplot[omThm,thick,dashdotted] table[x=turn,y=clear]{figdata/agents/03-context-engineering/survival.csv};
+\legend{compact,pinned,truncate,clear}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The share of the facts stated so far that each policy's request holds, turn by turn, averaged over 50 generated sessions; \omterm{def:ag:context-engineering:compaction}{compaction} uses the stand-in summariser at \texttt{keep}~=~0.8. Exact (\texttt{fig\_context.py}).}\label{fig:ag:context-engineering:survival}
+\end{omfigure}
+
+\Cref{fig:ag:context-engineering:survival} draws every turn. The rule is one of the facts counted. Clearing loses facts from turn 8 on, seven turns after the earliest a fact can be read, and never stops. Truncation and pinning hold everything until the requests reach the budget at turn 24, and then lose the oldest facts; pinning holds more because truncation loses the rule first. \omterm{def:ag:context-engineering:compaction}{Compaction} starts losing at its first \omterm{def:ag:context-engineering:compaction}{compaction}, near turn 18, drops to 0.90 at turn 25, holds near 0.91 while its summary of 130 to 170 tokens stands in for thousands, and falls to 0.80 after the second \omterm{def:ag:context-engineering:compaction}{compaction}. \Cref{fig:ag:context-engineering:sections} shows where the tokens go in session 1 under truncation and under \omterm{def:ag:context-engineering:compaction}{compaction}.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=0.9cm,y descriptions at=edge left},
+  width=7cm,height=5.6cm,xmin=1,xmax=40,ymin=0,ymax=8600,xlabel={turn},stack plots=y,area legend,
+  table/col sep=comma,tick label style={font=\small},label style={font=\small},title style={font=\small},
+  scaled y ticks=false,yticklabel style={/pgf/number format/1000 sep={\,}}]
+\nextgroupplot[title={front truncation},ylabel={tokens in the request},
+  legend style={font=\small,at={(1.06,-0.3)},anchor=north,legend columns=5,draw=none}]
+\addplot[fill=omCode!70,draw=none] table[x=turn,y=tfixed]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\addplot[fill=omStrat!70,draw=none] table[x=turn,y=tmemory]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\addplot[fill=omProp!60,draw=none] table[x=turn,y=tretrieved]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\addplot[fill=omDef!35,draw=none] table[x=turn,y=thistory]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\addplot[fill=omThm!70,draw=none] table[x=turn,y=tsummary]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\legend{system and tools,memory,retrieved,history,summary}
+\draw[gray,dashed] (axis cs:1,7936) -- (axis cs:40,7936);
+\nextgroupplot[title={pinned rule, compaction}]
+\addplot[fill=omCode!70,draw=none] table[x=turn,y=cfixed]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\addplot[fill=omStrat!70,draw=none] table[x=turn,y=cmemory]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\addplot[fill=omProp!60,draw=none] table[x=turn,y=cretrieved]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\addplot[fill=omDef!35,draw=none] table[x=turn,y=chistory]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\addplot[fill=omThm!70,draw=none] table[x=turn,y=csummary]{figdata/agents/03-context-engineering/sections.csv} \closedcycle;
+\draw[gray,dashed] (axis cs:1,7936) -- (axis cs:40,7936);
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Tokens in each part of session 1's requests, stacked, under front truncation (left) and with the rule pinned and \omterm{def:ag:context-engineering:compaction}{compaction} past 80\,\% of the budget (right, stand-in summariser at \texttt{keep}~=~0.8, seed 1); the dashed line is the budget, 7\,936 tokens. Exact (\texttt{fig\_context.py}).}\label{fig:ag:context-engineering:sections}
+\end{omfigure}
+
+Truncation runs at the budget from turn 25 on; \omterm{def:ag:context-engineering:compaction}{compaction} falls back to about 2\,300 tokens at turns 20 and 35 and climbs again. Fewer tokens a turn is the point of \omterm{def:ag:context-engineering:compaction}{compaction}, and \cref{exo:ag:context-engineering:4} shows the other half: a compacted request changes only when a \omterm{def:ag:context-engineering:compaction}{compaction} runs, so a prefix cache serves most of it.
+
+The stand-in agent assumes that a rule cut from the request is a rule broken. A real model is not so simple, and \cref{lst:ag:context-engineering:assistant,lst:ag:context-engineering:assistant2} ask ASSISTANT. Its window is 128 tokens, so its conversations are short: 300 conversations of ten turns, each with one of Book~9's three format rules (capitals, a full stop, brackets) as a system message, every earlier reply following it, and the last reply left to the model. One builder truncates from the front, the other pins the system message.
+
+\omcode{code/agents/03-context-engineering/steps/s09_assistant.py}{1}{25}{A new file: 300 generated conversations of ten turns with a format rule, as items of \texttt{lab/context.py}, for ASSISTANT's window of 128 tokens.}\label{lst:ag:context-engineering:assistant}
+\omcode{code/agents/03-context-engineering/steps/s09_assistant.py}{26}{45}{The same file, continued: each conversation's request under front truncation and with the rule pinned, ASSISTANT's last reply, and whether it follows the rule.}\label{lst:ag:context-engineering:assistant2}
+\omoutput{code/agents/03-context-engineering/outputs/s09_assistant.txt}{Exact, ASSISTANT at temperature 0: truncation cuts the rule from all 300 requests and the model follows it in 138; pinned, it follows it in 299.}
+
+Truncation cuts the rule from every request, and ASSISTANT still follows it in 138 of 300: the history it sees is full of replies in capitals, or in brackets, and the model continues the pattern. Pinned, the rule is followed 299 times. Both halves matter. The stand-in, which breaks every cut rule, is pessimistic, and a model that imitates its own history keeps some rules without being told; but imitation keeps the form of what the history shows, not an instruction that has had no occasion to show itself, and the draft rule of this chapter's sessions is one of those. With fewer turns, fewer requests lose the rule (\cref{exo:ag:context-engineering:7}).
+
+The last step asks the question an agent's user would ask: at turn 40, does the request hold everything the report needs, the eight facts and the rule? \Cref{lst:ag:context-engineering:answerable} runs each policy over the 50 sessions with the stand-in reader, and adds \omterm{def:ag:context-engineering:compaction}{compaction} with better summarisers.
+
+\omcodes{code/agents/03-context-engineering/steps/s10_answerable.py}{1-2,8-21}{In the file of \cref{lst:ag:context-engineering:survival}: replace the share of facts with the stand-in reader at turn 40, the agent at the trap, and the tokens sent, for each policy and for \omterm{def:ag:context-engineering:compaction}{compaction} with three summarisers.}\label{lst:ag:context-engineering:answerable}
+\omoutput{code/agents/03-context-engineering/outputs/s10_answerable.txt}{Exact: truncation gets no report right and opens the draft in 28 sessions; pinning gets 2; \omterm{def:ag:context-engineering:compaction}{compaction} 9, 26 and 50 as its summariser keeps 80, 95 and 100\,\% of the facts, for 30\,\% fewer tokens than pinning.}
+
+No policy that drops whole turns can write a report that needs a fact from turn 3 at turn 40: truncation gets none right and pinning two. Truncation also opens the draft in 28 of the 50 sessions, every session whose trap comes after the rule was dropped. \omterm{def:ag:context-engineering:compaction}{Compaction} sends 7.48 million tokens over the 50 sessions against pinning's 10.66 million, and its success depends on one number, the share of facts its summary keeps: 9 reports right at 0.8, 26 at 0.95, all 50 at 1.0, where each right report costs 149\,651 tokens. A fact must survive every \omterm{def:ag:context-engineering:compaction}{compaction} after it is read, so the summariser's per-fact recall is raised to the number of \omterm{def:ag:context-engineering:compaction}{compactions}, and a long task needs a summariser far better than one that looks good on one summary. That is why a summariser is evaluated on the facts the task needs, with Book~11's tools, and why an agent that knows which facts matter writes them down.
+
+The chapter measures whether a fact is in the request, never whether a model would find it there. Liu and others found that language models use information at the start or the end of a long input better than in its middle, on multi-document question answering and key-value retrieval, even models built for long contexts. ASSISTANT's window is 128 tokens, too short to show it, and the chapter does not reproduce it; it is one more reason to keep the rule at the start and the newest turns at the end, as every builder here does.
+
+\section{What the chapter measured}
+
+\textbf{Exact.} Generated agent sessions of 40 turns over the corpus, and the tokens of each part of their requests under four builders: front truncation dropping the user's rule at turn 25 with no error; pinning keeping it; clearing old results saving tokens and losing facts; \omterm{def:ag:context-engineering:compaction}{compaction} with a stand-in summariser, losing an unpinned rule in 27 of 100 seeds; fact survival over 50 sessions; prefix-cache hits under two section orders, 7.7 and 59.4\,\%; the stand-in reader's reports right per policy and summariser. ASSISTANT's replies at temperature 0, following a cut rule in 138 of 300 conversations and a pinned one in 299. Everything repeats to the digit.
+
+\textbf{Measured on the laptop.} Nothing timed.
+
+\textbf{Not reproduced.} How a hosted model uses a long context, whether a fact is used where it sits, and how much a real summariser keeps: the stand-in agent, reader and summariser replace all three with stated rules and knobs. The lost-in-the-middle result is quoted from its paper. The APIs' features and defaults are quoted from their documentation.
+
+\begin{omsources}
+\item N.~F.~Liu, K.~Lin, J.~Hewitt, A.~Paranjape, M.~Bevilacqua, F.~Petroni and P.~Liang, ``Lost in the middle: how language models use long contexts'', arXiv:2307.03172, 2023, accepted in \emph{Transactions of the Association for Computational Linguistics}, abstract read, accessed 2026-11-13.
+\item Anthropic, ``Effective \omterm{def:ag:context-engineering:engineering}{context engineering} for AI agents'', engineering blog, 29 September 2025, read, accessed 2026-11-13.
+\item Anthropic, ``Context windows'', ``Context editing'' and ``\omterm{def:ag:context-engineering:compaction}{Compaction} at a token threshold'', API documentation, read, accessed 2026-11-13.
+\item OpenAI, ``\omterm{def:ag:context-engineering:compaction}{Compaction}'', API documentation, read, accessed 2026-11-13.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:ag:context-engineering:1}
+From \cref{lst:ag:context-engineering:sections}'s numbers, predict the turn at which session 1's request first passes 7\,936 tokens: write the request's size as the fixed sections, the rule and a mean cost per turn, and solve. Then check with \texttt{exercises/ex1\_overflow\_turn.py}. Why is the mean cost per turn enough here, and when would it not be?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:ag:context-engineering:2}
+\texttt{exercises/ex2\_orphans.py} drops single messages, oldest first, instead of whole turns. In how many of the 40 requests does the history start with a tool result whose call was dropped? What does a model see in such a request, and why might a provider's API refuse it?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:ag:context-engineering:3}
+At turn 40, cut the retrieved section's budget from 240 to 150 and to 60 tokens (\texttt{exercises/ex3\_section\_budget.py}). How many passages are dropped, and what does the history gain? Why does the history gain nothing between 150 and 60?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ag:context-engineering:4}
+Run \cref{lst:ag:context-engineering:order}'s cache under each of the four policies, the passages after the history (\texttt{exercises/ex4\_cache\_policies.py}). Which policy sends the fewest tokens, and which has the highest share served from the cache? Explain the order of the four from turn 25 on in terms of where each policy changes the request.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ag:context-engineering:5}
+Clear old tool results keeping the last 2, 6, 12, 20 and 40 turns whole, over 20 sessions (\texttt{exercises/ex5\_keep\_last.py}). Tabulate the tokens sent and the facts held at turn 40. Why is the gain in facts so uneven between 12 and 20, and what would you choose for an agent whose facts are needed only for the next step?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ag:context-engineering:6}
+Compact at 30, 50, 80 and 95\,\% of the budget with a summariser that keeps 95\,\% of facts, over 20 sessions (\texttt{exercises/ex6\_trigger.py}). Count the \omterm{def:ag:context-engineering:compaction}{compactions}, the tokens sent and the reports right. Explain why the earliest trigger is the worst on every count but tokens, with the probability that a fact survives $k$ \omterm{def:ag:context-engineering:compaction}{compactions}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:ag:context-engineering:7}
+Repeat \cref{lst:ag:context-engineering:assistant2} for conversations of 4, 6, 8, 10 and 12 turns (\texttt{exercises/ex7\_turns.py}, about a minute). When does truncation start cutting the rule, and how often does ASSISTANT follow a cut rule at each length? What does the model use instead of the rule, and why would that not save the draft rule of this chapter's sessions?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:ag:context-engineering:8}
+Let the agent copy every fact it reads into a pinned note in the memory section, with no budget, and clear old results as in \cref{lst:ag:context-engineering:clear} (\texttt{exercises/ex8\_notes.py}). How many of 50 reports are right at turn 40, and how many tokens does a session send, against \omterm{def:ag:context-engineering:compaction}{compaction}'s? What does this rely on that the stand-in does not test, and what bounds the notes' growth in a longer session?
+\end{exercise}
+
+\section{Problem: Packing a window}
+
+\begin{problem}[{Weekend problem --- Packing a window}]\label{pb:ag:context-engineering:1}
+A builder has $n$ items, item $i$ of $s_i$ tokens and of value $v_i$, the probability that the task will need it, and a budget of $B$ tokens. Which items should it keep? \texttt{exercises/pb\_packing.py} computes what follows; reason through each part before running it.
+
+\textbf{Part I --- A knapsack.} (1) Write the choice as an optimisation over $x_i \in \{0, 1\}$. (2) If items could be cut, keeping a fraction $x_i \in [0, 1]$ of item $i$, show by an exchange argument that the best choice takes items by value per token, highest first, and a fraction of the first that does not fit. (3) For the script's six items and $B = 900$, find by hand the items greedy takes when it skips any that no longer fits, and their value. (4) Compute the fractional bound, and explain why no choice of whole items can beat it. (5) How many subsets does exhaustive search try here, and what does it find?
+
+\textbf{Part II --- How good is greedy.} (6) Over 200 cases of 14 items, with a budget of a third of their total size, what are the mean and the worst ratio of greedy to the best, and how often is greedy optimal? (7) How many subsets does exhaustive search try for 14 items, and for the 40 turns of a session? (8) Show that greedy's value plus the value of the first item it skips is at least the fractional bound. (9) Deduce that the better of greedy and the most valuable single item that fits is worth at least half the best. (10) The worst case of the 200 is far above one half: why are such cases rare in contexts?
+
+\textbf{Part III --- Where greedy fails.} (11) Items $(10, 1.0)$ and $(1\,000, 99.0)$ with $B = 1\,000$: what does greedy take, and what is the best? (12) How does Part II's rule rescue this case? (13) Describe a context in which the large item is real. (14) A dynamic programme over the budget finds the best choice exactly: how many cells does it fill for 40 items and $B = 7\,936$, and why is that cheap? (15) What does the dynamic programme need that a builder does not have?
+
+\textbf{Part IV --- Dropping the oldest.} (16) If an item's value rises with how recent it is, show that dropping the oldest is greedy by value with one change. (17) On the script's 14 items sorted by value, compare drop-oldest, greedy and the best. (18) What is the change that costs drop-oldest the difference? (19) What value does the user's rule have in this model, and what does that say about pinning? (20) State the result that makes greedy by value per token optimal when items can be cut and at least half the best, together with the best single item, when they cannot, and name it.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:ag:context-engineering:1}
+Your agent hits ``prompt is too long'' after about thirty tool calls. What do you change, and what do you check after the change?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied, inference}]\label{iq:ag:context-engineering:2}
+In what order do you put the system prompt, the tool definitions, retrieved documents and the conversation history in a request, and why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:ag:context-engineering:3}
+A user's instruction from the start of a long session stops being followed after an hour. Nothing errors. How do you find out why, and how do you fix it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:ag:context-engineering:4}
+You compact an agent's context with a model-written summary. How do you evaluate the summariser, and what single number would you watch?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:ag:context-engineering:5}
+Your agent's prompt cache hit rate drops from 80\,\% to 10\,\% after a change to the context builder. What do you suspect first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, research}]\label{iq:ag:context-engineering:6}
+Compare dropping old turns, clearing old tool results, \omterm{def:ag:context-engineering:compaction}{compaction}, and notes the agent writes itself, for an agent that runs for several hours. When would you use each?
+\end{interviewq}

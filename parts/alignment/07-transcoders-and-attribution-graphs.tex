@@ -1,0 +1,381 @@
+\chapter{Transcoders and Attribution Graphs}\label{ch:aln:transcoders-and-attribution-graphs}
+
+A small model trained on an invented world reads ``The river of Tetun 's birthplace is'' and answers \texttt{Tetel}. No training sentence joins Tetun to Tetel: the model was told where Tetun was born, and, separately, which river runs through that town. It composed the two facts. The \omterm{def:aln:transcoders-and-attribution-graphs:graph}{attribution graph} of that one prediction says how: Tetun's embedding feeds, at the last position, a \omterm{def:aln:superposition:feature}{feature} that fires for the towns on two rivers, the Tetel among them, and that \omterm{def:aln:superposition:feature}{feature} writes the answer. Replace the last position's \omterm{def:aln:superposition:feature}{features} with another town's, and the model names that town's river, for ten held-out people out of ten. The birthplace itself never appears as a node of the graph. It is in Tetun's embedding, which already points at Nemis, where Tetun was born.
+
+Chapter~\ref{ch:aln:sparse-autoencoders} described activations with a dictionary. This chapter describes computation: it replaces each feed-forward layer by a sparse, readable stand-in, a \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder}, and traces one prediction through the stand-ins as a graph whose edges can be added up and tested. The graph is exact for a model with its attention and its norms frozen at the prompt, and only approximately right for the real one; the chapter measures where the approximation fails, on the world model and then on BASE. Everything printed is \textbf{measured here}; the graphs of Claude~3.5 Haiku that made the method known are read and \textbf{not reproduced}.
+
+\section{From features to computation}\label{sec:aln:transcoders-and-attribution-graphs:computation}
+
+An SAE says what a site holds; it does not say how the next layer uses it. Between two SAE \omterm{def:aln:superposition:feature}{features} in consecutive layers sits a feed-forward layer of 512 GELU neurons in BASE, each mixing many \omterm{def:aln:superposition:feature}{features}, so the effect of one \omterm{def:aln:superposition:feature}{feature} on another depends on every other \omterm{def:aln:superposition:feature}{feature} present. Dunefsky, Chlenski and Nanda name the problem: interpretable \omterm{def:aln:superposition:feature}{features} ``are typically linear combinations of extremely many neurons, each with its own nonlinearity to account for''. Their answer is to replace the layer, not to describe its output.
+
+The model for this chapter has to be small enough to trace completely and to do something worth tracing. We build an invented world: 120 people, each born in one of 20 towns, each town on one of 10 rivers.
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s01_world.py}{1}{13}{A new file: the world, its three kinds of sentence, and the people held out of the two-hop sentences. \texttt{world.py}, a helper module, builds it from a seed.}\label{lst:aln:transcoders-and-attribution-graphs:world}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s01_world.txt}{Every person has a birth sentence and every town a river sentence; 90 people also have a two-hop sentence. Tetun, born in Nemis on the Tetel, is one of the 30 who do not.}
+
+The thirty held-out people are the test. For them the training text has ``Tetun was born in Nemis'' and ``The river of Nemis is Tetel'', and never the two together. Their towns do appear in two-hop sentences, as the birthplaces of other people: the model can learn how to compose, just not the answer for these thirty. \texttt{world\_model} trains a two-block model on the stream of sentences, in a cached subprocess.
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s02_train.py}{1}{6}{A new file: the world model, two blocks of four heads on 64-dimensional vectors, after 800 steps, and its log.}\label{lst:aln:transcoders-and-attribution-graphs:train}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s02_train.txt}{Everything is at chance until step 200. At step 300 the model knows the birthplaces (0.96), the rivers (1.00), the seen two-hop questions (1.00) and the held-out ones (0.97); from step 400, all four are 1.00.}
+
+The held-out questions are answered as soon as the facts are known, in the same hundred steps. That is not what the literature leads one to expect, and the next failure shows that it depends on the two-hop sentences of the other ninety people.
+
+\begin{failure}{nolearn}{A model never shown a two-hop sentence}\label{brk:aln:transcoders-and-attribution-graphs:nohop}
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s03_no_two_hop.py}{1}{6}{A new file: the same model trained without any two-hop sentence.}\label{lst:aln:transcoders-and-attribution-graphs:nohop}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s03_no_two_hop.txt}{Both kinds of fact are learned perfectly; both kinds of two-hop question are at chance, 0.10.}
+Knowing both facts is not enough. A model that never had to compose does not compose, and there is nothing to trace: the graph of a wrong answer at chance shows only noise. Balesni, Korbak and Evans found the same in fine-tuned large models, which ``fail to compose two synthetic facts'' learned separately but succeed when the facts ``co-occur in training or test-time prompts''. Wang and colleagues found that composition generalises to new pairs only when the bridge entity, here the town, has been composed through in training, and only after long training; our tiny world composes early, and \cref{exo:aln:transcoders-and-attribution-graphs:7} trains ten times longer to see what remains. Before tracing a capability, check that the model has it on the inputs you will trace.
+\end{failure}
+
+\section{Transcoders}\label{sec:aln:transcoders-and-attribution-graphs:transcoders}
+
+\begin{definition}[Transcoder]\label{def:aln:transcoders-and-attribution-graphs:transcoder}
+A \emph{transcoder}\index{transcoder} of a feed-forward layer is a sparse autoencoder-like module trained to imitate the layer: its encoder reads the layer's input, its decoder writes an estimate of the layer's output, and in between are $m$ codes, $k$ of them nonzero (TopK). Each code is a \omterm{def:aln:superposition:feature}{feature}; its encoder row says when it fires, and its decoder row what it writes to the \omterm{def:aln:what-interpretability-tries-to-do:stream}{residual stream}.
+\end{definition}
+
+An SAE's target is its own input; a \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder}'s target is the layer's output. Because the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} is a function from the layer's input to its output, it can stand in for the layer, and because its codes are sparse and its map from codes to output is linear, the effect of a \omterm{def:aln:superposition:feature}{feature} on anything downstream is a sum. \texttt{lab.transcoder} keeps the means and scales of both sides, as \texttt{lab.sae} does.
+
+\omcode{code/lab/transcoder.py}{40}{70}{From \texttt{lab/transcoder.py}: the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder}. It reads \texttt{mlp\_in.l}, the second norm's output, and writes in the space of \texttt{mlp.l}.}\label{lst:aln:transcoders-and-attribution-graphs:class}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,
+  box/.style={draw,rounded corners=2pt,minimum height=0.8cm,align=center},
+  arr/.style={-latex,thick}]
+\node[box,minimum width=2.2cm] (in) at (0,0) {$x$, from \texttt{norm2}};
+\node[box,fill=gray!12,minimum width=3.2cm] (ff) at (4.2,0.9) {feed-forward layer\\512 GELU neurons};
+\node[box,fill=omDef!15,minimum width=3.2cm] (tc) at (4.2,-0.9) {transcoder\\$k$ of $m$ codes on};
+\node[box,minimum width=2.2cm] (out) at (9.6,0) {to the stream};
+\draw[arr] (in) -- (ff.west);
+\draw[arr] (in) -- (tc.west);
+\draw[arr] (ff.east) -- node[above,sloped] {$y$} (out);
+\draw[arr,omDef] (tc.east) -- node[below,sloped] {$\hat y$} (out);
+\draw[dashed,gray] (ff.south) -- node[right,font=\footnotesize] {trained so that $\hat y \approx y$} (tc.north);
+\end{tikzpicture}\par
+
+\omcaption{A \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} beside the layer it imitates. Both read the same input; the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} is trained so that its output matches the layer's, and can then be run in its place.}\label{fig:aln:transcoders-and-attribution-graphs:schema}
+\end{omfigure}
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s04_transcoders.py}{1}{11}{A new file: a \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} of 128 \omterm{def:aln:superposition:feature}{features}, 8 on at a time, for each block, graded with \texttt{lab.transcoder.transcoder\_report}.}\label{lst:aln:transcoders-and-attribution-graphs:tc}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s04_transcoders.txt}{Each \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} leaves under 1\,\% of its layer's output variance unexplained. With both layers replaced the loss moves from 0.821 to 0.822; with both mean-ablated, to 3.432.}
+
+The world is simple, and its layers are easy to imitate: both \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} together keep 0.9997 of the loss. A fifth of the \omterm{def:aln:superposition:feature}{features} of each never fire on our sentences, a sign that 128 is more than the world needs (\cref{exo:aln:transcoders-and-attribution-graphs:4}).
+
+\section{A replacement model}\label{sec:aln:transcoders-and-attribution-graphs:replacement}
+
+\begin{definition}[Replacement model]\label{def:aln:transcoders-and-attribution-graphs:replacement}
+A \emph{replacement model}\index{replacement model} is the model with each feed-forward layer swapped for its \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder}, everything else unchanged. The \emph{local replacement model}\index{local replacement model} of one prompt also holds the attention patterns and the norms' scales at their values on that prompt, and adds back at each layer and position the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder}'s error, the true output minus the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder}'s, so that on that prompt it computes exactly what the model computes.
+\end{definition}
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s05_replace.py}{1}{16}{A new file: the \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{replacement model} on all 120 two-hop questions.}\label{lst:aln:transcoders-and-attribution-graphs:replace}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s05_replace.txt}{Right on 90 of 90 seen and 30 of 30 held-out questions.}
+
+The \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{replacement model} does the task with no feed-forward layer left: whatever composes the two facts now lives in 2\,$\times$\,128 \omterm{def:aln:superposition:feature}{features}. The \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{local replacement model} goes further. Ameisen and colleagues build it so that it ``Uses the attention patterns and normalization denominators from the underlying model's forward pass'' on the prompt; then attention is a fixed mixing of positions, each norm a fixed affine map, and the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders}' decoders linear. The only nonlinearities left are the encoders' choices of which \omterm{def:aln:superposition:feature}{features} are on, and those are fixed by the prompt. Around that point, every quantity is an affine function of the nodes below it.
+
+\section{Linear edges with frozen attention}\label{sec:aln:transcoders-and-attribution-graphs:edges}
+
+\texttt{lab.transcoder} builds the \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{local replacement model} with hooks on the real modules: each norm is recomputed from its input with the scale it had, and each attention layer with the pattern it had.
+
+\omcode{code/lab/transcoder.py}{203}{222}{From \texttt{lab/transcoder.py}: the frozen norms and attention, computed from the modules' own weights.}\label{lst:aln:transcoders-and-attribution-graphs:frozen}
+
+Then it makes every node a leaf of autograd: the embedding at each position, each \omterm{def:aln:superposition:feature}{feature}'s code, each layer's error at each position. One backward pass from a target, a \omterm{def:aln:superposition:feature}{feature}'s pre-activation or the answer's logit, gives its derivative with respect to every node, and since the target is affine in the nodes, derivative times value is that node's exact contribution.
+
+\omcode{code/lab/transcoder.py}{269}{297}{From \texttt{lab/transcoder.py}: the forward pass of the \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{local replacement model}, with the nodes as leaves.}\label{lst:aln:transcoders-and-attribution-graphs:graphcode}
+
+\begin{definition}[Attribution graph, error node]\label{def:aln:transcoders-and-attribution-graphs:graph}
+The \emph{attribution graph}\index{attribution graph} of a prediction is a directed graph whose nodes are the prompt's token embeddings, the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} \omterm{def:aln:superposition:feature}{features} that are on at each position, an error node for each layer and position, and the output logit. The edge from $s$ to $t$ is $s$'s direct contribution to $t$ in the \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{local replacement model}: the derivative of $t$ (a \omterm{def:aln:superposition:feature}{feature}'s pre-activation, or the logit) with respect to $s$, times $s$'s value. An \emph{error node}\index{error node} carries the part of a layer's output that its \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} misses; it has no inputs of its own, and its edges show how much of a prediction the \omterm{def:aln:superposition:feature}{features} do not explain.
+\end{definition}
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s06_graph.py}{1}{20}{A new file: the graph of the held-out question about Tetun, and a check that its edges add up.}\label{lst:aln:transcoders-and-attribution-graphs:graph}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s06_graph.txt}{153 nodes: 8 embeddings, 128 \omterm{def:aln:superposition:feature}{features} (8 per layer and position), 16 \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes} and the answer. The 3\,245 nonzero edges into the answer sum, with a constant, to its logit, 8.2550.}
+
+The edges into the answer, 8.9301, plus the constant from biases, $-0.6751$, give 8.2550, the model's own logit to four decimals: the graph is exact for the model it describes. That model is not the real one, and \cref{sec:aln:transcoders-and-attribution-graphs:checking} measures the difference.
+
+\section{The graph of one prediction}\label{sec:aln:transcoders-and-attribution-graphs:one}
+
+A graph of 3\,245 edges is not an explanation. To rank nodes, Ameisen and colleagues take the absolute edge weights, normalise each node's inputs to sum to 1, and add the weights of all paths from a node to the answer: $B = W + W^2 + \cdots = (I - W)^{-1} - I$.
+
+\omcode{code/lab/transcoder.py}{338}{345}{From \texttt{lab/transcoder.py}: each node's influence on the answer.}\label{lst:aln:transcoders-and-attribution-graphs:influence}
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s07_influence.py}{1}{16}{A new file: the ten nodes with the most influence on the answer, and the \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes}' share.}\label{lst:aln:transcoders-and-attribution-graphs:inf}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s07_influence.txt}{Tetun's embedding first, at 0.462, then the embedding of \texttt{is}; then \omterm{def:aln:superposition:feature}{features} 127 and 64 of block~0 and 113 of block~1, all at the last position. \omterm{def:aln:transcoders-and-attribution-graphs:graph}{Error nodes} carry 0.116 of the influence.}
+
+Every influential \omterm{def:aln:superposition:feature}{feature} is at the last position. The person matters most, through the \omterm{def:aln:superposition:feature}{features} it feeds there; ``birthplace'' and ``river'' count less than \texttt{is}, which marks where the answer goes. The \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes}' share, 0.116, is the part of the influence that the \omterm{def:aln:superposition:feature}{features} do not account for: about one-ninth of the explanation is ``something the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} missed''.
+
+\section{Pruning}\label{sec:aln:transcoders-and-attribution-graphs:pruning}
+
+\texttt{prune} keeps the fewest \omterm{def:aln:superposition:feature}{features} that carry 0.8 of the \omterm{def:aln:superposition:feature}{features}' influence, with every embedding and \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error node}.
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s08_prune.py}{1}{25}{A new file: the pruned graph, each kept \omterm{def:aln:superposition:feature}{feature} with its three strongest inputs.}\label{lst:aln:transcoders-and-attribution-graphs:prune}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s08_prune.txt}{Six of 128 \omterm{def:aln:superposition:feature}{features} carry 0.81 of the influence. \omterm{def:aln:superposition:feature}{Feature} 0.127 reads Tetun's embedding (+0.36) and writes the answer (+1.80) and \omterm{def:aln:superposition:feature}{feature} 1.113 (+0.18); \omterm{def:aln:superposition:feature}{feature} 0.64 reads \texttt{is}.}
+
+\Cref{fig:aln:transcoders-and-attribution-graphs:pruned} draws it. Two routes reach the answer. One starts at Tetun: Tetun's embedding drives \omterm{def:aln:superposition:feature}{features} 0.127, 0.63 and 0.49 at the last position, and 0.127 writes the answer directly and through 1.113. The other starts at \texttt{is}: \omterm{def:aln:superposition:feature}{feature} 0.64 reads the word and writes the answer as strongly as 0.127 does. A route that does not depend on the person cannot choose the river, so 0.64 must raise rivers in general; the person's route chooses among them.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,
+  emb/.style={draw,rounded corners=2pt,fill=gray!12,minimum width=1.4cm,minimum height=0.7cm},
+  feat/.style={draw,circle,fill=omDef!18,minimum size=1.15cm,inner sep=1pt},
+  ansnode/.style={draw,rounded corners=2pt,fill=omThm!20,minimum width=1.8cm,minimum height=0.7cm},
+  e/.style={-latex,line width=#1},
+  lab/.style={font=\scriptsize,fill=white,inner sep=1pt}]
+\node[emb] (tetun) at (0,0) {`Tetun'};
+\node[emb] (is) at (5.6,0) {`is'};
+\node[feat] (f49) at (-1.4,2.2) {0.49};
+\node[feat] (f63) at (0.4,2.2) {0.63};
+\node[feat] (f127) at (2.4,2.2) {0.127};
+\node[feat] (f64) at (5.6,2.2) {0.64};
+\node[feat] (f113) at (1.5,4.6) {1.113};
+\node[feat] (f79) at (4.6,4.6) {1.79};
+\node[ansnode,minimum width=2.4cm] (ans) at (2.9,7.2) {\texttt{Tetel}};
+\draw[e=0.5pt] (tetun) -- node[lab,left] {0.09} (f49);
+\draw[e=0.9pt] (tetun) -- node[lab,left] {0.22} (f63);
+\draw[e=1.4pt] (tetun) -- node[lab,right] {0.36} (f127);
+\draw[e=1.4pt] (is) -- node[lab,right] {0.35} (f64);
+\draw[e=0.8pt] (f127) -- node[lab,left] {0.18} (f113);
+\draw[e=0.6pt] (f127) -- node[lab,right,pos=0.35] {0.07} (f79);
+\draw[e=0.6pt] (f64) -- node[lab,left,pos=0.45] {0.12} (f79);
+\draw[e=2.4pt,omDef] (f127) -- node[lab,pos=0.55] {1.80} (ans);
+\draw[e=2.6pt,omDef] (f64) to[bend right=35] node[lab,right] {1.97} (ans);
+\draw[e=1.6pt,omDef] (f113) -- node[lab,left] {1.11} (ans);
+\draw[e=0.7pt,omDef] (f79) -- node[lab,pos=0.45] {0.39} (ans);
+\draw[e=0.6pt,omDef] (f63) to[out=100,in=180] node[lab,left,pos=0.45] {0.75} (ans.west);
+\node[font=\scriptsize,anchor=west] at (7.0,2.2) {block 0, last position};
+\node[font=\scriptsize,anchor=west] at (7.0,4.6) {block 1, last position};
+\end{tikzpicture}\par
+
+\omcaption{The pruned \omterm{def:aln:transcoders-and-attribution-graphs:graph}{attribution graph} of ``The river of Tetun 's birthplace is'' $\to$ \texttt{Tetel}: the six kept \omterm{def:aln:superposition:feature}{features}, their strongest inputs, and their edges to the answer, with weights in logit units from \cref{lst:aln:transcoders-and-attribution-graphs:prune,lst:aln:transcoders-and-attribution-graphs:inf}. \omterm{def:aln:transcoders-and-attribution-graphs:graph}{Error nodes}, weaker edges and \omterm{def:aln:superposition:feature}{feature} 0.49's edge to the answer are left out.}\label{fig:aln:transcoders-and-attribution-graphs:pruned}
+\end{omfigure}
+
+The next step is to read the nodes. \omterm{def:aln:superposition:feature}{Feature} 0.127 is the person's route, so we ask on which prompts it fires.
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s09_read.py}{1}{21}{A new file: the river and two-hop prompts on which \omterm{def:aln:superposition:feature}{features} 0.127 and 1.113 are on at the last position.}\label{lst:aln:transcoders-and-attribution-graphs:read}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s09_read.txt}{\omterm{def:aln:superposition:feature}{Feature} 0.127 is on for four towns, the two on the Tetel and the two on the Mimor, and for all twelve two-hop questions whose answer is Tetel. \omterm{def:aln:superposition:feature}{Feature} 1.113 is on for four towns on three rivers.}
+
+\omterm{def:aln:superposition:feature}{Feature} 0.127 is a river \omterm{def:aln:superposition:feature}{feature}, not a town \omterm{def:aln:superposition:feature}{feature}: it fires for ``The river of Nemis is'' and ``The river of Nomi is'', the two towns on the Tetel, and for the two towns on the Mimor; on two-hop questions, it fires for all twelve people whose answer is Tetel, held out or not, for eleven of the twelve whose answer is Mimor, and for two others. It marks a pair of rivers; the other \omterm{def:aln:superposition:feature}{features} at the last position must choose between them. So the graph shows the second hop, from the person to the river, in one layer. Where is the first hop, from Tetun to Nemis? No \omterm{def:aln:superposition:feature}{feature} of the graph is a Nemis \omterm{def:aln:superposition:feature}{feature}. The remaining place is the input itself.
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s10_embedding.py}{1}{20}{A new file: how close each person's embedding is to the embedding of the town where they were born.}\label{lst:aln:transcoders-and-attribution-graphs:emb}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s10_embedding.txt}{A held-out person's embedding has a cosine of 0.25 with their birthplace's and $-0.05$ with the other towns'; the nearest town is the birthplace for 17 of 30. Tetun's nearest towns are Nemis, 0.29, then Nomi, 0.23.}
+
+The model stored the first hop in the embeddings. To predict the town after ``Tetun was born in'', the cheapest place to keep Tetun's town is Tetun's own vector, and it keeps it in the town's own direction, so that the second block's river lookup, trained on ``The river of Nemis is'', reads Tetun as something like Nemis. Tetun's two nearest towns are the two on the Tetel. The graph could not show this: embeddings are where it starts. A graph's nodes are the places its method looks, and a computation done before the first node, or inside an \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error node}, is invisible to it.
+
+\section{Checking edges by intervention}\label{sec:aln:transcoders-and-attribution-graphs:checking}
+
+\begin{definition}[Feature intervention]\label{def:aln:transcoders-and-attribution-graphs:intervention}
+A \emph{feature intervention}\index{feature intervention} sets one or more \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} \omterm{def:aln:superposition:feature}{features} to chosen values in the real model, by adding to the layer's output the change in code times each \omterm{def:aln:superposition:feature}{feature}'s decoder row, and recomputes everything downstream with the model's own attention, norms and layers. Its effect, compared with the graph's prediction for the same change, tests the graph's edges.
+\end{definition}
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s11_intervene.py}{1}{33}{A new file: \omterm{def:aln:superposition:feature}{feature} 0.127 turned off on Tetun's question, measured and predicted; then, on ten held-out questions, every block-0 code at the last position replaced by the codes of another town's river question.}\label{lst:aln:transcoders-and-attribution-graphs:intervene}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s11_intervene.txt}{Turning 0.127 off lowers the answer's logit from 8.26 to 7.19, while the graph predicts $-2.75$; Tetel stays on top. With another town's codes, every one of the ten questions is answered with that town's river.}
+
+The swap is the decisive test: the last position's block-0 \omterm{def:aln:superposition:feature}{features} carry the river, and writing another town's \omterm{def:aln:superposition:feature}{features} there makes the model name that town's river, ten times in ten. The single \omterm{def:aln:superposition:feature}{feature} is weaker: turning 0.127 off costs the answer about one nat, not the 2.75 the graph says, and Tetel stays the top word: other \omterm{def:aln:superposition:feature}{features} of the person's route, 0.63 and 0.49 among them, are still on. \omterm{def:aln:superposition:feature}{Feature} 0.127's edge was right in sign and wrong in size by a factor of 2.6. That is one \omterm{def:aln:superposition:feature}{feature} on one prompt; the failure below measures a thousand.
+
+\begin{failure}{wrong}{An edge read as a causal effect}\label{brk:aln:transcoders-and-attribution-graphs:frozen}
+Every edge of the graph is exact for the \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{local replacement model}, so it is tempting to read each as what the real model would do if the \omterm{def:aln:superposition:feature}{feature} were removed. We turn off, one at a time, every \omterm{def:aln:superposition:feature}{feature} above 0.05 on the ten held-out questions, and compare the measured change of the answer's logit with the graph's prediction; then we repeat the measurement with the real model's attention, its norms, or both, frozen at the prompt.
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s12_frozen.py}{1}{31}{A new file: predicted against measured effects of 1\,005 \omterm{def:aln:superposition:feature}{single-feature} interventions, with nothing, the attention, the norms or both frozen during the measurement. \texttt{freeze.py}, a helper module, does the freezing.}\label{lst:aln:transcoders-and-attribution-graphs:frozencode}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s12_frozen.txt}{Measured on the real model, the effects differ from the predictions by 0.071 on average and by up to 3.27 nats, with 9 sign errors among the predictions larger than 0.25. Freezing the attention changes little; freezing the norms cuts the mean gap to 0.014 and removes every sign error.}
+On the real model an edge can be wrong in size by three nats and wrong in sign. The cause here is not the one usually named: freezing attention patterns, the approximation the method is known for, accounts for almost none of the gap; freezing the norms' scales accounts for nearly all of it. A likely reason: a strong \omterm{def:aln:superposition:feature}{feature} removed from the last position shrinks the \omterm{def:aln:what-interpretability-tries-to-do:stream}{residual stream} there, the real final norm divides by a smaller number, and every remaining contribution to the logit grows, which the frozen norm does not allow. With the norms frozen too, what remains, 0.012 on average, is the real layers' nonlinearity downstream. \Cref{fig:aln:transcoders-and-attribution-graphs:scatter} plots every point. An edge is a hypothesis about an intervention; before reading it as one, intervene.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=7cm,
+  xlabel={effect predicted by the graph (nats)},ylabel={effect measured (nats)},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,at={(0.02,0.98)},anchor=north west}]
+\addplot[only marks,mark=*,mark size=1.1pt,omProp,opacity=0.6] table[x=predicted,y=measured]{figdata/alignment/07-transcoders-and-attribution-graphs/scatter.csv};
+\addlegendentry{real model}
+\addplot[only marks,mark=x,mark size=1.6pt,omDef] table[x=predicted,y=norms_frozen]{figdata/alignment/07-transcoders-and-attribution-graphs/scatter.csv};
+\addlegendentry{norms frozen}
+\addplot[gray,dashed,domain=-5.8:0.8,samples=2] {x};
+\end{axis}
+\end{tikzpicture}\par
+
+\omcaption{The 1\,005 \omterm{def:aln:superposition:feature}{single-feature} interventions of \cref{lst:aln:transcoders-and-attribution-graphs:frozencode}: the change of the answer's logit predicted by the graph against the change measured, on the real model (dots) and with its norms frozen (crosses); the dashed line is agreement. On the real model all 32 predictions larger than one nat are measured smaller; with the norms frozen, the crosses follow the line. Data: \texttt{fig\_transcoders.py}.}\label{fig:aln:transcoders-and-attribution-graphs:scatter}
+\end{omfigure}
+
+\section{Error nodes}\label{sec:aln:transcoders-and-attribution-graphs:errors}
+
+An \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error node} is a confession. It holds, at one layer and one position, the part of the real layer's output that the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} did not reproduce, and it is added back so that the \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{local replacement model} gives the real model's answer. It has no inputs: the graph says how much it contributes, and nothing about what computed it.
+
+\begin{definition}[Error share]\label{def:aln:transcoders-and-attribution-graphs:errorshare}
+Every path of an \omterm{def:aln:transcoders-and-attribution-graphs:graph}{attribution graph} starts at an embedding or at an \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error node}. The \emph{error share}\index{error share} of a graph is the part of the answer's total influence that starts at \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes}: zero when the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} explain everything, one when they explain nothing.
+\end{definition}
+
+Ameisen and colleagues measure the same thing from the other side, as a \emph{replacement score}: the share of the path weight that runs from embeddings to the answer through \omterm{def:aln:superposition:feature}{features} alone. On Tetun's question the \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} is 0.116, and two-thirds of it is in one node, the error of block~1 at the last position, with an influence of 0.079, at the layer and position where the answer is written.
+
+The number matters for what may be claimed. With an \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} of 0.116, the \omterm{def:aln:superposition:feature}{features} and embeddings account for nearly nine-tenths of the path weight, and a mechanism read from them is a mechanism of most of the answer. With an \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} of one half, the graph would explain half of the prediction, and nothing guarantees that the explained half is the part that matters: rare and specific computations, the ones a sparse dictionary rebuilds worst, are exactly what an \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error node} absorbs. A graph should be printed with its \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share}, as an SAE is printed with its \omterm{def:aln:sparse-autoencoders:recovered}{loss recovered}.
+
+\section{The same on BASE}\label{sec:aln:transcoders-and-attribution-graphs:base}
+
+The world model was built to be traced. BASE was not: four blocks, 128 dimensions, a feed-forward layer of 512 GELU neurons in each, trained on real text. \texttt{base\_tc.py}, a helper module, trains one \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} of 1\,024 \omterm{def:aln:superposition:feature}{features}, 16 on, per block, each in a cached subprocess of about three minutes.
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s13_base.py}{1}{37}{A new file: BASE's four \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders}, graded together; the graph of one prediction; and its most influential \omterm{def:aln:superposition:feature}{feature} turned off.}\label{lst:aln:transcoders-and-attribution-graphs:base}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s13_base.txt}{FVU from 0.079 in block~0 to 0.034 in block~3, with 0.126 of block~3's \omterm{def:aln:superposition:feature}{features} dead. With all four layers replaced the held-out loss rises from 2.463 to 2.653: 0.957 of the \omterm{def:aln:sparse-autoencoders:recovered}{loss recovered}. The graph of ``The proof in the coming chap'' $\to$ \texttt{ter} has 691 nodes, keeps 49 \omterm{def:aln:superposition:feature}{features} for 0.8 of the influence, and has an \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} of 0.088. Its most influential \omterm{def:aln:superposition:feature}{feature}, turned off, lowers the answer's logit by 6.23, against 7.08 predicted.}
+
+Each \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} alone rebuilds its layer about as well as chapter~\ref{ch:aln:sparse-autoencoders}'s dictionary rebuilt the \omterm{def:aln:what-interpretability-tries-to-do:stream}{residual stream}, but four of them in a row compound their errors: the \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{replacement model} loses 0.19 nats, where the world model's lost a thousandth. The \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{local replacement model} adds the errors back, so the graph is exact all the same; what changes is how much of it a reader can take in. One prediction needs 49 \omterm{def:aln:superposition:feature}{features} to cover 0.8 of the influence. On this prompt the graph's strongest claim holds: \omterm{def:aln:superposition:feature}{feature} 0.734 at the last position carries the completion, and removing it costs 6.23 nats where the graph says 7.08. Ten held-out windows show that the size is typical; the weekend problem asks whether the agreement is.
+
+\omcode{code/alignment/07-transcoders-and-attribution-graphs/steps/s14_error_share.py}{1}{27}{A new file: the \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} and the \omterm{def:aln:superposition:feature}{features} kept for 0.8 of the influence, over ten held-out questions of the world model and ten held-out windows of BASE, each followed by its next token.}\label{lst:aln:transcoders-and-attribution-graphs:shares}
+\omoutput{code/alignment/07-transcoders-and-attribution-graphs/outputs/s14_error_share.txt}{World model: \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} 0.07 (0.04 to 0.17), 6 \omterm{def:aln:superposition:feature}{features} kept (up to 9). BASE: \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} 0.10 (0.08 to 0.16), 53 \omterm{def:aln:superposition:feature}{features} kept (up to 138). Medians are the lower middle value of ten.}
+
+The \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} barely moves from the toy to BASE; the \omterm{def:aln:superposition:feature}{features} a graph needs go from 6 to 53. \Cref{fig:aln:transcoders-and-attribution-graphs:graphs} puts the twenty graphs side by side. The obstacle on a model trained on real text is less what the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} miss than what they find: fifty \omterm{def:aln:superposition:feature}{features}, each of which needs the reading of chapter~\ref{ch:aln:sparse-autoencoders} (contexts across its range, then an intervention) before an edge between two of them means anything. Ameisen and colleagues meet the same obstacle on far larger models, and group related \omterm{def:aln:superposition:feature}{features} by hand into ``supernodes'' before drawing a graph: they tried clustering, but ``no automated method was sufficient''. The grouping is a judgement the graph does not make for them.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.8cm,ymode=log,xmin=0,xmax=0.2,ymin=3,ymax=200,
+  xtick={0,0.05,0.1,0.15,0.2},scaled x ticks=false,
+  xticklabel style={/pgf/number format/.cd,fixed,precision=2},
+  ytick={4,8,16,32,64,128},yticklabels={4,8,16,32,64,128},
+  xlabel={error share of the graph},ylabel={features kept for 0.8},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,at={(0.02,0.5)},anchor=west}]
+\addplot[only marks,mark=*,mark size=1.8pt,omDef] table[x=world_share,y=world_kept]{figdata/alignment/07-transcoders-and-attribution-graphs/graphs.csv};
+\addlegendentry{world model}
+\addplot[only marks,mark=square*,mark size=1.8pt,omThm] table[x=base_share,y=base_kept]{figdata/alignment/07-transcoders-and-attribution-graphs/graphs.csv};
+\addlegendentry{BASE}
+\end{axis}
+\end{tikzpicture}\par
+
+\omcaption{Twenty \omterm{def:aln:transcoders-and-attribution-graphs:graph}{attribution graphs}: ten held-out two-hop questions of the world model and ten held-out windows of BASE. Both kinds have \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error shares} between 0.04 and 0.17; BASE's need 43 to 138 \omterm{def:aln:superposition:feature}{features} to cover 0.8 of the influence, the world model's 5 to 9. Data: \texttt{fig\_transcoders.py}.}\label{fig:aln:transcoders-and-attribution-graphs:graphs}
+\end{omfigure}
+
+\section{What a graph is}\label{sec:aln:transcoders-and-attribution-graphs:what}
+
+A graph is a description of one forward pass of a \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{replacement model}, chosen to be linear, and scored by how much of it the replacement leaves to \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes}. Three things follow, and this chapter measured each.
+
+It is local. It explains one prompt and one output. The graph of Tetun's question says which \omterm{def:aln:superposition:feature}{features} carry that answer; that the same \omterm{def:aln:superposition:feature}{features} carry the other held-out answers is a separate claim, which \cref{lst:aln:transcoders-and-attribution-graphs:read} checked by reading the \omterm{def:aln:superposition:feature}{features} across prompts and \cref{lst:aln:transcoders-and-attribution-graphs:intervene} by intervening on ten.
+
+It shows only what its \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} can represent. The first hop of the world model happens in the embeddings, before any \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder}, and so never appears as a node; computation inside the attention patterns, frozen by construction, does not appear either; what the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} miss is lumped into \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes} with no inputs. Absence from a graph is weak evidence of absence from the model.
+
+Its edges are predictions about interventions, not measurements of them. On the world model, of 1\,005 \omterm{def:aln:superposition:feature}{single-feature} predictions, 9 of those above a quarter of a nat had the wrong sign and the worst was three nats out, mostly because the real norms rescale what the frozen ones hold still.
+
+A graph is therefore best read as a hypothesis generator: it says which \omterm{def:aln:superposition:feature}{features} to read and where to intervene, and the reading and the intervention, not the graph, carry the claim. Chapter~\ref{ch:aln:the-limits-of-interpretability} asks what all these tools, together, can establish about a model.
+
+\begin{dated}{2026-11}{Attribution-graph tools (read, not reproduced)}\label{dat:aln:transcoders-and-attribution-graphs:tools}
+Ameisen and colleagues built their graphs with cross-layer \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} on an 18-layer model and on Claude~3.5 Haiku; in the companion paper, a graph of ``The capital of the state containing Dallas is'' shows the model ``going Dallas $\to$ Texas $\to$ Austin'', with a Texas step that can be ``seen and manipulated''. In May 2025 Anthropic released a library that ``supports the generation of \omterm{def:aln:transcoders-and-attribution-graphs:graph}{attribution graphs} on popular open-weights models'', with ``a frontend hosted by Neuronpedia''; its demonstrations use \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} for Gemma-2 (2B) and Llama 3.2 (1B). The methods and the released \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} change quickly. Read the current versions.
+\end{dated}
+
+\begin{paperfile}{Dunefsky, Chlenski and Nanda, 2024, Transcoders Find Interpretable LLM Feature Circuits}\label{pap:aln:transcoders-and-attribution-graphs:dunefsky}
+\sfield{The problem} SAE \omterm{def:aln:superposition:feature}{features} at two layers are joined by a feed-forward layer whose neurons each mix many \omterm{def:aln:superposition:feature}{features} through a nonlinearity, so a \omterm{def:aln:circuits:circuit}{circuit} through it is either huge or tied to one input.
+\sfield{The key idea} Replace the layer by a wider, sparse layer trained to imitate it, a \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder}; then a \omterm{def:aln:superposition:feature}{feature}'s effect on a later \omterm{def:aln:superposition:feature}{feature} splits into a part that depends on the input (the earlier \omterm{def:aln:superposition:feature}{feature}'s activation) and a part that does not (a product of weights).
+\sfield{The derivation} \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{Transcoders} trained on models of 120M, 410M and 1.4B parameters match SAEs ``in terms of sparsity, \omterm{def:aln:what-interpretability-tries-to-do:faithfulness}{faithfulness}, and \omterm{def:aln:what-interpretability-tries-to-do:interpretability}{human-interpretability}''; \omterm{def:aln:circuits:circuit}{circuits} through them are found from the weights and checked on inputs, including the ``greater-than \omterm{def:aln:circuits:circuit}{circuit}'' of GPT-2 small.
+\sfield{What actually mattered} A sparse stand-in for the layer itself, so that the path from one \omterm{def:aln:superposition:feature}{feature} to another passes through no dense nonlinearity.
+\sfield{What superseded it} Cross-layer \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders}, whose \omterm{def:aln:superposition:feature}{features} write to every later layer, and the \omterm{def:aln:transcoders-and-attribution-graphs:graph}{attribution graphs} built from them (Ameisen et al.\ 2025).
+\sfield{A small reproduction} \Cref{lst:aln:transcoders-and-attribution-graphs:class,lst:aln:transcoders-and-attribution-graphs:tc} train per-layer \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} on the world model, and \cref{lst:aln:transcoders-and-attribution-graphs:replace} runs the model on them alone.
+\end{paperfile}
+
+\begin{paperfile}{Ameisen, Lindsey, Pearce, Gurnee, Turner et al., 2025, Circuit Tracing}\label{pap:aln:transcoders-and-attribution-graphs:ameisen}
+\sfield{The problem} Explain one prediction of a language model as a graph of steps that can be read and tested, without a hand-chosen hypothesis.
+\sfield{The key idea} A \omterm{def:aln:transcoders-and-attribution-graphs:replacement}{local replacement model}: cross-layer \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} in place of the feed-forward layers, attention patterns and normalisation denominators frozen at the prompt, and error terms added so that it reproduces the model's output. In it every edge is linear, and the graph of a prediction is exact.
+\sfield{The derivation} Nodes are embeddings, active \omterm{def:aln:superposition:feature}{features}, \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes} and logits; edges are direct linear attributions; influence sums the normalised path weights, $B = (I - A)^{-1} - I$; pruning keeps the most influential nodes; completeness and replacement scores measure how much runs through \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes}; \omterm{def:aln:superposition:feature}{features} are grouped by hand into supernodes and tested by intervening in the real model.
+\sfield{What actually mattered} Graphs that can be computed for any prompt, with their uncertainty, the \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes}, displayed; and the habit of checking each claimed mechanism by intervention.
+\sfield{What superseded it} Too recent to say. The companion paper, Lindsey et al.\ (2025), applies the method to Claude~3.5 Haiku, and the tools were released for open-weights models (\cref{dat:aln:transcoders-and-attribution-graphs:tools}).
+\sfield{A small reproduction} \Cref{lst:aln:transcoders-and-attribution-graphs:graphcode,lst:aln:transcoders-and-attribution-graphs:influence} build and rank the graph with per-layer \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders}; \cref{lst:aln:transcoders-and-attribution-graphs:frozencode} measures where its edges stop predicting interventions.
+\end{paperfile}
+
+\begin{omsources}
+\item J.~Dunefsky, P.~Chlenski, N.~Nanda, ``Transcoders Find Interpretable LLM Feature Circuits'', 2024, arXiv:2406.11944.
+\item E.~Ameisen, J.~Lindsey, A.~Pearce, W.~Gurnee, N.~L.~Turner, B.~Chen, C.~Citro et al., ``Circuit Tracing: Revealing Computational Graphs in Language Models'', Transformer Circuits Thread, 2025, \url{https://transformer-circuits.pub/2025/attribution-graphs/methods.html}.
+\item J.~Lindsey, W.~Gurnee, E.~Ameisen, B.~Chen, A.~Pearce et al., ``On the Biology of a Large Language Model'', Transformer Circuits Thread, 2025, \url{https://transformer-circuits.pub/2025/attribution-graphs/biology.html}.
+\item M.~Balesni, T.~Korbak, O.~Evans, ``Lessons from Studying Two-Hop Latent Reasoning'', 2025, arXiv:2411.16353.
+\item B.~Wang, X.~Yue, Y.~Su, H.~Sun, ``Grokked Transformers are Implicit Reasoners: A Mechanistic Journey to the Edge of Generalization'', 2024, arXiv:2405.15071.
+\item Anthropic, ``Open-sourcing circuit tracing tools'', 2025,\\ \url{https://www.anthropic.com/research/open-source-circuit-tracing}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:aln:transcoders-and-attribution-graphs:1}
+From \cref{lst:aln:transcoders-and-attribution-graphs:graph,lst:aln:transcoders-and-attribution-graphs:intervene}: \omterm{def:aln:superposition:feature}{feature} 0.127's direct edge to the answer is 1.80, but the graph predicts that turning it off lowers the answer's logit by 2.75. Where does the difference come from? What would the logit be if only the direct edge were removed?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:aln:transcoders-and-attribution-graphs:2}
+A graph has three nodes: an embedding $e$, a \omterm{def:aln:superposition:feature}{feature} $f$ and the answer $a$, with edges $e \to f$ of weight 2, $e \to a$ of weight 1 and $f \to a$ of weight 3. Compute the influence of $e$ and $f$ on $a$ with \texttt{influence}'s rule. Why is the embedding's influence 1 whatever the weights?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:aln:transcoders-and-attribution-graphs:3}
+Explain the node count of \cref{lst:aln:transcoders-and-attribution-graphs:graph}: 8 embeddings, 128 \omterm{def:aln:superposition:feature}{features}, 16 \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes} and one answer. How many targets, and so backward passes, does the graph need? Count the same for BASE, four blocks of \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} with $k = 16$, on a window of 16 tokens.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:aln:transcoders-and-attribution-graphs:4}
+Run \texttt{exercises/sizes.py}: \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} of 32 to 256 \omterm{def:aln:superposition:feature}{features} for the world model. Which size would you choose, and what do the \omterm{def:aln:sparse-autoencoders:dead}{dead features} tell you about the world?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:aln:transcoders-and-attribution-graphs:5}
+Run \texttt{exercises/keep.py}, which prunes the ten held-out graphs at four thresholds. How does the number of \omterm{def:aln:superposition:feature}{features} grow with the threshold? Which threshold would you use to draw a graph, and which to claim a mechanism?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:aln:transcoders-and-attribution-graphs:6}
+Run \texttt{exercises/seen\_held.py}, which compares the graphs of ten people seen in two-hop sentences with ten held out. Do the seen people's answers run through a memorised route the held-out ones lack? What would such a route look like in the graph?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:aln:transcoders-and-attribution-graphs:7}
+Run \texttt{exercises/long.py}, which trains the world model for 8\,000 steps instead of 800 and draws the graph of Tetun's question again. What happens to the held-out questions, and how does the graph change? Relate the answer to Wang and colleagues' memorising and generalising \omterm{def:aln:circuits:circuit}{circuits}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:aln:transcoders-and-attribution-graphs:8}
+Run \texttt{exercises/embedding.py}, which moves Tetun's embedding by a multiple of the difference between the embeddings of Rosas and Nemis. What does the answer do, and what does that say about where the first hop is? Design an intervention on a \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder} \omterm{def:aln:superposition:feature}{feature} that would test the same claim, and say why the graph alone could not.
+\end{exercise}
+
+\section{Problem: Tracing two hops}
+
+\begin{problem}[{Weekend problem --- Tracing two hops}]\label{pb:aln:transcoders-and-attribution-graphs:1}
+One graph is an anecdote. The problem draws ten on the world model and ten on BASE, and compares what they explain. \texttt{exercises/tracing.py} prints, for each graph, the \omterm{def:aln:superposition:feature}{features} kept for 0.8 of the influence, the \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share}, and the effect of turning off the most influential \omterm{def:aln:superposition:feature}{feature}, predicted by the graph and measured in the model.
+
+\medskip\noindent\textbf{Part I --- The world model.}
+\begin{enumerate}
+\item Run the script. Give the median \omterm{def:aln:superposition:feature}{features} kept and the median \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} over the ten held-out questions.
+\item Is the most influential \omterm{def:aln:superposition:feature}{feature} the same kind of \omterm{def:aln:superposition:feature}{feature} in every graph? Use \cref{lst:aln:transcoders-and-attribution-graphs:read} to say what kind.
+\item Compare predicted and measured effects. In how many of the ten do they agree in sign, and within a factor of two?
+\item From \cref{brk:aln:transcoders-and-attribution-graphs:frozen}, what would you change in the measurement to make them agree, and what would that measurement no longer tell you?
+\item Write the two-hop mechanism of the world model in three sentences, citing one number from each of \cref{lst:aln:transcoders-and-attribution-graphs:read,lst:aln:transcoders-and-attribution-graphs:emb,lst:aln:transcoders-and-attribution-graphs:intervene}.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- BASE.}
+\begin{enumerate}[resume]
+\item Give the same two medians for BASE.
+\item How many times more \omterm{def:aln:superposition:feature}{features} does a BASE graph keep, and how many more nodes does it have to choose from?
+\item Compare predicted and measured effects on BASE as in Part~I.
+\item What share of a BASE graph's influence comes from what the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} missed? Compare with the \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders}' \omterm{def:aln:sparse-autoencoders:recovered}{loss recovered} in \cref{lst:aln:transcoders-and-attribution-graphs:base}.
+\item Would you present a pruned BASE graph as ``the mechanism'' of its prediction? What would you print beside it?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Why the difference.}
+\begin{enumerate}[resume]
+\item Give two properties of the world, and two of the world model, that make its graphs small.
+\item BASE's \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} have more \omterm{def:aln:superposition:feature}{features} than the world model's, and more of them on. Does that make the \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} smaller or larger, and why is the effect on \omterm{def:aln:what-interpretability-tries-to-do:interpretability}{interpretability} the opposite?
+\item Ameisen and colleagues report a replacement score of 0.61 with cross-layer \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders} and 0.37 with per-layer ones on one prompt. How is their replacement score related to our \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share}?
+\item Which change to our method would you try first to lower BASE's \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share}: wider \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders}, cross-layer \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoders}, or more training? Give the cost of each.
+\item Is a lower \omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share} enough for a graph to be right? Use the world model's numbers.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item State the \emph{\omterm{def:aln:transcoders-and-attribution-graphs:errorshare}{error share}, world model against BASE}, as two medians with their ranges.
+\item State the predicted-against-measured agreement on the most influential \omterm{def:aln:superposition:feature}{feature}, for each model.
+\item What would the result need to be for a graph of BASE to be used in an audit?
+\item Name one claim about BASE you could still make from its graphs, and how you would test it.
+\item Write the result in two sentences, with numbers, as it would appear in a report.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:aln:transcoders-and-attribution-graphs:1}
+What is a \omterm{def:aln:transcoders-and-attribution-graphs:transcoder}{transcoder}, and how does it differ from a \omterm{def:aln:sparse-autoencoders:sae}{sparse autoencoder}?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:aln:transcoders-and-attribution-graphs:2}
+What are the nodes and edges of an \omterm{def:aln:transcoders-and-attribution-graphs:graph}{attribution graph}, and in what sense is it exact?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:aln:transcoders-and-attribution-graphs:3}
+What does freezing attention patterns and norm scales buy, and what does it cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:aln:transcoders-and-attribution-graphs:4}
+What is an \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error node}, and what would you conclude from a graph whose \omterm{def:aln:transcoders-and-attribution-graphs:graph}{error nodes} carry half the influence?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, safety}]\label{iq:aln:transcoders-and-attribution-graphs:5}
+A graph shows a \omterm{def:aln:superposition:feature}{feature} you have labelled ``capital city'' between the question and the answer. How do you check that the model computes through it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{safety, research}]\label{iq:aln:transcoders-and-attribution-graphs:6}
+Could \omterm{def:aln:transcoders-and-attribution-graphs:graph}{attribution graphs} show that a model is not planning something harmful? What are the limits of such a claim?
+\end{interviewq}

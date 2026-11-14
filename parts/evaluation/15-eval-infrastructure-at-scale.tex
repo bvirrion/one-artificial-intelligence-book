@@ -1,0 +1,298 @@
+\chapter{Eval Infrastructure at Scale}\label{ch:ev:eval-infrastructure-at-scale}
+
+Twelve checkpoints of one fine-tune, forty suites each: 480 numbers, 960 jobs on three worker processes. One worker dies halfway through a shard, and the dashboard shows a score computed from 37 items as if from 50; nothing on it looks wrong. A grader with one wrong word scores every reply 0.25 at every checkpoint, and the row looks like a hard suite. A suite edited mid-run lifts its line by six points, and the run gets the credit.
+
+Chapters 6 and 8 built a harness that runs one suite on one model and records what it did. A training run asks for the same thing hundreds of times: every checkpoint on every suite, on many machines, while training goes on. This chapter is about the machinery around the harness that keeps those numbers whole, traceable and true, and about what it costs.
+
+Evidence tier: a real fine-tune of Book~9's small assistant, its checkpoints scored by real worker processes on generated suites; the faults are injected on purpose, by a worker that exits and a grader with a planted bug. Timings are the laptop's, and the prose quotes them as ratios.
+
+\section{The eval matrix}\label{sec:ev:eval-infrastructure-at-scale:matrix}
+
+\begin{definition}[Eval matrix]\label{def:ev:eval-infrastructure-at-scale:matrix}
+A run's \emph{eval matrix}\index{eval matrix} is the table of scores with one row per suite and one column per checkpoint evaluated, each cell the result of one suite run on one checkpoint. Its size is the number of suites times the number of checkpoints, and every cell must be complete, traceable and comparable along its row.
+\end{definition}
+
+Our run fine-tunes Book~9's small assistant for 1\,200 steps on generated tasks and saves a checkpoint every 100 steps. Our suites are forty small ones of 50 items: a task family, words the model was trained on or new ones, wordings it was trained on or new ones.
+
+\omcodes{code/evaluation/15-eval-infrastructure-at-scale/steps/matrix.py}{14-41}{A new file, \texttt{steps/matrix.py} (lines 14--41): the fine-tune, which saves a checkpoint every 100 steps and is trained once.}\label{lst:ev:eval-infrastructure-at-scale:run}
+
+\omcodes{code/evaluation/15-eval-infrastructure-at-scale/steps/matrix.py}{44-60}{The same file, lines 44--60: forty suites of 50 items, and a checkpoint loaded as a harness model.}\label{lst:ev:eval-infrastructure-at-scale:suites}
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s01_matrix.py}{1}{9}{A new file: the size of the matrix, and five of its suites with their fingerprints.}\label{lst:ev:eval-infrastructure-at-scale:matrix}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s01_matrix.txt}{12 checkpoints by 40 suites: 480 cells, each suite named and fingerprinted.}
+
+\section{Jobs, shards and retries}\label{sec:ev:eval-infrastructure-at-scale:jobs}
+
+A cell is too coarse a unit of work for many machines: a big suite takes long, and a failure loses all of it. The matrix is cut into jobs of one checkpoint, one suite and one shard of 25 items, and worker processes take jobs from a queue. Each record says which checkpoint, suite and shard produced it.
+
+\omcodes{code/evaluation/15-eval-infrastructure-at-scale/steps/jobs.py}{13-38}{A new file, \texttt{steps/jobs.py} (lines 13--38): the jobs; one shard's records, each carrying the model's digest, the suite's fingerprint and the harness version; and the naive writer, which appends each record as soon as it is graded.}\label{lst:ev:eval-infrastructure-at-scale:jobs}
+
+\omcodes{code/evaluation/15-eval-infrastructure-at-scale/steps/jobs.py}{61-82}{The same file, lines 61--82: the runner, which starts the workers, waits for each job to be reported, and gives up after a timeout.}\label{lst:ev:eval-infrastructure-at-scale:evaluate}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,
+  box/.style={draw=black!60,rounded corners=2pt,align=center,inner sep=4pt,minimum height=0.9cm,text width=1.7cm,
+    execute at begin node={\hyphenpenalty=10000}},
+  lab/.style={font=\scriptsize,align=center,above},
+  flow/.style={-{Stealth},thick,omDef},check/.style={-{Stealth},omThm,dashed}]
+\node[box,fill=black!5,text width=1.9cm] (matrix) at (-0.1,0) {matrix: checkpoints $\times$ suites};
+\node[box] (jobs) at (3.1,0) {jobs: cell $\times$ shard, in a queue};
+\node[box] (workers) at (6.2,0) {workers run the harness};
+\node[box] (store) at (9.3,0) {result store: keyed records};
+\node[box,fill=black!5] (dash) at (12.4,0) {dashboard: one number a cell};
+\draw[flow] (matrix) -- (jobs);
+\draw[flow] (jobs) -- (workers);
+\draw[flow] (workers) -- node[lab]{whole\\shards} (store);
+\draw[flow] (store) -- node[lab]{if\\complete} (dash);
+\draw[flow] (store.north) to[bend right=25] node[lab]{missing jobs only} (jobs.north);
+\node[box,text width=2.4cm,draw=omThm] (sent) at (4.65,-2.3) {sentinels: null and oracle on every suite};
+\node[box,text width=2.6cm,draw=omStrat] (prov) at (10.85,-2.3) {provenance: digest, fingerprint, harness};
+\draw[check] (sent.north) -- (jobs.south east);
+\draw[check] (sent.north) -- (workers.south west);
+\draw[check] (prov.north) -- (store.south);
+\draw[check] (prov.north) -- (dash.south);
+\end{tikzpicture}
+
+\omcaption{The machinery around the harness. Follow a cell from the matrix to the dashboard, then the dashed checks back into it. Schematic.}\label{fig:ev:eval-infrastructure-at-scale:pipeline}
+\end{omfigure}
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s02_jobs.py}{1}{11}{A new file: the 960 jobs on one worker and on three.}\label{lst:ev:eval-infrastructure-at-scale:workers}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s02_jobs.txt}{On the laptop, three workers finish the matrix about 2.4 times as fast as one.}
+
+Three workers are not three times as fast: each loads the checkpoints it meets, and the queue and the processes cost something. Now a worker dies. In real runs it is a preempted machine, an out-of-memory kill or a node that loses its disk; here a worker exits halfway through one shard of checkpoint 900.
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s03_kill.py}{1}{21}{A new file: the matrix with one worker killed halfway through a shard; the runner's wait, bounded by a timeout; the dashboard built from whatever records are there.}\label{lst:ev:eval-infrastructure-at-scale:kill}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s03_kill.txt}{959 of 960 jobs reported; the dashboard shows all 480 cells, one of them from 37 items.}
+
+\begin{failure}{hangs}{A runner waiting for a dead worker}\label{brk:ev:eval-infrastructure-at-scale:hang}
+\textbf{Symptom.} The evaluation of a checkpoint never finishes; the queue is empty, no worker is busy, and the runner waits. \textbf{Cause.} The runner waits for every job to be reported, and the worker that took one job died without reporting it; nothing will ever report it. \textbf{Fix.} Never wait without a limit: a timeout on every wait, as in \cref{lst:ev:eval-infrastructure-at-scale:evaluate}, then a check of which jobs are missing, and a retry of those jobs only, with a bounded number of attempts and a growing delay between them, the exponential backoff of Book~8.
+\end{failure}
+
+The timeout ended the wait; it did not make the result whole. The 12 records written before the worker died are in the file, and the dashboard averages them with the other shard as if the cell were complete.
+
+\begin{failure}{wrong}{A killed worker's partial shard averaged in as a full suite}\label{brk:ev:eval-infrastructure-at-scale:partial}
+\textbf{Symptom.} One cell of the dashboard reads 0.514, a dip from its neighbours that looks like the noise of a 50-item suite; the right value is 0.620. \textbf{Cause.} The writer appended each record as it was graded; the worker died after half a shard, and the aggregator averaged the 37 records it found. Nothing in the number says that 13 items are missing. \textbf{Fix.} Write a shard whole or not at all, by writing to a temporary file and renaming it. Before aggregating, check that every expected shard is there with every item, run again only what is missing, and show any incomplete cell as incomplete.
+\end{failure}
+
+\omcodes{code/evaluation/15-eval-infrastructure-at-scale/steps/jobs.py}{41-58}{The same file, lines 41--58: the atomic writer, which renames a complete shard into place, and the worker loop.}\label{lst:ev:eval-infrastructure-at-scale:atomic}
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s04_atomic.py}{1}{25}{A new file: the same kill with the atomic writer; the missing shard found by name and run again; every cell checked for its 50 items.}\label{lst:ev:eval-infrastructure-at-scale:atomic-run}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s04_atomic.txt}{The missing shard is found, run again, and the cell reads 0.620 from 50 items.}
+
+A rename within one file system is atomic: a reader sees the old name absent or the whole new file, never half of it. The dead worker's temporary file stays behind with half a shard in it, and the aggregator ignores it because it reads only files named as complete shards.
+
+\section{Results you can trace}\label{sec:ev:eval-infrastructure-at-scale:store}
+
+Files of shards are enough for one run. Over many runs and months, the questions change: has this checkpoint already been scored on this suite, by this harness? Where does the number on the dashboard come from?
+
+\begin{definition}[Result store]\label{def:ev:eval-infrastructure-at-scale:store}
+A \emph{result store}\index{result store} is a database of graded records, one per item, keyed by everything that determines the record: the model's weights digest, the suite's fingerprint, the harness version and the item. A job whose records are all present under that key is not run again; a change to any part of the key makes the old records irrelevant without deleting them.
+\end{definition}
+
+\omcodes{code/evaluation/15-eval-infrastructure-at-scale/steps/store.py}{10-45}{A new file, \texttt{steps/store.py} (lines 10--45): the table and its key; complete shards read in, one transaction each; the jobs whose records are missing; the dashboard as a query.}\label{lst:ev:eval-infrastructure-at-scale:store}
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s05_store.py}{1}{21}{A new file: the matrix run twice through the store; then one suite given a new version, and the harness a new version.}\label{lst:ev:eval-infrastructure-at-scale:store-run}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s05_store.txt}{The second pass runs nothing. A new version of one suite asks for its 24 jobs; a new harness version asks for all 960.}
+
+The store makes reruns cheap and makes them correct at the same time: a job is skipped only when the same weights, the same \omterm{def:ev:what-evaluation-is-for:eval}{eval} and the same harness produced its records. Chapter~6's \omterm{def:ev:eval-harnesses:cache}{eval cache} keyed replies; the store keys graded results, and a changed grader changes the suite's fingerprint, so it is regraded rather than reused.
+
+\begin{definition}[Score provenance]\label{def:ev:eval-infrastructure-at-scale:provenance}
+A score's \emph{provenance}\index{score provenance} is the chain from the reported number back to everything that produced it: the item-level records it averages, the weights digest and checkpoint file, the suite's fingerprint with its items, grader, format and decoding, and the harness version. A score has provenance when every link can be followed from the number itself.
+\end{definition}
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s06_provenance.py}{1}{31}{A new file: one number on the dashboard traced to its records, its checkpoint file and its suite, with three of the items it got wrong.}\label{lst:ev:eval-infrastructure-at-scale:provenance}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s06_provenance.txt}{The 0.620 at checkpoint 900 is 50 records, one weights digest, one suite fingerprint, harness version 1; and the wrong sums are off by one or two.}
+
+Book~8, chapter~22's experiment tracker gives a training run its lineage; \omterm{def:ev:eval-infrastructure-at-scale:provenance}{provenance} does the same for each score. The test of it is practical: from a number in a report, can someone reach the replies it averages in one query? Here they can, and the replies show the kind of error at a glance: sums off by one or two.
+
+\section{Sentinels: evals that test the evals}\label{sec:ev:eval-infrastructure-at-scale:sentinels}
+
+Every check so far protects the plumbing. A suite can also be wrong in itself. A grader scores four things a quarter each: the right answer, one line, no spaces at the ends, lower case. One word is wrong in it.
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s07_broken_eval.py}{1}{18}{A new file: a 41st suite graded by four checks, and the same items graded by exact match, at every checkpoint.}\label{lst:ev:eval-infrastructure-at-scale:broken}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s07_broken_eval.txt}{The four-check suite reads 0.25 at every checkpoint; the same items by exact match climb from 0.46 to 0.62.}
+
+\begin{failure}{wrong}{A broken grader returning a constant that looks like a score}\label{brk:ev:eval-infrastructure-at-scale:constant}
+\textbf{Symptom.} A suite scores 0.25 at every checkpoint for a week. It looks like a hard suite on which the run makes no progress, and no one looks closer. \textbf{Cause.} The grader returns \texttt{any(checks) / 4} where \texttt{sum(checks) / 4} was meant: every reply on one line, including an empty one, gets exactly 0.25. \textbf{Fix.} Run sentinel models on every suite before its results count, and after every change to it: a null model must score at the suite's floor and an oracle at its ceiling. Treat a row that does not move at all across checkpoints as suspect.
+\end{failure}
+
+\begin{definition}[Sentinel eval]\label{def:ev:eval-infrastructure-at-scale:sentinel}
+A \emph{sentinel eval}\index{sentinel eval} runs a suite on models whose scores are known in advance, such as a null model that answers nothing and an oracle that answers the key, and fails the suite when either score is not what it must be. It tests the \omterm{def:ev:what-evaluation-is-for:eval}{eval}, not a model, and runs with every suite and after every change to one.
+\end{definition}
+
+\omcodes{code/evaluation/15-eval-infrastructure-at-scale/steps/graders.py}{9-33}{A new file, \texttt{steps/graders.py} (lines 9--33): the four checks with the bug, and as meant; the suite; the null model and the oracle, built from the suite's own key.}\label{lst:ev:eval-infrastructure-at-scale:checks}
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s08_sentinels.py}{1}{12}{A new file: the null and the oracle on all 41 suites, and the suites that fail.}\label{lst:ev:eval-infrastructure-at-scale:sentinels}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s08_sentinels.txt}{One suite fails: the null model and the oracle both score 0.25 on it.}
+
+The null and oracle policies are Book~9, chapter~19's, used here to check the instrument rather than the policy. They cost almost nothing, since neither runs a network, and they catch a whole class of grader bugs: any grader that cannot tell the key from silence. They do not catch a grader that is too lenient in a way both pass, such as one that accepts any reply containing the answer; exercise~7 adds a third sentinel for that.
+
+\section{Dashboards that do not lie}\label{sec:ev:eval-infrastructure-at-scale:dashboards}
+
+A dashboard draws one line per suite name. Names outlive their contents: someone fixes a typo in a suite's file, regenerates its items or changes its grader, and keeps the name.
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s09_drift.py}{1}{23}{A new file: suite 1 rewritten with new words after checkpoint 600 under the same name; its line on the dashboard, and the fingerprint that changes under it.}\label{lst:ev:eval-infrastructure-at-scale:drift}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s09_drift.txt}{The line steps up from about 0.90 to 0.96 and above at checkpoint 700; the fingerprint changes at the same point.}
+
+\begin{failure}{wrong}{A suite edited mid-run, compared across checkpoints as if unchanged}\label{brk:ev:eval-infrastructure-at-scale:drift}
+\textbf{Symptom.} A suite's line jumps between two checkpoints and stays there; the run is credited with progress, or blamed for a regression. \textbf{Cause.} The suite's items changed under the same name, so the two halves of the line measure different \omterm{def:ev:what-evaluation-is-for:eval}{evals}. \textbf{Fix.} Key every result by the suite's fingerprint, not its name; draw a break in the line where the fingerprint changes; and re-score at least one earlier checkpoint on the new version, a bridge, so the two halves can be joined.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=11cm,enlargelimits=false,
+  xmin=-0.5,xmax=11.5,ymin=-0.5,ymax=40.5,y dir=reverse,
+  xtick={0,1,2,3,4,5,6,7,8,9,10,11},xticklabels={100,200,300,400,500,600,700,800,900,1000,1100,1200},
+  xticklabel style={font=\scriptsize,rotate=60,anchor=east},ytick={0,10,20,30,40},
+  xlabel={checkpoint (step)},ylabel={suite},
+  colormap={om}{color=(white) color=(omDef!60) color=(omDef)},colorbar,
+  colorbar style={width=0.25cm,font=\scriptsize},point meta min=0,point meta max=1,
+  tick label style={font=\small},label style={font=\small},table/col sep=comma]
+\addplot[matrix plot*,mesh/cols=12,point meta=explicit] table[x=x,y=y,meta=score]{figdata/evaluation/15-eval-infrastructure-at-scale/heatmap.csv};
+\draw[omThm,very thick] (axis cs:-0.5,39.5) rectangle (axis cs:11.5,40.5);
+\draw[omThm,very thick] (axis cs:7.5,27.5) rectangle (axis cs:8.5,28.5);
+\node[omThm,font=\scriptsize,anchor=west,fill=white,inner sep=1pt] at (axis cs:0,38.6) {row 40: the broken grader};
+\node[omThm,font=\scriptsize,anchor=east,fill=white,inner sep=1pt] at (axis cs:7.4,28) {partial shard};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The matrix as the naive runner left it, with the broken suite as row 40. Find the two marked cells and decide whether you would have noticed them unmarked. Data: \texttt{fig\_ch15.py}.}\label{fig:ev:eval-infrastructure-at-scale:heatmap}
+\end{omfigure}
+
+\Cref{fig:ev:eval-infrastructure-at-scale:heatmap} is the dashboard a team would look at. The broken row is a band of the same pale blue, like several honest suites the small model cannot do; the partial cell is a little lighter than its neighbours, as noisy cells often are. Neither looks like a fault. What exposes them is not the picture but the checks behind it: a count of items per cell, a sentinel per suite, a fingerprint per point. A dashboard that does not lie shows the count, marks incomplete cells and breaks lines at a fingerprint change, so that what it cannot vouch for looks different from what it can.
+
+\begin{dated}{2026-11}{What two public \omterm{def:ev:what-evaluation-is-for:eval}{eval} frameworks record per result}\label{dat:ev:eval-infrastructure-at-scale:logs}
+Inspect, the UK AI Security Institute's framework, writes one log per \omterm{def:ev:what-evaluation-is-for:eval}{eval} run with its status (started, success or error), the \omterm{def:ev:what-evaluation-is-for:eval}{eval}'s task and model, the plan of solvers and generation settings, aggregate results, token usage, any error with its traceback, and every sample's input, output, target and score; since version 0.3.46 the default format is a binary \texttt{.eval} file. EleutherAI's lm-evaluation-harness writes results to a path given by \texttt{-{}-output\_path}, saves every model input and output with \texttt{-{}-log\_samples}, and can cache model responses in SQLite with \texttt{-{}-use\_cache}.
+\end{dated}
+
+\section{Cost and cadence}\label{sec:ev:eval-infrastructure-at-scale:cost}
+
+Every checkpoint evaluated costs machine time that training does not get. How often to run the full matrix is a trade between that cost and how long a regression goes unseen. A cheap signal, a few suites run at every checkpoint, can shorten the wait if it agrees with the full matrix; Book~6, chapter~16 used one during training.
+
+\omcode{code/evaluation/15-eval-infrastructure-at-scale/steps/s10_cost.py}{1}{33}{A new file: 100 training steps timed against the evaluation of one checkpoint, on 40 suites and on 4; the cheap signal's agreement with the full matrix; the \omterm{def:ev:what-evaluation-is-for:eval}{eval} share of training for each cadence.}\label{lst:ev:eval-infrastructure-at-scale:cost}
+\omoutput{code/evaluation/15-eval-infrastructure-at-scale/outputs/s10_cost.txt}{On the laptop, scoring one checkpoint on 40 suites takes about as long as the 100 training steps before it; four suites take about a tenth of that, and follow the full matrix with $r = 0.84$.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.6cm,xmin=-0.5,xmax=11.5,ymin=0,ymax=1.2,
+  xtick={0,1,2,3,5,11},xlabel={checkpoints before the full matrix sees a regression},
+  ylabel={eval time / training time},grid=major,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.98,0.98)},anchor=north east,draw=none,fill=none}]
+\addplot[omDef,thick,mark=*] table[x=delay,y=full]{figdata/evaluation/15-eval-infrastructure-at-scale/cadence.csv};
+\addplot[omStrat,thick,mark=square*] table[x=delay,y=cheap]{figdata/evaluation/15-eval-infrastructure-at-scale/cadence.csv};
+\legend{full matrix every $k$ checkpoints,the same plus the cheap signal at each}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The \omterm{def:ev:what-evaluation-is-for:eval}{eval} share of training against the worst-case wait for the full matrix, for $k$ from 1 to 12. Pick the point your budget allows and read off the wait. Data: \texttt{fig\_ch15.py}, from \cref{lst:ev:eval-infrastructure-at-scale:cost}.}\label{fig:ev:eval-infrastructure-at-scale:cadence}
+\end{omfigure}
+
+On this toy, evaluation costs as much as training, because the model is tiny and its steps are cheap; in a large pretraining run a training step costs far more than scoring an item, and the share is much smaller, but the shape of \cref{fig:ev:eval-infrastructure-at-scale:cadence} is the same. The cheap signal adds a fixed cost at every checkpoint and buys a wait of zero for regressions it can see: a large one, not a small one, since four suites carry a tenth of the items and their interval is wider (exercise~5). The usual design follows: a cheap signal at every checkpoint for gross failures, the full matrix at a cadence the budget allows, and every checkpoint saved, so that a suspicious point can be scored in full afterwards. Book~10, chapter~18's service levels give the language for the result: a stated delay within which a regression of a stated size is seen.
+
+\begin{omsources}
+\item UK AI Security Institute, ``Inspect: Log files'', documentation, accessed 2026-11-14.
+\item EleutherAI, ``lm-evaluation-harness: interface'', documentation, accessed 2026-11-14.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:ev:eval-infrastructure-at-scale:1}
+From \cref{lst:ev:eval-infrastructure-at-scale:workers}, what is the speed-up of three workers over one? Name two costs that keep it below three, and say which of them grows with the number of checkpoints.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:ev:eval-infrastructure-at-scale:2}
+The partial cell read 0.514 and the true value is 0.620. What is the standard error of a 50-item score near 0.62? Would a reader of the dashboard have taken the dip for a fault?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:ev:eval-infrastructure-at-scale:3}
+From \cref{lst:ev:eval-infrastructure-at-scale:cost}, which cadences keep the \omterm{def:ev:what-evaluation-is-for:eval}{eval} share under 30\% with and without the cheap signal? What is the worst wait for the full matrix in each case?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ev:eval-infrastructure-at-scale:4}
+Run \texttt{exercises/fixed\_sentinel.py}: the sentinels on the four-check suite with the bug and as meant. The fixed grader gives the null model 0.75. Is that a bug? What floor should the suite declare, and what does the result say about grading format and correctness in one number?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ev:eval-infrastructure-at-scale:5}
+Run \texttt{exercises/planted.py}: checkpoint 800 perturbed with noise of 0.15 and 0.3 of each weight tensor's standard deviation, scored on the full matrix and on the cheap signal. Which regression does each see, judged by intervals against the neighbouring checkpoints?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ev:eval-infrastructure-at-scale:6}
+Run \texttt{exercises/rerun\_append.py}: the killed job run again with the naive writer into the same file. How many records does the cell hold, how many items twice, and what is its mean? What in the store of \cref{lst:ev:eval-infrastructure-at-scale:store} prevents this?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:ev:eval-infrastructure-at-scale:7}
+Run \texttt{exercises/babble.py}: one suite graded by exact match and by \texttt{contains}, under the null and oracle sentinels and under a model that says the answer and much more. Which grader passes the two sentinels and still fails the third? Propose a set of sentinels for a suite graded by a model.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:ev:eval-infrastructure-at-scale:8}
+Run \texttt{exercises/bridge.py}: the jump of \cref{lst:ev:eval-infrastructure-at-scale:drift} as a difference of two windows, and checkpoints 500 to 700 scored on both versions of the suite. How much of the jump is the edit? Why is the windows' interval, which excludes zero, not evidence that the model improved?
+\end{exercise}
+
+\section{Problem: An eval budget for a run}
+
+\begin{problem}[{Weekend problem --- An eval budget for a run}]\label{pb:ev:eval-infrastructure-at-scale:1}
+A team must fix the \omterm{def:ev:what-evaluation-is-for:eval}{eval} plan for a run: which suites at which cadence, at what cost, and what it guarantees. The budget is 40\% of training time on this toy. Use the chapter's outputs and \texttt{exercises/planted.py}.
+
+\medskip\noindent\textbf{Part I --- What a cell costs.}
+\begin{enumerate}
+\item From \cref{lst:ev:eval-infrastructure-at-scale:cost}, give the ratio of one checkpoint's full evaluation to 100 training steps, and the cheap signal's share of it.
+\item How many items does the cheap signal score per checkpoint, and the full matrix?
+\item What would change in these ratios for a model a thousand times larger, trained for the same number of steps between checkpoints?
+\item Why does the store make a rerun of the whole matrix after a crash cost only the missing jobs?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- What the cheap signal sees.}
+\begin{enumerate}[resume]
+\item Give the cheap signal's correlation with the full matrix across checkpoints.
+\item From \texttt{planted.py}, give the full and cheap scores at checkpoint 800 without noise and with noise 0.15 and 0.3, with intervals.
+\item With the rule ``seen when the score lies below the lower ends of both neighbours' intervals'', which regression does each signal see?
+\item What is the smallest drop the cheap signal can see by that rule, roughly?
+\item Why is the correlation not enough to choose a cheap signal?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Whether the numbers can be trusted.}
+\begin{enumerate}[resume]
+\item List the checks the plan runs on every result before it reaches the dashboard.
+\item Which of them would have caught each of the chapter's three faults?
+\item What does a sentinel cost compared with a suite, and when must it run?
+\item Name a fault none of these checks catches.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The plan.}
+\begin{enumerate}[resume]
+\item Give the \omterm{def:ev:what-evaluation-is-for:eval}{eval} share of the cheap signal at every checkpoint plus the full matrix every $k$, for each $k$ of \cref{lst:ev:eval-infrastructure-at-scale:cost}.
+\item Which $k$ is the most frequent that fits the budget?
+\item Within how many checkpoints is the 0.3 regression seen under it, and the 0.15 one?
+\item What must be kept so that a suspicious checkpoint can be scored in full later?
+\item Write the plan in three lines: suites, cadence, checks.
+\item What would you change if the budget fell to 20\%?
+\item State \emph{the cadence and suite set that keep \omterm{def:ev:what-evaluation-is-for:eval}{eval} cost within the budget while catching a planted regression within a stated number of checkpoints}, with the cost and the two delays.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{evals, infra}]\label{iq:ev:eval-infrastructure-at-scale:1}
+How do you know an \omterm{def:ev:what-evaluation-is-for:eval}{eval} is broken rather than hard?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, pretraining}]\label{iq:ev:eval-infrastructure-at-scale:2}
+\omterm{def:ev:what-evaluation-is-for:eval}{Eval} jobs on preemptible machines sometimes die. How do you keep the results correct?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals, infra}]\label{iq:ev:eval-infrastructure-at-scale:3}
+What would you key cached \omterm{def:ev:what-evaluation-is-for:eval}{eval} results on, and why not the model's name and the suite's name?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals, pretraining}]\label{iq:ev:eval-infrastructure-at-scale:4}
+A \omterm{def:ev:designing-a-benchmark:benchmark}{benchmark}'s line on the training dashboard jumped overnight. Walk through how you find out why.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, evals}]\label{iq:ev:eval-infrastructure-at-scale:5}
+How often should a pretraining run's checkpoints be evaluated, and on what?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, evals}]\label{iq:ev:eval-infrastructure-at-scale:6}
+Design the \omterm{def:ev:what-evaluation-is-for:eval}{eval} infrastructure for a lab that trains several large models at once and evaluates every checkpoint on a hundred suites.
+\end{interviewq}

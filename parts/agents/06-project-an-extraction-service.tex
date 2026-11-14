@@ -1,0 +1,321 @@
+\chapter{Project: An Extraction Service}\label{ch:ag:project-an-extraction-service}
+
+A freight desk receives shipping documents in every shape: forwarded e-mails, scanned tables with misread letters, letters, labels, and, after the service ships, invoices and chat messages nobody showed its builders. The desk wants eight fields from each into a record a program can trust. This chapter builds that service from the ground up, with the tools of the last five chapters: data with labels, a baseline that is not a model, a model of our own, the checks and the repair of chapter~4, the eval and the gate of chapter~5, and an error analysis. The rule of the project is the one of chapter~5: no change reaches the service unless the eval says it is better.
+
+The documents are generated, and the formats are invented, ours. The generator knows the record behind every document, so every label is right, and it writes the mess on purpose: misread characters, a long forwarded history, the same date in three formats. The model is EXTRACTOR, a small character-level transformer trained from scratch in this chapter on the generated documents, the first model of this book that is a real model rather than a stand-in. Its answers are real runs: nothing in its replies is set by a knob, and a different seed or a different library version would move its digits. Evidence tiers: the generator, the regular expressions and the gate's arithmetic are exact; everything EXTRACTOR answers is measured, on this machine, from a cached training run.
+
+\section{The goal and the acceptance test}
+
+The service takes a document's text and returns a record of eight fields: the shipment number, the origin and destination cities, the date of shipping, the weight in kilograms, the number of pieces, the carrier and the service level. A record that fails the schema is not returned; the service says it could not read the document instead, and a person reads it.
+
+Before writing any code, the project fixes how it will be judged.
+
+\begin{definition}[Field-level accuracy]\label{def:ag:project-an-extraction-service:fieldacc}
+The \emph{field-level accuracy}\index{field-level accuracy} of an extractor on a set of documents is the share of (document, field) pairs whose extracted value equals the labelled value exactly; a field the extractor leaves empty counts as wrong. It is reported per field, and averaged over the fields as the score of a document, the share of its fields that are right.
+\end{definition}
+
+\omterm{def:ag:project-an-extraction-service:fieldacc}{Field-level accuracy} is the precision and recall of Book~2, chapter~9 collapsed into one number by a choice: every document has every field, so a missing value is simply a wrong one. It is stricter than it looks. A date of 2026-04-03 for a shipment of 2026-03-04 is wrong, however close the digits.
+
+The acceptance test is in three parts. The service is scored on a dev set of the families it was built on, and on a test set that adds two families it never saw; the lower end of each 95\,\% interval must be at least 0.95 on dev and on the seen families of test, and at least 0.90 on the new ones. The gate of chapter~5 judges every change on a third set, and a change ships only if it costs at most one point of \omterm{def:ag:project-an-extraction-service:fieldacc}{field-level accuracy}. And the service publishes what it cannot do: the documents it refuses and the errors it still makes, with their rates. \Cref{fig:ag:project-an-extraction-service:service} is the plan.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}[font=\small,>=stealth,scale=0.84,transform shape,
+  stage/.style={draw,rounded corners=2pt,align=center,minimum height=0.95cm,minimum width=2.2cm,fill=omDef!8},
+  side/.style={draw,rounded corners=2pt,align=center,minimum height=0.95cm,minimum width=2.2cm,fill=omMeth!12},
+  note/.style={align=center,font=\footnotesize,text width=2.3cm}]
+\node[side] (g) at (0,2.3) {generator\\\texttt{docs.py}};
+\node[stage] (w) at (0,0) {window\\check};
+\node[stage] (x) at (3.3,0) {EXTRACTOR\\8 questions};
+\node[stage] (v) at (6.6,0) {schema and\\semantic};
+\node[stage] (r) at (10.3,0) {repair\\up to 3 rounds};
+\node[side] (out) at (13.6,0) {record\\or refusal};
+\node[side] (h) at (6.6,2.3) {harness: field-level\\accuracy, intervals};
+\node[side] (gate) at (13.6,2.3) {gate\\margin 1 point};
+\draw[->] (g) -- node[left,font=\footnotesize]{document} (w);
+\draw[->] (w) -- (x); \draw[->] (x) -- (v); \draw[->] (v) -- node[above,font=\footnotesize]{invalid} (r);
+\draw[->] (r.north) -- ++(0,0.5) -| node[pos=0.25,above,font=\footnotesize]{fields named by the checks} (x.north);
+\draw[->] (v.south) -- ++(0,-0.5) -| node[pos=0.25,below,font=\footnotesize]{valid} (out.south);
+\draw[->] (g) -- node[above,font=\footnotesize]{labels} (h);
+\draw[->] (h) -- node[above,font=\footnotesize]{paired} (gate);
+\draw[->,dashed] (gate.south) -- node[right,font=\footnotesize]{ships or not} (out.north);
+\end{tikzpicture}
+
+\omcaption{The service and its test. A document passes the window check, EXTRACTOR answers its eight fields one at a time, the record is checked, and a record that fails is repaired by asking again for the fields the checks named. The generator gives every document its label, the harness scores the records, and the gate decides whether a change ships.}\label{fig:ag:project-an-extraction-service:service}
+\end{omfigure}
+
+\section{Stage 1: data with labels}
+
+\Cref{lst:ag:project-an-extraction-service:docs} draws a record and writes it as one of six families of document. Each family has its own way of writing the same eight fields, and its own mess. E-mails write the date day first with slashes, and a few carry a long forwarded thread. Tables are scanned, and the scanner misreads a character it knows how to misread four times in a hundred: an O as a zero, an S as a five. Letters spell the month out. Labels write cities in capitals and the service as a three-letter code. Invoices, one of the two families the service meets only after shipping, write the date month first with slashes; chats write everything in lower case.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/docs.py}{1}{31}{A new file, \texttt{docs.py}: the generator's knobs, a record drawn at random, and the scanner.}\label{lst:ag:project-an-extraction-service:docs}
+\omcode{code/agents/06-project-an-extraction-service/steps/docs.py}{34}{61}{Add to \texttt{docs.py}: the six families of document, each writing the same record its own way.}\label{lst:ag:project-an-extraction-service:render}
+
+The label is the record the document was written from, so it is right by construction. Real labelled data are not: someone read each document and typed the fields, and some of what they typed is wrong. The generator also decides which documents are hard, which a real collection does not tell anyone; the error analysis at the end of the chapter uses that knowledge, and a real project would have to recover it by reading.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/docs.py}{64}{77}{Add to \texttt{docs.py}: \texttt{documents}, seeded per document, and the three splits.}\label{lst:ag:project-an-extraction-service:splits}
+
+The splits are by family, the group leakage of Book~2, chapter~10 taken seriously. Train and dev hold only the four families the builders have; test adds the two new ones. A test set drawn from the training families would measure how well the service reads the documents it was built for, and say nothing about the invoices.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/s01_generate.py}{1}{20}{A new file: one record written by each family, and the three splits.}\label{lst:ag:project-an-extraction-service:generate}
+\omoutput{code/agents/06-project-an-extraction-service/outputs/s01_generate.txt}{Exact: one record, six documents; 8\,000 training documents and 500 dev from four families, 500 test from six, 163 of them invoices and chats; the longest test document has 280 characters.}
+
+The invoice writes 11/30/2026 for a shipment of 30 November. An e-mail writes the same day as 30/11/2026. Where the day is above 12 the order is plain, but on 3 April an e-mail writes 03/04/2026 and an invoice writes 04/03/2026, and a reader who does not know which family wrote the document cannot tell.
+
+\section{Stage 2: a baseline that is not a model}
+
+Before training anything, the project writes the simplest thing that could work: one regular expression per field, written by reading the four training families (\cref{lst:ag:project-an-extraction-service:regex}). It is a baseline in two senses. Any model must beat it to be worth its cost, and it shows where the difficulty is.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/patterns.py}{1}{15}{A new file, \texttt{patterns.py}: a list of patterns per field, and the dates in three formats.}\label{lst:ag:project-an-extraction-service:regex}
+\omcode{code/agents/06-project-an-extraction-service/steps/patterns.py}{18}{49}{Add to \texttt{patterns.py}: the first pattern that matches gives the field; the carrier and the service are found among the words.}\label{lst:ag:project-an-extraction-service:find}
+
+\omcode{code/agents/06-project-an-extraction-service/steps/s02_baseline.py}{1}{27}{A new file: \omterm{def:ag:project-an-extraction-service:fieldacc}{field-level accuracy}, a table of it by field, and the regular expressions on dev and on the two halves of test.}\label{lst:ag:project-an-extraction-service:baseline}
+\omoutput{code/agents/06-project-an-extraction-service/outputs/s02_baseline.txt}{Exact: the regular expressions score 0.955 on dev and 0.957 on the seen families of test, and 0.568 on the new ones.}
+
+The regular expressions are good where they were written to be good. The one field they miss on dev is pieces, at 0.748, and the miss is a bug anyone could make: the label writes \texttt{33 PCS 575 KG}, and the table's pattern \verb|PCS (\d+)|, tried before the label's, reads the weight that follows (\cref{exo:ag:project-an-extraction-service:1}). On the new families the baseline falls to 0.568. No pattern matches the invoice's \texttt{Bern-Lima} or the chat's lower-case \texttt{sh-16193}, and the invoice's month-first dates come out as days that do not exist, or as the wrong day. The weight, the carrier and the service survive, because their patterns look for a word or a unit, not for a layout.
+
+\section{Stage 3: a model of our own}
+
+EXTRACTOR is the GPT of Book~5, chapter~8, \texttt{lab.gpt}, with three layers of width 96 and four heads, 377\,760 parameters, reading characters (\cref{lst:ag:project-an-extraction-service:extractor}). It is asked one field at a time: the document, a newline, the field's name and a colon, and it writes the value and a newline. Trained on the training families, it learns where each family writes each field. It has no prior knowledge of language: it knows only what 8\,000 documents taught it.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/extractor.py}{12}{34}{A new file, \texttt{extractor.py}: 97 characters, a window of 256 positions with 16 kept for the answer, the training configuration, the prompt for one field, and the training set: the documents that fit.}\label{lst:ag:project-an-extraction-service:extractor}
+
+Training is supervised fine-tuning in its plainest form (Book~9, chapter~2), here from random weights: the loss is on the answer's characters only (\cref{lst:ag:project-an-extraction-service:train}). Each step draws 32 documents and one field for each.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/extractor.py}{51}{73}{Add to \texttt{extractor.py}: 5\,000 steps of AdamW with a warm-up and a linear decay; the targets are $-100$, ignored, everywhere but on the answer.}\label{lst:ag:project-an-extraction-service:train}
+
+The run takes about 19 minutes on one core, so it happens once per configuration: \texttt{load} fingerprints the configuration with the source of \texttt{extractor.py} and \texttt{docs.py}, runs the training as a separate pinned process the first time, and reads the weights from the cache after that. Changing a knob of the generator is a new model; reading this chapter twice is not.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/extractor.py}{98}{129}{Add to \texttt{extractor.py}: \texttt{extract}, which asks every field of every document, greedily at temperature 0, with the log-probability of each answer; prompts of one length share a batch.}\label{lst:ag:project-an-extraction-service:extract}
+
+\texttt{lab.gpt} learns one vector per position, so a batch cannot be padded on the left: a prompt moved to later positions is a different prompt. \texttt{extract} batches only prompts of the same length, which costs speed and nothing else. The answers are cached by the service, keyed by the training run and the documents, in \texttt{service.ask}.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/s03_model.py}{1}{17}{A new file: load EXTRACTOR, ask it the eight fields of the first dev document, then give it the longest document of the test set.}\label{lst:ag:project-an-extraction-service:model}
+
+\begin{failure}{crashes}{A document longer than the window}\label{brk:ag:project-an-extraction-service:window}
+\omoutput{code/agents/06-project-an-extraction-service/outputs/s03_model.txt}{Measured: the loss falls from 2.134 to 0.003; the label's eight fields come back right, each with a log-probability near zero; the 280-character e-mail raises an \texttt{IndexError} inside the position table.}
+The model has 256 learned positions, and the e-mail with a forwarded thread needs 280 for itself and more for the question. The embedding lookup for position 256 does not exist, and PyTorch says so in the vocabulary of embeddings, not of documents: \texttt{index out of range in self}. A model with rotary positions would not crash here. It would read positions it never trained on, and its answers would be worse without a word of warning, which is harder to find. Either way, the length of a document is an input the service must check before the model sees it. The window is the model's, and the service is where it is enforced.
+\end{failure}
+
+The training set left out the 68 training documents that do not fit, so EXTRACTOR never saw an e-mail with a long thread; the longest document it trained on has 113 characters. A check in front of the model can refuse a document that does not fit, or cut it to fit. Cutting looks safe here, since the fields are at the top of the e-mail and the thread is at the end. It is not (\cref{exo:ag:project-an-extraction-service:3}): cut to the 227 characters the window allows, the six long e-mails get no field right, and the model answers \texttt{2020202020202020} for a shipment number with a log-probability of $-0.14$, as sure of itself as it is of a right answer on a hard document. Positions the training never filled are inside the window and still untrained. The window a model can be trusted with is the one its training data filled.
+
+\section{Stage 4: validation and repair}
+
+The service wraps EXTRACTOR in three stages (\cref{lst:ag:project-an-extraction-service:checks}). A window check refuses a document that does not fit. The answers become a record, validated with the schema of chapter~4 and two \omterm{def:ag:structured-outputs:semantic}{semantic checks}: the date must be a real day, and the origin and destination two different cities. A record that fails is repaired.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/service.py}{11}{32}{A new file, \texttt{service.py}: the record's schema, with cities and carriers as enumerations, and the checks.}\label{lst:ag:project-an-extraction-service:checks}
+
+Chapter~4's \omterm{def:ag:structured-outputs:repair}{repair loop} sent the errors back to the writer. EXTRACTOR cannot read an error message: it was trained on documents and field names, and nothing else. Its repair is the one a small model allows (\cref{lst:ag:project-an-extraction-service:serve}): ask again, sampling at temperature 0.8, for the fields the checks named, up to three rounds, and keep the first record that passes.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/service.py}{57}{73}{Add to \texttt{service.py}: \texttt{serve}, the window check, the checks and the repair; every answer comes from \texttt{ask}, which caches it.}\label{lst:ag:project-an-extraction-service:serve}
+
+\omcodes{code/agents/06-project-an-extraction-service/steps/s04_validate.py}{1-4,24-37}{In the file of \cref{lst:ag:project-an-extraction-service:baseline}: replace the regular expressions with the service; serve dev and test, count each status, and tabulate the served records, a refused document with no field right.}\label{lst:ag:project-an-extraction-service:validate}
+\omoutput{code/agents/06-project-an-extraction-service/outputs/s04_validate.txt}{Measured: on dev, 491 records pass, one is repaired, five stay invalid and three documents are too long; the service scores 0.980 on dev and 0.983 on the seen families of test, and 0.026 on the new ones, where 125 of 163 documents stay invalid.}
+
+On the families it was trained on, the service beats the regular expressions on the mean, 0.980 against 0.955, mostly on pieces, where the patterns read the weight. On the shipment, the date and the weight, where the patterns are exact, it is a little below them: a refused document has no field right, and eight of the 500 dev documents are refused, three too long and five invalid. Fifteen of its other wrong dates on dev are letters, which write the day without a leading zero, and the model gets the day's digits wrong: 2026-10-22 for 2 October, 2026-06-07 for 17 June.
+
+On the new families the service collapses to 0.026, more than twenty times below the regular expressions. EXTRACTOR has never seen a document start with ``Invoice 930 for SH-32187'', and it answers SH-93004, which starts with the invoice's number, 930. On a chat, all in lower case, it writes \texttt{Seiga} for a shipment number and \texttt{Rigo} for a city.
+
+\begin{failure}{wrong}{A test set from the training families}\label{brk:ag:project-an-extraction-service:families}
+Dev said 0.980, and a test set drawn like dev said about the same: the test documents of the four seen families score 0.983. Either number, reported as the service's accuracy, is a statement about documents like the training ones. The first invoice to arrive scores near zero, and the \omterm{def:ag:project-an-extraction-service:fieldacc}{field-level accuracy} over the whole test set, 0.671, is a mixture whose value is set by how many invoices the test set happens to hold. A held-out split guards against memorised documents; only a split by family guards against memorised layouts, and only a family nobody has seen can say what the service does with the next one.
+\end{failure}
+
+The checks catch most of the collapse: 125 of the 163 new documents are refused, all 78 chats among them. They do not catch it all. Eighteen invoices pass every check with a record that is wrong, because a wrong shipment number, a wrong city and a wrong weight are all well formed. The 22 records the repair made valid are no better: 11\,\% of their fields are right (\cref{exo:ag:project-an-extraction-service:4}), since sampling again makes a record pass the checks, not match the document. A schema check is a test of shape, and an extractor that does not know a family returns records of the right shape.
+
+\section{Stage 5: the eval and the gate}
+
+The tables so far are means. The gate needs the harness of Book~11, with intervals and paired comparisons, so the whole service becomes a model the harness can call (\cref{lst:ag:project-an-extraction-service:eval}): a document in, the record out as JSON, and its status, \texttt{\{\textquotedbl{}status\textquotedbl{}: \textquotedbl{}invalid\textquotedbl{}\}} or too long, for a document it refuses. The harness's \texttt{json\_fields} grader scores a reply by the share of the target's fields it gets right, which is the \omterm{def:ag:project-an-extraction-service:fieldacc}{field-level accuracy} of a document.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/s05_eval.py}{1}{36}{A new file: the service as a model of Book~11's harness, a suite of documents graded by the share of fields right, and the test set scored field by field, with intervals, for the seen and the new families.}\label{lst:ag:project-an-extraction-service:eval}
+\omoutput{code/agents/06-project-an-extraction-service/outputs/s05_eval.txt}{Measured: the accuracies of \cref{lst:ag:project-an-extraction-service:validate}, now with 95\,\% intervals; the new families' interval, from 0.016 to 0.037, is far below every field of the seen ones.}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=0.9cm,y descriptions at=edge left},
+  width=7.2cm,height=5.6cm,xmin=-0.6,xmax=7.6,ymin=-0.05,ymax=1.08,table/col sep=comma,
+  xtick={0,1,2,3,4,5,6,7},xticklabels={shipment,origin,destination,date,weight,pieces,carrier,service},
+  xticklabel style={rotate=45,anchor=north east,font=\scriptsize},tick label style={font=\small},
+  label style={font=\small},title style={font=\small},grid=major,grid style={gray!20}]
+\nextgroupplot[title={dev: the four training families},ylabel={field-level accuracy},
+  legend style={font=\small,at={(1.06,-0.42)},anchor=north,legend columns=2,draw=none,
+    /tikz/every even column/.append style={column sep=0.6cm}}]
+\addplot[omProp,only marks,mark=x,mark size=3pt,thick,error bars/.cd,y dir=both,y explicit]
+  table[x expr=\thisrow{x}-0.15,y=regex_dev,y error plus expr=\thisrow{regex_dev_high}-\thisrow{regex_dev},
+        y error minus expr=\thisrow{regex_dev}-\thisrow{regex_dev_low}]{figdata/agents/06-project-an-extraction-service/fields.csv};
+\addplot[omDef,only marks,mark=*,mark size=2pt,error bars/.cd,y dir=both,y explicit]
+  table[x expr=\thisrow{x}+0.15,y=model_dev,y error plus expr=\thisrow{model_dev_high}-\thisrow{model_dev},
+        y error minus expr=\thisrow{model_dev}-\thisrow{model_dev_low}]{figdata/agents/06-project-an-extraction-service/fields.csv};
+\legend{regular expressions,service (EXTRACTOR checked and repaired)}
+\nextgroupplot[title={test: the two new families}]
+\addplot[omProp,only marks,mark=x,mark size=3pt,thick,error bars/.cd,y dir=both,y explicit]
+  table[x expr=\thisrow{x}-0.15,y=regex_new,y error plus expr=\thisrow{regex_new_high}-\thisrow{regex_new},
+        y error minus expr=\thisrow{regex_new}-\thisrow{regex_new_low}]{figdata/agents/06-project-an-extraction-service/fields.csv};
+\addplot[omDef,only marks,mark=*,mark size=2pt,error bars/.cd,y dir=both,y explicit]
+  table[x expr=\thisrow{x}+0.15,y=model_new,y error plus expr=\thisrow{model_new_high}-\thisrow{model_new},
+        y error minus expr=\thisrow{model_new}-\thisrow{model_new_low}]{figdata/agents/06-project-an-extraction-service/fields.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Each field's accuracy with its 95\,\% interval, clipped to $[0, 1]$: the regular expressions of \cref{lst:ag:project-an-extraction-service:find} against the service of \cref{lst:ag:project-an-extraction-service:validate}, on the 500 dev documents (left) and the 163 test documents of the two new families (right). The model wins on the families it was trained on. On the new ones it loses on six fields, where the patterns that look for a unit or a word still work, and both are near zero on the two cities. Measured (\texttt{fig\_fields.py}).}\label{fig:ag:project-an-extraction-service:fields}
+\end{omfigure}
+
+\Cref{fig:ag:project-an-extraction-service:fields} puts the two extractors side by side, field by field. On the training families the model gains about a point on four fields and 23 on the pieces, and loses one to five where the patterns are exact; on the new ones the gap runs the other way, by up to a whole unit of the scale.
+
+An interval on a share near 0 or 1 is a normal approximation at its edge, where it is crude: the interval for the shipment on the new families has width zero because no document got it right, and the one for the origin reaches below zero. Book~11, chapter~2 gives the intervals that behave there. For a decision they rarely change the verdict; for a published number they should be used. The suite's score for a document is the share of its fields that are right, so the interval of \texttt{all} is over documents, not over fields. The fields of one document fail together, as the refusals show; for the seen families, counting their 2\,696 fields as independent would make the interval nearly three times narrower than it is.
+
+Three changes are proposed, each a pull request with a reason. C1 answers the failure above: label 600 invoices and chats, as a team would once the first ones arrived, and retrain EXTRACTOR with them, a second cached run of 19 minutes. C2 comes from someone who read the invoices: they write their dates month first, so read every slash date month first, with a regular expression over the text. C3 saves calls: the repair rarely fires and costs up to three more passes, so drop it. The gate of chapter~5 judges each against the service as it stands after the changes before it, on a gate set of its own: 300 documents of all six families, generated with a seed of their own, so that neither dev nor test is spent on decisions.
+
+\omcode{code/agents/06-project-an-extraction-service/steps/s06_gate.py}{1}{37}{In the file of \cref{lst:ag:project-an-extraction-service:eval}: add a margin of one point, an optional rule for the date to the service, and C2's rule.}\label{lst:ag:project-an-extraction-service:rule}
+\omcode{code/agents/06-project-an-extraction-service/steps/s06_gate.py}{40}{67}{The same file, its end: replace the test table with the three changes and the gate on 300 documents of all six families, each change against the service as it stands.}\label{lst:ag:project-an-extraction-service:gate}
+\omoutput{code/agents/06-project-an-extraction-service/outputs/s06_gate.txt}{Measured: C1 gains 31 points and is accepted; C2 loses two and is rejected; C3 costs 0.3 points with a lower end of $-0.009$, inside the margin, and is accepted.}
+
+Each verdict comes with its reason. C1 gains 31 points, almost all on the 103 new documents of the gate set, and its interval is far from the margin. C2 loses two points: the invoices it was written for are already read right by the retrained model, and every e-mail with a slash date now has its day and month swapped, or a month that does not exist. C3 loses one record of 300, which the repair had made valid with seven fields of eight right; the retrained model leaves so few invalid records that the repair has nearly nothing to do. Its lower end, $-0.009$, is inside the margin of one point, so the change ships. The order mattered: proposed first, against the first model, C3 is rejected, because there the repair still turns 14 refusals of the gate set into records with a few right fields (\cref{exo:ag:project-an-extraction-service:5}).
+
+C3 also shows what a margin is for. The service with the repair is better by a third of a point on this gate set, and the team gives that up for calls it no longer pays and for records it no longer guesses. The gate does not decide that a third of a point is worth less than the calls; the margin, set before the change was proposed, does. And a gate on the mean of all six families hides where a change costs: on the seen families alone, C1's interval reaches $-0.015$, which a gate per slice would not accept (\cref{exo:ag:project-an-extraction-service:6}).
+
+\section{Stage 6: error analysis}
+
+The gate says whether a change is better. It does not say what is still wrong. \Cref{lst:ag:project-an-extraction-service:noises} sorts the test documents by the kinds of mess the generator put in them: a scan with misread characters, a slash date with a day of 12 or less, a family the first model never saw, a document too long for the window. A document can have several kinds, or none.
+
+\omcodes{code/agents/06-project-an-extraction-service/steps/s07_errors.py}{1-12,43-61}{In the file of \cref{lst:ag:project-an-extraction-service:gate}: add the kinds of mess in a document, which the generator knows, and a lenient date grader that accepts the day and the month in either order.}\label{lst:ag:project-an-extraction-service:noises}
+\omcode{code/agents/06-project-an-extraction-service/steps/s07_errors.py}{64}{92}{The same file, its end: replace the gate with the shipped service's wrong fields by kind of mess, then the dates of the e-mails and invoices graded strictly and leniently, for three readers, and one string written by both families.}\label{lst:ag:project-an-extraction-service:errors}
+
+\begin{failure}{wrong}{A grader that reads 03/04/2026 both ways}\label{brk:ag:project-an-extraction-service:lenient}
+\omoutput{code/agents/06-project-an-extraction-service/outputs/s07_errors.txt}{Measured: the shipped service gets 0.3\,\% of the fields of a misread scan wrong and 8.9\,\% of a new family's; the lenient grader scores the regular expressions' dates 1.000 against 0.537, and prefers C2 to the shipped service; one string, 03/04/2026, is 3 April in an e-mail and 4 March in an invoice, and C2 reads both as 4 March.}
+A grader that compares dates as two numbers in either order looks like a kindness to the extractor: a date written 03/04/2026 is ambiguous, so why penalise either reading? Because the documents are not ambiguous to their senders. An e-mail of this desk means 3 April, an invoice means 4 March, and the record is wrong if it holds the other day. Under the lenient grader the regular expressions, which read every invoice day first, score 1.000 on the dates of e-mails and invoices, against 0.537 strictly, and C2, rejected by the gate for swapping every e-mail's date, scores 0.960 against the shipped service's 0.949: a gate with this grader would have accepted it. The shipped service reads the two documents of the last two lines differently and right; C2 reads them the same, and the lenient grader calls both right. A normaliser in a grader is a claim that two answers mean the same thing, and it should be tested like code against pairs that do not.
+\end{failure}
+
+\Cref{fig:ag:project-an-extraction-service:noise} compares the first service and the shipped one. The misread scans were never the problem: EXTRACTOR learned to read through a zero for an O, because the training tables were scanned too. The slash dates were a problem only for the first model on invoices. What is left after the gate is spread thin: chats with a wrong city, letters with a wrong day, invoices with a wrong count of pieces, and the three long e-mails, refused every time.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=6.2cm,xbar,bar width=7pt,ymin=-0.6,ymax=4.6,xmin=0,xmax=1.16,
+  y dir=reverse,xlabel={share of fields wrong},ytick={0,1,2,3,4},
+  yticklabels={none,misread scan,{slash date, day $\le$ 12},new family,too long},
+  table/col sep=comma,tick label style={font=\small},label style={font=\small},
+  xmajorgrids,grid style={gray!20},enlarge y limits=false,
+  legend style={font=\small,at={(0.5,-0.25)},anchor=north,legend columns=2,draw=none,
+    /tikz/every even column/.append style={column sep=0.6cm}},
+  nodes near coords,nodes near coords style={font=\scriptsize,anchor=west},
+  every node near coord/.append style={/pgf/number format/.cd,fixed,fixed zerofill,precision=3}]
+\addplot[fill=omProp!60,draw=omProp] table[y=x,x=first]{figdata/agents/06-project-an-extraction-service/noise.csv};
+\addplot[fill=omDef!60,draw=omDef] table[y=x,x=shipped]{figdata/agents/06-project-an-extraction-service/noise.csv};
+\legend{first service,shipped (C1 and C3)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The share of fields wrong on the 500 test documents by kind of mess, for the first service and the shipped one; a refused document counts every field wrong. The kinds overlap: 259 documents have none, 37 a misread scan, 69 a slash date with a day of 12 or less, 163 a new family and 3 are too long. Measured (\texttt{fig\_noise.py}).}\label{fig:ag:project-an-extraction-service:noise}
+\end{omfigure}
+
+The kinds come from the generator, which knows what it did to each document. A real archive does not label its documents ``misread''. A real error analysis reads a sample of the failures and invents the categories, and the counts it reports are only as good as that reading. Here the categories are exact and the lesson is the method: sort the errors by a property of the input, not by field alone, because a fix is made to an input's kind.
+
+\section{The acceptance report}
+
+The project ends where it began, with the acceptance test and its targets, set before any code: an interval whose lower end is at least 0.95 on dev and on the seen families of test, and at least 0.90 on the new ones (\cref{lst:ag:project-an-extraction-service:report}). The report gives each score with its interval and a verdict, the documents refused, and the errors the service still returns.
+
+\omcodes{code/agents/06-project-an-extraction-service/steps/s08_report.py}{1-2,28-50}{In the file of \cref{lst:ag:project-an-extraction-service:eval}: replace the table with the report on the shipped service, C1 without repair: its scores against the targets, its refusals, and the wrong fields it returns.}\label{lst:ag:project-an-extraction-service:report}
+\omoutput{code/agents/06-project-an-extraction-service/outputs/s08_report.txt}{Measured: the targets are met on dev, 0.983, and on the seen families of test, 0.977; on the invoices and chats the estimate is 0.911 and the interval reaches 0.871, so the target is not shown; 19 of 500 test documents are refused and 25 of the 481 records returned hold a wrong field.}
+
+Two targets are met and one is not shown. On the invoices and chats the estimate, 0.911, is above the target, but 163 documents cannot show it: the interval reaches 0.871. Not shown is not failed. The report says what would settle it, more labelled invoices and chats in the test set, about four times as many to halve the interval, or a better model; a team that ships on the estimate ships a guess.
+
+The numbers on the new families also mean less than they did. C1 trained on invoices and chats, so the test's invoices and chats are no longer new: they are new documents of families the model has seen. The test set has no family left that nobody showed the model, and \cref{exo:ag:project-an-extraction-service:8} writes one, a manifest line, on which the shipped service returns 109 records of 200, every one of them wrong.
+
+\section{What the service cannot do}
+
+\textbf{Read a family it has not seen.} Every model in this chapter generalises across documents of a known family and not across families. The checks refuse most of what it cannot read and return the rest wrong. The service needs a monitor on the share of documents it refuses, which is the first sign that a new family has arrived, and a way to label its first documents and retrain, which is C1 as a routine.
+
+\textbf{Read past the training data's length.} It refuses documents longer than its window, and it would answer confidently, and wrongly, on documents inside the window but longer than any it trained on. Six of the 1\,000 dev and test documents are refused for length.
+
+\textbf{Know when it is wrong.} 25 of the 481 records it returns on test hold a wrong field, 5.2\,\%, and nothing in the record says which. The model's own probability of a record ranks them well, with 21 of the 25 among the 50 records it is least sure of (\cref{exo:ag:project-an-extraction-service:7}), and the weekend problem turns that ranking into a review policy.
+
+\textbf{Be judged by a grader it can fool.} A grader that normalises dates, cities or numbers decides what counts as the same answer, and every normalisation is a claim about the documents. The grader here is exact; a lenient one would have shipped C2.
+
+\textbf{Stay as measured.} Every number in this chapter is from one training run per configuration, on one machine, with one seed. A second seed would move the digits, and the gate's verdicts near the margin, C3's in particular, could change.
+
+\section{What the chapter measured}
+
+\textbf{Exact.} The generated documents and their labels, six families with their mess at rates set by knobs; the regular expressions, 0.955 on dev and 0.568 on the new families, with a pattern that reads the weight for the pieces; the window check, which refuses six of 1\,000 documents; the arithmetic of the gate and of the intervals.
+
+\textbf{Measured.} Everything EXTRACTOR answers, from one training run per configuration, 19 minutes on one core: 0.980 on dev and 0.026 on the new families for the first service; a gain of 31 points from training on 600 invoices and chats, a loss of two from reading slash dates month first, a third of a point from dropping the repair; 0.983, 0.977 and 0.911 for the shipped service on dev, the seen families and the two new ones; 25 returned records of 481 with a wrong field; a lenient grader that scores the regular expressions' dates 1.000 against 0.537; the shipped service's records on a seventh family, all wrong.
+
+\textbf{Not reproduced.} Real documents, whose mess is not chosen and whose labels are typed by people and sometimes wrong; a hosted model, which has read text of every kind and would likely read an unseen invoice better than a model trained from scratch on 8\,000 documents, and would fail in ways of its own; the spread of every measured number over seeds.
+
+\begin{omsources}
+\item C.~K. Chow, ``On optimum recognition error and reject tradeoff'', \emph{IEEE Transactions on Information Theory} 16(1), 1970, pp.~41--46, abstract and bibliographic record read, accessed 2026-11-13.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:ag:project-an-extraction-service:1}
+The regular expressions read pieces right in only 0.748 of dev documents. \texttt{exercises/ex1\_pieces.py} prints a document they get wrong. Why is it wrong, which families does the bug touch, and what is the smallest fix? What does the fix do to the mean on dev and on test?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:ag:project-an-extraction-service:2}
+\texttt{exercises/ex2\_families.py} scores the first service and the shipped one by family on the test set. Which family gained most from C1, which lost, and why did the letters lose?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:ag:project-an-extraction-service:3}
+Instead of refusing the six documents that do not fit, cut each to the first 227 characters, which fit, and then to the first 113, the longest training document (\texttt{exercises/ex3\_cut.py}). How many fields are right each way? What does the first model answer for a shipment number, and how sure is it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ag:project-an-extraction-service:4}
+Run the first service on the test set with 0 to 3 rounds of repair (\texttt{exercises/ex4\_repair.py}). How many records does each round make valid, and what share of their fields is right? Is a repair that samples again a repair?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ag:project-an-extraction-service:5}
+Gate the three changes at margins of 0, 0.5, 1 and 2 points, and once in the reverse order at 1 point (\texttt{exercises/ex5\_margin.py}). Which verdicts move? Why does the order change C3's?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ag:project-an-extraction-service:6}
+Gate C1 and C3 on the seen and the new families of the gate set separately, each with a 97.5\,\% interval (\texttt{exercises/ex6\_slices.py}). Which slice rejects each change, and is it a regression or too few documents? What would you change in the gate?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:ag:project-an-extraction-service:7}
+Rank the shipped service's 481 returned test records by the model's own probability of the record, the exponential of the sum of its fields' log-probabilities (\texttt{exercises/ex7\_confidence.py}). How many of the 25 wrong records are among the 50 least sure? What would reviewing those 50 cost and catch, and why is the probability of a record not the probability that it is right?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:ag:project-an-extraction-service:8}
+Write a seventh family, a manifest line with every field in plain view, and run the regular expressions and the shipped service on 200 of them (\texttt{exercises/ex8\_next\_family.py}). Which extractor does better, on which fields, and how many of the service's returned records are right? What should the service do when this family starts to arrive, and how would it know?
+\end{exercise}
+
+\section{Problem: The invoice backlog}
+
+\begin{problem}[{Weekend problem --- The invoice backlog}]\label{pb:ag:project-an-extraction-service:1}
+A backlog of invoices waits for the shipped service, and every record either goes to a clerk for review, two minutes, or straight into the books. A wrong record found later costs 40 minutes. Take a review as the unit of cost, so a wrong record costs 20. \texttt{exercises/pb\_backlog.py} draws 1\,000 invoices with a seed of their own, serves them without repair, and computes what follows from the first 500 and checks it on the other 500; reason through each part before running it. A refused invoice always goes to review.
+
+\textbf{Part I --- From fields to records.} (1) Give each field's accuracy on the 1\,000 invoices. (2) If the fields were wrong independently, what share of records would be all right? (3) What share is? (4) Explain the gap. (5) Give the interval of (3), and say over what it is taken.
+
+\textbf{Part II --- The model's own probability.} Take as a record's probability $p$ the exponential of the sum of its fields' log-probabilities. (6) Why is $p$ not the probability that the record is right? (7) Read the calibration table, five bins of the first 500 by $p$: where is $p$ too low, and where too high? (8) Give the coverage, the share of all invoices that skip review, and the error among those skipped, at thresholds of 0.5, 0.8, 0.9, 0.95 and 0.99. (9) Find the lowest threshold with at most 1\,\% error among the skipped, and its coverage. (10) Why does no record reach 0.99?
+
+\textbf{Part III --- The rule.} (11) A record with probability $q$ of being right costs $1$ if reviewed and $20(1 - q)$ on average if not. When should it skip review? (12) Estimate $q$ for each record as the share right in its bin of ten, on the first 500, and find the threshold the rule gives. (13) Apply it to the other 500: coverage, error and cost per invoice, against reviewing all and reviewing none. (14) Bootstrap the coverage and the cost on the other 500. (15) Compare the threshold with (9), and say which you would ship.
+
+\textbf{Part IV --- The backlog.} (16) For 10\,000 invoices, how many skip review, how many hours of review remain, and how many wrong records go into the books unreviewed? (17) If a wrong record cost twice as much, what are the threshold and the coverage? (18) The invoices of this backlog are a family the model trained on; what happens to the policy when a new family arrives, as in \cref{exo:ag:project-an-extraction-service:8}, and what would detect it? (19) The test set's invoices scored 0.950 field by field; why is the backlog's share of right records so much lower than that suggests? (20) The rule of (11) has a name and a general form for a classifier that may decline to answer: state it and name it.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:ag:project-an-extraction-service:1}
+You are asked to extract fields from scanned shipping documents. What do you build first, before any model, and why?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:ag:project-an-extraction-service:2}
+Your extractor scores 98\,\% on a held-out test set and 3\,\% on the first week of production documents. What happened, and how should the test set have been made?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:ag:project-an-extraction-service:3}
+Every record your service returns passes a strict JSON schema. A client says one in twenty is wrong. How can both be true, and what do you add?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:ag:project-an-extraction-service:4}
+A colleague proposes to grade extracted dates leniently, accepting the day and month in either order, because the documents are ambiguous. Do you agree?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:ag:project-an-extraction-service:5}
+Your gate accepts a change that removes a repair step, at a cost of a third of a point. Was that right? What would make you reverse it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, research}]\label{iq:ag:project-an-extraction-service:6}
+Design the human review policy for an extraction service: which documents a person checks, how you set the threshold, how you know it still holds next month.
+\end{interviewq}

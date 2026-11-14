@@ -1,0 +1,257 @@
+\chapter{Calling a Model Well}\label{ch:ag:calling-a-model-well}
+
+A script has a thousand questions for a model behind a server. The first version is a loop of six lines, and it dies on the seventh request with a traceback: the server said it was busy, once, and nobody had told the loop that servers say that. The second version catches the error and sends the request again at once; it finishes, and on the way it sends 1.4 million requests that the server refuses. The third version waits, longer each time and by a random amount, and loses a third of the questions. The version this chapter ends with loses none, is refused by the server not once, and takes 6\,\% longer than the fastest the server allows. The model and the questions are the same in all four.
+
+Everything in this book that talks to a model goes through the few dozen lines this chapter writes, so they are worth getting right before anything is built on them. The model is the running project's own: Book~9's assistant, fine-tuned on Book~5's base model, called ASSISTANT from here on and run on this laptop. A hosted model behind a commercial API has the same shape from the caller's side, a request in and a response out with the same fields, and its failures are the ones staged here; where a hosted API behaves in a way our backend does not copy, the chapter says so, and the dated boxes say what two providers document today. The servers that refuse and stall are seeded stand-ins on a simulated clock, so their numbers are exact; one step measures real time and is marked so. Evidence tiers: the model's replies are measured here; the failures are a mechanism on a stand-in; nothing about a provider's real traffic is reproduced.
+
+\section{A request and a response}
+
+\Cref{lst:ag:calling-a-model-well:first} sends one conversation to ASSISTANT through \texttt{lab.llm}, the module this chapter introduces. The conversation is a list of messages, each with a role and a content, as in Book~9: here a system message that sets a rule the assistant was trained to follow and a user message with a task.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s01_first_call.py}{1}{13}{A new file: one request to ASSISTANT through a client, and every field of the response.}\label{lst:ag:calling-a-model-well:first}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s01_first_call.txt}{Exact: the reply, why it ended, and the tokens it cost.}
+
+The reply is \texttt{[9]}, in brackets as the system message asked. Three more fields came with it, and an application that reads only the text has thrown them away. The \omterm{def:ag:calling-a-model-well:stopreason}{stop reason} says the model ended the reply itself. The usage says the request cost 30 input tokens, which are the two messages in the chat template of Book~5 with their role and end tokens, and 4 output tokens, the three of the reply and its end token. The attempts say the first try succeeded.
+
+\begin{definition}[Model client]\label{def:ag:calling-a-model-well:client}
+A \emph{model client}\index{model client} is the code that sends requests to a model and returns its responses to the application: it builds the request from a conversation and its parameters, sends it, reads back the reply with its \omterm{def:ag:calling-a-model-well:stopreason}{stop reason} and usage, and decides what to do when the call fails. The model behind it may be local or hosted; the client is the application's only door to it.
+\end{definition}
+
+A request in \texttt{lab.llm} holds the messages, \texttt{max\_tokens}, a temperature, stop strings, the tools the model may call (chapter~13) and a seed. A response holds the text, any tool calls, the \omterm{def:ag:calling-a-model-well:stopreason}{stop reason}, the usage, the latency, the model's name and the attempts it took. The client of \cref{lst:ag:calling-a-model-well:first} wraps a backend, here \texttt{AssistantBackend}; later chapters put other backends behind the same client, and the application does not change.
+
+\section{Parameters that change the answer}
+
+The temperature is Book~5's sampling temperature: at zero the model takes its most likely token every time; above zero it draws from its distribution. \Cref{lst:ag:calling-a-model-well:temperature} asks one question six times at each of two temperatures, with six seeds.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s02_temperature.py}{1}{12}{A new file: six samples of one prompt at temperature 0 and at temperature 1, and one sample repeated with its seed.}\label{lst:ag:calling-a-model-well:temperature}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s02_temperature.txt}{Exact: at temperature 0, six times the same wrong answer; at 1, six different answers, one of them right, and seed 3 gives the same answer twice.}
+
+At temperature 0 the six replies are the same, \texttt{tokens}, and wrong: the plural of \emph{tower} is \emph{towers}. Greedy decoding makes a reply repeatable, not right. At temperature 1 the six replies differ, five are not words, and one is \texttt{towers}: sampling found the right answer once in six, at the price of five worse ones. The last line repeats seed 3 and gets \texttt{topolrowers} again, so a sampled reply is reproducible here when the seed is kept. A hosted model at temperature 0 is not guaranteed to repeat itself, because the server batches requests and the sums inside the model are not done in the same order every time (Book~10, chapter~25); a test that needs the same reply twice should record it (chapter~5). Over the 120 tasks of \cref{exo:ag:calling-a-model-well:1}, raising the temperature lowers the score, from 0.808 at zero to 0.517 at 1.5, while the share of tasks with a right reply somewhere among five samples first rises and then falls.
+
+The next parameter ends replies. \texttt{max\_tokens} caps the tokens the model may write, and when the cap is reached the reply stops wherever it is.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s03_max_tokens.py}{1}{19}{A new file: Book~9's suite of 300 tasks at \texttt{max\_tokens} 12 and 3, graded, with the \omterm{def:ag:calling-a-model-well:stopreason}{stop reasons} counted; one reply cut short.}\label{lst:ag:calling-a-model-well:maxtokens}
+
+\begin{failure}{wrong}{A cut reply graded as an answer}\label{brk:ag:calling-a-model-well:cut}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s03_max_tokens.txt}{Exact: at 12 tokens every reply ends on its own; at 3, 136 of 300 are cut, the score falls from 258 to 185, and nothing in the loop noticed.}
+At \texttt{max\_tokens} 12 all 300 replies end on their own and 258 are right. At 3, 136 replies are cut, and the score falls to 185, with \texttt{volum} for \texttt{volumes} as a typical victim. The loop never looked at the \omterm{def:ag:calling-a-model-well:stopreason}{stop reason}: it read every text as a finished answer, and a reader of its score would blame the model.
+\end{failure}
+
+\begin{definition}[Stop reason]\label{def:ag:calling-a-model-well:stopreason}
+The \emph{stop reason}\index{stop reason} of a response says why the model stopped writing: it ended its reply itself (\texttt{end}), it wrote one of the request's stop strings (\texttt{stop}), it reached \texttt{max\_tokens} (\texttt{max\_tokens}), or it called a tool (\texttt{tool\_call}). Only the first two mean the text is the whole reply; a reply stopped by \texttt{max\_tokens} may be complete or cut, and the client cannot tell which.
+\end{definition}
+
+That last clause is measured in \cref{exo:ag:calling-a-model-well:2}: at one token every reply is stopped by the cap and 122 are still right, single-token answers such as \texttt{9} whose end token never got its turn. The rule that follows is the one both providers in \cref{dat:ag:calling-a-model-well:stops} write down: treat a stop on the cap as a truncated reply, and either raise the cap, continue the reply in a second request, or tell the user it was cut.
+
+Stop strings end a reply early on purpose. \Cref{lst:ag:calling-a-model-well:stop} asks for a word that should end with a period, under three settings.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s04_stop.py}{1}{12}{A new file: one request with no stop string, with a period as the stop string, and with the letter \texttt{e}.}\label{lst:ag:calling-a-model-well:stop}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s04_stop.txt}{Exact: the stop string is dropped from the text and the \omterm{def:ag:calling-a-model-well:stopreason}{stop reason} says \texttt{stop}; a stop string that can occur inside an answer cuts it.}
+
+With a period as the stop string the text is \texttt{river}, without the period, and the \omterm{def:ag:calling-a-model-well:stopreason}{stop reason} is \texttt{stop}: the stop string itself is not returned, as in the APIs of \cref{dat:ag:calling-a-model-well:stops}, which report it in a field of its own. With \texttt{e} the answer becomes \texttt{riv}: a stop string must be something the answer cannot contain. The output tokens are 5 in all three rows. Our backend cuts the text after the model has written it, so it bills the tokens past the stop; a hosted API stops generating at the stop string and bills only what came before it.
+
+\begin{dated}{2026-11}{\omterm{def:ag:calling-a-model-well:stopreason}{Stop reasons} in two public APIs}\label{dat:ag:calling-a-model-well:stops}
+Accessed 2026-11-13. Anthropic's Messages API documents seven values of \texttt{stop\_reason}: \texttt{end\_turn} (the model completed its response naturally), \texttt{max\_tokens}, \texttt{stop\_sequence} (with the matched string in a separate \texttt{stop\_sequence} field), \texttt{tool\_use}, \texttt{pause\_turn} (a server-tool loop reached its iteration limit), \texttt{refusal} and \texttt{model\_context\_window\_exceeded}; its guide says to treat \texttt{max\_tokens} as a truncated response and to raise the cap or continue the response. OpenAI's Responses API gives a response a \texttt{status}, one of \texttt{completed}, \texttt{failed}, \texttt{in\_progress}, \texttt{cancelled}, \texttt{queued} or \texttt{incomplete}, and for an incomplete one an \texttt{incomplete\_details.reason}: \texttt{max\_output\_tokens}, \texttt{max\_messages}, \texttt{content\_filter} or \texttt{steered}. Both report usage as input and output tokens, with the input tokens served from a cache counted separately.
+\end{dated}
+
+\section{Tokens and what they cost}
+
+A hosted model is paid by the token, input and output priced separately (Book~10, chapter~24), and a request's input tokens can be counted before it is sent, with the same tokeniser and template the server uses.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s05_count.py}{1}{22}{A new file: the 300 tasks with no system message and with one; the input tokens counted before sending, the usage after, and the cost at an invented price table.}\label{lst:ag:calling-a-model-well:count}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s05_count.txt}{Exact: the count before sending equals the usage; five words of system message add 16 tokens to every request and 82\,\% to the bill.}
+
+The prices are invented, 3 per million input tokens and 15 per million output tokens, in no currency: real prices change too often for a book and differ by model and provider. The count before sending is exact, 4\,362 input tokens, because the client and the backend use one tokeniser; for a hosted model a tokeniser of one's own is only an estimate, and providers offer a counting endpoint for the exact number. Output tokens cannot be counted before the reply exists, but \texttt{max\_tokens} bounds them, and the bound is the budget: 0.067086 at most against 0.028701 spent. The second run adds a system message of five words. It costs 16 more input tokens on every one of the 300 requests, 4\,800 in all, and the brackets it asks for add output tokens too; the bill grows by 82\,\%, and input tokens, five times cheaper than output tokens here, become more than half of it. A system message is paid on every call: \cref{exo:ag:calling-a-model-well:3} prices one of 33 words over a million requests, and chapter~23 shows how caching the repeated prefix cuts that bill (Book~10, chapter~12).
+
+\section{When a call fails}
+
+The script of the opening is \cref{lst:ag:calling-a-model-well:faulty}. The server in front of the model is a seeded stand-in, \texttt{FaultyBackend}, which refuses 3\,\% of calls with a 429, fails 0.5\,\% with a 500, and stalls 0.2\,\% until a timeout; these are the three failures any hosted API has.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s06_faulty.py}{1}{15}{A new file: a thousand requests through a server that sometimes refuses, fails or stalls, in a plain loop.}\label{lst:ag:calling-a-model-well:faulty}
+
+\begin{failure}{crashes}{The first error ends a thousand-request job}\label{brk:ag:calling-a-model-well:crash}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s06_faulty.txt}{Exact: the seventh request meets a 500, and the job ends with six answers.}
+The seventh request met a server error, the exception went up through the loop, and the job ended with six answers of a thousand. The server would have answered the same request a moment later: a 500 says something went wrong inside the server, not that the request was bad. At these rates 3.7\,\% of calls fail, 37 in a thousand on average and 45 in this seed's first thousand draws, so a loop with no handling never finishes.
+\end{failure}
+
+Not every error deserves a second try. HTTP gives each failure a status code, and the codes divide into those the same request may survive and those it never will.
+
+\begin{definition}[Retryable error]\label{def:ag:calling-a-model-well:retryable}
+A \emph{retryable error}\index{retryable error} is a failure that the same request, sent again unchanged, may survive: a timeout (408), a refusal because of load or a \omterm{def:ag:calling-a-model-well:ratelimit}{rate limit} (429), a server error (500, 502, 503). A request that was malformed, unauthorised or too long (400, 401, 404) fails the same way every time, and sending it again only spends time and money.
+\end{definition}
+
+\begin{definition}[Rate limit]\label{def:ag:calling-a-model-well:ratelimit}
+A \emph{rate limit}\index{rate limit} is the most requests, or tokens, that a server accepts from one client per unit of time; past it, the server refuses with a 429 and may say in a \texttt{Retry-After} header how long to wait. It is usually enforced with a token bucket (Book~10, chapter~11): a capacity that refills continuously, so that short bursts pass and a sustained rate above the refill does not.
+\end{definition}
+
+The status 429 was defined in 2012 for rate limiting, with the remark that a response may carry a \texttt{Retry-After} header ``indicating how long to wait before making a new request''; the header takes a number of seconds or a date. \Cref{lst:ag:calling-a-model-well:retrynow} is a simulation with ASSISTANT behind a token bucket of 120 requests a minute, which refills at 2 a second and holds a minute's worth. The job submits its thousand requests at 4 a second, twice the refill, and each refused request is sent again one network round trip later, 50\,ms. Time is simulated, so the run is exact and takes seconds.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s07_retry_now.py}{1}{39}{A new file: a thousand requests submitted at 4 a second to ASSISTANT behind a token bucket of 120 a minute, on a simulated clock; a refused request is sent again 50\,ms later.}\label{lst:ag:calling-a-model-well:retrynow}
+
+\begin{failure}{wrong}{Retrying at once against a \omterm{def:ag:calling-a-model-well:ratelimit}{rate limit}}\label{brk:ag:calling-a-model-well:storm}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s07_retry_now.txt}{Exact: every request is answered, after 1\,449\,705 refusals; the last answer comes at 440\,s.}
+Every request is answered, and the server refused 1\,449\,705 attempts on the way, 1\,450 for each answer. The last answer comes at 440\,s, which is exactly what the bucket allows: 120 requests at once and 2 a second after, so the thousandth needs $(1000 - 120)/2 = 440$ seconds. The retries did not make the job any faster, because nothing can; they made a refusal every few milliseconds for each waiting request. A real server spends work on each refusal, so a storm like this one also slows the requests behind it (Book~10, chapter~18).
+\end{failure}
+
+The remedy is Book~8's exponential backoff, with the jitter of Book~10, chapter~18: wait a random time between zero and $\min(8, 0.5 \cdot 2^k)$ seconds before the $k$th retry, never less than the server's \texttt{Retry-After}, and give up after a set number of retries. \Cref{lst:ag:calling-a-model-well:backoff} changes only the waiting.
+
+\omcodes{code/agents/01-calling-a-model-well/steps/s08_backoff.py}{10-10,13-20,46-48}{In the file of \cref{lst:ag:calling-a-model-well:retrynow}: add the first and longest backoff, replace \texttt{wait\_after} by a backoff with full jitter that gives up after a number of retries, and replace the main lines with two runs.}\label{lst:ag:calling-a-model-well:backoff}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s08_backoff.txt}{Exact: refusals fall from 1.4 million to 2\,023 and 4\,609, and a third of the requests are lost.}
+
+The storm is gone: 2\,023 refusals with 3 retries, 4\,609 with 10. And 378 requests are lost with 3 retries, 343 with 10. Backoff spreads retries out; it does not make room. The job wants 4 requests a second for 250 seconds and the bucket gives 120 plus 2 a second, 620 in those 250 seconds, and the 622 answered with 3 retries are that capacity: the rest waited their retries out while new requests kept arriving. \Cref{fig:ag:calling-a-model-well:refusals} draws the two runs.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=10.5cm,height=5.2cm,xlabel={time of the job (s)},ylabel={refused attempts per 10 s},
+  xmin=0,xmax=450,ymin=0.8,ymax=2e5,tick label style={font=\small},label style={font=\small},grid=major,
+  grid style={gray!25},table/col sep=comma,legend style={font=\small,at={(0.98,0.04)},anchor=south east},
+  legend cell align=left,unbounded coords=jump]
+\addplot[ocRed,thick,const plot mark mid] table[x=t,y expr={\thisrow{retry_now} > 0 ? \thisrow{retry_now} : nan}]{figdata/agents/01-calling-a-model-well/refusals.csv};
+\addlegendentry{retry after 50\,ms}
+\addplot[omDef,thick,const plot mark mid] table[x=t,y expr={\thisrow{backoff} > 0 ? \thisrow{backoff} : nan}]{figdata/agents/01-calling-a-model-well/refusals.csv};
+\addlegendentry{backoff, full jitter, 3 retries}
+\end{semilogyaxis}
+\end{tikzpicture}
+
+\omcaption{The refused attempts in each 10 seconds of the job of \cref{lst:ag:calling-a-model-well:retrynow}, for clients that retry after 50\,ms and for clients that back off with full jitter and give up after 3 retries; a logarithmic scale, empty bins left out. Exact, from the steps' simulator (\texttt{fig\_calling.py}).}\label{fig:ag:calling-a-model-well:refusals}
+\end{omfigure}
+
+The immediate retries rise while the backlog grows, peak above 74\,000 refusals in ten seconds when the last request has been submitted, and fall only as the backlog is served. The backoff stays near a hundred refusals in ten seconds for as long as requests arrive, and stops when they do. When a job knows its limit, the way to lose nothing is to send no faster than the limit allows. \Cref{lst:ag:calling-a-model-well:pace} paces the job in front of the server with a bucket like the server's, and keeps the backoff for anything that still goes wrong.
+
+\omcodes{code/agents/01-calling-a-model-well/steps/s09_pace.py}{23-36,39-41,61-63}{In the file of \cref{lst:ag:calling-a-model-well:backoff}: add a pacer that delays each request until a bucket like the server's has room, let \texttt{run} pace the submissions, and run at the server's limit and at 95\,\% of it.}\label{lst:ag:calling-a-model-well:pace}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s09_pace.txt}{Exact: paced at the limit, no refusal and no loss, the last answer at 440\,s; at 95\,\%, 26\,s more.}
+
+Paced at the limit, the job is refused not once, loses nothing, and ends at 440\,s, the same time as the storm. Pacing at 95\,\% of the limit, which a client should when it knows the limit only roughly, costs 26 seconds, 6\,\%. \Cref{exo:ag:calling-a-model-well:5} paces at the wrong limit: at 125 a minute, 4\,\% too fast, 40 requests are lost. The limit a provider publishes is also not quite the bucket a client meets: \cref{dat:ag:calling-a-model-well:limits} quotes one that may enforce a minute's limit over shorter intervals.
+
+\begin{dated}{2026-11}{\omterm{def:ag:calling-a-model-well:ratelimit}{Rate limits} at one provider}\label{dat:ag:calling-a-model-well:limits}
+Accessed 2026-11-13. Anthropic's documentation says its API measures limits in requests, input tokens and output tokens per minute, enforced with a token bucket whose capacity ``is continuously replenished up to your maximum limit''; that a limit of 60 requests a minute ``might be enforced as 1 request per second'', so short bursts can exceed it; that a refused request gets a 429, and that when the response has a \texttt{retry-after} header the client should wait that many seconds. One 429 is not retryable: when an organisation reaches its monthly spend cap the 429 has no \texttt{retry-after} and keeps failing until access resumes. Its errors page lists 529 for an overloaded API and says its client library retries connection errors, \omterm{def:ag:calling-a-model-well:ratelimit}{rate limits} and server errors twice by default, with exponential backoff, honouring \texttt{retry-after}.
+\end{dated}
+
+A client that retries everything meets the other kind of error. \Cref{lst:ag:calling-a-model-well:notretryable} sends a prompt of 364 tokens to a model whose window is 128.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s10_not_retryable.py}{1}{25}{A new file: a request too long for the window, retried by a loop that retries everything, then sent through the client; and the statuses the client retries.}\label{lst:ag:calling-a-model-well:notretryable}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s10_not_retryable.txt}{Exact: twenty attempts in 143 simulated seconds, each refused the same way; the client gives up after one.}
+
+The loop spent 143 seconds of backoff and 20 attempts on a request that could never succeed, and the loop it stands for, with no limit of its own, would spend forever. The client reads the status, sees a 400, and raises at once. Its table of retryable statuses is the definition's. The 429 of \cref{dat:ag:calling-a-model-well:limits} that never succeeds is the exception that keeps such tables honest: a client should read the error's body as well as its status before deciding.
+
+\section{A client worth keeping}
+
+A stalled server is the last failure, and the worst, because it fails slowly. \Cref{lst:ag:calling-a-model-well:deadline} sends 300 requests through a server that answers in 0.3\,s but stalls one attempt in five until the attempt times out, under four settings of the client.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s11_deadline.py}{1}{30}{A new file: 300 requests through a server that stalls a fifth of its attempts; a client with a timeout per attempt of an hour, 30\,s and 5\,s, and with 5\,s and a deadline of 12\,s; the median, 99th percentile and longest time a request takes.}\label{lst:ag:calling-a-model-well:deadline}
+
+\begin{failure}{hangs}{A client with no timeout of its own}\label{brk:ag:calling-a-model-well:hang}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s11_deadline.txt}{Exact, on a simulated clock: with no timeout of its own, one request in a hundred takes two hours or more and the longest three; a 5\,s timeout and a 12\,s deadline bound the longest at 16\,s.}
+With no timeout of its own, the client waits as long as the connection does, an hour here, and a request whose attempts stall three times in a row takes three hours: one in a hundred takes two hours or more. Every request still succeeds in the end, and a job that needs them all waits for the slowest.
+\end{failure}
+
+A timeout per attempt bounds each attempt, and the client's retries multiply it: with 30\,s and 3 retries, the longest request takes 92\,s, and with 5\,s, 17\,s. What the user needs is a bound on the whole call.
+
+\begin{definition}[Request deadline]\label{def:ag:calling-a-model-well:deadline}
+A \emph{request deadline}\index{request deadline} is a time by which a call must have succeeded or given up, set once when the call begins and shared by all its attempts and the waits between them. A retry that would end after the deadline is not sent, and the time left, not a fixed timeout, bounds each attempt.
+\end{definition}
+
+The last row adds a deadline of 12\,s to the 5\,s timeout. Two requests of 300 now fail instead of taking up to 17\,s, and the longest takes 16\,s, more than the deadline. \texttt{lab.llm.Client} checks the deadline before each retry, but an attempt already sent runs its full timeout, so its bound is the deadline plus one timeout, 17\,s. The definition asks for more: the attempt's own timeout should be the time left. \Cref{exo:ag:calling-a-model-well:6} checks the bound at three deadlines.
+
+The last step is the only one in real time. A batch is rarely sent one request at a time; \cref{lst:ag:calling-a-model-well:batch} sends 400 requests through a pool of threads, to ASSISTANT behind 20\,ms of real waiting that stands for the network, on one core.
+
+\omcode{code/agents/01-calling-a-model-well/steps/s12_batch.py}{1}{38}{A new file: 400 requests through a pool of 1, 2, 4 and 8 threads, each call waiting 20\,ms before it reaches ASSISTANT; requests a second, and the model's own time per call.}\label{lst:ag:calling-a-model-well:batch}
+\omoutput{code/agents/01-calling-a-model-well/outputs/s12_batch.txt}{Measured on the laptop's Core Ultra 7 155H, one core: two threads nearly double the rate, four more than triple it; the model's time per call grows as the threads share the core.}
+
+One thread spends most of each call waiting on the network. Two threads nearly double its rate and four more than triple it, because the waits overlap. They stop helping when the model's computing, on a single core, becomes the bottleneck: the time each call spends in the model more than doubles at eight threads, as the threads take turns on the core. For a hosted model the computing is on the provider's machines, so the bound is the \omterm{def:ag:calling-a-model-well:ratelimit}{rate limit} instead, and the number of requests in flight needed to reach it is the limit times the latency: Little's law, which the weekend problem uses to size an overnight batch.
+
+\Cref{lst:ag:calling-a-model-well:client} is the part of \texttt{lab.llm} that holds what the chapter learnt: retries only for \omterm{def:ag:calling-a-model-well:retryable}{retryable errors}, exponential backoff with full jitter that never undercuts the server's \texttt{Retry-After}, a deadline, and a retry budget, Book~10's cap on retries as a share of requests.
+
+\omcode{code/lab/llm.py}{481}{495}{From \texttt{lab/llm.py}, frozen with this book's lab: the client's delay, and its call up to the point where an error has been counted and its delay computed. The rest of the call, not printed, gives up on a non-retryable error, on the last retry, when the wait would pass the deadline or when the budget is spent, and otherwise sleeps the delay and tries again.}\label{lst:ag:calling-a-model-well:client}
+
+The client does not pace: pacing needs the limit, which the caller knows and the client does not, so the caller paces in front of it, as \cref{lst:ag:calling-a-model-well:pace} did. \Cref{exo:ag:calling-a-model-well:4} runs the server of \cref{lst:ag:calling-a-model-well:faulty} through it: all thousand requests are answered, with 48 retries.
+
+\section{What the chapter measured}
+
+\textbf{Exact.} ASSISTANT's replies and their \omterm{def:ag:calling-a-model-well:stopreason}{stop reasons} and usage; six identical wrong replies at temperature 0; 136 replies of 300 cut at \texttt{max\_tokens} 3 and graded as answers; a stop string that cuts an answer; a system message of five words that adds 82\,\% to a bill at invented prices; a thousand-request loop that dies on its seventh request; in simulation, 1\,449\,705 refusals from immediate retries, a third of the requests lost with backoff, none lost and no refusal with pacing; a non-retryable error retried twenty times; a stalled server that holds a request for three hours, and a deadline that bounds it at the deadline plus one timeout.
+
+\textbf{Measured on the laptop.} The throughput of a pool of 1 to 8 threads behind 20\,ms of simulated network.
+
+\textbf{Not reproduced.} Any hosted API: its tokeniser, its batching, the way it counts refused requests, its real \omterm{def:ag:calling-a-model-well:ratelimit}{rate limits} and latencies. The servers here are seeded stand-ins whose knobs are printed in the code.
+
+\begin{omsources}
+\item Anthropic, ``Handling \omterm{def:ag:calling-a-model-well:stopreason}{stop reasons}'', ``\omterm{def:ag:calling-a-model-well:ratelimit}{Rate limits}'' and ``Errors'', API documentation, read, accessed 2026-11-13.
+\item OpenAI, Responses API reference (the response object), read, accessed 2026-11-13.
+\item M. Nottingham and R. Fielding, RFC 6585, \emph{Additional HTTP Status Codes}, 2012, section~4, read, accessed 2026-11-13.
+\item R. Fielding, M. Nottingham and J. Reschke, RFC 9110, \emph{HTTP Semantics}, 2022, section~10.2.3, read, accessed 2026-11-13.
+\item M. Brooker, ``Exponential Backoff And Jitter'', AWS Architecture Blog, 2015, read, accessed 2026-11-13.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:ag:calling-a-model-well:1}
+\texttt{exercises/ex1\_temperature.py} runs 120 tasks of the suite at temperatures 0, 0.5, 1 and 1.5, five seeds each. Before running it, guess how the score and the number of different replies per task move. Run it. Which temperature would you use for a feature whose answer is checked by a program, and which for a feature that draws five candidates and keeps one?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:ag:calling-a-model-well:2}
+\texttt{exercises/ex2\_max\_tokens.py} runs the suite at every \texttt{max\_tokens} from 1 to 8, and counts the replies stopped by the cap and those of them graded right. Run it. Why are some cut replies right, and what does that say about using the \omterm{def:ag:calling-a-model-well:stopreason}{stop reason} as a grade? What is the smallest cap that loses nothing on this suite?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:ag:calling-a-model-well:3}
+\texttt{exercises/ex3\_system\_cost.py} counts the tokens of a system message of 33 words and prices it over a million requests at the invented table. Work out the answer by hand from the token count, then run it. What would you change first if that line were a tenth of a feature's bill?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ag:calling-a-model-well:4}
+\texttt{exercises/ex4\_client.py} sends the thousand requests of \cref{lst:ag:calling-a-model-well:faulty} through \texttt{lab.llm.Client} with its defaults. Run it. How many attempts did it make, of which status, and how long did it wait? With the fault rates of the step, what is the chance that a request is lost after 3 retries, and does the run agree?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ag:calling-a-model-well:5}
+\texttt{exercises/ex5\_wrong\_pace.py} paces the job of \cref{lst:ag:calling-a-model-well:pace} at 60, 110, 120, 125, 130 and 150 a minute against the server's 120. Run it. Why does pacing 4\,\% too fast lose requests although the backoff is still there? How would you find the limit if the provider did not publish it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:ag:calling-a-model-well:6}
+\texttt{exercises/ex6\_deadline\_bound.py} runs the client of \cref{lst:ag:calling-a-model-well:deadline} with a 5\,s timeout and deadlines of 6, 12 and 24\,s, and once with half the attempts stalling. Run it, and check each longest request against the deadline plus one timeout. Then say how a client should set each attempt's timeout so that the deadline itself is the bound, and what the server must support for that to help.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:ag:calling-a-model-well:7}
+\texttt{exercises/ex7\_retry\_budget.py} runs the overloaded job of \cref{lst:ag:calling-a-model-well:backoff} with 10 retries and a retry budget of 10\,\% and of 50\,\% of the requests seen so far, plus 10. Run it. What does the budget change in the refusals and in the requests answered, and why is the answer different from the one in Book~10, chapter~18, where a budget let a service recover?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:ag:calling-a-model-well:8}
+\texttt{exercises/ex8\_concurrency.py} predicts the rates of \cref{lst:ag:calling-a-model-well:batch} from a model in which each call waits 20\,ms and computes $c$ on the core, so $W$ threads give $\min(W/(L + c), 1/c)$ requests a second. Compare the predictions with the measured output. Where does the model fit, where does it fail, and what does the step's own column of model times say about why? Then size the pool for a hosted model allowed 10 requests a second with a latency of 4\,s.
+\end{exercise}
+
+\section{Problem: The overnight batch}
+
+\begin{problem}[{Weekend problem --- The overnight batch}]\label{pb:ag:calling-a-model-well:1}
+A job of 50\,000 requests goes to a hosted model overnight, 8 hours. A call takes 1.5\,s on average, the provider allows 10 requests a second in a token bucket of a minute's capacity, and 3\,\% of attempts are refused at random. \texttt{exercises/pb\_overnight.py} computes what follows and simulates the job; reason through each part before running it.
+
+\textbf{Part I --- The arithmetic.} (1) How long does the job take at the limit? (2) And with one worker sending one request at a time? (3) Does one worker finish before morning? (4) How many requests could the limit serve in a night?
+
+\textbf{Part II --- Concurrency.} (5) How many workers are needed to finish before morning? (6) How many to reach the limit, and what is the law that says so? (7) What does each worker spend most of its time doing? (8) What happens to the rate when the workers are more than the limit needs?
+
+\textbf{Part III --- Retries.} (9) With 3\,\% of attempts refused independently, how many attempts does a request take on average? (10) How many of the 50\,000 would be lost after 3 retries? (11) How many refusals do you expect in the whole job? (12) Would a retry budget of 10\,\% ever bind while the job runs within the limit?
+
+\textbf{Part IV --- The run.} (13) Run the simulation for 3, 8, 15, 16, 20 and 30 workers. Which finish, and how fast? (14) Why does 16 lose requests though 15 loses none? (15) Why do the rates above 15 stay near 10 a second while the losses grow? (16) What would pacing do at 30 workers? (17) The provider's latency doubles at night: how many workers now? (18) A tenth of the requests are three times as long: what changes in the law? (19) Choose the workers, the pacing and the retries for the job and say what it costs in time over the fastest possible. (20) State the rule that sizes the concurrency of any batch against a \omterm{def:ag:calling-a-model-well:ratelimit}{rate limit}, and name it.
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:ag:calling-a-model-well:1}
+Your feature calls a model and shows its reply. What should the code check in the response before it shows anything?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied, infra}]\label{iq:ag:calling-a-model-well:2}
+Which errors from a model API would you retry, how, and which never?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:ag:calling-a-model-well:3}
+Why add jitter to exponential backoff? What goes wrong without it, and what does ``full jitter'' mean?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:ag:calling-a-model-well:4}
+A batch job of a million prompts keeps hitting \omterm{def:ag:calling-a-model-well:ratelimit}{rate limits} and some prompts never get an answer. What do you change, and how do you choose the concurrency?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, inference}]\label{iq:ag:calling-a-model-well:5}
+A colleague sets the temperature to zero so that a test of the model's output is deterministic. Will it be? What would you do instead?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:ag:calling-a-model-well:6}
+A user request goes through your service to a model API and may be retried. How do you make sure the user gets an answer or an error within two seconds, whatever the API does?
+\end{interviewq}

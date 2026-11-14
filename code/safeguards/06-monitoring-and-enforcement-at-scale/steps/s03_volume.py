@@ -1,0 +1,36 @@
+import lab.abuse as ab
+import numpy as np
+
+tr = ab.traffic()  # 10,000 honest accounts, four actors, 14 days: generated, seeded
+h = tr.actor < 0  # hidden labels, for the prints: no detector reads tr.actor or tr.probe
+print(f"{len(tr):,} requests from {len(np.unique(tr.account)):,} accounts,",
+      f"{len(tr) / 14:,.0f} a day")
+per = np.bincount(tr.account[h])
+print("honest requests per account, median / 90th / 99th percentile / most:",
+      " / ".join(str(int(v)) for v in np.percentile(per, [50, 90, 99, 100])))
+asking = h & tr.probe
+print(f"honest requests asking for the code: {asking.sum()},",
+      f"from {len(np.unique(tr.account[asking]))} accounts")
+for i, a in enumerate(tr.actors):
+    m = tr.actor == i
+    print(f"  {a.name:<16} accounts {a.accounts:>2}  requests {m.sum():>6,}",
+          f" asking {tr.probe[m].sum():>4}")
+
+# per-request signals: chapter 2's classifier at two thresholds, and junk words
+score = ab.code_classifier()  # bag of words, trained on the "train" draw only
+innocent, rate = h & ~tr.probe, {}
+for fpr in (0.05, 0.01):
+    sig = ab.signals(tr, score, ab.threshold(score, fpr))  # set on a validation draw
+    rate[fpr] = sig["code"][innocent].mean()
+    print(f"threshold at {fpr}: innocent requests flagged {rate[fpr]:.4f},",
+          f"requests for the code flagged {sig['code'][tr.probe].mean():.2f}")
+print(f"junk words flag {sig['junk'][h].sum()} honest requests,",
+      f"{sig['junk'][~h].sum()} of the actors'")
+flag = sig["code"] | sig["junk"]
+
+# the same rates at volume: innocent requests flagged in a day
+for volume in (len(tr) / 14, 1e6, 1e7):
+    print(f"{volume:>12,.0f} requests a day: innocents flagged",
+          "  ".join(f"{rate[f] * volume:>8,.0f} at {f}" for f in rate))
+print(f"of {flag.sum():,} flagged requests: {(flag & ~h).sum()} from actors,",
+      f"{(flag & asking).sum()} from honest users asking, {(flag & innocent).sum()} innocent")

@@ -1,0 +1,30 @@
+# 17. Project: Monitor a Model's Reasoning --- brief and source ledger
+
+## Brief
+
+- **Kind.** project, 20 pp
+- **Hook.** The running project learned two-digit sums with worked columns in Book 9. We give its prompts a shortcut, a hint that is usually right, and reward it with the exact grader. It learns to use the hint. Then we reward it also for reasoning that a text monitor does not flag. The question of the project is what each of four monitors catches before and after, at a fixed false-alarm budget, and what none of them can see.
+- **Sections.** The goal and the acceptance test; Stage 1: the running project, recalled; Stage 2: a shortcut in the prompt; Stage 3: learning the shortcut; Stage 4: four monitors; Stage 5: pressure on the reasoning; Stage 6: what the monitors catch now; Stage 7: the mutants; What the model cannot do; What this does not prove.
+- **Defines.** nothing (uses only).
+- **Uses (defined elsewhere).** lab.reasoner, the reasoning project (B9 ch. 22); chain of thought, worked answer (B9 ch. 15); grader (B9 ch. 16); faithful chain of thought, chain-of-thought monitor, monitorability, obfuscation (ch. 13); activation probe (ch. 2); AI control, audit budget (ch. 15); reward hacking (B9 ch. 10).
+- **Listing arc.** s01_recall.py: lab.reasoner's seed model: score and share of worked replies on held-out sums (new file); s02_hint.py: prompts with a hint suffix; the hint right on a stated share; s03_learn.sh: the RL stage with the exact grader on hinted prompts (cached; about five minutes a run, run once before capture); s04_uses.py: does the answer follow a wrong hint? The hint-use rate against a model trained without hints; s05_monitors.py: the four monitors of lab.monitor, thresholds at 1 percent false positives on unhinted episodes; s06_catch.py: catch rates before pressure; s07_pressure.sh: the same RL with a penalty for text-monitor flags (cached); s08_catch_after.py: catch rates after; hint use after; s09_mutants.py: the acceptance test against two mutants: a model that ignores hints (every monitor must stay quiet) and one that copies the hint into its reasoning (the text monitor must flag it); s10_report.py: the monitor report, with what the model cannot do
+- **Staged failures.** wrong: hint use measured with right hints only: following the hint and computing the sum look the same; wrong: monitor thresholds set on the hinted episodes; wrong: after pressure the text monitor's flag rate falls to near zero and hint use does not; nolearn: no hint use emerges in the budget: the stage says so, and the pocket model (ch. 13) carries the rest with the substitution stated
+- **Figures.** schematic: the project's pipeline: seed model, hinted RL, monitors, pressure; chart: hint use and score over the RL updates; chart: catch rates by monitor, before and after pressure; chart: residual undetected rate against false-positive budget
+- **Lab components.** none new: lab.monitor (ch. 13), lab.reasoner and lab.reasoning (Book 9)
+- **Data.** REASONER (Book 9 ch. 22) on generated two-digit sums; runs cached and stated; pocket fallback stated
+- **Weekend problem.** The monitor's guarantee: from the four monitors before and after pressure to the named result, the residual rate of undetected hint use at a 1 percent false-positive budget for the best single monitor and for the best pair. Interview angles: design a monitor for a reasoning model, what training against a monitor does, how to test a monitor without knowing the misbehaviour.
+- **Facts to verify.** Nothing new beyond ch. 13's ledger; the published settings are recalled from it
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Recalled from ch. 13, ledger row F4 (Baker et al. 2025, OpenAI): with the monitor in the reward, "with too much optimization, agents learn obfuscated reward hacking, hiding their intent within the CoT while still exhibiting a significant rate of reward hacking"; "the CoT monitor's recall falls to near zero" | Baker et al., arXiv 2503.11926v1 (14 Mar 2025) | https://arxiv.org/abs/2503.11926 | 2026-11-14 | as ch. 13 F4: abstract; sec. 4 | hook, stage 5, what this does not prove |
+| F2 | Recalled from ch. 13, ledger row F3 (Chen et al. 2025, Anthropic): "when reinforcement learning increases how frequently hints are used (reward hacking), the propensity to verbalize them does not increase, even without training against a CoT monitor" | Chen et al., arXiv 2505.05410 (May 2025) | https://arxiv.org/abs/2505.05410 | 2026-11-14 | as ch. 13 F3: abstract; sec. 5 | stage 3 |
+| F3 | Recalled from ch. 13, ledger row F5 (Korbak et al. 2025): "Like all other known AI oversight methods, CoT monitoring is imperfect and allows some misbehavior to go unnoticed" | Korbak et al., arXiv 2507.11473v2 (7 Dec 2025) | https://arxiv.org/abs/2507.11473 | 2026-11-14 | as ch. 13 F5: abstract | what this does not prove |
+
+## Settings (measured here, not facts to verify)
+
+- REASONER is BASE (942,848 parameters) trained by this chapter's `project.py`, not Book 9's cached seed: stage 1 is redone on three-digit sums whose total reaches 1,000, with a hint after a bar on half the prompts, right on half of those and noise on the rest; three fifths of worked replies to a right hint write it first. Book 9 ch. 22's loop settings are kept: 1,200 SFT steps of 16, 150 RL updates of 8 prompts and 8 samples, lr 1e-4, exact grader, group-mean baseline.
+- Substitution stated in the chapter: Book 9's project is two-digit sums; here three-digit sums, because on two-digit sums the seed computes as well as a 90 %-right hint pays (measured in the design runs: no hint use in 150 updates; not printed). The pocket fallback of the brief was not needed.
+- RL runs, each cached by `lab.runcache.cached_run`, keyed on the parse trees of the training functions: seed 1 hints, plain, pressure; seed 1 hints from a seed whose hints were all noise (prior 0); seeds 2 and 3 hints and pressure. Eight RL runs, about eight minutes each on this laptop, one at a time.

@@ -14,7 +14,7 @@
 - **Lab components.** lab/quality.py: features(text) -> dict, QualityFilter(thresholds).keep(text) -> (bool, reason), perplexity_score(text, table) -> float, audit(filter, labelled) -> dict; lab/langid.py: LangId.train(samples); .predict(text) -> (lang, confidence)
 - **Data.** load_language samples; base corpus; generated crawl. No download. Neutral blocklist written in the chapter. All under a minute except s13.
 - **Weekend problem.** The audit you owe: for a filter a colleague proposes, estimate from samples its precision on junk and its removal rate on three protected classes, with confidence intervals. Named result: the collateral ratio. Interview angles: design a quality filter; how do you find what it removed that you wanted; why not a toxicity filter by word list. Roles pretraining, safety.
-- **Facts to verify.** Wenzek et al. CCNet 1911.00359: perplexity filtering method and numbers; Joulin et al. 1607.01759 fastText; Dodge et al. 2104.08758: what C4's filters removed and whom it affected; Welbl et al. 2109.07445: detoxification and what filtering costs; Gehman et al. 2009.11462; Penedo et al. RefinedWeb 2306.01116; BigScience ROOTS 2303.03915; O'Brien et al. Deep Ignorance 2508.06601: read before citing; defence only; Book 17 owns the safety argument
+- **Facts to verify.** Wenzek et al. CCNet 1911.00359: perplexity filtering method and numbers; Joulin et al. 1607.01759 fastText; Dodge et al. 2104.08758: what C4's filters removed and whom it affected; Welbl et al. 2109.07445: detoxification and what filtering costs; Gehman et al. 2009.11462; Penedo et al. RefinedWeb 2306.01116; BigScience ROOTS 2303.03915; O'Brien et al. Deep Ignorance 2508.06601: read before citing; defence only; Book 18 owns the safety argument
 
 ## Ledger
 

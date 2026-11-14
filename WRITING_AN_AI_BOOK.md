@@ -118,6 +118,46 @@ A solution that gives the fit's unrounded value after doing its arithmetic with 
   - a CSV name containing a comma breaks `\pgfplotstableread`.
 - A page-break checker must read two-line headers (the logo line plus the running head). Book 9's first count missed half its pages.
 
+## What Books 11 and 16–19 taught (2026-11-13 to 11-14)
+
+Five books were written at once, one agent per book (`sources/BATCH_BOOKS_11_16-19.md`). Shared lab modules were written in short **lab stints** before the chapters that needed them, and frozen. The main session checked each book as it landed: a fresh build, the book gate, its own `test_code.sh` run, 12–14 figure pages read against their CSVs and outputs, and a sample of solutions recomputed. Every book reported green gates. Three of the four send-backs were still captions that the data or the code contradicted:
+
+- "adversarial training cuts all five" over a bar that was already zero;
+- a log-probability given as the end value when it was the peak;
+- a monitor said to catch a drawn episode that its own code scores as consistent.
+
+So read every caption against the CSV, and against the function that scores the example it draws.
+
+**Shared code, several writers.**
+
+- A frozen lab module is never edited during the run. A defect found in one is logged and fixed at the end. Example: `lab.harness`'s cache key leaves out the batch size, so a sampled run at batch 1 is served batch-64 replies. Check every printed number that went through such a path.
+- **Name chapter helpers after the chapter's world, not after generic nouns.** Writers kept adding lab modules (`agent`, `tasks`, `probe`, `coder`, `memory`, `assistant`), and helpers named `agent.py` or `tasks.py` in other books started to shadow them. One such file turns every book's gate red.
+  - Only `code/` is on the path, so a lab part is importable only as `lab.<name>` and nothing breaks. The names are reserved to avoid confusion.
+  - Files that were already committed are exempted in `tools/check_module_names.py` (`ALLOW`).
+- The chapter gate checks neither listing ranges nor module names. Run the book gate before declaring a chapter done.
+- `inspect.getsource` reads the file at call time. If you edit a module while a job that imported it still runs, the job's cache stems drift, or it dies with an IndentationError.
+- A run cache keyed on the source of `train()` retrains everything when a helper beside it changes. Keep helpers that change in a separate file.
+- **One build at a time is easy to break.** A `ps | grep latexmk` or `pgrep -f latexmk` waiter matches its own command line. Use `pgrep -f "perl.*[l]atexmk"`.
+- An unquoted here-document (`<<EOF`) turns LaTeX's backtick quotes into command substitution and deletes them. Use `<<'EOF'`.
+
+**Experiments and claims.**
+
+- **A criterion that passes when nothing happens** gets easier to pass as the budget shrinks; the "or never" test of a grokking reproduction is one. Require a positive event, and print the budget beside every "not reproduced".
+- **A random split of a commutative table leaks through mirrored pairs** ($a+b$ in training, $b+a$ held out). Report accuracy by whether the twin is in training, or split by unordered pair.
+- **An ordinary membership audit cannot see a DP implementation bug** that leaves utility and $\varepsilon$ looking normal, such as clipping per batch instead of per example. Only a worst-case audit catches it: one crafted large-gradient record, one step, many trials.
+- Canaries must be built to be memorised. Eight-digit codes in ordinary sentences show only $\varepsilon \ge 0.97$ on a model with no privacy at all.
+
+**Tooling.**
+
+- Write counts in words in a draft checked by `numcheck`. Put every setting the draft quotes into its results file.
+- A `%` in a pgfplots CSV starts a comment. A TikZ style named `out` is a fatal error.
+- Renaming a file to a name with an underscore breaks every `\texttt` that mentions it.
+- Strip `\omterm` from SOL before a solution test matches it. Protect quoted statutes and abstracts from term links in `tools/term_config/book<N>_en.py`.
+- Python here is below 3.12: an f-string cannot nest quotes of its own kind or hold a backslash.
+- `GitHub` is not in `tools/firm_names.txt`. Every mention is a host of cited code, not a firm under discussion.
+
+**Measured outputs.** With four other writers running, the laptop's load was 4–7. Book 16 ch. 1's `s12` timing was captured under that load: recapture such steps on an idle machine at the end of the run.
+
 ## Still open
 
 See "Open points" in `OUTLINE.md`.
@@ -126,4 +166,4 @@ See "Open points" in `OUTLINE.md`.
 
 User ruling, 2026-11-05. Generate a small sample in the script (seeded, with any defect planted, and say in the text that it is generated), or use our own text, or a super-established teaching table that ships with scikit-learn (iris, wine, breast cancer, diabetes, digits, the bundled sample image `china.jpg`). **No dataset is downloaded.** If a chapter truly can't work that way, list the dataset under "Data to approve" in `PROGRESS.md` with its host and contents and write the chapter on generated data meanwhile; the user rules. Never real people's private messages, e-mails or forum posts, raw web crawls or photographs of people.
 
-**Any dataset download needs the user's manual approval first** (user rule, 2026-11-05). That covers every book and repo, test downloads and probes during planning, mirrors, partial downloads and pretrained weights, and scripts as well as agents. Before fetching, name the dataset, its host and URL, its contents, its licence and why it is needed, then wait for a yes. No answer means no. Agents ask through their report and never decide this themselves. Papers and web pages read for fact-checking are not datasets. Scikit-learn's bundled tables need no download. **Approved so far:** Fashion-MNIST, NIST StRD Longley and Filip (2026-11-05).
+**Any dataset download needs the user's manual approval first** (user rule, 2026-11-05). That covers every book and repo, test downloads and probes during planning, mirrors, partial downloads and pretrained weights, and scripts as well as agents. Before fetching, name the dataset, its host and URL, its contents, its licence and why it is needed, then wait for a yes. No answer means no. Agents ask through their report and never decide this themselves. Papers and web pages read for fact-checking are not datasets. Scikit-learn's bundled tables need no download. **Approved so far:** Fashion-MNIST, NIST StRD Longley and Filip (2026-11-05); for Book 19, the Epoch AI "Notable AI Models" CSV and the public Greenhouse and Ashby job-board JSON of five labs, derived tables only (2026-11-13).

@@ -1,16 +1,16 @@
 # One Artificial Intelligence Book — series outline (draft for discussion)
 
-Status: **outline approved, 2026-11-05. Books 1–6 and 8–10 were written 2026-11-05 to 11-08: 250 chapters, 5,448 pages, every one 0/0/0 with gates and code tests green, verified by the main session, not yet read in full by fresh readers** (run file `sources/BATCH_BOOKS_1-10.md`). Book 7 is skipped for now, as it needs a GPU this laptop lacks. Three pilots came first: Book 5 ch. 7, Book 1 ch. 12, Book 8 ch. 14. The topics were checked against current courses and lab job postings (`sources/COVERAGE_AUDIT.md`).
+Status: **outline approved, 2026-11-05. Books 1–6 and 8–10 were written 2026-11-05 to 11-08: 250 chapters, 5,448 pages, every one 0/0/0 with gates and code tests green, verified by the main session, not yet read in full by fresh readers** (run file `sources/BATCH_BOOKS_1-10.md`). **Books 11, 16, 17, 18 and 19 followed on 2026-11-13/14, one Opus 5.5 agent per book, all five at once: 112 chapters, 2,262 pages (563, 576, 401, 320, 402), each 0/0/0 with gates and code tests green, verified by the main session, not read in full** (run file `sources/BATCH_BOOKS_11_16-19.md`). Book 7 is skipped for now, as it needs a GPU this laptop lacks. Three pilots came first: Book 5 ch. 7, Book 1 ch. 12, Book 8 ch. 14. The topics were checked against current courses and lab job postings (`sources/COVERAGE_AUDIT.md`). **On 2026-11-13 the old Book 17 was split in two at its part boundary (user): Book 17 Interpretability and Alignment, Book 18 Safeguards, Security and Privacy. The Industry became Book 19 and the interview books 20–22, so the series has 22 books.**
 
 ## Premises
 
 - **Reader:** programs comfortably and knows high-school maths. Book 1 teaches the rest, with links to the One Math books for proofs and depth.
 - **Goal:** a reader who finishes the series and does every tutorial and project knows what is publicly knowable about AI, from the basics to frontier LLM training, and is well prepared for interviews at the top labs. It covers both research and engineering roles.
-- **Limits of that promise:** labs keep their most valuable methods private, so the books cannot teach those. Reading alone does not get anyone hired either, so the projects add up to a public portfolio (Book 18 ch. 24). The books never promise a job.
+- **Limits of that promise:** labs keep their most valuable methods private, so the books cannot teach those. Reading alone does not get anyone hired either, so the projects add up to a public portfolio (Book 19 ch. 24). The books never promise a job.
 - **English only** by default, because the content changes fast. Translating some foundation books later stays open.
 - **Durable content in the text, volatile content in boxes:** mechanisms go in the main text; model names, benchmarks, prices and regulation go in `dated` boxes. The series needs a planned refresh, and Book 16 ages fastest.
 - **Sources:** a per-chapter source ledger (URL and access date), as in the quant series. A model's memory is not a source.
-- **Naming labs:** a practice is attributed to a named lab only with a citable public source, and every lab is held to the same standard. Books 17 and 18 get a neutrality review, which matters all the more because they are drafted with a model made by one of the labs they cover.
+- **Naming labs:** a practice is attributed to a named lab only with a citable public source, and every lab is held to the same standard. Books 17, 18 and 19 get a neutrality review, which matters all the more because they are drafted with a model made by one of the labs they cover.
 - **No leaked interview questions.** All questions are new, checked by an originality test.
 - **No hazardous content:** safety chapters teach evaluation and defence methods, never bio, chemical or cyber uplift.
 
@@ -26,7 +26,7 @@ The series follows the [Rust book's](https://doc.rust-lang.org/book/) way of tea
 4. **Paper files**, where relevant, with a fixed template: the problem, the key idea, the derivation, what actually mattered, what superseded it, and a small reproduction.
 5. **Exercises**, graded one to three stars and experimental where possible; a **weekend problem**, about 20 questions; and 5–8 **interview questions** with full solutions.
 
-Each part closes with a **project chapter** in which the reader builds something whole. The interview books have no lessons, and Book 18 has only two projects.
+Each part closes with a **project chapter** in which the reader builds something whole. The interview books have no lessons, and Book 19 has only two projects.
 
 **Failure markers**
 
@@ -54,7 +54,8 @@ One small model goes through the whole pipeline across the series:
 | Eval harness, agent eval suite | 11 |
 | Vision-language model | 13 |
 | RAG, coding agent | 16 |
-| Planted backdoor, reasoning monitor, attacks, privacy curve | 17 |
+| Planted backdoor, reasoning monitor | 17 |
+| Attacks on your agent, privacy curve | 18 |
 
 **Proposed corpus:** the One Course books themselves. That gives eight languages from a source we control. Size and quality still need testing (see Open points).
 
@@ -77,7 +78,7 @@ On top of the family gates (0 errors, 0 undefined references, 0 overfull boxes):
 - **Behaviour in CI:** CI checks behaviour within tolerances, because exact digits vary by processor. Exact printed numbers are reproduced on the machine that wrote the book, as in the quant series.
 - **One owner per notion:** each concept is taught in one chapter and only recalled elsewhere. Examples: attention in general is Book 3 ch. 19, causal self-attention is Book 5 ch. 7, retrieval is Book 5 ch. 5, A/B tests are Book 15 ch. 22, model behaviour is Book 9 ch. 23.
 
-## The twenty-one books
+## The twenty-two books
 
 Every title starts with **One Artificial Intelligence Book N**. Page counts are all-in (chapter + its share of solutions), plus about 20 pages of front and back matter per book. Lesson chapters have a budget of 15–18 pages, and project chapters 20.
 
@@ -103,16 +104,17 @@ Every title starts with **One Artificial Intelligence Book N**. Page counts are 
 | 15 | One Artificial Intelligence Book 15 — Production ML and Recommendation | 28 | 448 | 4 | 17 | [`outline/beyond-text.md`](outline/beyond-text.md) |
 | | **Around the models** | | | | | |
 | 16 | One Artificial Intelligence Book 16 — Agents and Applications | 28 | 443 | 4 | 10 | [`outline/around-the-models.md`](outline/around-the-models.md) |
-| 17 | One Artificial Intelligence Book 17 — Interpretability, Alignment and Safety | 32 | 511 | 4 | 45 | [`outline/around-the-models.md`](outline/around-the-models.md) |
-| 18 | One Artificial Intelligence Book 18 — The Industry | 24 | 373 | 2 | 2 | [`outline/around-the-models.md`](outline/around-the-models.md) |
+| 17 | One Artificial Intelligence Book 17 — Interpretability and Alignment | 17 | 273 | 2 | 27 | [`outline/around-the-models.md`](outline/around-the-models.md) |
+| 18 | One Artificial Intelligence Book 18 — Safeguards, Security and Privacy | 15 | 238 | 2 | 18 | [`outline/around-the-models.md`](outline/around-the-models.md) |
+| 19 | One Artificial Intelligence Book 19 — The Industry | 24 | 373 | 2 | 2 | [`outline/around-the-models.md`](outline/around-the-models.md) |
 | | **Interviews** | | | | | |
-| 19 | One Artificial Intelligence Book 19 — Interviews I: Fundamentals | 30 | 319 | 0 | 655 questions | [`outline/interviews.md`](outline/interviews.md) |
-| 20 | One Artificial Intelligence Book 20 — Interviews II: LLMs, Systems and Research | 25 | 339 | 0 | 589 questions | [`outline/interviews.md`](outline/interviews.md) |
-| 21 | One Artificial Intelligence Book 21 — Interviews III: Implement and Debug | 9 | 378 | 0 | 350 questions | [`outline/interviews.md`](outline/interviews.md) |
+| 20 | One Artificial Intelligence Book 20 — Interviews I: Fundamentals | 30 | 319 | 0 | 655 questions | [`outline/interviews.md`](outline/interviews.md) |
+| 21 | One Artificial Intelligence Book 21 — Interviews II: LLMs, Systems and Research | 25 | 339 | 0 | 589 questions | [`outline/interviews.md`](outline/interviews.md) |
+| 22 | One Artificial Intelligence Book 22 — Interviews III: Implement and Debug | 9 | 378 | 0 | 350 questions | [`outline/interviews.md`](outline/interviews.md) |
 
-**Total: 566 chapters, about 9,110 pages all-in (about 9,530 with front and back matter), 70 projects, 355 paper files and 1,594 interview questions.** At 10–15 listings a lesson chapter, that means about 5,000–7,500 listings.
+**Total: 22 books, 566 chapters, about 9,110 pages all-in (about 9,550 with front and back matter), 70 projects, 355 paper files and 1,594 interview questions.** At 10–15 listings a lesson chapter, that means about 5,000–7,500 listings.
 
-Comparison with the quant series: 558 chapters, 6,918 pages, and about 40–100 listings per book against about 250–350 here. Quant's written books came in about 10–15 % under their outline, so the printed series may land nearer 8,000 pages, though the listings and output blocks make that less certain here. In fact the nine books written so far came in 16–50 % over their outline (5,448 pages against 4,047), so the whole series may land nearer 12,000.
+Comparison with the quant series: 558 chapters, 6,918 pages, and about 40–100 listings per book against about 250–350 here. Quant's written books came in about 10–15 % under their outline, so the printed series may land nearer 8,000 pages, though the listings and output blocks make that less certain here. In fact the nine books written first came in 16–50 % over their outline (5,448 pages against 4,047), and Books 11 and 16–19 came in at 2,262 pages against 1,777, solutions included. The whole series may land nearer 12,000.
 
 ## Reading paths
 
@@ -125,14 +127,14 @@ Comparison with the quant series: 558 chapters, 6,918 pages, and about 40–100 
 | Research infrastructure engineer | 5, 7, 8 |
 | Evals engineer | 5, 9, 11, 16 |
 | Interpretability and alignment researcher | 3, 5, 9, 11, 17 |
-| Safeguards and security researcher | 5, 9, 11, 16, 17 |
+| Safeguards and security researcher | 5, 9, 11, 16, 18 |
 | Applied AI engineer | 5 (Parts I–II), 11, 16 |
 | ML engineer and data scientist | 1, 2, 3, 11, 15 |
 | Generative media researcher | 3, 12, 13 |
 | Robotics researcher | 3, 4, 13, 14 |
 | AI for science researcher | 3, 12, 14 |
 | Reader from zero | 1 → 2 → 3 → 5, then by role |
-| Everyone | 18 (it needs no prerequisites), then 19, 20, 21 |
+| Everyone | 19 (it needs no prerequisites), then 20, 21, 22 |
 
 ## Proposed writing order
 
@@ -140,17 +142,17 @@ Comparison with the quant series: 558 chapters, 6,918 pages, and about 40–100 
 2. **Book 5**, because it fixes the running project and the notation.
 3. **Books 1, 2, 3 and 4**, the foundations.
 4. **Books 6, 7, 8, 9, 10 and 11**, the rest of the LLM core.
-5. **Books 12, 13, 14, 15, 16, 17 and 18.**
-6. **Books 19, 20 and 21** last, because they train on what the others teach, with an originality test against them.
+5. **Books 12, 13, 14, 15, 16, 17, 18 and 19.**
+6. **Books 20, 21 and 22** last, because they train on what the others teach, with an originality test against them.
 
 ## Open points
 
 - **Rented GPU budget:** the GPU-tier runs are a real cost that needs approval and a figure.
-- **Book 17** may overflow and need a split.
+- **Book 17 split (user, 2026-11-13):** the old 32-chapter Book 17 became Books 17 (Parts I–II) and 18 (Parts III–IV, renumbered from 1), and every later book moved up one. Both halves are short on paper (273 and 238 pp), but Books 1–10 ran 16–50 % over their outline, which puts each at about 320–410 pp.
 - **Book 14** is the first to cut if the series must shrink. It has the weakest job evidence but strong course evidence, and DeepMind's roles support it.
 - **Corpus:** the pilots use a 567,218-character sample from the One Course science books (263,478 tokens), which is enough for the small CPU models here. The later running model uses a wider corpus of 8.1 MB from the same books (Book 5). Weights trained on CC BY-NC-SA text raise a licence question to settle first; the pilots store no weights.
-- **Label prefixes** per book: `mth`, `lm` and `dt` are in use. The rest are proposals: `cml dl rl pre hw pst inf ev gi gii vrs pml ag saf ind iv1 iv2 iv3`.
+- **Label prefixes** per book: `mth`, `lm` and `dt` are in use. The rest are proposals: `cml dl rl pre hw pst inf ev gi gii vrs pml ag aln saf ind iv1 iv2 iv3`.
 - **Audio delivery:** URL or QR code in print, embedded players in the HTML reader, and a licence check per speech dataset.
-- **Overlaps:** Quant Book 12 (Machine Learning for Markets) and the planned Computer Science series. Book 21 ch. 9 trains general algorithms that the series assumes rather than teaches.
+- **Overlaps:** Quant Book 12 (Machine Learning for Markets) and the planned Computer Science series. Book 22 ch. 9 trains general algorithms that the series assumes rather than teaches.
 - **Language editions:** decide later whether any books are translated.
 - **Refresh:** decide how often to refresh the `dated` boxes, and rerun the coverage audit at the same time. DeepMind should be added to the counts when its board can be read.

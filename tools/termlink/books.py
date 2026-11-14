@@ -19,6 +19,11 @@ ENTRY = {
     8: "one_ai_book_08_distributed.tex",
     9: "one_ai_book_09_post_training.tex",
     10: "one_ai_book_10_inference.tex",
+    11: "one_ai_book_11_evaluation.tex",
+    16: "one_ai_book_16_agents.tex",
+    17: "one_ai_book_17_alignment.tex",
+    18: "one_ai_book_18_safeguards.tex",
+    19: "one_ai_book_19_industry.tex",
 }
 
 LANGS = {n: ("en",) for n in ENTRY}

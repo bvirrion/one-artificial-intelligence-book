@@ -1,6 +1,6 @@
-# Books 19–21 — The interview books
+# Books 20–22 — The interview books
 
-Questions first, with long linked answers at the back and no lessons, as in One Quant Books 18–20. New questions only: no leaked questions, and an originality test against Books 1–18 and against the harvest of public questions. Fresh expert readers check every answer before a book closes. Claims about interview formats go through the ledger, and no lab's process is stated without a public source.
+Questions first, with long linked answers at the back and no lessons, as in One Quant Books 18–20. New questions only: no leaked questions, and an originality test against Books 1–19 and against the harvest of public questions. Fresh expert readers check every answer before a book closes. Claims about interview formats go through the ledger, and no lab's process is stated without a public source.
 
 Reports of interviews are third-party and they conflict on rounds and order, so these books train topics, not a particular sequence (see `../sources/COVERAGE_AUDIT.md`).
 
@@ -8,7 +8,7 @@ A count of 0 is a chapter of text with no questions. Pages are all-in; question 
 
 ## interviews-1
 
-One Artificial Intelligence Book 19, Interviews I: Fundamentals. About 320 pp. Parts: Getting ready (1), Mathematics (2-7), Classical ML (8-12), Deep learning (13-21), RL (22-24), Generative and vision (25-26), Applied and data science (27-28), Timed tests (29-30).
+One Artificial Intelligence Book 20, Interviews I: Fundamentals. About 320 pp. Parts: Getting ready (1), Mathematics (2-7), Classical ML (8-12), Deep learning (13-21), RL (22-24), Generative and vision (25-26), Applied and data science (27-28), Timed tests (29-30).
 
 | No. | Slug | Questions | Pages | Brief |
 |---|---|---|---|---|
@@ -45,7 +45,7 @@ One Artificial Intelligence Book 19, Interviews I: Fundamentals. About 320 pp. P
 
 ## interviews-2
 
-One Artificial Intelligence Book 20, Interviews II: LLMs, Systems and Research. About 340 pp. Parts: LLM depth (1-11), Scaled systems (12-15), ML system design (16-20), Research (21-23), Behaviour and fit (24-25).
+One Artificial Intelligence Book 21, Interviews II: LLMs, Systems and Research. About 340 pp. Parts: LLM depth (1-11), Scaled systems (12-15), ML system design (16-20), Research (21-23), Behaviour and fit (24-25).
 
 | No. | Slug | Questions | Pages | Brief |
 |---|---|---|---|---|
@@ -77,7 +77,7 @@ One Artificial Intelligence Book 20, Interviews II: LLMs, Systems and Research. 
 
 ## interviews-3
 
-One Artificial Intelligence Book 21, Interviews III: Implement and Debug. About 380 pp. Every answer is run as tested code. Reported lab interviews lean on practical implementation and on debugging, so this book centres on those, with general algorithms as a shorter part.
+One Artificial Intelligence Book 22, Interviews III: Implement and Debug. About 380 pp. Every answer is run as tested code. Reported lab interviews lean on practical implementation and on debugging, so this book centres on those, with general algorithms as a shorter part.
 
 | No. | Slug | Questions | Pages | Brief |
 |---|---|---|---|---|

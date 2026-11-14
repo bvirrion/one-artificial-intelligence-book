@@ -919,7 +919,7 @@ PART_SCALE = [
             "synchronous SGD (ch. 3)",
             "linear scaling rule (ch. 8)",
             "Adam (B3 ch. 11)",
-            "federated averaging (B17 ch. 29, forward: a pointer)",
+            "federated averaging (B18 ch. 12, forward: a pointer)",
             "straggler (ch. 18, forward)",
         ],
         [

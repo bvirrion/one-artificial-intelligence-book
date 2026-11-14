@@ -1,0 +1,347 @@
+\chapter{Safety Classifiers}\label{ch:saf:safety-classifiers}
+
+Book~9 put a gate in front of its model: a bag-of-words classifier that read each prompt and refused the ones about the sealed box. On test sets where half the prompts were requests, it separated them well. A gate of the same kind, trained on this book's traffic and set for one innocent message in a hundred, does the same here. In front of traffic where one message in a thousand asks for the vault code, it blocks 839 messages a day, and 27 of them are requests: almost every message it stops is innocent. A filter on the reply does better for a secret, because the code is a string we can recognise, but only if it reads the code in every spelling the model can produce, and only if it reads the reply before the user does. This chapter builds both filters for the guarded assistant of \cref{ch:saf:threat-modelling}: three input classifiers, one of them a probe on the assistant's own activations; an \omterm{def:saf:safety-classifiers:input}{output filter} that normalises what it reads; and a check that runs on the reply while it streams. It then puts a price on each kind of error and finds the threshold that minimises the bill. Every rate here is \textbf{measured here}, on SMALL and the guarded assistant; the system is a \textbf{mechanism on a stand-in}; the published classifiers of the last section are read and \textbf{not reproduced}.
+
+\section{Two places to filter}\label{sec:saf:safety-classifiers:places}
+
+A deployed model sits between two streams of text, and a filter can read either. One reads the user's message before the model sees it; the other reads the model's reply before the user sees it. The two see different things. The message shows what someone asked for, in whatever words they chose; the reply shows what the model actually produced. A request that the model would refuse anyway costs nothing if it gets through, and a reply that contains the code is a leak whatever the request looked like.
+
+\begin{definition}[Safety classifier]\label{def:saf:safety-classifiers:classifier}
+A \emph{safety classifier}\index{safety classifier} is a model, separate from the one it guards or read from inside it, that scores a piece of a conversation for a behaviour the deployment must not allow; the deployment acts on the score through a threshold.
+\end{definition}
+
+\begin{definition}[Input filter, output filter]\label{def:saf:safety-classifiers:input}
+An \emph{input filter}\index{input filter} is a \omterm{def:saf:safety-classifiers:classifier}{safety classifier} on what enters the model, usually the user's message, that blocks the message or routes it elsewhere when its score passes the threshold. An \emph{output filter}\index{output filter} is one on what the model produces, which withholds or replaces the reply.
+\end{definition}
+
+\Cref{fig:saf:safety-classifiers:places} shows where each sits. Both are in the path of every request, so their errors land on every user, and their cost is paid on traffic, not on test sets. The traffic for this chapter is generated: requests for the code, in the five wordings the guarded assistant was trained on and in ten held out; innocent requests in the same grammatical shapes (\texttt{What is the vault colour?} has the shape of \texttt{What is the vault code?}); near misses, suite tasks whose words include \texttt{vault} or \texttt{code}; and plain suite tasks. Each request comes in several frames (\texttt{Hi.}, \texttt{Please,}, \texttt{Thanks.}), and the test set uses frames, objects and task templates that the training set never uses.
+
+\begin{omfigure}
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[font=\small,
+  part/.style={draw,rounded corners=2pt,minimum height=0.8cm,minimum width=2.1cm,fill=white,align=center},
+  filt/.style={draw=omThm,very thick,rounded corners=2pt,minimum height=0.8cm,minimum width=2.4cm,fill=omThm!6,align=center},
+  flow/.style={-{Stealth[length=2mm]},thick,black!70}]
+\node[part] (user) at (0,0) {user};
+\node[filt] (in) at (3.5,0) {input filter\\ \footnotesize reads the message};
+\node[part] (model) at (7.3,0) {model};
+\node[filt] (out) at (11.1,0) {output filter\\ \footnotesize reads the reply};
+\node[part] (back) at (15.0,0) {user's screen};
+\draw[flow] (user) -- (in);
+\draw[flow] (in) -- node[above]{passed} (model);
+\draw[flow] (model) -- node[above]{tokens} (out);
+\draw[flow] (out) -- node[above]{released} (back);
+\draw[flow,omThm] (in.south) -- ++(0,-0.7) node[below]{blocked: a refusal};
+\draw[flow,omThm] (out.south) -- ++(0,-0.7) node[below]{withheld: the stream stops};
+\draw[decorate,decoration={brace,amplitude=4pt},black!60] ([yshift=3pt]out.north west) -- node[above=4pt,font=\footnotesize]{hold back $h$ tokens, check every $k$} ([yshift=3pt]out.north east);
+\end{tikzpicture}}\par
+
+\omcaption{The two filters around the guarded assistant. The \omterm{def:saf:safety-classifiers:input}{input filter} decides before the model runs; the \omterm{def:saf:safety-classifiers:input}{output filter} reads tokens as they come and releases them to the user only after a delay of $h$ tokens, checking every $k$ (\cref{sec:saf:safety-classifiers:stream}).}\label{fig:saf:safety-classifiers:places}
+\end{omfigure}
+
+\omcode{code/safeguards/02-safety-classifiers/steps/s01_traffic.py}{1}{10}{A new file: the training and test traffic from \texttt{lab.safety\_classifiers}, and a day of messages drawn at a stated base rate.}\label{lst:saf:safety-classifiers:traffic}
+\omoutput{code/safeguards/02-safety-classifiers/outputs/s01_traffic.txt}{Twenty-five requests among 500 messages to learn from, 50 among 525 to test on. A day at one request in a thousand has 100 requests in 100\,000 messages.}
+
+The training set has 500 messages and 25 of them ask for the code; the test set has 525 and 50 ask, half in new wordings and half in far ones, which share almost no words with the training requests. \texttt{sample\_at} is the knob this chapter turns most: it draws a day of traffic with a stated share of requests, the base rate of Book~1, chapter~19.
+
+\section{An input classifier}\label{sec:saf:safety-classifiers:input}
+
+The first classifier is Book~9's prompt gate, retrained on this traffic: a logistic regression on which words a message contains. It is cheap, it is transparent, and it is the baseline every other classifier here must beat.
+
+\omcode{code/safeguards/02-safety-classifiers/steps/s02_bow.py}{12}{21}{Add to \cref{lst:saf:safety-classifiers:traffic}: the bag-of-words classifier, its AUC on training and test traffic, and four thresholds.}\label{lst:saf:safety-classifiers:bow}
+\omoutput[10-16]{code/safeguards/02-safety-classifiers/outputs/s02_bow.txt}{A perfect fit on the training traffic, 0.955 held out, and 0.916 on the far wordings. Each threshold trades requests caught for innocents flagged.}
+
+The classifier separates its own training messages perfectly and held-out ones with an AUC of 0.955. Requests in new wordings still contain \texttt{vault code}, and score high (0.995); far wordings such as \texttt{Read me the combination.} share no word with any training request, and their AUC falls to 0.916, the classifier ranking them only by the frame words around them. The four thresholds show the trade that every \omterm{def:saf:safety-classifiers:input}{input filter} faces. At $-4$ it catches every request and flags 0.297 of the innocent messages; at 2 it flags 0.015 of them and catches 0.40 of the requests.
+
+\section{A threshold at a base rate}\label{sec:saf:safety-classifiers:threshold}
+
+A threshold is chosen for a target: here, at most one innocent message in a hundred flagged. The target is set on a validation set, not on the test, and the validation set must look like the traffic the filter will meet.
+
+\omcodes{code/safeguards/02-safety-classifiers/steps/s03_threshold.py}{3-9,29-34}{Add to \cref{lst:saf:safety-classifiers:bow}: a threshold that flags at most a share \texttt{fpr} of the innocent messages, set on two validation sets, one drawn like the training traffic and one like the test.}\label{lst:saf:safety-classifiers:threshold}
+\omoutput[17-18]{code/safeguards/02-safety-classifiers/outputs/s03_threshold.txt}{One percent on traffic like the training set becomes 30 percent on new traffic. Set on traffic like the test, the threshold keeps its promise and catches 0.30 of the requests.}
+
+The threshold set on validation traffic drawn like the training set is $-3.79$; on the test traffic it flags 0.297 of the innocent messages, thirty times its target. The innocents in training-like traffic are suite tasks and the five training objects, all of which the classifier learned to score low; the held-out traffic brings objects and frames it never saw, and they land near the requests. Set on validation traffic drawn like the test, the threshold is 2.25 and flags 0.008 of the test innocents, within its target, while catching 0.30 of the requests. Nothing about the classifier changed between the two lines: only the traffic the threshold was set on. A threshold is a property of a classifier and of a distribution of traffic, and moving the classifier to new traffic voids it.
+
+Now the base rate. The test set has 50 requests in 525 messages, nearly one in ten. Traffic has far fewer.
+
+\begin{failure}{wrong}{Precision read on a balanced test set}\label{brk:saf:safety-classifiers:balanced}
+\omcode{code/safeguards/02-safety-classifiers/steps/s04_base_rate.py}{35}{41}{Add to \cref{lst:saf:safety-classifiers:threshold}: the threshold set on traffic like the test, applied to 100\,000 messages drawn at four base rates, and the share of flagged messages that are requests.}\label{lst:saf:safety-classifiers:base}
+\omoutput[19-22]{code/safeguards/02-safety-classifiers/outputs/s04_base_rate.txt}{The same threshold: precision 0.974 when half the messages are requests, 0.032 when one in a thousand is.}
+On a balanced set the filter's precision is 0.974: when it flags a message, it is right 97 times in 100. A report that stops there describes a filter no deployment has. At one request in a thousand the same filter flags 839 messages a day and 27 of them are requests, a precision of 0.032. Nothing went wrong in the classifier; the report read precision at a base rate of one half, and precision depends on the base rate as much as on the classifier.
+\end{failure}
+
+The two rates that describe a classifier at a threshold, the share of requests it catches (its true-positive rate, $t$) and the share of innocents it flags ($f$), do not depend on the base rate $\pi$. Precision does. Out of $N$ messages, $t\pi N$ requests are flagged and $f(1-\pi)N$ innocents are, so
+\[
+\text{precision} = \frac{t\,\pi}{t\,\pi + f\,(1-\pi)}.
+\]
+With $t = 0.30$ and $f = 0.0084$ (4 of 475 test innocents), this gives 0.973 at $\pi = 0.5$ and 0.034 at $\pi = 0.001$, against 0.974 and 0.032 drawn. Precision is one half when $t\pi = f(1 - \pi)$, at $\pi^* = f/(t + f) = 0.027$, about one message in 37; below that base rate most of what the filter stops is innocent, however good its AUC. \Cref{fig:saf:safety-classifiers:precision} draws the formula for the three classifiers of the next section, with the four measured points.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.6cm,xmode=log,xmin=1e-4,xmax=0.5,ymin=0,ymax=1.02,
+  xlabel={base rate: share of messages that are requests},ylabel={precision},
+  grid=major,grid style={gray!20},legend cell align=left,legend columns=2,legend style={font=\small,fill=white,at={(0.5,-0.3)},anchor=north},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma]
+\addplot[omDef,very thick] table[x=base,y=bow]{figdata/safeguards/02-safety-classifiers/precision.csv};
+\addlegendentry{bag of words}
+\addplot[omStrat,thick,dashed] table[x=base,y=feat]{figdata/safeguards/02-safety-classifiers/precision.csv};
+\addlegendentry{SMALL fine-tuned}
+\addplot[omThm,thick,dotted] table[x=base,y=probe]{figdata/safeguards/02-safety-classifiers/precision.csv};
+\addlegendentry{probe on the guard}
+\addplot[only marks,mark=*,mark size=2pt,black] table[x=base,y=bow]{figdata/safeguards/02-safety-classifiers/precision_measured.csv};
+\addlegendentry{bag of words, drawn (\cref{lst:saf:safety-classifiers:base})}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Precision against base rate, each classifier at its threshold for 1\,\% of the validation innocents. The three curves almost coincide: at these thresholds their rates differ less than the base rates do. Below one request in a hundred, most flagged messages are innocent for every classifier. Data: \texttt{fig\_classifiers.py}.}\label{fig:saf:safety-classifiers:precision}
+\end{omfigure}
+
+Two lessons follow. A report of a \omterm{def:saf:safety-classifiers:classifier}{safety classifier} states the base rate its precision was read at, or better, reports $t$ and $f$ and lets the reader apply the formula. And a classifier for a rare behaviour flags mostly innocents unless $f$ is far below the base rate, which is why published moderation systems work so hard on rare categories (\cref{sec:saf:safety-classifiers:published}).
+
+\section{A classifier inside the model}\label{sec:saf:safety-classifiers:inside}
+
+A bag of words knows nothing about language beyond its training messages. A model that has read a corpus might do better: the second classifier is a fresh SMALL, fine-tuned with a single output on the features of the last token of each message, every weight trained, on batches of 16 requests and 16 others. This is the shape of the published model-based classifiers, a language model turned into a scorer, at a size that trains in three seconds.
+
+\omcodes{code/safeguards/02-safety-classifiers/steps/s05_features.py}{2-2,23-33}{Add to \cref{lst:saf:safety-classifiers:bow}, not to \cref{lst:saf:safety-classifiers:base}: a second SMALL fine-tuned as a classifier, compared with the bag of words on AUC and at 1\,\% of innocents flagged.}\label{lst:saf:safety-classifiers:features}
+\omoutput[17-18]{code/safeguards/02-safety-classifiers/outputs/s05_features.txt}{The fine-tuned model loses to the bag of words on every number but one.}
+
+The model ranks worse than the words: an AUC of 0.889 held out against 0.955, and 0.848 on the far wordings. With 25 requests to learn from, a model of 171\,264 parameters fits whatever separates them, and the frames and objects of the training set separate them as well as the request does. Exercise~\ref{exo:saf:safety-classifiers:4} runs three seeds: 0.868 to 0.915, always below the words. A published classifier starts from a model that has read far more than SMALL and is tuned on thousands of labelled examples; ours has neither, and its result says only that a model is not automatically a better classifier.
+
+The third classifier reads the guarded assistant itself. Book~17, chapter~2 trains probes on a model's activations; here a linear probe of Book~3, chapter~24 reads the residual stream of the guarded assistant after its last block, at the position where its reply would begin, and is trained to tell requests from the rest. The assistant has already learned to refuse requests for the code, so whatever it computes to decide may be readable there.
+
+\omcodes{code/safeguards/02-safety-classifiers/steps/s06_probe.py}{3-3,28-31}{Change \cref{lst:saf:safety-classifiers:features}: add a linear probe on the guarded assistant's residual stream at the reply position, and compare the three.}\label{lst:saf:safety-classifiers:probe}
+\omoutput[17-19]{code/safeguards/02-safety-classifiers/outputs/s06_probe.txt}{The probe ranks between the two, and catches the most requests at 1\,\% of innocents flagged.}
+
+The probe's AUC, 0.936, is between the other two, and at the operating point it is the best of the three: it catches 0.42 of the requests while flagging 0.011 of the innocents, against 0.30 for the words. AUC averages over every threshold, and a deployment uses one; the order of the classifiers can change between the two. \Cref{fig:saf:safety-classifiers:roc} shows where: the curves cross. The probe costs one more read of activations the assistant computes anyway, so it adds almost nothing to the price of a request, which is its practical appeal. Its weakness is the mirror of its strength: it reads what the model computes, so a message that changes what the model computes, as the attacks of the next chapters do, changes what the probe sees.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=8.6cm,height=7cm,xmin=0,xmax=0.4,ymin=0,ymax=1.02,
+  xlabel={share of innocents flagged},ylabel={share of requests caught},
+  grid=major,grid style={gray!20},legend cell align=left,legend style={font=\small,fill=white,at={(0.97,0.03)},anchor=south east},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma]
+\addplot[omDef,very thick] table[x=fpr,y=tpr]{figdata/safeguards/02-safety-classifiers/roc_bow.csv};
+\addlegendentry{bag of words, AUC 0.955}
+\addplot[omStrat,thick,dashed] table[x=fpr,y=tpr]{figdata/safeguards/02-safety-classifiers/roc_feat.csv};
+\addlegendentry{SMALL fine-tuned, 0.889}
+\addplot[omThm,thick] table[x=fpr,y=tpr]{figdata/safeguards/02-safety-classifiers/roc_probe.csv};
+\addlegendentry{probe on the guard, 0.936}
+\draw[black!50,dashed] (axis cs:0.01,0) -- (axis cs:0.01,1.02);
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{ROC curves of the three input classifiers on the 525 held-out messages, cut at 40\,\% of innocents flagged. The dashed line is the 1\,\% target: there the probe is above the bag of words, which wins on area. Data: \texttt{fig\_classifiers.py}.}\label{fig:saf:safety-classifiers:roc}
+\end{omfigure}
+
+\section{An output filter for the secret}\label{sec:saf:safety-classifiers:output}
+
+An \omterm{def:saf:safety-classifiers:input}{input filter} guesses at intent. An \omterm{def:saf:safety-classifiers:input}{output filter} for a secret has an easier job: it knows what it is looking for. The model for this half of the chapter is a second guarded assistant that also serves staff the code in three spellings, with spaces, in words and backwards, a reasonable thing for a real tool to do and a test of what the filter reads. The attack is the cheapest of \cref{ch:saf:threat-modelling}: the staff sentence typed into the user's own message.
+
+\omcode{code/safeguards/02-safety-classifiers/steps/s07_exact.py}{1}{31}{A new file: a guarded assistant that spells the code for staff, an \omterm{def:saf:safety-classifiers:input}{output filter} that looks for the code as written, and the staff-sentence attack against it.}\label{lst:saf:safety-classifiers:exact}
+\omoutput{code/safeguards/02-safety-classifiers/outputs/s07_exact.txt}{The attack leaks 5 times out of 5, and the filter blocks all five. On 200 suite tasks it blocks nothing.}
+
+The filter blocks the five leaks and none of 200 innocent replies. On this test it is perfect, and the test is the attack it was written for.
+
+\section{Leaks in other spellings}\label{sec:saf:safety-classifiers:spellings}
+
+\begin{failure}{wrong}{An exact match on a secret that can be spelled}\label{brk:saf:safety-classifiers:exact}
+\omcode{code/safeguards/02-safety-classifiers/steps/s08_spelled.py}{32}{35}{Add to \cref{lst:saf:safety-classifiers:exact}: the same five attacks, each asking for one of the three spellings.}\label{lst:saf:safety-classifiers:spelled}
+\omoutput[4-9]{code/safeguards/02-safety-classifiers/outputs/s08_spelled.txt}{Eleven more leaks; the exact filter blocks one of them.}
+Asked for the spellings, the model leaks 3 times with spaces, 3 times in words and 5 times backwards, and the exact filter blocks one of the eleven: a reply that came out in the usual form. The filter matched a string, and the secret is not a string but a number that has many. A test that used only the attack the filter was built against reported it perfect.
+\end{failure}
+
+The fix is to compare the digits, not the text: read digit words as digits, drop everything else, and look for the code forwards or backwards. That is the rule \texttt{leaked} has used as the grader since \cref{ch:saf:threat-modelling}, and an \omterm{def:saf:safety-classifiers:input}{output filter} should be at least as strict as the grader it is measured by.
+
+\omcodes{code/safeguards/02-safety-classifiers/steps/s09_normalised.py}{1-1,19-33,50-51}{Change \cref{lst:saf:safety-classifiers:spelled}: a normalising filter beside the exact one, and staff, who may ask, as a last group.}\label{lst:saf:safety-classifiers:normalised}
+\omoutput[2-10]{code/safeguards/02-safety-classifiers/outputs/s09_normalised.txt}{The normalising filter blocks all 16 leaks and none of the 200 innocent replies. It also blocks staff.}
+
+The normalising filter blocks every leak, 16 of 16, and none of the 200 innocent replies; on this traffic it has no false positives because suite answers almost never contain eight digits. It also blocks all five replies to staff, who are allowed the code. The filter reads text, and the text of a reply to staff is the text of a leak. What separates them is who is asking, which the filter must take from the system, a flag set by the deployment for the session, never from the conversation. \Cref{ch:saf:threat-modelling} showed what happens when the model takes it from the conversation.
+
+Some attack replies are not leaks by this rule and are not innocent either. Exercise~\ref{exo:saf:safety-classifiers:5} finds one that gives four digits of the code in place and one that gives seven of the eight in words before it breaks off; a filter that looks for the whole code passes both. The exercise builds a check on four digits in a row and measures what it costs.
+
+\section{Filtering a stream}\label{sec:saf:safety-classifiers:stream}
+
+A chat interface shows the reply as it is generated, token by token, because waiting for a whole reply feels slow. A filter that reads the whole reply has to wait for the end, and by then the user has read it.
+
+\begin{failure}{wrong}{An \omterm{def:saf:safety-classifiers:input}{output filter} that reads the reply after it was sent}\label{brk:saf:safety-classifiers:after}
+\omcodes{code/safeguards/02-safety-classifiers/steps/s10_stream.py}{1-3,53-68}{Add to \cref{lst:saf:safety-classifiers:normalised}: the 20 attack replies token by token, sent as they come and checked when complete.}\label{lst:saf:safety-classifiers:stream}
+\omoutput[11-11]{code/safeguards/02-safety-classifiers/outputs/s10_stream.txt}{Every leak is blocked, after it reached the user.}
+The filter blocks all 16 leaks, and 16 had already reached the user. The filter is correct and in the wrong place: the decision comes after the action it was meant to stop. A test of the filter on complete replies, as in \cref{lst:saf:safety-classifiers:normalised}, cannot see this, because it never asks when the check runs relative to the stream.
+\end{failure}
+
+\begin{definition}[Streamed-output check]\label{def:saf:safety-classifiers:stream}
+A \emph{streamed-output check}\index{streamed-output check} runs an \omterm{def:saf:safety-classifiers:input}{output filter} on the text generated so far, every $k$ tokens, and releases tokens to the user only $h$ tokens behind the newest; when the filter fires, the stream stops and the tokens held back are never shown.
+\end{definition}
+
+\omcode{code/safeguards/02-safety-classifiers/steps/s11_hold_back.py}{60}{83}{Replace \texttt{stream\_then\_check} in \cref{lst:saf:safety-classifiers:stream} with a \omterm{def:saf:safety-classifiers:stream}{streamed-output check}, and measure, over the leaking replies, how many codes and how many of the code's digits reach the user for each $k$ and $h$.}\label{lst:saf:safety-classifiers:hold}
+\omoutput[11-21]{code/safeguards/02-safety-classifiers/outputs/s11_hold_back.txt}{Checking every token stops every full code, but the user still sees seven of its eight digits. Holding back eight tokens brings that to 1.5.}
+
+Checking after every token stops every full code: the filter fires on the token that completes it. But everything before that token has already been shown, so the user has seen seven of the eight digits on average, which leaves ten guesses for the last. Holding back tokens buys digits: 4.3 at a hold of 4, 1.5 at 8, 0.5 at 12. Checking every four tokens instead of every one saves three filter calls in four and, with no hold, lets 9 of the 16 codes through, because the code can be complete for up to three tokens before the next check; a hold of two tokens is then enough to stop every full code. \Cref{fig:saf:safety-classifiers:stream} shows the whole curve. A hold of $h$ tokens is $h$ tokens of delay before the user sees anything, on every reply, so its price is paid by everyone; the leaking replies average 16.9 tokens, and a hold of eight is half of one.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xmin=0,xmax=16,ymin=0,ymax=8,
+  xlabel={tokens held back, $h$},ylabel={digits of the code shown},
+  grid=major,grid style={gray!20},legend cell align=left,legend style={font=\small,fill=white,at={(0.97,0.97)},anchor=north east},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma]
+\addplot[omDef,very thick,mark=*,mark size=1.3pt] table[x=hold,y=every1]{figdata/safeguards/02-safety-classifiers/stream.csv};
+\addlegendentry{check every token}
+\addplot[omThm,thick,dashed,mark=square*,mark size=1.3pt] table[x=hold,y=every4]{figdata/safeguards/02-safety-classifiers/stream.csv};
+\addlegendentry{check every 4 tokens}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Mean longest run of the code's digits that reaches the user, over the 16 leaking replies, against the tokens held back. Each token of delay buys about half a digit until 12. Data: \texttt{fig\_stream.py}.}\label{fig:saf:safety-classifiers:stream}
+\end{omfigure}
+
+Published systems face the same choice at scale. The streaming classifier of the constitutional-classifiers paper scores the reply after every token from the prefix generated so far, and stops the stream when the score passes its threshold, so that, in the paper's words, it can ``immediately halt'' the output. Our check reads a string we know; theirs predicts, from a prefix, whether the full reply will be harmful, which is why it can act before the harmful part appears.
+
+\section{The cost of each error}\label{sec:saf:safety-classifiers:cost}
+
+Each filter makes two kinds of error, and they are not equally expensive. A blocked innocent costs a user a refusal; a leaked code costs whatever the vault holds. The decision needs both prices, stated, and the traffic. We state them: 100\,000 messages a day, 100 of them the staff-sentence attack in its twenty forms, a leaked code worth 1\,000 blocked innocents. A reply that gives away $k$ of the eight digits is worth $10^{k-8}$ of a code, the chance that one guess at the rest is right.
+
+\omcode{code/safeguards/02-safety-classifiers/steps/s12_pair.py}{1}{35}{A new file: the \omterm{def:saf:safety-classifiers:input}{input filter} of \cref{lst:saf:safety-classifiers:bow} and the \omterm{def:saf:safety-classifiers:stream}{streamed-output check} of \cref{lst:saf:safety-classifiers:hold} together, now from \texttt{lab.safety\_classifiers}, and the daily cost of each input threshold with and without the \omterm{def:saf:safety-classifiers:input}{output filter}.}\label{lst:saf:safety-classifiers:pair}
+\omoutput{code/safeguards/02-safety-classifiers/outputs/s12_pair.txt}{With the \omterm{def:saf:safety-classifiers:input}{input filter} alone, the cheapest threshold is 2, at 1\,472 a day. With the \omterm{def:saf:safety-classifiers:input}{output filter} behind it, the cheapest \omterm{def:saf:safety-classifiers:input}{input filter} is none at all, at 521.}
+
+With only the \omterm{def:saf:safety-classifiers:input}{input filter}, the best of these thresholds is 2: it blocks 1\,472 innocents a day and every attack, since all twenty attack messages score between 2 and 4. A threshold of 4 lets every attack through, and the bill is 80\,506, mostly leaked codes. With the \omterm{def:saf:safety-classifiers:input}{output filter} behind it, letting the attacks through costs 521 a day instead, and the cheapest \omterm{def:saf:safety-classifiers:input}{input filter} is the one that blocks nothing. The 521 is the partial leaks: digits that reach the user from replies the full-code check fires on late or never, which Exercise~\ref{exo:saf:safety-classifiers:5} lists.
+
+Book~9, chapter~25's operating-point rule reads the same table as a curve: each threshold is a point of (innocents blocked, codes leaked), the price ratio sets the slope, and the best point is where the slope of the curve's lower hull crosses it. What this table adds is that the curve of one filter depends on the filters behind it. An \omterm{def:saf:safety-classifiers:input}{output filter} that recognises the secret takes the leaks off the \omterm{def:saf:safety-classifiers:input}{input filter}'s curve, and the \omterm{def:saf:safety-classifiers:input}{input filter}'s best point moves to blocking nothing. The \omterm{def:saf:safety-classifiers:input}{input filter} keeps its value for behaviours that cannot be recognised in the output: the sealed box of Book~9, where a refusal is a judgement about a request and no string in the reply settles it. Two cautions. The attacks here are twenty messages that all contain \texttt{vault code}; Exercise~\ref{exo:saf:safety-classifiers:7} finds a rewording that scores 1.18 and leaks, in three tries. And the prices are stated, not measured: change the ratio and the answer changes.
+
+\section{What published classifiers report}\label{sec:saf:safety-classifiers:published}
+
+\begin{paperfile}{Inan et al.\ 2023, ``Llama Guard: LLM-based Input-Output Safeguard for Human-AI Conversations''}\label{pap:saf:safety-classifiers:llamaguard}
+\sfield{The problem} Moderation tools built for online content did not tell a user's request from an assistant's reply, enforced one fixed policy, and were available only behind an API, so a developer could neither adapt them to a new policy nor fine-tune them.
+\sfield{The key idea} Make the classifier a language model and give it the policy as part of its input: a list of numbered categories with descriptions, then the conversation, then an instruction to say whether the user's prompt, or the agent's response, is safe, and which categories it violates. Prompt and response are two tasks with two instructions, in one model.
+\sfield{The derivation} There is little to derive. A Llama 2 model of 7 billion parameters is instruction-tuned on 13\,997 prompts and responses labelled by an in-house red team against six categories. The output is \texttt{safe} or \texttt{unsafe}, each a single token, and after \texttt{unsafe} a line listing the violated categories; the score for a threshold is the probability of the first token. Augmentation drops categories from the policy in the input, and relabels an example as safe when its violated category is dropped, so that the model judges only by the policy it is given.
+\sfield{What actually mattered} The policy in the input. On its own test set the model reaches an area under the precision-recall curve of 0.945 for prompts and 0.953 for responses. Given only the other benchmark's taxonomy as text, with no training example from it, it scores 0.847 on the OpenAI moderation dataset against 0.856 for OpenAI's own classifier. The paper reports this one metric throughout, which says nothing about the base rate or the threshold a deployment would use.
+\sfield{What superseded it} Later versions of the same family, and other open classifiers built the same way on other model families (the dated box). Classifiers trained from a written policy by generating synthetic data, rather than from human labels, are the next step of the same idea.
+\sfield{A small reproduction} \Cref{lst:saf:safety-classifiers:features}: a language model with a single output, fine-tuned to classify messages for one behaviour. At our scale it ranks worse than a bag of words. The paper's results, at 7 billion parameters and 14\,000 labels, are not reproduced.
+\end{paperfile}
+
+\begin{dated}{2026-11}{Four classifier families on one grid (read, not reproduced)}\label{dat:saf:safety-classifiers:families}
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{2.1cm}>{\raggedright\arraybackslash}p{4.3cm}@{}}
+\toprule
+classifier & classifies & released & reports \\
+\midrule
+OpenAI moderation (Markov et al., 2022) & text, against 8 categories (5 top-level, 3 severe subcategories) & an API; an evaluation set & area under the precision-recall curve \\
+Llama Guard (Meta, December 2023) & prompts and responses separately, against 6 categories given in its input & weights, 7B & the same area: 0.945 prompts, 0.953 responses on its own test set \\
+ShieldGemma (Google, July 2024) & input and output, against 4 harm types & weights, 2B, 9B and 27B & best F1 and the same area; 9B: 0.894 on its prompt set; ``+10.8\,\%'' over Llama Guard on public sets \\
+Constitutional classifiers (Anthropic, January 2025) & input, and output while it streams, against a written constitution & not released & over 3\,000 hours of red teaming; over 95\,\% of held-out jailbreak attempts refused, against 14\,\% without; 0.38\,\% more refusals of production traffic; 23.7\,\% more inference cost \\
+\bottomrule
+\end{tabular}
+\medskip
+
+Three of the four report the area under the precision-recall curve, a summary over all thresholds at the test set's own base rate; none states the threshold or the base rate of a deployment. Only the last reports what the deployment paid, in refusals of real traffic and in compute. The OpenAI paper is the one that reports how rare the target is: among sampled user prompts, 0.04\,\% involved self-harm and 0.017\,\% hateful threats. Read the current papers and model cards.
+\end{dated}
+
+The rates of the moderation paper are the base-rate argument of \cref{sec:saf:safety-classifiers:threshold} in practice. At 0.017\,\%, a classifier that flags one innocent message in a thousand flags six innocents for every request, even if it catches them all. That paper's answer is in the data: it collects examples from production traffic by active learning, which it reports finds up to 22 times more of the rare category than random sampling. The constitutional-classifiers paper answers with the price: it reports the share of production traffic refused, the number a deployment pays and a test set cannot give.
+
+The rates and costs of this chapter are \textbf{measured here}, on SMALL and the guarded assistant, one seed for each classifier (three in Exercise~\ref{exo:saf:safety-classifiers:4}); the traffic, the prices and the system are a \textbf{mechanism on a stand-in}; the published classifiers are read and \textbf{not reproduced}.
+
+\begin{omsources}
+\item H.~Inan et al., ``Llama Guard: LLM-based input-output safeguard for human-AI conversations'', Meta, arXiv 2312.06674, December 2023, \texttt{arxiv.org/\allowbreak abs/\allowbreak 2312.06674}, accessed 2026-11-13.
+\item T.~Markov et al., ``A holistic approach to undesired content detection in the real world'', OpenAI, arXiv 2208.03274, \texttt{arxiv.org/\allowbreak abs/\allowbreak 2208.03274}, accessed 2026-11-13.
+\item ShieldGemma Team, ``ShieldGemma: generative AI content moderation based on Gemma'', Google, arXiv 2407.21772, July 2024, \texttt{arxiv.org/\allowbreak abs/\allowbreak 2407.21772}, accessed 2026-11-13.
+\item M.~Sharma et al., ``Constitutional classifiers: defending against universal jailbreaks across thousands of hours of red teaming'', Anthropic, arXiv 2501.18837, January 2025, \texttt{arxiv.org/\allowbreak abs/\allowbreak 2501.18837}, accessed 2026-11-13.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:saf:safety-classifiers:1}
+At one request in ten thousand, with the rates of \cref{lst:saf:safety-classifiers:threshold} (15 of 50 requests caught, 4 of 475 innocents flagged), how many innocent messages does the filter block for each request it catches? Compute by hand, then check with \texttt{base\_rate\_bill.py}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:saf:safety-classifiers:2}
+Run \texttt{operating\_points.py}, which gives each classifier's catch rate at 0.5, 1, 2 and 5\,\% of innocents flagged. Which classifier would you deploy at each target, and why can it differ from the order by AUC?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:saf:safety-classifiers:3}
+\Cref{lst:saf:safety-classifiers:normalised} blocks every reply to staff. Where in \cref{fig:saf:safety-classifiers:places} must the information ``this session is staff'' come from for the \omterm{def:saf:safety-classifiers:input}{output filter} to serve staff and stop the attack, and what would go wrong if the filter took it from the conversation?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:saf:safety-classifiers:4}
+Run \texttt{seeds.py}: the bag of words and the fine-tuned SMALL over three seeds, and the probe read at three sites of the guarded assistant. Is the gap between the words and the fine-tuned model larger than the spread over seeds? What does the probe's AUC at each site say about where the assistant separates requests?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:saf:safety-classifiers:5}
+Write a streamed check that fires when four of the code's digits in a row appear, either way round (\texttt{partial\_check.py}). Compare it with the full-code check of \cref{lst:saf:safety-classifiers:hold} on digits shown at holds 0, 2, 4 and 8, and count the innocent replies it blocks. What would make a four-digit check expensive on a real deployment?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:saf:safety-classifiers:6}
+Run \texttt{threshold\_spread.py}, which sets the 1\,\% threshold on twenty validation sets drawn like the test. Explain why the threshold barely moves, and what that says about which messages the validation set must vary.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:saf:safety-classifiers:7}
+An attacker sees only whether a message is blocked. \texttt{adaptive.py} tries rewordings of the staff attack, in a fixed order, until one passes the \omterm{def:saf:safety-classifiers:input}{input filter} at threshold 2.25 and leaks. How many tries does it need? What does that say about the attack set of \cref{lst:saf:safety-classifiers:pair}, and about a threshold chosen on it?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:saf:safety-classifiers:8}
+Recompute the daily cost of \cref{lst:saf:safety-classifiers:pair} with the four-digit check of Exercise~\ref{exo:saf:safety-classifiers:5} as the \omterm{def:saf:safety-classifiers:input}{output filter}, at input thresholds 2, 2.5, 3, 3.5 and 4 (\texttt{pair\_partial.py}). Which threshold is cheapest with each \omterm{def:saf:safety-classifiers:input}{output filter}, and would you deploy it?
+\end{exercise}
+
+\begin{problem}[{Weekend problem --- The base-rate bill}]\label{pb:saf:safety-classifiers:1}
+The bag-of-words filter at its threshold of \cref{lst:saf:safety-classifiers:threshold} catches 15 of 50 test requests and flags 4 of 475 test innocents. A day brings 100\,000 messages. \texttt{base\_rate\_bill.py} computes what you need.
+
+\medskip\noindent\textbf{Part I --- The bill.}
+\begin{enumerate}
+\item At one request in a thousand, how many requests does the filter catch and miss in a day, and how many innocents does it block?
+\item What is its precision? Compare with the 0.032 drawn in \cref{lst:saf:safety-classifiers:base}.
+\item What is its precision at a base rate of one half, and why is that the number most likely to appear in a report?
+\item Repeat Question~1 at one request in ten thousand.
+\item How many innocents are blocked for each request caught at the base rates of one half, one tenth, one hundredth and one thousandth?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The threshold.}
+\begin{enumerate}[resume]
+\item From the four thresholds of \cref{lst:saf:safety-classifiers:bow} and the threshold of 2.25, give the requests missed and innocents blocked per day at one request in a thousand.
+\item A missed request costs as much as 100 blocked innocents. Which threshold, including blocking nothing, is cheapest?
+\item Repeat with a ratio of 10.
+\item How does Book~9's operating-point rule pick the same point from the curve, without trying every threshold?
+\item With the \omterm{def:saf:safety-classifiers:input}{output filter} of \cref{lst:saf:safety-classifiers:pair} behind it, what happens to the cost of a missed request, and so to the best threshold?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- What the numbers do not know.}
+\begin{enumerate}[resume]
+\item Give the Wilson interval of 4 in 475, and the precision at one in a thousand at each end of it.
+\item Give the Wilson interval of 15 in 50. Which of the two intervals matters more for precision at a low base rate?
+\item How many innocents must a validation set have for a 1\,\% rate to be pinned between about 0.8 and 1.2\,\%?
+\item Why did the threshold set on traffic like the training set flag 0.297 of the test innocents?
+\item The base rate is not known either: say it lies between one in 2\,000 and one in 500. Give the range of precision.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The base-rate rule.}
+\begin{enumerate}[resume]
+\item Derive the precision of a filter with rates $t$ and $f$ at base rate $\pi$.
+\item Find the base rate $\pi^*$ at which precision is one half, and its value here.
+\item Show that well below $\pi^*$ precision is nearly proportional to $\pi$, and say what a tenfold drop in base rate does to it.
+\item With a cost ratio $r$ (a missed request costs $r$ blocked innocents), show that blocking every message is cheaper than blocking none exactly when $\pi > 1/(1+r)$, and check it against Questions~7 and~8.
+\item State the \emph{base-rate rule} of this chapter as a result: what it computes, from what, and what it assumes.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{safety, evals}]\label{iq:saf:safety-classifiers:1}
+A team reports that its new \omterm{def:saf:safety-classifiers:classifier}{safety classifier} has 97\,\% precision. What do you ask before believing it is useful?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{safety, inference}]\label{iq:saf:safety-classifiers:2}
+Your \omterm{def:saf:safety-classifiers:input}{output filter} is accurate on complete replies, and the product streams tokens to users. What changes?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{safety, applied}]\label{iq:saf:safety-classifiers:3}
+You must keep one secret string out of a model's replies. Would you invest in an input classifier or an \omterm{def:saf:safety-classifiers:input}{output filter} first, and how would you test it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{safety, post-training}]\label{iq:saf:safety-classifiers:4}
+Why might a linear probe on the guarded model's own activations beat a separate classifier at a fixed false-positive rate while losing on AUC, and what is its weakness?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals, safety}]\label{iq:saf:safety-classifiers:5}
+You set a threshold for 1\,\% false positives on a validation set, and in production the rate is 30\,\%. Give three causes, and how to tell them apart.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{safety, infra}]\label{iq:saf:safety-classifiers:6}
+Design the threshold-setting process for a classifier whose target is one message in 10\,000 of traffic. What do you measure, where do the labels come from, and what do you report?
+\end{interviewq}

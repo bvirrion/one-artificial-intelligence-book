@@ -68,3 +68,63 @@ Book 7 will own these, so no other book defines them. Use them with a short reca
 | performance model | 24 |
 
 Book 5 ch. 12 owns *arithmetic intensity* and the resource-accounting terms, since it comes first; Book 7 ch. 5 recalls them.
+
+## Rulings at the sync of Books 11, 16, 17, 18 and 19 (2026-11-13)
+
+Every term claimed in the five Phase A maps is granted as claimed unless it is ruled here. Ties go to the lower book.
+
+| Term(s) | Owner | The others |
+|---|---|---|
+| Hypothesis test, p-value, power, minimum detectable effect, paired test, McNemar, multiple comparisons, FWER, Holm, FDR, clustered standard error | B11.2 | B15 ch. 22 keeps the A/B test, peeking and sample-ratio mismatch, and recalls power. B16 and B18 recall |
+| pass@k, BLEU, token F1 | B11.3 | B5 and B9 used pass@k undefined; pass^k goes to B11.11 |
+| Benchmark, item response theory, saturation; contamination tests (ordering, completion, perturbed twin, dynamic benchmark) | B11.4, 5 | B6.8 keeps *contamination*, *eval overlap*, *canary string* |
+| Model grader, rubric, pairwise grading, grader biases, grader audit | B11.7 | B9 keeps *grader* and raters; B16 writes *model grader*, not ``model-graded evaluation'' |
+| Golden set, regression suite, slice | B11.9 | Distinct from B8's *golden output* and B10's *golden vector* |
+| Sandbagging, evaluation awareness, capability elicitation, adaptive overfitting, reusable holdout | B11.13 | B17.12 keeps *situational awareness*; B18.14 recalls and owns *capability decomposition*, *elicitation gap*, *proxy task*, *uplift study* |
+| Confounder | B11.20 | B15 ch. 23 keeps the causal-inference toolkit |
+| Reproduction, replication, equivalence margin, TOST | B11.24 | |
+| AI research agent, evaluator tampering | B11.27 | B17.16 keeps automated alignment research; B17.11 keeps *reward tampering* |
+| Emergent ability | B19.3 | B11 discusses the metric critique (Schaeffer 2023) without the pair |
+| Top-k error | B19.2 | B11.3 recalls |
+| BM25, hybrid retrieval, MRR, nDCG | B15 ch. 18 (unwritten, reserved) | B16 recalls them in a sentence and implements BM25 without the pair; B16.7 owns *rank fusion* |
+| Two-stage retrieval, query rewriting, multi-query retrieval | B16.8 | *Reranker* stays B5.22 |
+| Tool schema, tool description, tool registry, actionable error, tool selection | B16.14 | *Tool call* stays B9.26 |
+| Structured output, output schema, schema validation, repair loop, semantic check | B16.4 | *Constrained decoding* stays B10.7 |
+| Trust boundary | B16.15 | B18.1 and B18.4 recall |
+| Sandbox, least privilege, permission policy, approval gate, approval fatigue, capability probe | B16.20 | B18 recalls; attacks stay in B18 |
+| Prompt injection, threat model, untrusted content | B18.4, 1 | B16 points forward |
+| Stop condition, agent loop, transcript, step budget | B16 | *Agent* stays B4.2; *stopping rule* stays B6.23 |
+| Proxy metric, impact metric | B16.27 | |
+| Applied AI engineer, forward-deployed engineer | B19.21 | B16.26 uses them with a pointer |
+| Backdoor, trigger, payload, blind audit | B17.9 | B18.9 recalls |
+| Data poisoning, poison count, clean-label poisoning, spectral signature, trigger search | B18.9 | B6's *poison batch* is another sense; curate the links |
+| Activation probe, control task, selectivity, directional ablation, activation steering, linear representation | B17.2 | *Linear probe* stays B3.24 |
+| Zero, mean and resample ablation (of activations) | B17 | *Ablation study* stays B4.8; recipe ablations B11.20 |
+| Chain-of-thought monitor, monitorability, obfuscation (of reasoning), faithful chain of thought | B17.13 | B18.6's abuse monitoring and B15 ch. 8's production monitoring are other senses |
+| Acceptable-use policy | B18.6 | B19.6 recalls (lower book) |
+| Safety classifier | B18.2 | B9.25's prompt gate was not a defined term |
+| System card, third-party evaluation, AI safety institute, voluntary commitment | B19.16 | B18.13 owns *frontier safety framework* and recalls these |
+| Right to erasure | B19.15 | B18.11–12 recall |
+| Open-weight model, staged release | B19.6 | B18.10 recalls |
+| Capital expenditure, useful life, total cost of ownership, remaining performance obligation, final-run cost, programme cost | B19.7, 11 | Book 7 ch. 27 will recall them |
+| Foundry, advanced packaging, Herfindahl–Hirschman index, export control | B19.8 | |
+| Perceptron (single-layer), expert system, forward chaining, AI winter, common task framework | B19.1, 2 | Books 2 and 3 do not define them |
+| Portfolio project, public record | B19.22 | B11.28 recalls |
+
+Homographs to curate: *feature* (B2.5) against *feature (of a representation)* (B17); *probe* in B9 (reward-model, triage) and B10 (probe prompt) against B17's *activation probe*; *untrusted content* (B18) against *untrusted model* (B17); *canary* has three senses, so B18 writes *planted secret*.
+
+### Reserved for unwritten books (added 2026-11-13)
+
+| Terms | Book and chapter |
+|---|---|
+| PUE, data-centre power | Book 7 ch. 26 |
+| cost per run (hardware view) | Book 7 ch. 27 |
+| FID, measuring image models | Book 12 ch. 24 |
+| watermarking, provenance | Book 13 ch. 26 |
+| vision-language model | Book 13 ch. 28 |
+| saliency map, model-randomisation sanity check | Book 14 ch. 5 |
+| covariate, label and concept shift | Book 15 ch. 7 |
+| production monitoring, label delay | Book 15 ch. 8 |
+| BM25, hybrid retrieval, MRR, nDCG | Book 15 ch. 18 |
+| A/B test, peeking, sample-ratio mismatch | Book 15 ch. 22 |
+| difference-in-differences, causal-inference toolkit | Book 15 ch. 23 |

@@ -1,0 +1,34 @@
+# 9. Regression Testing --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson, 15 pp
+- **Hook.** A release passes the gate: every family's score is within tolerance. Users report that the assistant now gets plural of words ending in y wrong. The gate averaged it away. And a golden-set test that fails one run in five on unchanged code has taught the team to rerun it until it passes.
+- **Sections.** Golden sets; What a regression is; Flaky evals; Tolerances from the noise; Slices; Gating a release; When the gate is wrong.
+- **Defines.** golden set; regression suite; slice.
+- **Uses (defined elsewhere).** release gate, version flip rate, behaviour drift, behaviour changelog (B9 ch. 28); flaky test, golden output, test tier (B8 ch. 24); canary rollout, version rollback (B10 ch. 17); paired test, McNemar's test, Holm's method (ch. 2); eval harness, eval cache (ch. 6); lab.behaviour.release_gate (B9 ch. 28); training-serving skew (B15 ch. 3, forward pointer).
+- **Listing arc.** s01_golden: a golden set of 300 items with recorded replies of the released version; s02_diff: the candidate against it: items that changed, right to wrong and wrong to right; s03_gate: lab.behaviour.release_gate on family scores: pass; s04_slice: the slice of plurals in -y: a regression of 30 points the family score averages away; s05_slices: slices by property (word ending, length, digit count): each with a paired test, Holm across slices; s06_flaky: a sampled-decoding eval rerun 20 times on unchanged code: fail rate at a fixed threshold; s07_tolerance: the threshold from the measured run-to-run spread: false alarms against misses; s08_mcnemar_gate: a gate on the paired discordant counts instead of score differences; s09_plant: plant regressions of known size in a slice; detection rate by gate design; s10_budget: how many slices a gate can test before false alarms dominate; s11_gate_report: the gate's report: what passed, what was not tested, the slices too small to test
+- **Staged failures.** wrong: a family average hides a slice regression (size measured); wrong: a flaky eval rerun until it passes: the gate tests luck; wrong: tolerances set by hand tighter than the noise: every release fails, and the gate is bypassed
+- **Figures.** chart: family score against slice score, two versions; chart: false-alarm and detection rates against tolerance; chart: detection rate against slice size for planted regressions
+- **Data.** ASSISTANT-BASE and ASSISTANT-SMALL from lab.assistant (cached, loaded only), generated tasks from lab.tasks
+- **Weekend problem.** A gate's operating characteristic: from the noise of each slice and the planted regressions to the named result, the smallest slice regression the gate catches at a 5% false-alarm rate per release, and the slice size below which it cannot. Interview angles: why a release passed and users found a regression; flaky evals; golden sets that rot.
+- **Facts to verify.** dated: a public description of model regression testing or release evals at one lab or open project, with source; Ribeiro et al. 2020, Beyond accuracy: behavioral testing of NLP models with CheckList (capability slices; a pointer)
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | CheckList: "Beyond Accuracy: Behavioral Testing of NLP models with CheckList", Ribeiro, Wu, Guestrin, Singh, ACL 2020; abstract: held-out accuracy "often overestimates the performance of NLP models"; a "task-agnostic methodology for testing NLP models" with a matrix of general linguistic capabilities and test types; "identifying critical failures in both commercial and state-of-art models"; a user study in which a commercial sentiment team "found new and actionable bugs in an extensively tested model" | arXiv abstract page | https://arxiv.org/abs/2005.04118 | 2026-11-13 | abstract | sec. slices, omsources |
+| F2 | Anthropic, "A postmortem of three recent issues", engineering blog, 17 September 2025: three infrastructure bugs (context-window routing, output corruption on TPU, approximate top-k miscompilation) degraded responses from August to early September 2025; "The evaluations we ran simply didn't capture the degradation users were reporting", "in part because Claude often recovers well from isolated mistakes"; "we relied too heavily on noisy evaluations"; fixes: "evaluations that can more reliably differentiate between working and broken implementations", quality evaluations run "continuously on true production systems" | Anthropic engineering blog | https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues | 2026-11-13 | the evaluations paragraph and the list of changes | dat:ev:regression-testing:postmortem, omsources |
+
+## Notes
+
+- EXCLUDED: OpenAI's "Expanding on what we missed with sycophancy" (openai.com answered HTTP 403, as for Book 9); Book 9 ch. 28 already uses the GPT-4o rollback. The Anthropic post-mortem's bugs are described in Book 10 ch. 25; this chapter cites only its paragraph on the evaluations.
+- The released version is B (Book 9's accepted assistant), replayed from `code/evaluation/09-regression-testing/golden/B.jsonl`, our own recording made once by `steps/record.py` (3,000 greedy replies, 317 kB). The candidate is `assistant(turns=3)`, Book 9's run on conversations of one to three turns (ch. 1's A).
+- DEVIATION: the brief's golden set of 300 items became 3,000 (500 per family): at 600 items the family gate already failed on noise, so the "gate passes" story needed a golden set where family losses are at most 0.042.
+- DEVIATION: the -ies slice regression is 11 points (p 0.0067, Holm-flagged at 0.0071), not the brief's 30; the golden set holds 27 such words, so the family moves by about 0.6 points. The overall paired difference on the golden set is significant (-0.018, p 0.012) though no family fails: the gate report prints it with "(no rule)".
+- DEVIATION: `lab.behaviour.release_gate` (Book 9 ch. 28) works on Book 9's reply tables, not on harness results; the chapter's `family_gate` applies the same rule and the prose names release_gate.
+- DEVIATION: the flaky gate fails 16 of 20 runs (the brief said one in five), because the reference run (seed 0, 0.792) was itself the highest draw of 21.
+- DEVIATION: McNemar's gate (s08) is not more powerful than the tolerance gate under sampling (detections 0.538 vs 0.600; false alarms 0.083 vs 0.055); the chapter says why (both are paired on the same items; the noise is sampling churn) and that the excess alarms are mostly the uncertainty of a rate from 21 runs.
+- The planted-regression nulls (s09, s10, operating.py) are two sampled runs of B; their pool difference of 0.016 shifts every slice's null, which the chapter and the problem name as the cause of 7-10 % false alarms with Holm.
+- No step prints a timing, so there is no `steps/MEASURED.txt`.

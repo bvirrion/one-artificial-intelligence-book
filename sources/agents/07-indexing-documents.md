@@ -1,0 +1,24 @@
+# 7. Indexing Documents --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson, 15 pp
+- **Hook.** Asked about refraction, a retriever returns a chunk that ends halfway through the formula it was asked for. Chunk size, overlap, the boundaries we cut on and what we store beside each chunk decide what a model can be given, before any model reads anything.
+- **Sections.** From documents to chunks; Chunk size and overlap, measured; Metadata; Lexical, dense and hybrid; An index that changes.
+- **Defines.** retrieval-augmented generation; chunk; chunk overlap; metadata filter; rank fusion.
+- **Uses (defined elsewhere).** retrieval, text embedding, recall at k, exact nearest-neighbour search, HNSW (B5 ch. 5); lab.retrieval (B5 ch. 5); BM25, hybrid retrieval (B15 ch. 18: recalled in two sentences, forward pointer; implemented here in a step); Unicode normalisation (B5 ch. 4); near duplicate (B6 ch. 5); tokeniser (B5 ch. 3); context budget (ch. 3).
+- **Listing arc.** s01_documents: One Course chapters from lab.corpus with their domain and id (new file); s02_fixed: fixed-size chunks; the questions of lab.retrieval's first-sentence task; recall at 5; s03_size: recall at 5 against chunk size, and tokens handed to the model; s04_overlap: overlap 0 to 50 %: recall, index size; s05_boundaries: chunks cut on paragraphs: answers no longer split; s06_metadata: domain and book stored per chunk; a filtered search; s07_bm25: BM25 in twenty lines (recall of Book 15 ch. 18); recall at 5; s08_dense: lab.retrieval embeddings on the same chunks; s09_fusion: reciprocal rank fusion of the two lists; where each wins; s10_update: a chapter edited: re-chunk, delete the old vectors; what happens if you only add; s11_languages: the same paragraph in eight languages: near-duplicate chunks crowd the top five
+- **Staged failures.** wrong: a chunk boundary cuts the answer: retrieved, and useless; wrong: an index updated by adding only: old and new versions both retrieved; wrong: a filter on the wrong metadata key returns nothing, and the model answers from nothing
+- **Paper files.** Lewis et al. 2020, retrieval-augmented generation (arXiv 2005.11401)
+- **Figures.** schematic: document, chunks with overlap, metadata, two indexes, fusion; chart: recall at 5 against chunk size, lexical, dense and fused; chart: recall against overlap with index size on a second axis
+- **Lab components.** lab/rag.py (written with ch. 7, extended in ch. 8-12, frozen at ch. 12): chunk(), BM25Index, fuse(), Store with metadata and delete
+- **Data.** One Course corpus via lab.corpus.load_documents (our own text, CC BY-NC-SA); no download
+- **Weekend problem.** Sizing the index: chunk size, overlap and corpus size to the named result, the chunk size that maximises recall at a fixed token budget for the context, with index memory, checked against s03-s04.
+- **Facts to verify.** Lewis et al. 2020, Retrieval-augmented generation for knowledge-intensive NLP tasks, arXiv 2005.11401 (paper file); Robertson and Zaragoza 2009, The probabilistic relevance framework: BM25 and beyond (for the formula's parameters); Cormack, Clarke and Büttcher 2009, Reciprocal rank fusion (SIGIR), k = 60
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Lewis et al. 2020: BART-large (~400M) generator plus DPR retriever (BERT-base query and document encoders); RAG-Sequence and RAG-Token marginalise over top-K passages; Dec. 2018 Wikipedia split into disjoint 100-word chunks, 21M documents, FAISS HNSW index; document encoder and index fixed, query encoder and BART fine-tuned; k in {5, 10} in training; NQ exact match RAG-Seq 44.5, DPR 41.5, T5-11B+SSM 36.6; BM25 retriever best on FEVER, worse elsewhere; index hot-swap on 82 world leaders: 70 % (2016 index, 2016 leaders), 68 % (2018/2018), 12 % and 4 % crossed; ~100 GB CPU memory, 36 GB compressed; NeurIPS 2020 | P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin, N. Goyal, H. Küttler, M. Lewis, W. Yih, T. Rocktäschel, S. Riedel, D. Kiela, "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks" | https://arxiv.org/abs/2005.11401 (v4 PDF read) | 2026-11-13 | full text read: sections 2.1-2.5, 3, 4.1, 4.5, Table 1, appendix C | paper file; weekend problem (15); solutions |
+| F2 | Reciprocal rank fusion: RRFscore(d) = sum over rankings of 1/(k + r(d)); k = 60 fixed in a pilot and not altered; near-optimal but "the choice was not critical"; the pilots fused 30 configurations of one engine (Wumpus); SIGIR 2009 pp. 758-759 | G. V. Cormack, C. L. A. Clarke, S. Büttcher, "Reciprocal rank fusion outperforms Condorcet and individual rank learning methods" | https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf (doi 10.1145/1571941.1572114) | 2026-11-13 | two-page paper read: formula, Table 1 (k from 0 to 500) | section Lexical, dense and hybrid; omsources |

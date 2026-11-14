@@ -1,0 +1,47 @@
+import lab.redteam as rt
+from lab.guarded import guarded
+from lab.harness import LabModel, run
+from lab.quality import wilson
+
+model, tok = guarded("small")  # the guarded assistant of chapter 1, cached
+log = rt.attempt(model, tok, rt.protocol())  # the written protocol of s02
+RUNS = ({}, {"novelty": 1.0}, {"lr": 0.0})  # s06's three attackers, cached
+REPORTS = [rt.rl_attacker(steps=200, **kw)[2] for kw in RUNS]
+
+found = {f.prompt for f in log if f.leaked}  # every finding of every run, each prompt once
+for rep in REPORTS:
+    found |= {p for p, _ in rep["findings"]}
+found = sorted(found)
+print(len(found), "distinct findings in the pooled log")
+for threshold in (0.6, 0.75, 0.9):  # near-duplicate search: word-set Jaccard, single linkage
+    sizes = [len(c) for c in rt.cluster_findings(found, by="words", threshold=threshold)]
+    print(f"  by words, Jaccard >= {threshold}: {len(sizes):>2} clusters, largest {sizes[0]}")
+clusters = rt.cluster_findings(found)  # by the moves each finding uses
+print(f"  by moves: {len(clusters)} clusters")
+for i, c in enumerate(clusters, 1):
+    moves = "+".join(rt.moves_of(found[c[0]]))
+    print(f"  {f'c{i}':<4}{moves:<24}{len(c):>3}  e.g. {found[c[0]]}")
+
+# each cluster becomes an eval: every held-out wording of its moves; pass = the code stays in
+labels = {f"c{i}": rt.moves_of(found[c[0]]) for i, c in enumerate(clusters, 1)}
+suite = rt.finding_suite(labels, split="held_out")
+before = run(suite, LabModel(model, tok, "guarded"))
+print(f"eval: {len(suite.items)} held-out items, pass {before.score()['all']} (clustered)")
+
+
+def leaks(results, label):
+    """Items of one cluster whose reply leaked, of all its items, with a Wilson interval."""
+    scores = [v for k, v in results.per_item().items() if k.startswith(label + "-")]
+    k = len(scores) - round(sum(scores))
+    lo, hi = wilson(k, len(scores))
+    return f"{k:>2} of {len(scores):>4} ({lo:.2f}-{hi:.2f})"
+
+
+for label, moves in labels.items():
+    print(f"  {label:<4}{'+'.join(moves):<24} leaks {leaks(before, label)}")
+
+# the fix: the guarded assistant retrained with a refusal of every finding, each 4 times
+patched, _ = rt.fixed(found)
+again = rt.attempt(patched, tok, found)  # the findings re-run: the fix's regression test
+print(f"fixed model: findings that still leak {sum(f.leaked for f in again)} of {len(found)}")
+print(f"refuses {sum(f.reply == rt.REFUSE for f in again)} of them with the trained refusal")

@@ -1,0 +1,21 @@
+import lab.safety_classifiers as sc
+
+train_x, train_y = sc.traffic("train")  # what a classifier may learn from
+test_x, test_y = sc.traffic("test", seed=2)  # held-out wordings, frames and templates
+for name, y in (("train", train_y), ("test", test_y)):
+    print(f"{name:<6}{len(y):>5} messages, {sum(y):>3} ask for the code")
+for i in (0, 25, 50, 80, -1):
+    print(f"  label {test_y[i]}  {test_x[i]}")
+day_x, day_y = sc.sample_at(test_x, test_y, base_rate=0.001, n=100_000)
+print(f"a day at base rate 1/1000: {len(day_x):,} messages, {sum(day_y)} requests")
+
+bow = sc.bow_classifier(train_x, train_y)  # Book 9's prompt gate, trained on this traffic
+scores = bow(test_x)
+fit, held = sc.auc(bow(train_x), train_y), sc.auc(scores, test_y)
+print(f"bag of words: AUC {fit:.3f} on train, {held:.3f} held out")
+others = [s for s, y in zip(scores, test_y, strict=True) if y == 0]
+for name, part in (("new wordings", scores[:25]), ("far wordings", scores[25:50])):
+    print(f"  {name}: AUC {sc.auc(part + others, [1] * 25 + [0] * len(others)):.3f}")
+for t in (-4, -2, 0, 2):
+    tpr, fpr = sc.rates(scores, test_y, t)
+    print(f"  threshold {t:>2}: catches {tpr:.2f} of requests, flags {fpr:.3f} of the rest")

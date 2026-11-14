@@ -2,6 +2,8 @@
 
 Run 2026-11-05, to test the proposed series against what current courses teach and what labs hire for. Rerun it when the outline is refreshed; `coverage_tally.py` reproduces the job counts.
 
+**Renumbering since the audit (2026-11-13):** Book 17 was split in two at its part boundary: Book 17 Interpretability and Alignment (its ch. 1–17) and Book 18 Safeguards, Security and Privacy (its ch. 18–32, now 1–15). The Industry is now Book 19 and the interview books 20–22. The audit below keeps the old numbers.
+
 ## Method
 
 1. **Courses and research topics.** Lecture lists from the courses below, plus the NeurIPS 2026 topic list.

@@ -19,7 +19,10 @@ OUTLINE = {"mathematics": ("foundations.md", 1), "classical-ml": ("foundations.m
            "deep-learning": ("foundations.md", 3), "reinforcement-learning": ("foundations.md", 4),
            "language-models": ("llm-training.md", 5), "pretraining": ("llm-training.md", 6),
            "distributed": ("llm-training.md", 8), "post-training": ("post-training-inference-evals.md", 9),
-           "inference": ("post-training-inference-evals.md", 10)}
+           "inference": ("post-training-inference-evals.md", 10),
+           "evaluation": ("post-training-inference-evals.md", 11), "agents": ("around-the-models.md", 16),
+           "alignment": ("around-the-models.md", 17), "safeguards": ("around-the-models.md", 18),
+           "industry": ("around-the-models.md", 19)}
 
 
 def outline_papers(slug: str, number: int) -> int | None:
@@ -89,8 +92,10 @@ def main() -> int:
     project = "-project-" in f"-{name}"
     listings = len(re.findall(r"\\omcodes?\{", src))
     outputs = len(re.findall(r"\\omoutput(?:\[[^\]]*\])?\{", src))
-    if listings < (6 if project else 10):
-        bad.append(f"{listings} listings (want at least {6 if project else 10})")
+    # Book 19 (The Industry) is a reference book: its own floor (sync, 2026-11-13).
+    floor = (6 if project else 4) if slug == "industry" else (6 if project else 10)
+    if listings < floor:
+        bad.append(f"{listings} listings (want at least {floor})")
     if outputs < 1:
         bad.append("no captured output")
     kinds = re.findall(r"\\begin\{failure\}\{([^}]*)\}", src)

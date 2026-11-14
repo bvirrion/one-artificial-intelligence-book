@@ -13,7 +13,7 @@
 - **Figures.** from page to test to data to run to report (TikZ); conformance per clause at each stage (small multiples); the release gate's table for the update; the book's evidence-tier table: every chapter, one row (generated from the briefs at Phase C)
 - **Lab components.** none new: uses all of the book's modules; project's own files stay in the chapter's directory
 - **Data.** Scale: BASE by CLI once (estimate 3-6 min for SFT and DPO at T under 64); steps load; a SMALL or POCKET version with fewer steps for CI. Tier: MEASURED HERE. The last section must state plainly: this model is not a useful assistant, no one should use it, and what the pipeline shows is the method and its failures at the smallest scale that shows them.
-- **Weekend problem.** A spec for your own small assistant, a new domain within the laptop's reach, through the same pipeline; publishable as a portfolio piece (Book 18 ch. 24). Named result: your conformance report, with the most expensive clause and its cost in examples.
+- **Weekend problem.** A spec for your own small assistant, a new domain within the laptop's reach, through the same pipeline; publishable as a portfolio piece (Book 19 ch. 24). Named result: your conformance report, with the most expensive clause and its cost in examples.
 - **Facts to verify.** none external; pointers only
 
 ## Ledger

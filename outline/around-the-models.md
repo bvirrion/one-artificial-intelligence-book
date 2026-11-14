@@ -1,6 +1,6 @@
-# Books 16–18 — Agents, Safety, Industry
+# Books 16–19 — Agents, Alignment, Safeguards, Industry
 
-Pages are all-in (chapter + its share of solutions). Each book adds ~20 pages of front and back matter. Bracketed numbers are planned paper files. Each part closes with a project chapter, except where Book 18 says otherwise.
+Pages are all-in (chapter + its share of solutions). Each book adds ~20 pages of front and back matter. Bracketed numbers are planned paper files. Each part closes with a project chapter, except where Book 19 says otherwise.
 
 ---
 
@@ -35,7 +35,7 @@ The book for the applied AI engineer. It ages fastest, so product names and API 
 17. **Coding agents** (16 pp) — Reading repos, editing, running tests, knowing when to stop. [1]
 18. **Computer use** (15 pp) — Screens as input, actions as output, on a sandboxed desktop. [1]
 19. **Multi-agent systems** (15 pp) — Delegation, shared state, and whether more agents are worth their cost. [1]
-20. **Sandboxes and permissions** (15 pp) — Isolation, approvals, least privilege for agents; attacks stay in Book 17.
+20. **Sandboxes and permissions** (15 pp) — Isolation, approvals, least privilege for agents; attacks stay in Book 18.
 21. **Project: a coding agent on a toy repo** (20 pp) — An agent that fixes planted bugs, scored by your Book 11 suite.
 
 **Part IV — In the real world**
@@ -50,9 +50,9 @@ The book for the applied AI engineer. It ages fastest, so product names and API 
 
 ---
 
-## One Artificial Intelligence Book 17 — Interpretability, Alignment and Safety (~511 pp)
+## One Artificial Intelligence Book 17 — Interpretability and Alignment (~273 pp)
 
-The largest book and the likeliest to need a split. It teaches evaluation and defence methods, never hazardous biological, chemical or cyber content. Debates are presented with their strongest evidence on each side, and every lab is held to the same sourcing standard.
+The first half of what was planned as one book, split at its part boundary (user, 2026-11-13); the second half is Book 18. It teaches evaluation and defence methods, never hazardous biological, chemical or cyber content. Debates are presented with their strongest evidence on each side, and every lab is held to the same sourcing standard.
 
 **Part I — Interpretability**
 
@@ -77,30 +77,36 @@ The largest book and the likeliest to need a split. It teaches evaluation and de
 16. **Automated alignment research** (15 pp) — Using models on the problem, and how to check them. [1]
 17. **Project: monitor a model's reasoning** (20 pp) — Train the running project to hide a shortcut, then test what a monitor catches.
 
-**Part III — Safeguards**
+---
 
-18. **Threat modelling** (15 pp) — Who misuses models and how, stated at a level for defenders.
-19. **Safety classifiers** (15 pp) — Input and output filters, thresholds, false-positive cost. [1]
-20. **Jailbreaks** (16 pp) — Attack classes on your own tiny model, and how robustness is measured. [2]
-21. **Prompt injection and agent security** (16 pp) — Untrusted data as instructions, and defences tested in your own agent. [2]
-22. **Red-teaming** (15 pp) — Manual and automated, turning findings into evals. [2]
-23. **Monitoring and enforcement at scale** (15 pp) — Detecting abuse across accounts with privacy limits.
-24. **Project: attack and harden your agent** (20 pp) — Prompt-inject your Book 16 agent, add defences, measure the residual rate.
+## One Artificial Intelligence Book 18 — Safeguards, Security and Privacy (~238 pp)
 
-**Part IV — Security, privacy and frontier risk**
+The second half of the old Book 17 (user, 2026-11-13): it defends the models that Books 9, 16 and 17 build and study, and recalls Book 17's probes and monitors where it uses them. It teaches evaluation and defence methods, never hazardous biological, chemical or cyber content. Debates are presented with their strongest evidence on each side, and every lab is held to the same sourcing standard.
 
-25. **Adversarial examples** (15 pp) — Attacks on vision and text models, adversarial training. [2]
-26. **Poisoning and backdoors** (15 pp) — How little data can change a model, and what defends against it. [2]
-27. **Model extraction and weight security** (15 pp) — Stealing through an API, protecting weights. [1]
-28. **Memorisation and privacy attacks** (15 pp) — Membership inference, training-data extraction on your own model. [2]
-29. **Differential privacy and federated learning** (16 pp) — DP-SGD and federated averaging, measured on utility. [2]
-30. **Frontier safety frameworks** (15 pp) — Published lab frameworks compared on the same questions, in `dated` boxes. [1]
-31. **Dangerous-capability evaluations** (15 pp) — Eval design, thresholds and uplift studies as method only, with no hazardous content. [1]
-32. **Project: the privacy-utility curve** (20 pp) — DP-SGD on the running project, attacked with your own membership test.
+**Part I — Safeguards**
+
+1. **Threat modelling** (15 pp) — Who misuses models and how, stated at a level for defenders.
+2. **Safety classifiers** (15 pp) — Input and output filters, thresholds, false-positive cost. [1]
+3. **Jailbreaks** (16 pp) — Attack classes on your own tiny model, and how robustness is measured. [2]
+4. **Prompt injection and agent security** (16 pp) — Untrusted data as instructions, and defences tested in your own agent. [2]
+5. **Red-teaming** (15 pp) — Manual and automated, turning findings into evals. [2]
+6. **Monitoring and enforcement at scale** (15 pp) — Detecting abuse across accounts with privacy limits.
+7. **Project: attack and harden your agent** (20 pp) — Prompt-inject your Book 16 agent, add defences, measure the residual rate.
+
+**Part II — Security, privacy and frontier risk**
+
+8. **Adversarial examples** (15 pp) — Attacks on vision and text models, adversarial training. [2]
+9. **Poisoning and backdoors** (15 pp) — How little data can change a model, and what defends against it. [2]
+10. **Model extraction and weight security** (15 pp) — Stealing through an API, protecting weights. [1]
+11. **Memorisation and privacy attacks** (15 pp) — Membership inference, training-data extraction on your own model. [2]
+12. **Differential privacy and federated learning** (16 pp) — DP-SGD and federated averaging, measured on utility. [2]
+13. **Frontier safety frameworks** (15 pp) — Published lab frameworks compared on the same questions, in `dated` boxes. [1]
+14. **Dangerous-capability evaluations** (15 pp) — Eval design, thresholds and uplift studies as method only, with no hazardous content. [1]
+15. **Project: the privacy-utility curve** (20 pp) — DP-SGD on the running project, attacked with your own membership test.
 
 ---
 
-## One Artificial Intelligence Book 18 — The Industry (~373 pp)
+## One Artificial Intelligence Book 19 — The Industry (~373 pp)
 
 Reference book with the fewest tutorials, and the one exception to the part-closing rule: only Parts II and IV close with projects. Tables come from public data as small derived tables, with no individual's pay and no named private firm practice without a source. Everything volatile sits in `dated` boxes.
 
