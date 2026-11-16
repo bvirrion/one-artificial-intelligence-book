@@ -1,0 +1,330 @@
+\chapter{Model Predictive Control}\label{ch:vrs:model-predictive-control}
+
+A cart runs along a rail at 1.8\,m/s towards a wall one metre away, and the LQR of \cref{ch:vrs:classical-control}, tuned for a gentle ride back to the centre, brings it back. It hits the wall first, at 0.83\,m/s: nothing in its four numbers knows there is a wall. Model predictive control, which Book~4 used to plan with a learnt model, replans at every step; given the wall as a constraint, it stops the cart on the wall's face. Shorten how far ahead it looks, from 2\,s to 0.4, and half a second into the run the plan it must solve has no solution any more. This chapter builds the controller that robots, cars and chemical plants run when the limits matter: a \omterm{def:vrs:model-predictive-control:quadratic-program}{quadratic program} for linear systems, then shooting, iLQR and collocation for nonlinear ones, and the clock that every solve must beat.
+
+\section{Recalling MPC}\label{sec:vrs:model-predictive-control:recall}
+
+Book~4's chapter~18 defined model predictive control: plan a sequence of actions over a horizon of $H$ steps from the current state, execute the first, observe the new state and plan again. There the planner was random shooting or the cross-entropy method, sampling action sequences through a learnt model. Here the model is known and the planner is an optimiser, and the plan's limits are part of the problem.
+
+\begin{definition}[Input constraint]\label{def:vrs:model-predictive-control:input-constraint}
+An \emph{input constraint}\index{input constraint} restricts the controls a plan may use, $u_k \in \mathcal{U}$ at every step, typically bounds such as $|u_k| \le u_{\max}$ from a motor's limit.
+\end{definition}
+
+\begin{definition}[State constraint]\label{def:vrs:model-predictive-control:state-constraint}
+A \emph{state constraint}\index{state constraint} restricts the states a plan may pass through, $x_k \in \mathcal{X}$ at every predicted step, such as a position that must stay on one side of a wall or a speed that must stay under a limit.
+\end{definition}
+
+The first is easy for any controller: clip the output, as \cref{ch:vrs:classical-control} did. The second is not. A \omterm{def:vrs:model-predictive-control:state-constraint}{state constraint} is a statement about the future, and a controller that looks only at the present state can see it only when it is already violated. The cart has 1\,kg of mass and a motor of 2\,N; it is controlled every 0.1\,s; the wall stands at $x = -1$\,m. Its LQR weighs force ten times more than position, $Q = \mathrm{diag}(1, 0.1)$ and $R = 10$, which makes a smooth ride.
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s01_lqr_wall.py}{1}{23}{A new file: the cart on its rail, the exact discrete model of a force held over each step, the LQR gain from SciPy's Riccati solver, and the cart released at 1.8\,m/s towards the wall.}\label{lst:vrs:model-predictive-control:lqr-wall}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s01_lqr_wall.txt}{The gain is $(0.304, 0.785)$. After 0.8\,s the cart is at $-1.028$\,m, moving at 0.83\,m/s: into the wall.}
+
+\begin{failure}{wrong}{A smooth ride into the wall}\label{brk:vrs:model-predictive-control:lqr-wall}
+The controller did what its cost asked: a gentle force bringing the cart back to the centre, effort weighted against distance. The wall is not in the cost and not in the gain, so the cart runs into it at 0.83\,m/s, smoothly. Retuning would help this start and break another. Raising the position weight brakes harder from every state, near the wall or not; the fact that only some positions are forbidden cannot be written into four numbers of a linear law. It has to be written into the problem the controller solves.
+\end{failure}
+
+\section{Linear MPC as a quadratic program}\label{sec:vrs:model-predictive-control:qp}
+
+Over $H$ steps from $x_0$, every predicted state of a linear system is a linear function of the plan: $x_k = A^k x_0 + \sum_{j<k} A^{k-1-j} B u_j$. Stacking them, $[x_1, \dots, x_H] = S x_0 + T u$, with $u$ the $H$ forces. The cost $\sum_k x_k^\top Q x_k + u_k^\top R u_k$ is then a quadratic function of $u$, and the wall, $x_k^{\text{pos}} \ge -1$ for every $k$, and the motor's bounds are linear inequalities in $u$.
+
+\begin{definition}[Quadratic program]\label{def:vrs:model-predictive-control:quadratic-program}
+A \emph{quadratic program}\index{quadratic program} (QP) minimises a quadratic function $\frac12 u^\top G u + c^\top u$ subject to linear equalities and inequalities, $E u = e$ and $D u \le d$. With $G$ positive semidefinite it is convex: every local minimum is global, and solvers find it reliably, or report that the constraints admit no point at all.
+\end{definition}
+
+\begin{definition}[Terminal cost]\label{def:vrs:model-predictive-control:terminal-cost}
+The \emph{terminal cost}\index{terminal cost} of a finite-horizon plan is a function $V_f(x_H)$ of its last predicted state, added to the stage costs to stand for the cost of everything after the horizon; for a linear system with quadratic costs, the natural choice is $x_H^\top P x_H$ with $P$ the solution of the \omterm{def:vrs:classical-control:riccati-equation}{Riccati equation}.
+\end{definition}
+
+\texttt{cartqp.py} builds $S$ and $T$, the matrices of the cost, and a \texttt{solve} that hands the problem to SciPy's SLSQP, a general solver for smooth problems with constraints, which is enough for twenty variables. The soft variant at the end of the file is the subject of a later section.
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/cartqp.py}{1}{27}{A new file beside the steps, \texttt{cartqp.py}, first part: the cart's model and weights, the stacked prediction $S x_0 + T u$, and the cost matrices with the terminal weight $P$.}\label{lst:vrs:model-predictive-control:cartqp}
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/cartqp.py}{28}{47}{The rest of the new file: the solver, with the wall as one linear inequality per predicted step, an optional terminal equality, and a soft version without the hard wall.}\label{lst:vrs:model-predictive-control:cartqp2}
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s02_mpc.py}{1}{18}{A new file: the receding-horizon loop, solving the 20-step problem at every step from the state reached and applying its first force.}\label{lst:vrs:model-predictive-control:mpc}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s02_mpc.txt}{The cart comes no further left than $-1.000$\,m, the wall itself, with the motor at its full 2.00\,N; after 6\,s it is 12.5\,cm from the centre, coming back at 0.127\,m/s.}
+
+The cart stops against the wall's face and comes back. The plan brakes with the motor's full 2\,N when the wall requires it, and the rest of the ride is LQR's gentle return, because the cost is the same. \Cref{fig:vrs:model-predictive-control:receding} draws the loop: at every step a whole plan, of which only the first move is ever used.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}[>=stealth,font=\small,x=1.05cm,y=1cm]
+\draw[->] (0,0) -- (10.6,0) node[right] {time};
+\draw[->] (0,0) -- (0,3.2) node[above] {state};
+\draw[omThm,very thick] (0,0.6) .. controls (1,1.0) and (2,1.6) .. (3,1.8);
+\fill[omThm] (3,1.8) circle (2pt) node[above left] {now};
+\draw[omDef,thick,densely dashed] (3,1.8) .. controls (4.5,2.3) and (6,2.2) .. (8,2.0);
+\draw[gray,thick,densely dotted] (4,2.05) .. controls (5.5,2.5) and (7,2.4) .. (9,2.2);
+\draw[gray] (3,-0.1) -- (3,0.1) (8,-0.1) -- (8,0.1) (4,-0.1) -- (4,0.1) (9,-0.1) -- (9,0.1);
+\draw[<->,omDef] (3,-0.45) -- node[below] {horizon $H$ at step $t$} (8,-0.45);
+\draw[<->,gray] (4,-1.2) -- node[below] {horizon at step $t+1$} (9,-1.2);
+\draw[omThm,very thick] (3,1.8) -- (4,2.05);
+\node[omThm,font=\scriptsize,above left] at (3.9,2.05) {applied};
+\draw[dashed,gray] (0,2.8) -- (10.4,2.8) node[right,font=\scriptsize] {constraint};
+\node[omDef,font=\scriptsize] at (6.6,2.55) {plan at $t$};
+\node[gray,font=\scriptsize] at (9.4,2.5) {plan at $t+1$};
+\end{tikzpicture}\par
+\omcaption{The receding horizon. At step $t$ the controller plans $H$ steps ahead under the constraints (blue, dashed), applies only the first move (red), and at $t + 1$ plans again from the state it actually reached (grey, dotted). The horizon recedes with every step.}\label{fig:vrs:model-predictive-control:receding}
+\end{omfigure}
+
+Before the constraints, a check that the machinery is right. With no constraints the QP's minimiser is linear in the state, $u = -G^{-1} F^\top x_0$, and its first row is a gain. With the Riccati terminal weight, the horizon's last step already carries the exact cost of the infinite future, so by Bellman's principle the first gain should be LQR's at any horizon.
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s03_equals_lqr.py}{1}{16}{A new file: the unconstrained minimiser's first gain at horizons of 1, 5 and 20 steps, with the Riccati terminal weight and with $Q$ alone at the end, against the LQR gain.}\label{lst:vrs:model-predictive-control:equals-lqr}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s03_equals_lqr.txt}{With the Riccati terminal weight, the first gain equals LQR's $(0.3038, 0.7854)$ at every horizon, to $10^{-14}$. With $Q$ alone, it is $(0.0005, 0.001)$ at one step, $(0.0125, 0.0097)$ at 5 and $(0.1758, 0.2575)$ at 20.}
+
+Without a \omterm{def:vrs:model-predictive-control:terminal-cost}{terminal cost}, a short plan sees no reason to act: whatever it does now pays off after the horizon, where it does not look, so at one step the gain is almost zero. With $P$ at the end, a single step of look-ahead is already LQR. So an MPC with no active constraint is exactly the LQR of \cref{ch:vrs:classical-control}; the horizon matters only for the constraints (\cref{exo:vrs:model-predictive-control:1}).
+
+\section{Constraints, and when there is no solution}\label{sec:vrs:model-predictive-control:constraints}
+
+How far ahead must the plan look? The next step runs the same loop with horizons from 2 steps (0.2\,s) to 20.
+
+\begin{failure}{crashes}{No plan exists}\label{brk:vrs:model-predictive-control:infeasible}
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s04_horizon.py}{1}{24}{A new file: the MPC loop at seven horizons, stopping at the first step whose problem the solver cannot solve, with the state and the solver's message.}\label{lst:vrs:model-predictive-control:horizon}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s04_horizon.txt}{With 2, 3 and 4 steps, the problem has no solution at step 6, 6 and 5, the cart 16 to 27\,cm from the wall at 0.96 to 1.10\,m/s, and SLSQP reports a positive directional derivative for its line search. From 5 steps on, every problem is solved and the cart stops at the wall.}
+With a horizon of 2 steps, the planner sees 0.2\,s ahead, about 0.36\,m at the start. It coasts in under LQR's gentle braking until the wall comes into view, and by then the cart is 15.8\,cm from it at 1.04\,m/s, where stopping at 2\,m/s$^2$ takes $1.04^2 / 4 = 27$\,cm. Every plan hits the wall; the QP's constraints have no common point. The solver says so in its own words, ``Positive directional derivative for linesearch'', which names the symptom inside the algorithm rather than the cause. The controller has no force to send. A program that does what \cref{lst:vrs:model-predictive-control:horizon} does, stop, leaves a robot with no command; one that ignores the flag and sends \texttt{out.x[0]}, the solver's last iterate, sends a number that satisfies nothing. The fault was made earlier, when a short horizon let the cart into a state from which no plan could save it.
+\end{failure}
+
+There are two remedies, and real controllers use both. The first makes the problem always solvable.
+
+\begin{definition}[Soft constraint]\label{def:vrs:model-predictive-control:soft-constraint}
+A \emph{soft constraint}\index{soft constraint} is a constraint replaced by a penalty on its violation, usually through a slack variable $s \ge 0$: $g(x) \le s$, with $\rho\, s^2$ or $\rho\, s$ added to the cost. The problem always has a solution; the weight $\rho$ sets how much violation the plan accepts in exchange for cost.
+\end{definition}
+
+Minimising $\rho\, s^2$ over $s \ge 0$ with $s \ge -1 - x^{\text{pos}}$ gives $\rho \max(0, -1 - x^{\text{pos}})^2$, so the soft wall of \texttt{cartqp.py} is that penalty added to the cost directly, with only the motor's bounds left, which L-BFGS-B handles.
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s05_soft.py}{1}{17}{A new file: the 3-step horizon that failed, with the wall as a \omterm{def:vrs:model-predictive-control:soft-constraint}{soft constraint} at three weights; steps solved and how far past the wall the cart goes.}\label{lst:vrs:model-predictive-control:soft}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s05_soft.txt}{Every step is solved at every weight. The cart passes the wall by 39.2\,cm with a weight of 100, by 9.1\,cm with $10^4$, and by 6.5\,cm with $10^6$.}
+
+The \omterm{def:vrs:model-predictive-control:soft-constraint}{soft constraint} keeps the controller running, and with a large weight it does its best: 6.5\,cm past the wall, against 39.2 with a weak weight. It cannot do better than physics: from the state where the hard problem failed, no force stops the cart before the wall, and the soft plan finds the least violation. On a real machine, a wall that must not be touched is then given a margin, so that the \omterm{def:vrs:model-predictive-control:soft-constraint}{soft constraint}'s violation lands in the margin. The weight has a second use: a linear penalty $\rho\, s$ above a threshold reproduces the hard solution exactly whenever one exists (\cref{exo:vrs:model-predictive-control:4}).
+
+The second remedy stops the trouble at its source: never accept a plan that ends in a state from which the next problem could fail.
+
+\begin{definition}[Recursive feasibility]\label{def:vrs:model-predictive-control:recursive-feasibility}
+An MPC scheme has \emph{recursive feasibility}\index{recursive feasibility} when its optimisation problem is guaranteed to have a solution at every step once it has one at the first. A standard way to obtain it is a terminal constraint $x_H \in \mathcal{X}_f$, with $\mathcal{X}_f$ a set in which some admissible input keeps the state for ever: the previous plan, shifted by a step and extended by that input, is then a solution of the next problem.
+\end{definition}
+
+For the cart, the simplest such set is ``at rest, on the right side of the wall'': a cart at rest stays at rest with no force. Rawlings, Mayne and Diehl prove the general result in their chapter~2, for MPC whose terminal set is control invariant. The step runs 100 random starts heading for the wall with a horizon of 4 steps, with and without the cart required to be at rest at the end of the plan.
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s06_terminal.py}{1}{22}{A new file: 100 random starts, positions within 0.6\,m of the centre and speeds up to 2\,m/s towards the wall, with a 4-step horizon; how many first problems are solved and how many later ones fail, without and with the terminal constraint.}\label{lst:vrs:model-predictive-control:terminal}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s06_terminal.txt}{Without the terminal constraint, 95 starts have a first plan and 15 of them fail later. With it, 38 starts have a first plan, and none fails later.}
+
+The terminal constraint does exactly what the theory promises: 38 starts begin, and all 38 run to the end. It also shows the price. Requiring a full stop within 0.4\,s rejects every start faster than the motor can stop in that time: 57 fewer starts than the plain controller, at least 42 of which would have run safely, since only 15 of its 95 fail. With 10 steps the trade disappears: both versions solve 88 starts and none fails later (\cref{exo:vrs:model-predictive-control:8}). Weighing guarantee against reach is a decision about the horizon, and the weekend problem derives how long it must be.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xmin=0,xmax=6,ymin=-1.5,ymax=0.15,xlabel={time (s)},ylabel={cart position (m)},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend style={font=\scriptsize,at={(1.03,0.5)},anchor=west,cells={anchor=west}}]
+\fill[gray!25] (axis cs:0,-1.5) rectangle (axis cs:6,-1);
+\addplot[gray,thick] table[x=t,y=lqr]{figdata/vision-robotics-science/14-model-predictive-control/cart.csv};
+\addlegendentry{LQR}
+\addplot[omDef,thick] table[x=t,y=hard]{figdata/vision-robotics-science/14-model-predictive-control/cart.csv};
+\addlegendentry{MPC, hard, 20 steps}
+\addplot[omThm,thick,densely dashed] table[x=t,y=soft]{figdata/vision-robotics-science/14-model-predictive-control/cart.csv};
+\addlegendentry{MPC, soft, 3 steps}
+\node[font=\scriptsize,anchor=south west] at (axis cs:3.6,-1.48) {wall};
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{The cart started at the centre at 1.8\,m/s towards the wall (grey band). LQR crosses the wall's face after 0.8\,s and, with nothing there to stop it, would run 45\,cm past it; the hard MPC with a 20-step horizon stops on the wall's face; the soft MPC with 3 steps and a weight of $10^4$ passes it by 9.1\,cm, the least that physics allows once its short horizon has let the cart get too close. Data: \texttt{fig\_mpc.py} (\texttt{cart.csv}).}\label{fig:vrs:model-predictive-control:cart}
+\end{omfigure}
+
+\section{Nonlinear systems: shooting with gradients and iLQR}\label{sec:vrs:model-predictive-control:nonlinear}
+
+For a nonlinear system the predicted states are no longer linear in the plan, and the problem is no longer a QP. Two families of methods take it on: those that keep only the controls as variables and simulate the states, and those that make the states variables too.
+
+\begin{definition}[Direct shooting]\label{def:vrs:model-predictive-control:direct-shooting}
+\emph{Direct shooting}\index{direct shooting} optimises a plan over the controls alone: the states are obtained by simulating the model from the current state, so the dynamics hold exactly at every iterate, and the cost is minimised by a gradient method, the gradient obtained by differentiating through the simulation.
+\end{definition}
+
+The task is Book~4's pendulum swung up from hanging still: torque at most 2\,N\,m, steps of 50\,ms, cost $\theta^2 + 0.1\,\dot\theta^2 + 0.001\,u^2$ per step, planned over 100 steps (5\,s). Hanging still for 5\,s costs 987. \texttt{pendopt.py} holds what the planners share.
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/pendopt.py}{1}{31}{A new file beside the steps, \texttt{pendopt.py}: the angle wrapped to $[-\pi, \pi)$, a rollout that returns the states and Book~4's summed cost, and the derivatives of the step and the cost that iLQR will need.}\label{lst:vrs:model-predictive-control:pendopt}
+
+\omterm{def:vrs:model-predictive-control:direct-shooting}{Direct shooting} writes the same simulator in torch, so that automatic differentiation gives the gradient of the summed cost with respect to all 100 torques at once, and lets Adam follow it, projecting the torques back into $[-2, 2]$ after each step. Book~4's cross-entropy method, run open loop on the true dynamics with 200 plans a round, is the baseline.
+
+\begin{failure}{nolearn}{Gradients that point into a valley}\label{brk:vrs:model-predictive-control:shooting}
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s07_shooting.py}{1}{37}{A new file, first part: the pendulum's rollout and cost in torch, and 400 iterations of Adam on the 100 torques, printing the cost and the size of the gradient on the first and last ten torques.}\label{lst:vrs:model-predictive-control:shooting}
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s07_shooting.py}{38}{48}{The rest of the new file: 60 rounds of the cross-entropy method on the same plan.}\label{lst:vrs:model-predictive-control:shooting2}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s07_shooting.txt}{Shooting brings the cost from 987.0 to 567.1 in 50 iterations, then crawls: 552.0 at 100, 547.7 at 200, 542.0 at 400. The gradient on the first ten torques stays between 0.28 and 6.82 on average. The cross-entropy method reaches 563.8 in 60 rounds.}
+The cost falls fast and then stops falling: 25 more points in the last 350 iterations, at a plan that leaves the pendulum swinging well short of the top. The gradients have not vanished, nor exploded; the first ten torques still have gradients near 1. The plan sits in a valley of the cost, a local minimum in which every small change of the torques makes things worse, and a gradient method has nothing else to follow. The swing-up's cost has many such valleys: a plan that pumps one swing too few, or swings the other way. The sensitivity of the final state to the first torque, along a good swing-up, is 15\,381 against 0.15 for the last (\cref{exo:vrs:model-predictive-control:7}): the problem is badly conditioned, and long horizons make it worse. More iterations do not help, and the cross-entropy method, which samples instead of differentiating, stalls in its own valley at 563.8.
+\end{failure}
+
+The second way to use derivatives is the one that made LQR: expand the problem to second order about the current plan, solve that exactly by the Riccati recursion, and repeat.
+
+\begin{definition}[Iterative LQR]\label{def:vrs:model-predictive-control:iterative-lqr}
+\emph{Iterative LQR}\index{iterative LQR} (iLQR) improves a plan by repetition. A backward pass linearises the dynamics and expands the cost to second order about the current trajectory, and solves the resulting time-varying LQR by the Riccati recursion, giving a correction $k_t$ and a feedback gain $K_t$ per step. A forward pass simulates the true dynamics with $u_t + \alpha k_t + K_t (x_t - \bar x_t)$, the step size $\alpha$ chosen by a line search.
+\end{definition}
+
+Li and Todorov introduced the method in 2004 for models of biological movement. Two details make it work on our pendulum. The torque limit is handled by clamping each correction to the motor's range and giving a torque that sits at its limit no feedback. And a small regulariser $\mu$ is added to the control's curvature, raised whenever a step fails and lowered when one succeeds, as Levenberg and Marquardt do for least squares.
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/ilqrkit.py}{1}{20}{A new file beside the steps, \texttt{ilqrkit.py}, first part: the backward pass, the Riccati recursion of \cref{ch:vrs:classical-control} run backwards along the trajectory with time-varying matrices, and the clamped correction.}\label{lst:vrs:model-predictive-control:ilqr-backward}
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/ilqrkit.py}{23}{52}{The rest of the new file: the forward pass with its line search and the regulariser's schedule; it stops on a full step that gains almost nothing, or at the cap.}\label{lst:vrs:model-predictive-control:ilqr-forward}
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s08_ilqr.py}{1}{13}{A new file: iLQR on the same swing-up from all-zero torques, the cost by iteration, and where the plan leaves the pendulum.}\label{lst:vrs:model-predictive-control:ilqr}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s08_ilqr.txt}{iLQR goes from 987.0 to 755.6 in one iteration, lingers near 750 for ten, then drops to 469.6 and converges after 31 iterations, with the pendulum 13.5 degrees from the top at 5\,s and half the torques at the motor's limit.}
+
+In 31 iterations, iLQR finds a swing-up that shooting did not find in 400, at a cost of 469.6 against 542.0. Each iteration costs a backward pass and a forward pass with its line search, and it moves the whole plan by the step that its local model says is best, with feedback that keeps the forward pass near the trajectory it expanded about. It is still a local method: from random starting plans it converges to costs from 420.7 to 560.3 (\cref{exo:vrs:model-predictive-control:5}).
+
+\section{Collocation}\label{sec:vrs:model-predictive-control:collocation}
+
+Both methods so far keep the dynamics exact at every iterate: each plan is a trajectory the pendulum could follow. Collocation lets the optimiser pass through trajectories that are not.
+
+\begin{definition}[Direct collocation]\label{def:vrs:model-predictive-control:direct-collocation}
+\emph{Direct collocation}\index{direct collocation} transcribes a trajectory optimisation into a large sparse nonlinear program whose variables are the states and the controls at a set of points in time, and whose equality constraints enforce the dynamics between consecutive points; the optimiser may violate them on the way and must satisfy them at the end.
+\end{definition}
+
+Kelly's tutorial puts the contrast plainly: shooting methods ``use a simulation to explicitly enforce the system dynamics'', while simultaneous methods, collocation among them, ``enforce the dynamics at a series of points along the trajectory''. Ours uses the simulator's own Euler step as the constraint, the simplest transcription; Kelly's trapezoidal and Hermite--Simpson rules are more accurate for a continuous model. The guess is a straight line in angle from hanging to upright, which no pendulum could follow.
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s09_collocation.py}{1}{29}{A new file, first part: 300 variables, the cost and its gradient, and the 200 defects, the gaps between each variable state and the step from the one before.}\label{lst:vrs:model-predictive-control:collocation}
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s09_collocation.py}{32}{57}{The rest of the new file: the defects' Jacobian, the straight-line guess, and SLSQP with the speed and torque bounds; the plan's torques replayed in the simulator.}\label{lst:vrs:model-predictive-control:collocation2}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s09_collocation.txt}{The straight line costs 337.8 but breaks the dynamics by up to 0.75. SLSQP reaches 314.5 in 10 iterations, 295.3 in 50, and stops after 95 with the defects at $4.2 \times 10^{-12}$. Replayed in the simulator, the torques cost 295.3 and leave the pendulum upright at 5\,s.}
+
+Collocation finds a plan of cost 295.3, 37\,\% below iLQR's and 46\,\% below shooting's, and replayed through the simulator it is the same plan: the defects have closed to $10^{-12}$. The straight line was a bad trajectory and a good guess, because it told the optimiser where the pendulum should end up; shooting and iLQR can say that only through the dynamics, by finding torques that get there. The price is size: 300 variables and 200 equality constraints, against 100 variables for shooting, and SLSQP's dense linear algebra makes each iteration far costlier than one of iLQR. For a long horizon in a real robot, solvers exploit the sparsity of the defects' Jacobian, in which each row touches only two neighbouring time points (\cref{fig:vrs:model-predictive-control:swingup}).
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=10cm,height=5.8cm,xmin=0.8,xmax=420,ymin=250,ymax=1000,xlabel={iteration (CEM: round)},ylabel={cost of the plan},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend style={font=\scriptsize,at={(1.03,0.5)},anchor=west,cells={anchor=west}}]
+\addplot[gray,thick] table[x expr=\thisrow{k}+1,y=cost,restrict expr to domain={\thisrow{method}}{0:0}]{figdata/vision-robotics-science/14-model-predictive-control/swingup.csv};
+\addlegendentry{direct shooting}
+\addplot[omThm,thick,mark=*,mark size=0.8pt] table[x expr=\thisrow{k}+1,y=cost,restrict expr to domain={\thisrow{method}}{1:1}]{figdata/vision-robotics-science/14-model-predictive-control/swingup.csv};
+\addlegendentry{iLQR}
+\addplot[omDef,thick] table[x expr=\thisrow{k}+1,y=cost,restrict expr to domain={\thisrow{method}}{2:2}]{figdata/vision-robotics-science/14-model-predictive-control/swingup.csv};
+\addlegendentry{collocation}
+\addplot[black,densely dashed] table[x expr=\thisrow{k}+1,y=cost,restrict expr to domain={\thisrow{method}}{3:3}]{figdata/vision-robotics-science/14-model-predictive-control/swingup.csv};
+\addlegendentry{CEM}
+\end{semilogxaxis}
+\end{tikzpicture}\par
+\omcaption{The 100-step swing-up: cost of the plan against iteration, the first point at 1 on the logarithmic axis. Shooting (Adam, 400 iterations) stalls at 542.0, CEM (200 plans a round) at 563.8; iLQR converges to 469.6 after 31; collocation reaches 295.3. Collocation's first iterates break the dynamics, and its cost there is not that of any real trajectory. Data: \texttt{fig\_mpc.py} (\texttt{swingup.csv}).}\label{fig:vrs:model-predictive-control:swingup}
+\end{omfigure}
+
+\section{The time budget of a controller}\label{sec:vrs:model-predictive-control:budget}
+
+A controller is a loop with a clock.
+
+\begin{definition}[Control period]\label{def:vrs:model-predictive-control:control-period}
+The \emph{control period}\index{control period} of a digital controller is the time between two of its outputs: here 50\,ms for the pendulum and 100\,ms for the cart. Every computation that decides an output, the MPC's optimisation included, must finish within it, or the plant runs on with the old output.
+\end{definition}
+
+The plans above took dozens to hundreds of iterations. Inside a receding-horizon loop the problem changes little from one step to the next: the new state is close to where the last plan predicted, and the last plan, shifted by a step, is nearly the new one.
+
+\begin{definition}[Warm start]\label{def:vrs:model-predictive-control:warm-start}
+A \emph{warm start}\index{warm start} initialises an optimiser from a previous solution of a nearby problem, rather than from a fixed guess. In MPC, the plan of the previous step shifted by one step, with a last control appended, is the warm start of the next.
+\end{definition}
+
+The step runs the swing-up as MPC: iLQR plans 60 steps (3\,s) ahead at every 50\,ms step, for 6\,s, once from zero torques at every step and once from the previous plan.
+
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s10_warm_start.py}{1}{22}{A new file: the swing-up by MPC with iLQR, cold and warm; the cost, the iterations per step, and the largest angle from the top in the last second.}\label{lst:vrs:model-predictive-control:warm}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s10_warm_start.txt}{Cold, the controller costs 777.2, needs 22.6 iterations per step on average, and never gets the pendulum up: in the last second it is up to 171.7 degrees from the top. Warm, it costs 295.4, needs 3.0 iterations per step on average, and holds the pendulum upright.}
+
+The \omterm{def:vrs:model-predictive-control:warm-start}{warm start} is not only faster, it is better: 295.4, the cost of collocation's open-loop plan, against 777.2 for a controller that forgets its plan at every step and lets each solve fall into whatever valley is nearest the zero guess. Remembering the plan carries the swing from one step to the next. Of the 120 steps, 99 need a single iteration and 18 need two (\cref{fig:vrs:model-predictive-control:iterations}); the first two need the full 100, because they start from nothing.
+
+Now the clock. The last step measures what an iteration costs on the laptop, and then runs the warm controller under a cap of 1, 2 or 3 iterations a step, and with no cap. To keep the run reproducible, time is counted in iterations, three to a 50\,ms period, a budget inside what the first line measures. Without a cap, a long solve overruns: the pendulum keeps the old torque until the new plan arrives, and that plan was made for a state the pendulum has left.
+
+\begin{failure}{hangs}{A plan that arrives too late}\label{brk:vrs:model-predictive-control:budget}
+\omcode{code/vision-robotics-science/14-model-predictive-control/steps/s11_time_budget.py}{1}{32}{A new file: the time of one iLQR iteration, then the warm controller under three caps and with none, with late plans applied late. On the laptop (one CPU thread).}\label{lst:vrs:model-predictive-control:budget}
+\omoutput{code/vision-robotics-science/14-model-predictive-control/outputs/s11_time_budget.txt}{On the laptop, one iteration of a 60-step plan took about 12\,ms, so about four fit in a period. With a cap of 1, 2 or 3 iterations, the controller costs 337.8, 322.5 and 314.5 and holds the pendulum upright, never late. With no cap, its first solve overruns by 33 periods, and the pendulum ends hanging down, cost 1\,104.0.}
+The uncapped optimiser does what an optimiser should, solve to convergence, and the first solve from scratch takes 100 iterations, 33 periods during which the pendulum receives a torque of zero. By the time the plan arrives, it was computed for a state 1.65\,s old, and the controller never recovers. A single iteration per step, warm-started, is enough to swing the pendulum up and hold it: an iterate is a good enough answer when the next one comes 50\,ms later. The rule for a real-time optimiser follows: a hard cap on iterations or on time, the best iterate so far when it is reached, and a check that what it returns is usable. Our iteration is plain Python and NumPy, about 12\,ms for 60 steps; a compiled solver that exploits the structure of the problem, the band of \cref{sec:vrs:model-predictive-control:collocation}'s Jacobian or the stage-by-stage recursion of iLQR, buys more iterations per period, and the rule stays the same.
+\end{failure}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=10cm,height=5.2cm,xmin=0,xmax=120,ymin=0.8,ymax=130,xlabel={control step (50\,ms)},ylabel={iLQR iterations},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend style={font=\scriptsize,at={(1.03,0.5)},anchor=west,cells={anchor=west}}]
+\addplot[gray,thick,const plot] table[x=step,y=cold]{figdata/vision-robotics-science/14-model-predictive-control/iterations.csv};
+\addlegendentry{cold start}
+\addplot[omDef,thick,const plot] table[x=step,y=warm]{figdata/vision-robotics-science/14-model-predictive-control/iterations.csv};
+\addlegendentry{warm start}
+\addplot[omThm,densely dashed,domain=0:120] {3};
+\addlegendentry{3 per period}
+\end{semilogyaxis}
+\end{tikzpicture}\par
+\omcaption{Iterations per control step of the swing-up MPC (60-step plans, cap 100). Cold starts need 22.6 on average and hit the cap on 13 steps of 120; \omterm{def:vrs:model-predictive-control:warm-start}{warm starts} need 3.0 on average, one on 99 steps and two on 18, after two steps from nothing at the start. The dashed line is the budget of three per 50\,ms period that the time-budget step uses. Data: \texttt{fig\_mpc.py} (\texttt{iterations.csv}).}\label{fig:vrs:model-predictive-control:iterations}
+\end{omfigure}
+
+MPC with a known model is the standard answer when constraints matter, and the learnt models of Book~4 and of \cref{ch:vrs:world-models} slot into the same loop where the equations are unknown. \Cref{ch:vrs:state-estimation} supplies what this chapter assumed, the state itself.
+
+\begin{omsources}
+\item J.~B.~Rawlings, D.~Q.~Mayne and M.~M.~Diehl, \emph{Model Predictive Control: Theory, Computation, and Design}, 2nd ed., Nob Hill Publishing; author-hosted text at \url{https://sites.engineering.ucsb.edu/~jbraw/mpc/} (chapter~2, Model Predictive Control---Regulation: recursive feasibility, Section~2.1; control invariant sets, Definition~2.9 and Proposition~2.10).
+\item W.~Li and E.~Todorov, ``Iterative Linear Quadratic Regulator Design for Nonlinear Biological Movement Systems'', Proceedings of ICINCO 2004, vol.~1, 222--229, doi:10.5220/0001143902220229.
+\item M.~Kelly, ``An Introduction to Trajectory Optimization: How to Do Your Own Direct Collocation'', SIAM Review 59(4), 849--904, 2017, doi:10.1137/16M1062569; and ``Transcription Methods for Trajectory Optimization: a beginners tutorial'', arXiv:1707.00284.
+\item SciPy, \texttt{scipy.optimize.minimize} and its SLSQP method (sequential least squares programming, after Kraft, 1988):\\
+\url{https://docs.scipy.org/doc/scipy/reference/optimize.minimize-slsqp.html}.
+\item The pendulum, its cost and the cross-entropy method: Book~4, chapters~12 and~18 (\texttt{lab/rl\_control.py}).
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:vrs:model-predictive-control:1}
+Explain from Bellman's principle why, with no active constraint and the Riccati solution $P$ as terminal weight, the first move of an $H$-step plan equals LQR's for every $H \ge 1$, as \cref{lst:vrs:model-predictive-control:equals-lqr} measured. What does a longer horizon buy, then?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:model-predictive-control:2}
+The 2-step controller of \cref{lst:vrs:model-predictive-control:horizon} fails with the cart at $-0.842$\,m moving at 1.04\,m/s. Show by hand that no force within 2\,N can stop it before the wall. How many steps ahead, at that speed, must a planner see the wall to begin braking in time?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:model-predictive-control:3}
+Count the variables, the equality constraints and the bounds of the 100-step swing-up for \omterm{def:vrs:model-predictive-control:direct-shooting}{direct shooting}, iLQR's backward pass, and the collocation of \cref{lst:vrs:model-predictive-control:collocation}. Which matrix of the collocation is sparse, and how many of its entries are non-zero?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:model-predictive-control:4}
+Replace the quadratic penalty of the soft wall by a linear one, a slack $s \ge 0$ per step with cost $\rho \sum s$, solved with SLSQP, and run both with the 20-step horizon, where the hard problem is always solvable (\texttt{soft\_exact.py}). How far past the wall does each go at several weights? Explain the threshold above which the linear penalty gives the hard solution exactly.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:model-predictive-control:5}
+Run iLQR on the swing-up from ten random initial plans (\texttt{ilqr\_starts.py}). What spread of costs do you get, how many runs stop at the cap of 300 iterations, and how do the results compare with collocation's 295.3? Propose two ways to make iLQR find the better plan.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:model-predictive-control:6}
+Run the warm-started MPC of \cref{lst:vrs:model-predictive-control:warm} with horizons of 20, 40 and 60 steps (\texttt{mpc\_horizon.py}). Does a longer horizon always do better? Explain what you see.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:model-predictive-control:7}
+Along collocation's swing-up, compute $\partial x_{100} / \partial u_k$ as a product of the step's Jacobians, and its norm for $k$ from 0 to 99 (\texttt{sensitivity.py}). What does it say about the conditioning of \omterm{def:vrs:model-predictive-control:direct-shooting}{direct shooting} over long horizons, and how do multiple shooting and collocation change it?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:model-predictive-control:8}
+Prove that the cart's MPC with the terminal constraint ``at rest at step $H$'' is recursively feasible. Then run the 100 starts of \cref{lst:vrs:model-predictive-control:terminal} with horizons of 4, 6, 8 and 10 steps, with and without the constraint (\texttt{terminal\_horizon.py}). From which horizon does the constraint cost nothing, and why?
+\end{exercise}
+
+\section{Problem: a shuttle at a station}
+
+\begin{problem}[{Weekend problem --- The minimum horizon rule}]\label{pb:vrs:model-predictive-control:1}
+A driverless shuttle runs on a straight track and must stop before the end of a platform. It brakes at most $a = 1$\,m/s$^2$ and is controlled every $\Delta t = 0.1$\,s. Its planner minimises only the squared braking effort, with the platform's end as a hard \omterm{def:vrs:model-predictive-control:state-constraint}{state constraint}, so it coasts until the constraint makes it brake. \texttt{weekend.py} runs every part.
+\begin{enumerate}
+\item \emph{The QP for two steps by hand.} The shuttle is 0.19\,m from the end at 1\,m/s. Write the two predicted positions as linear functions of the two braking forces, and solve the two-step QP by hand. Check it with \texttt{weekend.py}.
+\item \emph{Braking distance and the shortest safe horizon.} Give the braking distance at 1, 1.5, 2 and 3\,m/s. Show that the planner can be safe only if the horizon is at least $H_{\min} = \lceil v^2 / (2a) / (v \Delta t) \rceil$ steps, and that a horizon one step longer than the stopping time, $\lceil v / (a \Delta t) \rceil + 1$ steps, is always safe. Compare both with the shortest safe horizon that \texttt{weekend.py} finds at each speed.
+\item \emph{Soft against hard.} At 2\,m/s with a horizon of 8 steps, where does the hard planner fail, and how far past the end does a \omterm{def:vrs:model-predictive-control:soft-constraint}{soft constraint} of weight $10^4$ let the shuttle go? Which would you put on a passenger shuttle, and with what margin?
+\item \emph{The time budget.} How many variables, constraints and bounds does the QP have at 3\,m/s with a horizon of 20 steps? \texttt{weekend.py} reports the most SLSQP iterations of any step. What would you need to know before promising the 100\,ms period?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:vrs:model-predictive-control:1}
+What does model predictive control do at each control step, and why does it apply only the first move of its plan?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:vrs:model-predictive-control:2}
+Your MPC's solver occasionally reports that the problem is infeasible. What can cause it, what should the controller send to the motors when it happens, and how would you prevent it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:vrs:model-predictive-control:3}
+Compare \omterm{def:vrs:model-predictive-control:direct-shooting}{direct shooting}, iLQR and \omterm{def:vrs:model-predictive-control:direct-collocation}{direct collocation} for planning a robot's motion: what are the variables, how is the dynamics enforced, and when would you pick each?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:vrs:model-predictive-control:4}
+A trajectory optimiser runs at 50\,Hz on a robot. Most solves take 5\,ms, but one in a thousand takes 80. What do you do about it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:vrs:model-predictive-control:5}
+How would you combine MPC with a learnt policy or a learnt model? Give two designs and the main risk of each.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, research}]\label{iq:vrs:model-predictive-control:6}
+Explain \omterm{def:vrs:model-predictive-control:recursive-feasibility}{recursive feasibility} and how a terminal constraint guarantees it. What does the guarantee cost, and when would you accept a controller without it?
+\end{interviewq}

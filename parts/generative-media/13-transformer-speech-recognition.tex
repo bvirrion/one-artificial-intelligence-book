@@ -1,0 +1,326 @@
+\chapter{Transformer Speech Recognition}\label{ch:gii:transformer-speech-recognition}
+
+The CTC model of chapter~12 decides each frame alone: given the audio, the letter at one frame does not depend on the letters it wrote at the others. It cannot learn that a word it has started is likely to end in a certain way, and it has no way to write fewer or more letters than the frames allow. An encoder-decoder writes one letter at a time, each from all the audio and from every letter it has already written. This chapter builds one with transformers, trains it on the same speech, and compares it with chapter~12's model letter for letter. Then it breaks it: on a clip of noise with no speech at all, it writes words.
+
+\section{Listen, attend and spell}
+
+Chan, Jaitly, Le and Vinyals named the design in 2015: a \emph{listener}, an encoder that turns the frames into a shorter sequence of vectors, and a \emph{speller}, a decoder that writes the characters one at a time, attending over the listener's output at each step. It is the encoder-decoder model with cross-attention of Book~3, chapter~19, trained with teacher forcing: the decoder reads the true letters so far and predicts the next, at every position at once. The paper's point was in its abstract: the network produces character sequences ``without making any independence assumptions between the characters''. CTC makes exactly that assumption, given the audio.
+
+Ours replaces the paper's recurrent networks by transformers (Book~3, chapter~20), as Whisper and most systems since have. The encoder has three blocks of width 96 and four heads, the decoder two, and the vocabulary has 62 tokens: chapter~12's blank, which only the CTC head of \cref{sec:gii:transformer-speech-recognition:ctc} uses, the 17 letters and the space, a start and an end token, BOS and EOS, and 41 time tokens for \cref{sec:gii:transformer-speech-recognition:times}. The training data is chapter~12's: 2\,000 utterances of the five training voices, 2\,500 steps.
+
+\section{Subsampling the frames}
+
+The log-mel front end gives 100 frames a second, and the language about 10 letters. Self-attention compares every position with every other, so its cost grows with the square of the length: an encoder over raw frames would spend almost all its work comparing frames 10\,ms apart.
+
+\begin{definition}[Convolutional subsampling]\label{def:gii:transformer-speech-recognition:subsampling}
+\emph{Convolutional subsampling}\index{convolutional subsampling} shortens a sequence of feature frames before a transformer encoder with one or more strided convolutions over time: with two convolutions of stride 2, one output vector stands for 4 input frames, and the encoder's attention costs 16 times less.
+\end{definition}
+
+Whisper's stem is two convolutions of width 3 with GELU, the second of stride 2, so it keeps one frame in 2; ours keeps one in 4, both of stride 2, which leaves 2.5 vectors a letter, as chapter~12's front end did.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s01_frames_to_tokens.py}{1}{20}{A new file: letters a second, the subsampling of \texttt{lab.asr.Subsample}, and the attention scores it saves.}\label{lst:gii:transformer-speech-recognition:frames}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s01_frames_to_tokens.txt}{Utterances last 1.96\,s and hold 20.7 letters, 10.3 letters a second. 306 frames become 77 vectors of 96. At 100 frames a second an average utterance has 196 positions and 38\,583 attention scores a head and layer; at 25 a second, 49 positions and 2\,411.}
+
+\section{A transformer encoder for audio}
+
+After the subsampling comes a stack of pre-norm transformer blocks with sinusoidal positions, as in Whisper's encoder; its output is the memory the decoder attends to. The decoder embeds the tokens written so far, adds their positions, and in each block attends causally over them, then over the memory, then applies its feed-forward layer. \texttt{lab.asr.DecoderLayer} keeps the weights of its last cross-attention, which \cref{sec:gii:transformer-speech-recognition:attention} reads.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s02_encoder.py}{1}{22}{A new file: the parameter counts of \texttt{lab.asr.Seq2SeqASR}, its shapes on one utterance, and its tokens.}\label{lst:gii:transformer-speech-recognition:encoder}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s02_encoder.txt}{685\,598 parameters: 39\,360 in the subsampling, 335\,520 in the 3 encoder blocks, 304\,512 in the decoder. 95 frames give a memory of 24 vectors; 11 input tokens give 11 rows of logits over 62 tokens. The target of \emph{vena rapan?} is BOS, ten letters and spaces, and EOS.}
+
+The model has about as many parameters as chapter~12's, 685\,598 against 607\,251, so the comparison is between two ways of reading the same audio, not between a small model and a big one.
+
+\section{Teacher forcing and greedy decoding}
+
+Training feeds the decoder the target shifted by one, BOS and the letters, and asks it to predict the letters and EOS: one cross-entropy over every position, in one pass. \texttt{lab.asr.train\_seq2seq} trains for 2\,500 steps of 16 utterances, with a learning rate of $5 \times 10^{-4}$ after 200 steps of warm-up, and caches the result like chapter~12's run.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s03_decoder.py}{1}{10}{A new file: the cached run's log.}\label{lst:gii:transformer-speech-recognition:train}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s03_decoder.txt}{The cross-entropy per letter falls from 3.409 at step 100 to 0.717 at 1\,000 and 0.145 at 2\,500. Trained in 8.3 minutes on one thread of a laptop shared with other training runs.}
+
+At test time there are no true letters to feed. Decoding starts from BOS, writes the likeliest token, appends it, and runs the decoder again, until it writes EOS or reaches 120 tokens: one decoder pass per letter, where CTC needed one pass in all. The encoder runs once; only the decoder repeats.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s04_greedy_ar.py}{1}{14}{A new file: transcribe one wave at a time, and the two test sets: new sentences of training words, and sentences of words never trained on.}\label{lst:gii:transformer-speech-recognition:transcribe}
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s04_greedy_ar.py}{15}{41}{Both models on both test sets, the decoding time, and three sentences of new words.}\label{lst:gii:transformer-speech-recognition:greedy}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s04_greedy_ar.txt}{None of the 200 test sentences occurs in training. On new sentences of training words the CTC model has a WER of 16.3\,\% and a CER of 2.3\,\%, the encoder-decoder 52.3\,\% and 15.9\,\%; on words neither has heard, 31.6 and 4.6\,\% against 94.2 and 29.7\,\%. Decoding takes 0.023\,s of one thread of a shared laptop a second of speech. For \emph{ninis rina puhe pivo ri} the encoder-decoder writes \emph{nimi si napu he hepo rori}.}
+
+The encoder-decoder loses, and by far: three times the CTC model's WER on training words, seven times its CER. Its training loss, 0.145 nats a letter, promised much better. Part of the gap is the distance between teacher forcing and decoding from its own letters (\cref{exo:gii:transformer-speech-recognition:7}); part is the alignment. CTC is given the alignment's shape, monotonic, one frame after another; the decoder must find by attention where in the memory each letter lies, and with 2\,000 utterances it finds it often but not always. Kim, Hori and Watanabe described attention as ``too flexible to predict proper alignments'' for want of CTC's left-to-right constraint, and \cref{sec:gii:transformer-speech-recognition:ctc} gives it that constraint back.
+
+On words it has never heard, both models about double their error rates, WER and CER alike: new sequences of sounds are harder for any model trained on 360 words. The encoder-decoder's errors have a shape of their own, though: it writes words that look like training words, \emph{hepo}, \emph{rori}, \emph{napu}. Each of its letters depends on the letters before it, which is the point of the design, and what it has learned of those dependencies from 2\,000 sentences is mostly the training text, an implicit language model of a small vocabulary. The rest of the chapter keeps both and measures what changes.
+
+\section{Where the decoder looks}\label{sec:gii:transformer-speech-recognition:attention}
+
+Nothing tells the decoder that speech is read left to right. Its cross-attention may look anywhere in the memory at every letter. What it learns can be read from the weights of the last layer: for each letter written, the encoder frame it attends to most, its peak. If the decoder has learned to read, the peaks move forward with the letters, and they sit where the letters are, which chapter~12's \omterm{def:gii:speech-recognition-with-ctc:forced}{forced alignment} tells independently.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s05_attention_map.py}{1}{32}{A new file: each letter's attention peak, the steps between them, and the peaks against the forced-alignment frames of the sentences read right.}\label{lst:gii:transformer-speech-recognition:attention}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s05_attention_map.txt}{Of 2\,049 steps from one letter's peak to the next, 92.3\,\% go forward or stay, and 17.4\,\% jump more than 3 frames forward. On the 28 of 100 sentences read right, the peak lies a median of one frame before the forced-alignment frame, and within one frame of it for 79.6\,\% of the letters.}
+
+The decoder has found the alignment by itself: its peaks go forward almost always and fall on the right frame or the one before, the frame where the letter's sound begins, as \cref{fig:gii:transformer-speech-recognition:attention} shows for one sentence. The 7.7\,\% of steps that go backwards are where reading fails: a peak that returns to a frame already read is a letter written twice from the same sound, and a peak that jumps ahead skips letters. CTC cannot make either error, since its path through the frames is monotonic by construction; this is what Kim, Hori and Watanabe called attention's being ``too flexible''.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=7.2cm,xmin=-0.5,xmax=52.5,ymin=-0.5,ymax=25.5,enlargelimits=false,axis on top,
+  xlabel={encoder frame (40\,ms each)},ylabel={letter written},ytick=data,
+  yticklabels from table={figdata/generative-media/13-transformer-speech-recognition/attention_forced.csv}{label},
+  yticklabel style={font=\ttfamily\scriptsize},tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.03,0.03)},anchor=south west},legend cell align=left,table/col sep=comma]
+\addplot[only marks,mark=o,mark size=2.2pt,omProp,thick] table[x=first,y=y]{figdata/generative-media/13-transformer-speech-recognition/attention_forced.csv};
+\addplot graphics[xmin=-0.5,xmax=52.5,ymin=-0.5,ymax=25.5]{figdata/generative-media/13-transformer-speech-recognition/attention.png};
+\addplot[only marks,mark=o,mark size=2.2pt,omProp,thick,forget plot] table[x=first,y=y]{figdata/generative-media/13-transformer-speech-recognition/attention_forced.csv};
+\legend{forced alignment (chapter~12)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The last decoder layer's cross-attention while the encoder-decoder writes \emph{rusipu rao phihes tus lume}, a new sentence of 2.09\,s that it reads right: one row per letter written, top to bottom, one column per encoder frame of 40\,ms, each row scaled to its own maximum (dark is high). The circles mark the first frame that \omterm{def:gii:speech-recognition-with-ctc:forced}{forced alignment} with chapter~12's CTC model gives each letter. The attention moves down the sentence as the letters do and peaks on or just before the aligned frame. Data: \texttt{fig\_attention.py}; computed on a laptop.}\label{fig:gii:transformer-speech-recognition:attention}
+\end{omfigure}
+
+\section{Augmenting spectrograms}
+
+Two thousand utterances of five voices is little data, and the model sees each about twenty times. Data augmentation (Book~3, chapter~13) makes each look different every time. For speech the cheapest place to do it is the \omterm{def:gii:spectrograms-and-the-mel-scale:spectrogram}{spectrogram} itself.
+
+\begin{definition}[SpecAugment]\label{def:gii:transformer-speech-recognition:specaugment}
+\emph{SpecAugment}\index{SpecAugment} augments a recogniser's training data on the log-mel features: in every utterance it sets a few bands of random width (frequency masks) and a few stretches of frames of random width (time masks) to their mean, and in its original form also warps the time axis. Masks are drawn anew each time an utterance is used, and only in training.
+\end{definition}
+
+Park and his co-authors showed in 2019 that this alone took an attention model on LibriSpeech's harder test set from the previous best hybrid system's 7.5\,\% to 6.8\,\% WER, with no change to the model. Ours uses two frequency masks of up to 8 bands and two time masks of up to 10 frames, without the warp; the model is trained again from scratch with them.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s06_specaugment.py}{1}{31}{A new file: both models on the training voices and on the held-out S6, and the \omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment} model with its masks left on at test.}\label{lst:gii:transformer-speech-recognition:specaug}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s06_specaugment.txt}{On 100 sentences of the training voices the WER goes from 54.6\,\% to 50.1\,\% with \omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment}; on 60 sentences of S6, from 52.1\,\% to 64.5\,\%. With the masks left on at test, 56.4\,\% and 68.4\,\%.}
+
+\omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment} helps a little on the voices it trained on and hurts on the held-out one, and both differences are of the size that 60 to 100 sentences can produce by chance (chapter~12 measured intervals of $\pm 8$ points on 60 sentences). At this scale it is not the cure the paper found at 960 hours. What is not chance is the third row.
+
+\begin{failure}{wrong}{Masks left on at test lose words for nothing}\label{brk:gii:transformer-speech-recognition:testmask}
+\omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment} is written as a transform of the features, and a transform written into the data pipeline runs wherever that pipeline runs. If the evaluation reads its features through the same code, the masks are applied at test too: random bands and stretches of every test utterance set to their mean. The model, trained on masked inputs, copes with them, but each mask still hides sound that held words, and the WER rises from 50.1\,\% to 56.4\,\% on the training voices and from 64.5\,\% to 68.4\,\% on S6, with a different value at every run, since the masks are random. Nothing crashes, and a model whose numbers drift between two evaluations of the same checkpoint is easy to blame on anything else. Augmentation belongs to training only: switch it on by an explicit flag in the training loop, and test that the evaluation path gives the same output twice.
+\end{failure}
+
+\section{Noise and robustness}
+
+\texttt{lab.speech} is generated: between and around its words the \omterm{def:gii:sound-as-data:waveform}{waveform} is exactly zero, and in its quiet bands the log-mel sits at the floor of chapter~8. Any recording has noise there. The test adds white noise at a fixed SNR (chapter~7) to the clean test sentences, from 40\,dB, noise a hundredth of the speech's amplitude, to 0\,dB, as loud as the speech.
+
+\begin{definition}[Noise augmentation]\label{def:gii:transformer-speech-recognition:noise}
+\emph{Noise augmentation}\index{noise augmentation} trains a model on its inputs with noise added at random levels, so that it learns to read through the noise it will meet. In \texttt{lab.asr}, half of each batch gets white noise at an SNR drawn uniformly from 0 to 30\,dB.
+\end{definition}
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s07_noise.py}{1}{32}{A new file: the same noise for every model, the four recognisers, and the table of WER against SNR.}\label{lst:gii:transformer-speech-recognition:noisetable}
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s07_noise.py}{33}{41}{The table printed, and the share of log-mel cells at the floor, clean and at 40\,dB.}\label{lst:gii:transformer-speech-recognition:noise}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s07_noise.txt}{Clean, the CTC model's WER is 15.3\,\%, the encoder-decoder's 54.6\,\%, with \omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment} 50.1\,\% and with noise 59.1\,\%. At 40\,dB they are 78.9, 87.7, 88.5 and 61.2\,\%; at 0\,dB, 120.8, 130.8, 107.5 and 91.2\,\%. 10.3\,\% of the clean sentences' log-mel cells sit at the floor, and none at 40\,dB.}
+
+Noise at 40\,dB, a hundredth of the speech's amplitude, takes the CTC model from 15.3 to 78.9\,\% WER, and every model trained on clean speech goes the same way. The last two lines say why. A tenth of the clean cells sit exactly at the floor, $\ln 10^{-5}$, in the silences and in the quiet bands, and the models learned that pattern as part of what speech looks like; noise at 40\,dB lifts every one of those cells by several nats, and after the per-band normalisation of chapter~12 the quiet stretches look like nothing the model has seen. This is an artefact of generated speech, too clean to be real, but the lesson is general: a model learns everything constant in its training data, including what no recording will ever have. \omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment} does not help here, since its masks set bands to their mean, never to a noise floor.
+
+The model trained with noise pays 4.5 points on clean speech, 59.1 against 54.6\,\%, and keeps its WER within 7 points of that down to 10\,dB. The SNR at which each model's WER doubles from clean, read off \cref{fig:gii:transformer-speech-recognition:snr}, is the weekend problem's named result: above 40\,dB for the CTC model, between 10 and 30\,dB for the other two clean-trained ones, and never, down to 0\,dB, for the model trained with noise.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=6cm,xmin=-2,xmax=52,ymin=0,ymax=135,x dir=reverse,
+  xtick={0,5,10,20,30,40,50},xticklabels={0,5,10,20,30,40,clean},xlabel={SNR (dB)},ylabel={WER (\%)},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,-0.3)},anchor=north,legend columns=4,column sep=6pt},legend cell align=left,
+  table/col sep=comma]
+\addplot[omDef,thick,mark=*] table[x=snr,y=ctc]{figdata/generative-media/13-transformer-speech-recognition/snr.csv};
+\addplot[omProp,thick,mark=square*] table[x=snr,y=s2s]{figdata/generative-media/13-transformer-speech-recognition/snr.csv};
+\addplot[omThm,thick,mark=triangle*] table[x=snr,y=specaug]{figdata/generative-media/13-transformer-speech-recognition/snr.csv};
+\addplot[gray,thick,mark=diamond*] table[x=snr,y=noise]{figdata/generative-media/13-transformer-speech-recognition/snr.csv};
+\legend{CTC (chapter~12),encoder-decoder,with SpecAugment,with noise}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{WER against SNR on 100 sentences of training words, white noise, the same noise for every model; clean speech at the left. Every model trained on clean speech loses most of its words at 40\,dB already; the model trained with noise loses 2 points of WER there and stays under 75\,\% down to 5\,dB. Data: \texttt{fig\_snr.py}, from the table of \cref{lst:gii:transformer-speech-recognition:noise}; measured on a laptop.}\label{fig:gii:transformer-speech-recognition:snr}
+\end{omfigure}
+
+\section{Hallucinated transcripts}
+
+A recogniser is also given audio with no speech in it: the seconds before someone talks, a room, a fan. The test is 50 clips of 2\,s of white noise, at five levels from $-60$ to $-20$\,\omterm{def:gii:sound-as-data:dbfs}{dBFS}, and the question is simply whether the model writes anything.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s08_silence.py}{1}{24}{A new file: noise-only clips at five levels, and what three models write.}\label{lst:gii:transformer-speech-recognition:silence}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s08_silence.txt}{All three models transcribe all 50 clips: the CTC model with 5.7 words a clip, the encoder-decoder 6.4, the noise-trained one 4.1. The encoder-decoder writes \emph{lopon nipopa poru mupo loooa lo}.}
+
+\begin{failure}{wrong}{A fluent transcript of nothing}\label{brk:gii:transformer-speech-recognition:hallucinate}
+Given 2\,s of noise and nothing else, every model writes words, five or six of them, every time. The encoder-decoder's are the more convincing, words shaped like those of the language, \emph{poru mupo}, because its decoder has learned what words look like and writes one after another as long as nothing makes it stop. The CTC model writes too, because noise is out of its training distribution and its frames find letters in it; but at least it has no language model of its own to make them fluent. Both models were trained only on speech: no example ever showed them that the right answer can be nothing. Whisper's authors list ``complete hallucination where the model will output a transcript entirely unrelated to the actual audio'' among its known failures, and trained it on segments without speech, with a token that says so. The output gives no sign of the error: a confident transcript of a fan is read as what someone said.
+\end{failure}
+
+There are two remedies, and a product uses both: train on non-speech with an empty target, as Whisper did, and do not ask the recogniser at all when there is nothing to hear.
+
+\begin{definition}[Voice activity detection]\label{def:gii:transformer-speech-recognition:vad}
+\emph{Voice activity detection}\index{voice activity detection} (VAD) decides, for each stretch of audio, whether it contains speech. A recogniser runs only on the stretches that do; the detector may be as simple as an energy threshold or a small classifier of its own.
+\end{definition}
+
+Ours is the simplest: a 10\,ms frame counts as speech if it is 10\,dB louder than the clip's quietest tenth, and a clip is passed on only with at least 0.2\,s of such frames. Noise of constant level has no frame 10\,dB above its own floor; speech, with its pauses and its loud vowels, has many.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s09_vad.py}{1}{26}{A new file: the energy detector, and the noise-only and speech clips through it.}\label{lst:gii:transformer-speech-recognition:vad}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s09_vad.txt}{Without the detector the encoder-decoder transcribes all 50 noise clips; the detector passes none of them, so none is transcribed. It passes all 50 speech clips.}
+
+The detector removes the hallucinations on these clips completely, at no cost on these speech clips. Both sets are easy for it: noise of constant level against clean speech with silent edges. \Cref{exo:gii:transformer-speech-recognition:6} looks for where it starts to fail: speech in noise, whose quiet frames are no longer quiet.
+
+\section{Timestamps}\label{sec:gii:transformer-speech-recognition:times}
+
+A transcript for subtitles, search or editing needs times. CTC gives them from its spikes or by \omterm{def:gii:speech-recognition-with-ctc:forced}{forced alignment} (chapter~12). An encoder-decoder has no frames in its output, so Whisper writes the times as tokens.
+
+\begin{definition}[Timestamp token]\label{def:gii:transformer-speech-recognition:timestamp}
+A \emph{timestamp token}\index{timestamp token} is a vocabulary entry that stands for a time within the audio, quantised to a fixed step. A recogniser trained with them in its targets writes, before or after each segment of text, the token of the time at which it starts or ends, as an ordinary token of the output.
+\end{definition}
+
+Whisper quantises to 20\,ms and puts a start token before each caption and an end token after. Ours puts one token before each word, its start rounded to 0.2\,s, 41 tokens for up to 8\,s; a model is trained with them from scratch, and decoded with the time tokens allowed.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s10_timestamps.py}{1}{25}{A new file: the word starts the model writes, against \texttt{lab.speech}'s truth, and the error that rounding alone makes.}\label{lst:gii:transformer-speech-recognition:times}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s10_timestamps.txt}{30 of 100 sentences come out right with one time per word, 80 word starts. Their median absolute error is 89\,ms, 96.2\,\% are within 0.1\,s, and on average they are 39\,ms early. Rounding the true starts to 0.2\,s alone gives a median error of 67\,ms.}
+
+On the sentences it reads right, the model places the words almost as well as the quantisation allows: a median error of 89\,ms against 67\,ms for perfect rounding, and 96.2\,\% within half a step. Chapter~12's \omterm{def:gii:speech-recognition-with-ctc:forced}{forced alignment}, with frames of 40\,ms, had a median word-start error of 83\,ms and placed 136 of 200 first words in the leading silence. The tokens are as good as the step: a finer grid, as Whisper's 20\,ms, needs more tokens and more data to learn them. The cost is in the words: every time token is one more token that can be wrong, and only 30 of 100 sentences come out right with one time per word.
+
+\section{A CTC head}\label{sec:gii:transformer-speech-recognition:ctc}
+
+Kim, Hori and Watanabe put CTC back beside the attention decoder in 2016: a linear layer on the encoder's output gives per-frame letter probabilities, trained with the \omterm{def:gii:speech-recognition-with-ctc:loss}{CTC loss} of chapter~12, and the total loss weighs it against the decoder's. The \omterm{def:gii:speech-recognition-with-ctc:loss}{CTC loss} rewards an encoder whose frames say which letter is where, monotonically, which is what the decoder's attention needs to find; they reported 5.4 to 14.6\,\% relative gains in \omterm{def:gii:speech-recognition-with-ctc:wer}{character error rate} and faster convergence. Ours weighs CTC at 0.3.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,box/.style={draw,rounded corners=2pt,align=center,inner sep=4pt,minimum width=3.0cm,minimum height=0.9cm},>=stealth]
+\node[box] (mel) at (0,0) {log-mel frames\\ 100 a second};
+\node[box,fill=omProp!15] (sub) at (0,1.6) {subsampling\\ 2 convolutions, stride 2};
+\node[box,fill=omDef!12] (enc) at (0,3.3) {transformer encoder\\ 3 blocks};
+\node[box,fill=omThm!12] (ctc) at (-3.9,3.3) {CTC head\\ (optional)};
+\node[box,fill=omDef!12] (dec) at (5.2,3.3) {decoder, 2 blocks:\\ causal self-attention,\\ cross-attention};
+\node[box] (prev) at (5.2,1.3) {tokens so far\\ BOS k a s};
+\node[box] (next) at (5.2,5.3) {next token: i};
+\node[box] (lab) at (-3.9,5.3) {letters per frame\\ (CTC loss)};
+\draw[->] (mel) -- (sub);
+\draw[->] (sub) -- node[right,font=\footnotesize] {25 a second} (enc);
+\draw[->] (enc) -- (ctc);
+\draw[->] (ctc) -- (lab);
+\draw[->] (enc) -- node[above,font=\footnotesize] {memory} (dec);
+\draw[->] (prev) -- (dec);
+\draw[->] (dec) -- (next);
+\draw[->,dashed] (next.east) -- ++(0.6,0) |- node[pos=0.25,right,font=\footnotesize,align=left] {appended,\\ then again} (prev.east);
+\end{tikzpicture}
+
+\omcaption{The encoder-decoder recogniser of \texttt{lab.asr.Seq2SeqASR}. The frames are subsampled to 25 a second and encoded once; the decoder writes one token at a time, attending causally over the tokens so far and, through cross-attention, over the whole memory, and its token is appended for the next step. The optional CTC head of \cref{sec:gii:transformer-speech-recognition:ctc} reads the same memory, frame by frame.}\label{fig:gii:transformer-speech-recognition:model}
+\end{omfigure}
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s11_ctc_joint.py}{1}{16}{A new file: WER, attention moving forward, and the loss during training, without and with the CTC head.}\label{lst:gii:transformer-speech-recognition:ctc}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s11_ctc_joint.txt}{Without the head, a WER of 54.6\,\% and attention peaks moving forward or still on 92.3\,\% of steps; with it, 50.9\,\% and 92.4\,\%. The logged loss is 1.696 at step 500 and 0.145 at the end without the head; with it, whose log holds the weighted sum of both losses, 0.985 and 0.161.}
+
+The head brings the WER from 54.6 to 50.9\,\%, a gain of the size that chance allows on 100 sentences, and the attention moves forward exactly as often as before. The logged losses cannot be compared, since one of them mixes in the \omterm{def:gii:speech-recognition-with-ctc:loss}{CTC loss}. What Kim, Hori and Watanabe found on real corpora, a faster and more robust alignment, does not show at this scale: the plain decoder's attention was already monotonic 92.3\,\% of the time, and its errors are mostly elsewhere, in word boundaries and letters. The head stays useful for what it gives besides: a CTC transcript from the same encoder, and a score with which to check the decoder's, for which no extra training is needed.
+
+\section{Longer than training}
+
+Training utterances last 2\,s on average. Inputs three times as long, three test sentences joined, test whether a model has learned to read or only to read utterances of the length it saw.
+
+\omcode{code/generative-media/13-transformer-speech-recognition/steps/s12_long_input.py}{1}{32}{A new file: 20 inputs of three sentences each, both models, and the same sentences one at a time.}\label{lst:gii:transformer-speech-recognition:long}
+\omoutput{code/generative-media/13-transformer-speech-recognition/outputs/s12_long_input.txt}{Joined inputs last 5.9\,s on average, against 2.0\,s for a test sentence. The encoder-decoder's WER is 102.5\,\% and it writes 0.83 words per word said; CTC's is 47.0\,\%, 0.81 words per word. The encoder-decoder reads the same 60 sentences one at a time with a WER of 58.1\,\%. On the first input it stops after six words: \emph{vulos siki phan vafofo sehi rupusi}.}
+
+\begin{failure}{wrong}{Three sentences in, two words out}\label{brk:gii:transformer-speech-recognition:long}
+On inputs three times longer than usual the encoder-decoder writes the first sentence or so, then stops: on the first joined input, six words of twelve, the last three wrong. Its WER is 102.5\,\%, above 100 because the words it does write are often wrong as well. Nothing in its training ever followed a sentence's last word by more speech: the decoder learned to write EOS after about two seconds' worth of letters, and its positions past the longest training transcript were never trained. CTC degrades too, from 16.3 to 47.0\,\%, but it writes something for every stretch of the input, since each frame decides for itself. Chorowski and his co-authors found in 2015 that an attention recogniser ``can only be applied to utterances which are roughly as long as the ones it was trained on'' and added location to the attention to fix it; Whisper avoids the question by cutting every input into 30-second windows, the length of all its training segments, and its authors still list repetition loops and missed words at the ends of segments among its failures. Keep the inputs inside the training lengths, by cutting them at pauses that a voice activity detector finds, or train on the lengths you will meet.
+\end{failure}
+
+\begin{paperfile}{Chan et al., 2015, Listen, Attend and Spell}\label{pap:gii:transformer-speech-recognition:las}
+\sfield{The problem} Recognisers of 2015 were pipelines: an acoustic model, a pronunciation dictionary and a language model, trained apart, or CTC models that assume the letters independent given the audio.
+\sfield{The key idea} One network that writes characters: a pyramidal recurrent listener shortens the frames, and an attention-based speller emits one character at a time, each conditioned on the audio and on the characters before it, ``without making any independence assumptions between the characters''.
+\sfield{The derivation} The probability of the transcript is the product over characters of $p(y_u \mid y_{<u}, x)$, trained by maximum likelihood with teacher forcing; the attention gives each step a context vector from the listener's outputs.
+\sfield{What actually mattered} On a subset of Google voice search, 14.1\,\% WER without a dictionary or a language model, and 10.3\,\% when the top 32 beams were rescored by a language model, against 8.0\,\% for the state-of-the-art CLDNN-HMM system: close, with none of the pipeline.
+\sfield{What superseded it} Transformers in place of the recurrent listener and speller, a CTC head beside the decoder (Kim, Hori and Watanabe, 2016), \omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment} (2019), and weak supervision at scale (Whisper, 2022).
+\sfield{A small reproduction} \Cref{lst:gii:transformer-speech-recognition:encoder,lst:gii:transformer-speech-recognition:greedy}: a transformer listener and speller of 685\,598 parameters on 2\,000 generated utterances. At this scale it does far worse than CTC, 52.3\,\% against 16.3\,\% WER on training words; the paper's data set was not used.
+\end{paperfile}
+
+\begin{paperfile}{Radford et al., 2022, Robust Speech Recognition via Large-Scale Weak Supervision}\label{pap:gii:transformer-speech-recognition:whisper}
+\sfield{The problem} Recognisers trained on one clean benchmark break on other recordings; and large, carefully labelled speech sets are scarce.
+\sfield{The key idea} Train an ordinary transformer encoder-decoder on 680\,000 hours of audio with the transcripts found alongside it on the internet, multilingual and multitask, and let scale and variety buy robustness.
+\sfield{The derivation} 30-second segments as 80-channel \omterm{def:gii:spectrograms-and-the-mel-scale:logmel}{log-mel spectrograms}, 25\,ms windows every 10\,ms; a stem of two convolutions of width 3 with GELU, the second of stride 2; sinusoidal positions in the encoder; special tokens for the language, the task, no speech, and times quantised to 20\,ms, written before and after each caption's text.
+\sfield{What actually mattered} The breadth of the data, and the decoding heuristics around the model: beam search with 5 beams against repetition loops, a no-speech probability combined with an average log-probability threshold, since the no-speech token ``alone is not sufficient''. Its limitations section names repeat loops, missing words at the start or end of segments, and complete hallucination.
+\sfield{What superseded it} Within this book, audio read by a language model itself (chapter~23).
+\sfield{A small reproduction} \Cref{lst:gii:transformer-speech-recognition:frames,lst:gii:transformer-speech-recognition:times,lst:gii:transformer-speech-recognition:silence}: the convolutional stem, \omterm{def:gii:transformer-speech-recognition:timestamp}{timestamp tokens} and the hallucination on noise, at a small scale on generated speech. The weak supervision at scale, which is the paper's point, was not reproduced.
+\end{paperfile}
+
+\begin{dated}{2026-11}{Whisper's model sizes}\label{dat:gii:transformer-speech-recognition:whisper}
+The Whisper paper trained five sizes, all with the same architecture: Tiny, 4 layers of width 384 and 39\,M parameters, up to Large, 32 layers of width 1\,280 and 1\,550\,M parameters. They read 30-second windows of 80-band log-mel frames and quantise times to 20\,ms. These are the paper's numbers, not reproduced here; later releases may differ.
+\end{dated}
+
+\begin{omsources}
+\item W. Chan, N. Jaitly, Q.\,V. Le and O. Vinyals, ``Listen, Attend and Spell'', arXiv:1508.01211, 2015: abstract.
+\item A. Radford, J.\,W. Kim, T. Xu, G. Brockman, C. McLeavey and I. Sutskever, ``Robust Speech Recognition via Large-Scale Weak Supervision'', arXiv:2212.04356, 2022: sections 2.2 to 2.4, 4.5 and 6, table~1.
+\item D.\,S. Park, W. Chan, Y. Zhang, C.-C. Chiu, B. Zoph, E.\,D. Cubuk and Q.\,V. Le, ``SpecAugment: A Simple Data Augmentation Method for Automatic Speech Recognition'', Interspeech 2019, arXiv:1904.08779: abstract.
+\item S. Kim, T. Hori and S. Watanabe, ``Joint CTC-Attention based End-to-End Speech Recognition using Multi-task Learning'', arXiv:1609.06773, 2016: abstract.
+\item J. Chorowski, D. Bahdanau, D. Serdyuk, K. Cho and Y. Bengio, ``Attention-Based Models for Speech Recognition'', arXiv:1506.07503, 2015: abstract.
+\item Every sound of this chapter is made by \texttt{lab.speech}, a formant synthesiser of an invented language; no recording is used, and no voice is anybody's.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gii:transformer-speech-recognition:1}
+Whisper reads segments of 30\,s at 100 frames a second and keeps one frame in 2. How many positions does its encoder attend over, and how many attention scores is that per head and layer? How many would there be with no subsampling, and with ours, one frame in 4? At 4 bytes a score, what does one head of one layer store for a 30\,s segment in each case?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gii:transformer-speech-recognition:2}
+\omterm{def:gii:transformer-speech-recognition:timestamp}{Timestamp tokens} every 0.2\,s, 41 of them, start at 0. What is the longest utterance they can mark? If the true starts are spread evenly, what is the expected absolute error of rounding a start to the nearest token, and how does it compare with what \cref{lst:gii:transformer-speech-recognition:times} prints? Whisper quantises to 20\,ms over 30\,s: how many time tokens does that take?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gii:transformer-speech-recognition:3}
+Greedy decoding of an utterance of $U$ letters runs the decoder $U + 1$ times, each on the whole prefix so far. Without a cache, how many token positions does the decoder process in all, as a function of $U$? With the key-value cache of Book~10, how many? For the average test utterance of \cref{lst:gii:transformer-speech-recognition:frames}, compare the two, and say why the real-time factor of \cref{lst:gii:transformer-speech-recognition:greedy} still stays far below 1.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:transformer-speech-recognition:4}
+Run \texttt{exercises/beam.py}: a beam of 4 hypotheses for the encoder-decoder, against greedy decoding, on 60 sentences of training words and 60 of new words. Does the beam help on either? Compare with chapter~12, where the prefix beam changed nothing for CTC. What does a beam search over a decoder that has learned the training words look for, when the words are new?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:transformer-speech-recognition:5}
+Run \texttt{exercises/mask\_width.py}: the \omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment} model with masks left on at test time, of maximum width 0, 4, 8 and 16 bands and frames. How fast does the WER rise with the width? Training used widths 8 and 10. Why does a model trained with masks still lose words when masks are applied at test, and what would a test-time mask be good for, if anything?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:transformer-speech-recognition:6}
+Run \texttt{exercises/vad\_margin.py}: the detector's margin from 3 to 20\,dB, on noise-only clips and on speech, clean, quiet, and in noise. Which margin rejects all the noise and keeps all the speech? Why does the speech at $-40$\,\omterm{def:gii:sound-as-data:dbfs}{dBFS} pass exactly as often as the clean speech? At which SNR does the detector start dropping real speech, and what would that cost a product?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gii:transformer-speech-recognition:7}
+A decoder trained with teacher forcing predicts each token given the true prefix; at test time it is given its own. Suppose each token is right with probability $a$ given a right prefix, independently. Show that a sentence of $n$ tokens is all right with probability $a^n$, and compute it for the average test sentence and the per-token accuracy implied by a training cross-entropy of 0.145 nats (take $a = e^{-0.145}$ as a rough guide). Why is this the wrong model once one token is wrong, in both directions: why can a wrong prefix make the next errors likelier, and why can the decoder recover? Relate this to exposure bias (Book~12, chapter~2).
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gii:transformer-speech-recognition:8}
+Write CTC's probability of a transcript $y$ given audio $x$ as a sum over alignments of a product of per-frame terms, and the encoder-decoder's as a product over letters of $p(y_u \mid y_{<u}, x)$. Show that under CTC, given $x$, the letters at different frames are independent, so that no term of the CTC model can prefer \emph{kasi} to \emph{kasu} because \emph{kas} came first; then show that the encoder-decoder has such terms. Use this to explain both results of \cref{lst:gii:transformer-speech-recognition:greedy}: why the encoder-decoder is better on training words and far worse on new ones.
+\end{exercise}
+
+\begin{problem}[{Weekend problem --- Robust enough?}]\label{pb:gii:transformer-speech-recognition:1}
+A product team wants to replace chapter~12's CTC recogniser by this chapter's encoder-decoder and asks whether it is robust enough. Answer from the chapter's listings and the exercises, and end with the named result: for each model, the SNR at which its WER doubles from clean, and the hallucination rate on noise with and without the detector.
+\begin{enumerate}
+\item From \cref{lst:gii:transformer-speech-recognition:frames}, how many encoder positions does a 2\,s utterance give, and how many attention scores does the subsampling save per head and layer?
+\item From \cref{lst:gii:transformer-speech-recognition:encoder}, how are the 685\,598 parameters split, and how does the model compare in size with chapter~12's?
+\item From \cref{lst:gii:transformer-speech-recognition:train}, what is the training cross-entropy at the end, and what does it say about the test WER?
+\item Give both models' WER and CER on training words and on new words (\cref{lst:gii:transformer-speech-recognition:greedy}).
+\item Which model would you ship for a product whose users say words outside the training text, and why?
+\item What does the cross-attention map show (\cref{fig:gii:transformer-speech-recognition:attention}, \cref{lst:gii:transformer-speech-recognition:attention}), and how close are its peaks to \omterm{def:gii:speech-recognition-with-ctc:forced}{forced alignment}?
+\item What did \omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment} change, on the training voices and on S6 (\cref{lst:gii:transformer-speech-recognition:specaug})?
+\item What happens when the masks are left on at test (\cref{lst:gii:transformer-speech-recognition:specaug}, \cref{exo:gii:transformer-speech-recognition:5})?
+\item Copy the table of WER against SNR for the four models (\cref{lst:gii:transformer-speech-recognition:noisetable}), and explain from its last two lines why 40\,dB of noise already costs the clean-trained models most of their words.
+\item For each model, at which SNR does its WER first reach twice its clean WER? Interpolate linearly in dB between the measured points.
+\item Which training change bought the most robustness to noise, and what did it cost on clean speech?
+\item In what way is white noise added to generated speech a test unlike any real recording, and in what way is it optimistic? Name two noises a product will meet that this test does not cover.
+\item On the 50 noise-only clips, how many does each model transcribe, and how many words a clip (\cref{lst:gii:transformer-speech-recognition:silence})?
+\item Why do the encoder-decoder's hallucinations look more like words than the CTC model's? What would have to be in the training data for either to write nothing?
+\item How many noise clips does the detector pass, and how many speech clips (\cref{lst:gii:transformer-speech-recognition:vad})? What is the hallucination rate with it?
+\item The named result: the doubling SNR of each model, and the hallucination rate on noise with and without the detector, as one small table.
+\item What do the timestamps give (\cref{lst:gii:transformer-speech-recognition:times}), against the floor that rounding to 0.2\,s sets?
+\item What did the CTC head change (\cref{lst:gii:transformer-speech-recognition:ctc})?
+\item What happens on inputs three times as long as usual (\cref{lst:gii:transformer-speech-recognition:long}), and what would you do about long recordings?
+\item Write the answer to the team in four lines: ship or not, under which conditions, and the two measures you would add to the acceptance suite.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied}]\label{iq:gii:transformer-speech-recognition:1}
+CTC or an attention encoder-decoder for a new speech recogniser: what does each assume, and when would you pick each?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, pretraining}]\label{iq:gii:transformer-speech-recognition:2}
+Why augment \omterm{def:gii:spectrograms-and-the-mel-scale:spectrogram}{spectrograms} rather than \omterm{def:gii:sound-as-data:waveform}{waveforms}, and what does \omterm{def:gii:transformer-speech-recognition:specaugment}{SpecAugment} actually teach the model?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{safety, applied}]\label{iq:gii:transformer-speech-recognition:3}
+Your recogniser writes fluent sentences on recordings of silence and background noise. How do you find out how often, and how do you stop it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:gii:transformer-speech-recognition:4}
+You must transcribe hour-long recordings with a model trained on 30-second segments. How do you cut them, and what goes wrong at the cuts?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals}]\label{iq:gii:transformer-speech-recognition:5}
+A new recogniser beats the old one by two points of WER on the standard test set. What else do you measure before you believe it is better?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, applied}]\label{iq:gii:transformer-speech-recognition:6}
+How would you make an encoder-decoder recogniser give word timestamps, and how would you check them?
+\end{interviewq}

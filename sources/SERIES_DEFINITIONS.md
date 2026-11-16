@@ -121,10 +121,52 @@ Homographs to curate: *feature* (B2.5) against *feature (of a representation)* (
 | cost per run (hardware view) | Book 7 ch. 27 |
 | FID, measuring image models | Book 12 ch. 24 |
 | watermarking, provenance | Book 13 ch. 26 |
-| vision-language model | Book 13 ch. 28 |
+| vision-language model | Book 13 ch. 22 (moved from ch. 28 at the 2026-11-14 sync; the project of ch. 28 builds on it) |
 | saliency map, model-randomisation sanity check | Book 14 ch. 5 |
 | covariate, label and concept shift | Book 15 ch. 7 |
-| production monitoring, label delay | Book 15 ch. 8 |
-| BM25, hybrid retrieval, MRR, nDCG | Book 15 ch. 18 |
+| production monitoring | Book 15 ch. 8 (*label delay* moved to ch. 4 at the 2026-11-14 sync) |
+| BM25, hybrid retrieval, MRR | Book 15 ch. 18 (*DCG*, *nDCG* moved to ch. 16 at the 2026-11-14 sync) |
 | A/B test, peeking, sample-ratio mismatch | Book 15 ch. 22 |
 | difference-in-differences, causal-inference toolkit | Book 15 ch. 23 |
+
+## Rulings at the sync of Books 12, 13, 14, 15 and 20 (2026-11-14)
+
+Each book's own map is `sources/<slug>/DEFINITIONS.md` (Books 12–15; Book 20 defines nothing). Across the four maps, 729 terms, the only exact clash was *U-Net*. The rulings:
+
+| Terms | Owner | Others |
+|---|---|---|
+| U-Net | B12.20 | B14.3 recalls it in two sentences with a prose pointer (lower book, first in series order) |
+| Patch embedding | B12.20 | B13.20 keeps *vision transformer*, *class token*, *tubelet embedding*, *inductive bias*; B14 recalls B12 (its brief's pointer to B13 is wrong) |
+| Transposed convolution, checkerboard artefact | B12.7 | B3.23 used them without a definition; B14.3 recalls |
+| Vector quantisation, codebook, commitment loss, straight-through estimator, codebook collapse, dead code | B12.4 | B13.18 owns *residual vector quantisation*, *neural audio codec* |
+| Feature-matching loss | B12.8 | B13.10 recalls |
+| Exposure bias | B12.2 (no written book defines or names it) | B13 recalls |
+| Feature extractor (of a metric), FID | B12.24 | B13.5 recalls it and owns *Fréchet video distance*; B12 ch. 14–23 use a Fréchet distance on our features with a forward pointer |
+| Energy-based model, partition function, Langevin dynamics | B12.9–10 | B14 recalls or qualifies its physics senses |
+| Text encoder, classifier-free guidance, conditional generative model | B12.21 | B13 recalls |
+| Discrete, absorbing-state, uniform-noise and masked diffusion | B12.17 | B5.23 named them in prose only |
+| Amortised inference, amortisation gap | B12.3 | B2.25 keeps *variational inference*; B4.12 keeps the *reparameterisation trick* |
+| Signal-to-noise ratio | qualified in both: B12.12 *(of a diffusion step)*, B13.7 *(of a signal)* | curate the links on the base name |
+| Resampling | qualified in both: B12.23 *(in inpainting)*, B13.7 *(of a signal)* | |
+| Precision, recall (of a generative model) | B12.24 | B2.9 keeps the classifier sense; curate |
+| DFT, FFT, STFT, spectrogram, window function, Nyquist frequency, aliasing, sampling theorem | B13.7–9 | B14.29 writes *spectral window (of a sampling schedule)* |
+| Optical flow, brightness constancy | B13.1 | B14.4 recalls |
+| Vision-language model, image token, vision encoder | B13.22 | B13.28 builds the project on them; every printed pointer to ch. 28 stays true |
+| Watermark (of generated content), content provenance, weight watermark | B13.26 | B6 keeps *fingerprint* and *data provenance* |
+| Dual encoder | B13.21 | B15.15 owns *two-tower model* and says once that it is a dual encoder used for retrieval |
+| Latency budget | qualified: B13.17 *(of a voice turn)*; B15.27 plain | |
+| Saliency map, model-randomisation sanity check, and the attribution methods of ch. 5 | B14.5 | B17 recalls |
+| Equivariance, invariance, symmetry group (general) | B14.23 | B3 keeps translation and permutation equivariance; the linker prefers the longer match |
+| PSNR, Hungarian algorithm, Kalman filter, specificity | B14.9, 2, 15, 27 | |
+| World model, latent dynamics model, imagined rollout, latent planning | B14.20 | B4.18 keeps *dynamics model*, *value-equivalent model*, *model predictive control* |
+| MPC side: constraints, QP, terminal cost, recursive feasibility, direct shooting and collocation, iLQR, warm start | B14.14 | B4.18 owns MPC and *random shooting* |
+| Diffusion policy, action chunking, multimodal action distribution | B14.17 | B4.14 keeps behavioural cloning and compounding error |
+| Persistence forecast, lead time | B14.26 | B15.24 owns *naive forecast*, *forecast horizon*; each says once that they are the same rule under the field's name |
+| Label from process | B14.27 | B15.8's *proxy label* is a different notion; keep both |
+| Position bias (of clicks) | B15.16 | B11.7 keeps the grader sense; curate the links |
+| Cold-start problem | B15.14 | B10.14 keeps *cold start* (serving) |
+| Implicit feedback | B11.10 | B15.14 recalls |
+| Label delay | B15.4 | B15.8 recalls |
+| DCG, nDCG | B15.16 | MRR, BM25, hybrid retrieval stay B15.18 |
+| Matrix factorisation, ALS, logQ correction, propensity, CUPED, interleaving, tf-idf, auctions (first-price, second-price, GSP), feature store, as-of join, shadow deployment, model registry, time-based split, fairness metrics | B15 | free in the harvest |
+

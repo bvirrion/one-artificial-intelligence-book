@@ -1,0 +1,317 @@
+\chapter{Gaussian Splatting}\label{ch:vrs:gaussian-splatting}
+
+The NeRF of chapter~\ref{ch:vrs:neural-radiance-fields} asks a network 48 questions for every pixel. Replace the network by 500 coloured Gaussian blobs, fitted to the same 20 pictures, and draw them in depth order: on the held-out views they score 25.5\,dB against the NeRF's 24.9, after half the fitting time, from a model a ninth of the size. Seen from above, where no camera went, the NeRF collapses to 11.7\,dB and the blobs fall to 21.2\,dB. Half the blobs are needles, more than 18 times longer than they are thick, and they are not what costs the most.
+
+\section{Primitives instead of a field}\label{sec:vrs:gaussian-splatting:primitives}
+
+A NeRF answers a question about every point of space: how dense is it here, and what colour? To draw a pixel it asks that question 48 times along the pixel's ray, and each answer is a pass through a network. Most of the answers are ``empty'': the scene of \cref{ch:vrs:neural-radiance-fields} fills a small part of the volume its rays cross. The alternative is to store only what is there, as a list of small objects, and to draw each object onto the pixels it covers.
+
+\begin{definition}[Splat]\label{def:vrs:gaussian-splatting:splat}
+A \emph{splat}\index{splat} is the footprint a primitive of a scene leaves on the image when it is drawn: a weight for each pixel it reaches, falling off from its centre, with which the primitive's colour is blended into the pixel.
+\end{definition}
+
+\begin{definition}[3D Gaussian splatting]\label{def:vrs:gaussian-splatting:3dgs}
+\emph{3D Gaussian splatting}\index{3D Gaussian splatting} represents a scene by a set of 3D Gaussians, each with a mean, a covariance, an opacity and a colour (or a colour that depends on the view direction); an image is rendered by projecting each Gaussian to a 2D Gaussian on the image plane and \omterm{def:vrs:neural-radiance-fields:alpha-compositing}{alpha compositing} the projections in depth order; all the parameters are fitted to images from known \omterm{def:vrs:cameras-and-image-formation:extrinsics}{camera poses} by gradient descent through this renderer.
+\end{definition}
+
+The word is older than the method: Westover's footprint method of 1990 drew a volume by computing ``an image plane footprint for each data sample'' and using it ``to spread the sample's energy onto the image plane''. Kerbl, Kopanas, Leimkühler and Drettakis (2023) made the primitives Gaussians with full covariances, learnt them from photographs, and wrote a renderer fast enough for real-time display.
+
+Start in 2D, with one Gaussian on a $32 \times 32$ canvas. A pixel at $u$ takes from it the opacity $\alpha = o \exp\bigl(-\tfrac12 (u - \mu)^\top \Sigma^{-1} (u - \mu)\bigr)$.
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s01_one_splat.py}{1}{24}{A new file: one 2D Gaussian \omterm{def:vrs:gaussian-splatting:splat}{splat} of opacity 0.8; the pixels it reaches with an alpha of at least $1/255$, drawn as a map (\texttt{\#} above 0.4, \texttt{+} above 0.05).}\label{lst:vrs:gaussian-splatting:one}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s01_one_splat.txt}{Peak alpha 0.783; standard deviations 3.35 and 1.34 pixels along the axes; the footprint is 147 pixels, and the ellipse at 3.26 standard deviations has an area of 149.4.}
+
+The peak is 0.783, not 0.8, because the mean falls between pixel centres. The covariance has a positive off-diagonal term, so the ellipse runs from top left to bottom right, 3.35 pixels along its long axis and 1.34 along its short one. Beyond the ellipse where $o\,e^{-k^2/2} = 1/255$, at $k = 3.26$ standard deviations for $o = 0.8$, an 8-bit image cannot see the \omterm{def:vrs:gaussian-splatting:splat}{splat} at all; the area inside that ellipse, $\pi k^2 \sqrt{\det \Sigma}$, is 149.4 pixels, and 147 pixel centres fall inside it. A renderer only needs to visit those pixels. The reference implementation skips any alpha below $1/255$ and gives each \omterm{def:vrs:gaussian-splatting:splat}{splat} a radius of three standard deviations along its long axis, and the paper keeps only the Gaussians whose ``99\,\% confidence interval'' meets the view frustum.
+
+\section{Compositing in depth order}\label{sec:vrs:gaussian-splatting:compositing}
+
+Many \omterm{def:vrs:gaussian-splatting:splat}{splats} over one pixel are blended exactly as the samples along a NeRF ray are (\cref{def:vrs:neural-radiance-fields:alpha-compositing}): front to back, each weighted by its alpha and by the \omterm{def:vrs:neural-radiance-fields:transmittance}{transmittance} left by those in front of it. The order is now an order of objects rather than of samples along a ray, and it has to be found.
+
+\begin{definition}[Depth sorting]\label{def:vrs:gaussian-splatting:depth-sorting}
+\emph{Depth sorting}\index{depth sorting} orders the primitives drawn into an image by the depth of their centres in the camera's frame, nearest first, so that front-to-back \omterm{def:vrs:neural-radiance-fields:alpha-compositing}{alpha compositing} can blend them; one order per image, shared by all its pixels.
+\end{definition}
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s02_composite.py}{1}{32}{A new file: 40 random 2D \omterm{def:vrs:gaussian-splatting:splat}{splats} with random depths, composited front to back with a cumulative product, against painting them one by one from the back; the light left for the background, and how many \omterm{def:vrs:gaussian-splatting:splat}{splats} reach each pixel.}\label{lst:vrs:gaussian-splatting:composite}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s02_composite.txt}{The two images differ by at most $7.8 \times 10^{-16}$; the background keeps a median of 0.618 of the light and at least 0.0101; a median of 4 \omterm{def:vrs:gaussian-splatting:splat}{splats} reach a pixel, at most 11.}
+
+Front to back with the cumulative product and back to front with the painter's ``over'' rule give the same image to rounding: they are the same sum, read from opposite ends. Front to back is the one renderers use, because it can stop as soon as the \omterm{def:vrs:neural-radiance-fields:transmittance}{transmittance} is close to zero; Kerbl and coauthors stop a pixel when ``we reach a target saturation of $\alpha$'', in their code when the \omterm{def:vrs:neural-radiance-fields:transmittance}{transmittance} would fall below $10^{-4}$. A median of 4 of the 40 \omterm{def:vrs:gaussian-splatting:splat}{splats} reach a given pixel. Sorting once per image by the centres' depths is an approximation, since two large overlapping Gaussians can be in one order at one pixel and in the other order at the next; what it buys is that every pixel uses the same list.
+
+\section{Projecting a 3D Gaussian to the image}\label{sec:vrs:gaussian-splatting:projection}
+
+A 3D Gaussian has a mean $\mu$ and a covariance $\Sigma$, a symmetric positive semi-definite $3 \times 3$ matrix. Gradient descent on the six free entries of $\Sigma$ would soon make it indefinite, so Kerbl and coauthors write it as a rotation and three scales, $\Sigma = R S S^\top R^\top$ with $S = \operatorname{diag}(s_1, s_2, s_3)$, and store $R$ as a unit quaternion $q = (w, x, y, z)$, four numbers whose rotation matrix is a quadratic in them; any four numbers, divided by their norm, give a valid rotation. Under a pinhole camera the image of a Gaussian is not exactly Gaussian, since projection divides by depth; near its mean, the projection is close to its linear approximation, and a linear map of a Gaussian is a Gaussian.
+
+\begin{definition}[Covariance projection]\label{def:vrs:gaussian-splatting:covariance-projection}
+The \emph{covariance projection}\index{covariance projection} of a 3D Gaussian with covariance $\Sigma$ into a camera with rotation $W$ is the $2 \times 2$ image covariance $\Sigma' = J W \Sigma W^\top J^\top$, where $J$ is the Jacobian of the \omterm{def:vrs:cameras-and-image-formation:pinhole}{perspective projection} at the Gaussian's mean in the camera frame; for a mean at $(X, Y, Z)$ and focal length $f$, $J = \frac{f}{Z}\begin{psmallmatrix} 1 & 0 & -X/Z \\ 0 & 1 & -Y/Z \end{psmallmatrix}$.
+\end{definition}
+
+This is Zwicker, Pfister, van Baar and Gross's projection for elliptical weighted average (EWA) splatting of 2001, which Kerbl and coauthors use with $J$ ``the Jacobian of the affine approximation of the projective transformation'' (\cref{fig:vrs:gaussian-splatting:projection}). Our code adds $0.3$ square pixels to the diagonal of $\Sigma'$, as the reference implementation does, a low-pass filter whose comment reads ``every Gaussian should be at least one pixel wide/high''.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}[scale=1.0,font=\small]
+% camera centre and image plane
+\fill (0,0) circle (1.6pt) node[below left] {camera};
+\draw[thick,fill=omExo!10] (2,-1.3) -- (2.5,-0.9) -- (2.5,1.5) -- (2,1.1) -- cycle;
+\node[below] at (2.2,-1.3) {image plane};
+% 3D Gaussian: an ellipsoid drawn as a shaded rotated ellipse
+\begin{scope}[shift={(6.2,0.35)},rotate=28]
+\shade[ball color=omDef!45,opacity=0.85] (0,0) ellipse (1.25 and 0.5);
+\draw[omDef!70!black] (0,0) ellipse (1.25 and 0.5);
+\draw[densely dashed,omDef!70!black] (-1.25,0) -- (1.25,0);
+\draw[densely dashed,omDef!70!black] (0,-0.5) -- (0,0.5);
+\end{scope}
+\fill (6.2,0.35) circle (1.2pt) node[below right=1pt] {$\mu$};
+\node[omDef!70!black] at (6.7,1.55) {$\Sigma = R S S^\top R^\top$};
+% rays from the camera to the ellipsoid's extremes
+\draw[omThm,thin] (0,0) -- (5.18,-0.29);
+\draw[omThm,thin] (0,0) -- (7.15,1.13);
+\draw[omThm,thin,densely dotted] (0,0) -- (6.2,0.35);
+% the projected ellipse on the image plane
+\begin{scope}[shift={(2.25,0.07)},rotate=62]
+\fill[omThm!35] (0,0) ellipse (0.33 and 0.11);
+\draw[omThm] (0,0) ellipse (0.33 and 0.11);
+\end{scope}
+\node[omThm,align=center] (sp) at (5.3,-1.6) {$\Sigma' = J W \Sigma W^\top J^\top$\\[-1pt]{\scriptsize $J$: Jacobian of the projection at $\mu$}};
+\draw[->,omThm,thin] ([xshift=-12mm]sp.north) -- (2.36,-0.08);
+\end{tikzpicture}\par
+\omcaption{A 3D Gaussian with covariance $\Sigma$ (blue) seen from a camera: its image is approximated by the 2D Gaussian whose covariance $\Sigma'$ comes from the Jacobian of the \omterm{def:vrs:cameras-and-image-formation:pinhole}{perspective projection} at the mean (red ellipse); $W$ turns world directions into the camera's. The approximation is exact for a linear camera and worst for large Gaussians near the edge of a wide lens (\cref{lst:vrs:gaussian-splatting:edge}).}\label{fig:vrs:gaussian-splatting:projection}
+\end{omfigure}
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/splats.py}{26}{55}{From \texttt{splats.py}, the chapter's module: quaternion to rotation, the covariance from scales and a rotation, and the projection of means and covariances.}\label{lst:vrs:gaussian-splatting:project-code}
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s03_project.py}{1}{28}{A new file: a Gaussian of scales 0.3, 0.1 and 0.05\,m turned $40^\circ$ about a tilted axis, 4\,m in front of a camera; its image covariance by the Jacobian, against the covariance of 200\,000 sampled points projected exactly.}\label{lst:vrs:gaussian-splatting:project}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s03_project.txt}{$R^\top R = I$; the square roots of the eigenvalues of $\Sigma$ are the scales; centre at pixel (17.8, 15.1), 4.00\,m deep; the Jacobian gives a variance of 4.472 along $u$ where the samples give 4.578, a relative error of 0.0229.}
+
+The quaternion gives an orthonormal matrix and the covariance has the three scales as the square roots of its eigenvalues, as it must. The linearised image covariance is 2.3\,\% off the exact one, mostly in the variance along $u$, 4.472 against 4.578 square pixels: points of the Gaussian nearer the camera are magnified more than those farther away, which a linear map cannot do. The error depends on how much the depth varies across the Gaussian and on how far from the axis it sits.
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s04_edge.py}{1}{23}{A new file: round Gaussians of scale 0.1, 0.3 and 0.6\,m, 4\,m away, at the centre and 13 pixels from it, under a $48^\circ$ lens and a $116^\circ$ lens.}\label{lst:vrs:gaussian-splatting:edge}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s04_edge.txt}{Relative error of the linearised covariance: 0.006, 0.018 and 0.068 at the centre of the $48^\circ$ lens for the three scales; 0.005, 0.031 and 0.143 at the edge of the $116^\circ$ lens, whose centre is off by 0.32 pixels for the largest.}
+
+The ratio of size to depth matters most: at the centre of either lens the error grows from 0.5\,\% for a Gaussian of 10\,cm to 7\,\% for one of 60\,cm, 4\,m away. The edge of a wide lens doubles it, to 14.3\,\% for the largest, and moves the centre of the true image 0.32 pixels away from the projected mean, since the projection is no longer close to linear across the Gaussian. Fitted scenes are made of many small Gaussians, which is where the approximation holds; very wide lenses, such as fisheyes, are where it is weakest.
+
+\section{Learning the blobs}\label{sec:vrs:gaussian-splatting:learning}
+
+Projection, sorting and compositing are each differentiable in the means, scales, rotations, colours and opacities (the sort is a permutation, which gradient descent leaves alone), so a whole scene of Gaussians can be fitted to pictures the way the NeRF was.
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/splats.py}{58}{74}{From \texttt{splats.py}: the dense rasteriser, every pixel against every \omterm{def:vrs:gaussian-splatting:splat}{splat}; the alpha is capped at 0.99, as in the reference implementation.}\label{lst:vrs:gaussian-splatting:rasterise}
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s05_render.py}{1}{36}{A new file: 200 random Gaussians drawn from one of chapter~\ref{ch:vrs:neural-radiance-fields}'s cameras, timed, against an untrained NeRF of the same shape, whose time does not depend on its weights.}\label{lst:vrs:gaussian-splatting:render}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s05_render.txt}{On the laptop (one CPU thread), 200 \omterm{def:vrs:gaussian-splatting:splat}{splats}: 8.6\,ms per image and 2\,800 numbers; the NeRF with 48 samples per ray: 127\,ms per image and 63\,236 numbers; a ratio of 15.}
+
+On one CPU thread, 200 \omterm{def:vrs:gaussian-splatting:splat}{splats} draw a $32 \times 32$ image in 8.6\,ms and the NeRF in 127\,ms, 15 times longer, while storing 23 times as many numbers. The NeRF's time goes into $1\,024 \times 48$ passes through a network of 63\,236 weights; the \omterm{def:vrs:gaussian-splatting:splat}{splats}' into $1\,024 \times 200$ evaluations of a quadratic form, which our dense rasteriser computes for every pixel and every \omterm{def:vrs:gaussian-splatting:splat}{splat} even though a median of 4 \omterm{def:vrs:gaussian-splatting:splat}{splats} reach a pixel (\cref{lst:vrs:gaussian-splatting:composite}). The reference rasteriser skips those: it splits the screen into $16 \times 16$ tiles, lists for each tile the \omterm{def:vrs:gaussian-splatting:splat}{splats} that overlap it, sorts all of them at once by a key that ``combines view space depth and tile ID'', and runs one block of GPU threads per tile. That design, which needs a GPU (the subject of Book 7), is where the paper's real-time rates come from; it is named here, not reproduced.
+
+Now fit 500 \omterm{def:vrs:gaussian-splatting:splat}{splats} to chapter~\ref{ch:vrs:neural-radiance-fields}'s 20 training views. Each step renders one whole training view and takes a step of Adam on its mean squared error, with a learning rate for each kind of parameter: positions move slowly, opacities fast. Ours are 2 to 13 times the reference code's defaults, for 3\,000 steps where it takes 30\,000.
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/splats.py}{186}{191}{From \texttt{splats.py}: one learning rate per kind of parameter; the scales are learnt as logarithms.}\label{lst:vrs:gaussian-splatting:optimiser}
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s06_fit.py}{1}{16}{A new file: 500 \omterm{def:vrs:gaussian-splatting:splat}{splats} at random places in the scene's box, fitted for 3\,000 steps and cached; \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} on the training and held-out views, and chapter~\ref{ch:vrs:neural-radiance-fields}'s NeRF for comparison.}\label{lst:vrs:gaussian-splatting:fit}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s06_fit.txt}{Fitted in 3.3 minutes on the laptop (one CPU thread); \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} 25.5\,dB on the training views and 24.3\,dB on the held-out views; the NeRF of \cref{ch:vrs:neural-radiance-fields} reached 24.9\,dB held-out in 6.6 minutes.}
+
+From random places, 500 \omterm{def:vrs:gaussian-splatting:splat}{splats} reach 24.3\,dB on the held-out views in 3.3 minutes, within 0.6\,dB of the NeRF trained for twice as long. The held-out curve stops at about step 2\,000, at 24.3\,dB, while the \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} of the view being fitted keeps moving between 24.7 and 26.1\,dB from one step to the next. Random places are a poor start: many \omterm{def:vrs:gaussian-splatting:splat}{splats} begin in empty air and must travel, or fade, before they are any use. The paper starts from the sparse points that \omterm{def:vrs:multi-view-geometry:sfm}{structure from motion} computes while it finds the \omterm{def:vrs:cameras-and-image-formation:extrinsics}{camera poses} (\cref{ch:vrs:multi-view-geometry}). Our stand-in puts the 500 \omterm{def:vrs:gaussian-splatting:splat}{splats} at points of the surfaces the training views see, jittered by 2\,cm, which is what triangulated feature matches would give with a little noise.
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s07_init.py}{1}{11}{A new file: the fit from random points and from points on the seen surfaces, held-out \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} every 500 steps.}\label{lst:vrs:gaussian-splatting:init}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s07_init.txt}{Held-out \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} from random points: 22.6\,dB at step 500, 24.3 at step 3\,000. From surface points: 24.4 and 25.5\,dB. 3.3 and 3.2 minutes.}
+
+Started on the surfaces, the \omterm{def:vrs:gaussian-splatting:splat}{splats} are at 24.4\,dB after 500 steps, already the random start's final score, and end at 25.5\,dB, 0.6\,dB above the NeRF. Where the \omterm{def:vrs:gaussian-splatting:splat}{splats} start decides where they end: gradient descent moves a \omterm{def:vrs:gaussian-splatting:splat}{splat} only as far as the pixels it covers pull it, and a \omterm{def:vrs:gaussian-splatting:splat}{splat} in empty air covers pixels whose colour it cannot explain from where it is.
+
+\section{Growing and pruning}\label{sec:vrs:gaussian-splatting:growing}
+
+Five hundred \omterm{def:vrs:gaussian-splatting:splat}{splats} is a guess. Where the scene has detail, the squares of the floor or the edge of a sphere, a few \omterm{def:vrs:gaussian-splatting:splat}{splats} must cover what many could draw; where it is plain, a few would do. The paper lets the optimisation decide, by watching which \omterm{def:vrs:gaussian-splatting:splat}{splats} are pulled hardest.
+
+\begin{definition}[Densification]\label{def:vrs:gaussian-splatting:densification}
+\emph{Densification}\index{densification} adds \omterm{def:vrs:gaussian-splatting:splat}{splats} during fitting where the image is poorly explained: at regular intervals, each \omterm{def:vrs:gaussian-splatting:splat}{splat} whose screen position has had a large average gradient is either cloned, a copy added at the same place, if it is small, or split into two smaller copies drawn from it, if it is large.
+\end{definition}
+
+\begin{definition}[Opacity pruning]\label{def:vrs:gaussian-splatting:opacity-pruning}
+\emph{Opacity pruning}\index{opacity pruning} removes, at regular intervals during fitting, the \omterm{def:vrs:gaussian-splatting:splat}{splats} whose opacity has fallen below a small threshold, which contribute almost nothing to any pixel.
+\end{definition}
+
+Kerbl and coauthors ``densify every 100 iterations'' the Gaussians ``with an average magnitude of view-space position gradients above a threshold $\tau_\text{pos}$, which we set to 0.0002''; a large one is replaced ``by two new ones'' whose scales are divided ``by a factor of $\phi = 1.6$''. Ours follows the same rules every 100 steps from step 300 to half-way, with two changes: our gradient is of a mean over the 1\,024 pixels of one small view, so the paper's threshold means nothing in our units, and we set ours at $3 \times 10^{-5}$, about the median gradient of the 500 \omterm{def:vrs:gaussian-splatting:splat}{splats} at the start (\cref{exo:vrs:gaussian-splatting:5}); and we stop growing at 3\,000 \omterm{def:vrs:gaussian-splatting:splat}{splats}, a cap the paper does not have, so that the dense rasteriser fits in memory. ``Large'' is a scale above 4.4\,cm: the reference code's \texttt{percent\_dense = 0.01} times a scene extent we take as 4.4\,m, the ring's radius plus 10\,\%.
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/splats.py}{146}{177}{From \texttt{splats.py}: \omterm{def:vrs:gaussian-splatting:densification}{densification} and pruning. \texttt{replace} carries Adam's moments over to the rows kept and starts the new rows from zero.}\label{lst:vrs:gaussian-splatting:densify-code}
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s08_densify.py}{1}{12}{A new file: the fit from surface points with growth every 100 steps until step 1\,500; what each event added, and the held-out \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} against the fit without growth.}\label{lst:vrs:gaussian-splatting:densify}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s08_densify.txt}{41 splits at step 300, 83 splits and 4 clones at step 500, then fewer: 10 splits and 8 clones at step 1\,500; 976 \omterm{def:vrs:gaussian-splatting:splat}{splats} in the end. Held-out \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} 25.5\,dB with 500 \omterm{def:vrs:gaussian-splatting:splat}{splats} and 25.9\,dB with 976; 3.2 and 5.8 minutes.}
+
+Almost every new \omterm{def:vrs:gaussian-splatting:splat}{splat} comes from a split: the \omterm{def:vrs:gaussian-splatting:splat}{splats} start at a scale of 8\,cm, above the 4.4\,cm line, and the few clones appear only once some have shrunk. Growth is fastest early, 87 new \omterm{def:vrs:gaussian-splatting:splat}{splats} at step 500, and falls to 18 at step 1\,500 as the gradients fall (\cref{fig:vrs:gaussian-splatting:curves}). The grown model is 0.4\,dB better on the held-out views, with twice the \omterm{def:vrs:gaussian-splatting:splat}{splats} and 1.8 times the fitting time. On this small scene, 500 well-placed \omterm{def:vrs:gaussian-splatting:splat}{splats} were already most of the way.
+
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s09_prune.py}{1}{17}{A new file: the three fits, without growth, with growth, and with growth and pruning below an opacity of 0.005; their sizes, held-out \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR}, time per image and fitting time.}\label{lst:vrs:gaussian-splatting:prune}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s09_prune.txt}{Measured on the laptop (one CPU thread): 500 \omterm{def:vrs:gaussian-splatting:splat}{splats}, 25.5\,dB, 22.0\,ms per image, 3.2 minutes; grown, 976 \omterm{def:vrs:gaussian-splatting:splat}{splats}, 25.9\,dB, 48.4\,ms, 5.8 minutes; grown and pruned, 971 \omterm{def:vrs:gaussian-splatting:splat}{splats}, 25.9\,dB, 51.9\,ms, 5.6 minutes.}
+
+Pruning removed 5 \omterm{def:vrs:gaussian-splatting:splat}{splats} out of 976. In 3\,000 steps, almost no opacity falls below 0.005: the \omterm{def:vrs:gaussian-splatting:splat}{splats} that do not help fade only part of the way, and stay. The paper's remedy is to set every opacity ``close to zero every $N = 3000$ iterations'' and let the \omterm{def:vrs:gaussian-splatting:splat}{splats} that matter climb back, after which the ones that stay transparent are pruned; it fits for 30\,000 steps, so its resets come ten times. \Cref{exo:vrs:gaussian-splatting:6} tries one reset here. The time per image doubles with the count, as a dense rasteriser's must, since every pixel visits every \omterm{def:vrs:gaussian-splatting:splat}{splat}; a tile rasteriser's time grows with the \omterm{def:vrs:gaussian-splatting:splat}{splats} each pixel actually meets.
+
+\section{Speed, memory and what goes wrong}\label{sec:vrs:gaussian-splatting:wrong}
+
+The sort was cheap to write and is easy to get wrong. The compositing formula, $T_i = \prod_{j<i}(1 - \alpha_j)$, assumes the list starts with the nearest \omterm{def:vrs:gaussian-splatting:splat}{splat}.
+
+\begin{failure}{wrong}{Sorted the wrong way}\label{brk:vrs:gaussian-splatting:order}
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s10_order.py}{1}{16}{A new file: the grown and pruned \omterm{def:vrs:gaussian-splatting:splat}{splats} on the held-out views, sorted nearest first and farthest first, with the same front-to-back formula; the mean colour, \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} and share of pixels off by more than 0.1.}\label{lst:vrs:gaussian-splatting:order}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s10_order.txt}{The truth's mean colour is (0.59, 0.60, 0.61). Sorted nearest first: (0.60, 0.60, 0.61), 25.9\,dB, 10\,\% of pixels off by more than 0.1. Sorted farthest first: (0.68, 0.68, 0.68), 13.3\,dB, 46\,\%.}
+The image sorted the wrong way has every colour of the scene in it and a mean colour 0.07 to 0.09 from the truth, and it scores 13.3\,dB: 46\,\% of its pixels are off by more than 0.1. With the farthest \omterm{def:vrs:gaussian-splatting:splat}{splat} first, the formula gives the most weight to what is behind, and what the right order hides shows through. No error is raised, and on a scene of one layer, a texture on a wall, the two orders give similar images. The test that catches it is the one in \cref{lst:vrs:gaussian-splatting:composite}: two \omterm{def:vrs:gaussian-splatting:splat}{splats} at known depths, one behind the other, and the colour of the pixel where they overlap.
+\end{failure}
+
+The scales are learnt as logarithms, as the paper does, ``for similar reasons'' to the sigmoid on opacities. What happens with the scales themselves as parameters, in metres, at the same learning rate?
+
+\begin{failure}{wrong}{Scales in metres}\label{brk:vrs:gaussian-splatting:linear}
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s11_linear.py}{1}{14}{A new file: the fit from surface points with the scales as logarithms and as metres; the smallest scale, how many went below zero, and the held-out \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR}.}\label{lst:vrs:gaussian-splatting:linear}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s11_linear.txt}{As logarithms: the smallest scale is 2.4\,mm; held-out 24.4, 25.3 and 25.4\,dB at steps 500, 1\,500 and 2\,500. As metres: 517 of the 1\,500 scales are below zero, none is nan, the smallest in absolute value is $1.9 \times 10^{-42}$; 24.2, 25.0 and 25.1\,dB.}
+
+A third of the scales went negative, and nothing broke: $\Sigma = R S S^\top R^\top$ squares them, so a scale of $-3$\,cm draws the same \omterm{def:vrs:gaussian-splatting:splat}{splat} as $+3$\,cm. The fit is 0.3\,dB worse. The trouble is elsewhere. One scale reached $1.9 \times 10^{-42}$\,m, a \omterm{def:vrs:gaussian-splatting:splat}{splat} flat to the last bit of a 32-bit float: its 3D covariance is singular, and anything downstream that inverts it, or takes the logarithm of a scale, gets infinities or nan. A step of Adam moves a parameter by about its learning rate whatever its size, so in metres a step of 1\,cm can carry a 5\,mm scale through zero; in logarithms, the same step changes any scale by about 1\,\%, and it never reaches zero.
+\end{failure}
+
+The last failure comes from where the cameras were. Our 20 cameras all sit on one ring, 1.6\,m above the floor; none looks down.
+
+\begin{failure}{wrong}{A view from where no camera stood}\label{brk:vrs:gaussian-splatting:needles}
+\omcode{code/vision-robotics-science/10-gaussian-splatting/steps/s12_needles.py}{1}{21}{A new file: the grown and pruned \omterm{def:vrs:gaussian-splatting:splat}{splats}, and chapter~\ref{ch:vrs:neural-radiance-fields}'s NeRF, on the held-out views of the ring and on five views from 4\,m above; the ratio of each \omterm{def:vrs:gaussian-splatting:splat}{splat}'s longest axis to its shortest.}\label{lst:vrs:gaussian-splatting:needles}
+\omoutput{code/vision-robotics-science/10-gaussian-splatting/outputs/s12_needles.txt}{On the ring: 25.9\,dB, the NeRF 24.9\,dB. From above: 21.2\,dB, the NeRF 11.7\,dB. Axis ratios: median 18.4, 66\,\% above 10, 40\,\% above 30, the largest 18\,129.}
+From above, the \omterm{def:vrs:gaussian-splatting:splat}{splats} lose 4.7\,dB and the NeRF 13.2\,dB (\cref{fig:vrs:gaussian-splatting:renders}). The NeRF's empty space was never checked from above, and the haze it left there, invisible from the ring, fills the view; the \omterm{def:vrs:gaussian-splatting:splat}{splats} leave nothing between themselves, so they have no such haze. They are needles, though: half are more than 18 times longer than they are thick, and the longest 18\,129 times (\cref{fig:vrs:gaussian-splatting:ratios}). A \omterm{def:vrs:gaussian-splatting:splat}{splat} stretched along a ring camera's line of sight costs nothing in the views from the ring, where it covers a pixel or two end-on, so nothing in the fit stops it. The obvious suspect for the lost 4.7\,dB is the needles, and the obvious suspect is wrong: \cref{exo:vrs:gaussian-splatting:7} removes them with a penalty, and the view from above does not improve, while five training views from above (\cref{exo:vrs:gaussian-splatting:8}) win back 3.0\,dB for the 500-splat fit and leave most of its needles in place. What the ring never saw, the tops of things and the floor between them seen face-on, is what costs; the needles are a symptom of the same thin coverage. Training \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} sees none of it; only a view from where no camera stood can.
+\end{failure}
+
+\begin{omfigure}
+\centering
+\includegraphics[width=0.8\linewidth]{figdata/vision-robotics-science/10-gaussian-splatting/renders.png}\par
+\omcaption{Top: held-out view 0, on the ring. Bottom: a view from 4\,m above, where no training camera went. Left to right: the truth, chapter~\ref{ch:vrs:neural-radiance-fields}'s NeRF ($L = 6$), and the 971 grown and pruned \omterm{def:vrs:gaussian-splatting:splat}{splats}. From above, the NeRF's unchecked empty space fills the view with haze (11.7\,dB over the five views), and the \omterm{def:vrs:gaussian-splatting:splat}{splats} keep the scene but blur the floor's squares and the tops of the objects, which the ring saw only at a slant (21.2\,dB). Data: \texttt{fig\_splats.py}.}\label{fig:vrs:gaussian-splatting:renders}
+\end{omfigure}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=8cm,height=5cm,xlabel={fitting step},ylabel={held-out PSNR (dB)},xmin=0,xmax=3100,ymin=22,ymax=26.5,
+  axis y line*=left,legend pos=south east,legend style={font=\scriptsize},tick label style={font=\scriptsize},
+  label style={font=\small},scaled x ticks=false,table/col sep=comma]
+\addplot[omExo,thick,mark=*,mark size=1.2pt] table[x=step,y=plain]{figdata/vision-robotics-science/10-gaussian-splatting/curves.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.2pt] table[x=step,y=grown]{figdata/vision-robotics-science/10-gaussian-splatting/curves.csv};
+\legend{500 splats,grown and pruned}
+\end{axis}
+\begin{axis}[width=8cm,height=5cm,xmin=0,xmax=3100,ymin=0,ymax=1100,axis y line*=right,axis x line=none,
+  ylabel={splats},tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma]
+\addplot[omProp,thick,densely dashed,const plot] table[x=step,y=count]{figdata/vision-robotics-science/10-gaussian-splatting/curves.csv};
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Held-out \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} every 250 steps without growth (grey) and with growth and pruning (blue), and the grown model's count of \omterm{def:vrs:gaussian-splatting:splat}{splats} (orange, dashed, right axis): 500 to 976 by step 1\,500, when growth stops, then 971. The grown model dips at step 500, after the largest splits, and passes the plain one from step 1\,250. Data: \texttt{fig\_splats.py}.}\label{fig:vrs:gaussian-splatting:curves}
+\end{omfigure}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=4.6cm,ybar,bar width=14pt,xlabel={longest axis over shortest},ylabel={splats},ymin=0,ymax=220,
+  symbolic x coords={1--2,2--4,4--8,8--16,16--32,32--64,64--128,128+},xtick=data,
+  tick label style={font=\scriptsize},label style={font=\small},nodes near coords,nodes near coords style={font=\tiny},
+  table/col sep=comma]
+\addplot[fill=omDef!60,draw=omDef] table[x=bin,y=count]{figdata/vision-robotics-science/10-gaussian-splatting/ratios.csv};
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Axis ratios of the 971 fitted \omterm{def:vrs:gaussian-splatting:splat}{splats}, in bins of powers of 2: 12 are nearly round; 521 are more than 16 times longer than they are thick, and 71 more than 128 times. Data: \texttt{fig\_splats.py} (\texttt{ratios.csv}).}\label{fig:vrs:gaussian-splatting:ratios}
+\end{omfigure}
+
+The weekend problem puts the comparison in one table: at about equal \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} on this scene, 500 \omterm{def:vrs:gaussian-splatting:splat}{splats} take 28\,kB and the NeRF 253\,kB, and the NeRF needs a thousand times more multiply-adds per pixel. On one CPU thread, the \omterm{def:vrs:gaussian-splatting:splat}{splats} render only five to six times faster, because our dense rasteriser spends most of its time in memory traffic and Python overhead rather than arithmetic; a tile rasteriser on a GPU turns the arithmetic advantage into the paper's real-time rates.
+
+
+
+\begin{paperfile}{Kerbl, Kopanas, Leimkühler and Drettakis 2023, ``3D Gaussian Splatting for Real-Time Radiance Field Rendering''}\label{pap:vrs:gaussian-splatting:3dgs}
+\sfield{The problem} \omterm{def:vrs:neural-radiance-fields:radiance-field}{Radiance fields} gave the best novel views, but rendering them meant hundreds of network queries per pixel: high quality at a fraction of a frame per second, or fast methods with visibly lower quality. The goal was ``high-quality real-time ($\ge 30$ fps) novel-view synthesis at 1080p resolution''.
+\sfield{The key idea} Represent the scene by 3D Gaussians with full covariances, start them from the sparse points of \omterm{def:vrs:multi-view-geometry:sfm}{structure from motion}, optimise them through a differentiable rasteriser, and add or remove them as the fit goes.
+\sfield{The derivation} Each Gaussian is projected with $\Sigma' = J W \Sigma W^\top J^\top$, after Zwicker and coauthors' EWA splatting; $\Sigma = R S S^\top R^\top$ with a quaternion and log-scales keeps it valid under gradient descent; colour is a set of spherical harmonics of the view direction, 4 bands. \omterm{def:vrs:gaussian-splatting:densification}{Densification} every 100 iterations clones small Gaussians and splits large ones whose view-space positional gradient exceeds 0.0002; opacities are reset every 3\,000 iterations and near-transparent Gaussians pruned. The rasteriser splits the screen into $16 \times 16$ tiles, sorts all Gaussian--tile pairs at once by depth and tile, and blends front to back until a pixel saturates.
+\sfield{What actually mattered} The speed: on the Mip-NeRF360 scenes, 27.21\,dB at 134 frames per second after 41 minutes of training, against 27.69\,dB at 0.06 frames per second and 48 hours for Mip-NeRF360; at a cost in memory, 734\,MB per scene against 8.6\,MB. Their ablations show the initialisation from \omterm{def:vrs:multi-view-geometry:sfm}{structure from motion}, \omterm{def:vrs:gaussian-splatting:densification}{densification} and the anisotropic covariances each matter.
+\sfield{What superseded it} It is the current base (dated, 2026): later work changes its parts, the \omterm{def:vrs:gaussian-splatting:densification}{densification} rules, anti-aliasing of the footprints, compression of the memory it uses, and dynamic scenes, while keeping projected Gaussians and a sorted rasteriser.
+\sfield{A small reproduction} \Cref{lst:vrs:gaussian-splatting:project,lst:vrs:gaussian-splatting:fit,lst:vrs:gaussian-splatting:init,lst:vrs:gaussian-splatting:densify,lst:vrs:gaussian-splatting:prune} on chapter~\ref{ch:vrs:neural-radiance-fields}'s scene at $32 \times 32$, with a dense rasteriser on one CPU thread and colour without view dependence: surface initialisation is worth 1.2\,dB over random points, \omterm{def:vrs:gaussian-splatting:densification}{densification} 0.4\,dB for twice the \omterm{def:vrs:gaussian-splatting:splat}{splats}, and pruning without opacity resets removes 5 \omterm{def:vrs:gaussian-splatting:splat}{splats}. The tile rasteriser and its speeds are not reproduced.
+\end{paperfile}
+
+\begin{omsources}
+\item B.~Kerbl, G.~Kopanas, T.~Leimkühler and G.~Drettakis, ``3D Gaussian Splatting for Real-Time Radiance Field Rendering'', ACM Transactions on Graphics 42(4), 2023, arXiv:2308.04079; reference code \url{https://github.com/graphdeco-inria/gaussian-splatting} and its rasteriser \url{https://github.com/graphdeco-inria/diff-gaussian-rasterization}.
+\item M.~Zwicker, H.~Pfister, J.~van Baar and M.~Gross, ``EWA Volume Splatting'', Proceedings of IEEE Visualization 2001, doi:10.1109/VISUAL.2001.964490.
+\item L.~Westover, ``Footprint Evaluation for Volume Rendering'', ACM SIGGRAPH Computer Graphics 24(4), 1990, doi:10.1145/97880.97919.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:vrs:gaussian-splatting:1}
+A Gaussian sits 4\,m straight ahead of a camera of focal length 36 pixels, with scales 0.2\,m across, 0.05\,m along the line of sight and 0.1\,m up, unrotated. Give its image covariance by hand, and the half-axes of its footprint at three standard deviations; check with \texttt{ellipse\_hand.py}. Why does the scale along the line of sight not appear?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:gaussian-splatting:2}
+Four \omterm{def:vrs:gaussian-splatting:splat}{splats} cover one pixel, front to back with alphas 0.5, 0.3, 0.8 and 0.2 and colours red, green, blue and white, over a black background. Give the weights and the colour, then the same with the list reversed (\texttt{four\_splats.py}). Which number does not change, and why?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:gaussian-splatting:3}
+Count the 32-bit numbers in one of our \omterm{def:vrs:gaussian-splatting:splat}{splats} and in one with spherical harmonics of degree 3 for its colour, and the memory of 3 million of each (\texttt{splat\_memory.py}). Compare with the paper's 734\,MB per scene, and with chapter~\ref{ch:vrs:neural-radiance-fields}'s NeRF.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:gaussian-splatting:4}
+One sort per image is an approximation. Two long \omterm{def:vrs:gaussian-splatting:splat}{splats} cross like an X seen from above, so that each is in front over half the image. For the blue one's centre at 3.90, 3.99, 4.01 and 4.20\,m, the red one's at 4.00\,m, count the columns where the order of the centres is wrong, and compare the true image and the sorted one as the blue centre moves from 3.99 to 4.01\,m (\texttt{popping.py}). What would a viewer see during a slow camera move?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:gaussian-splatting:5}
+Measure the gradients \omterm{def:vrs:gaussian-splatting:densification}{densification} reads: the mean screen-space gradient of each \omterm{def:vrs:gaussian-splatting:splat}{splat} over the 20 training views, for 500 \omterm{def:vrs:gaussian-splatting:splat}{splats} at the start and after the cached fit; their percentiles, and how many pass our threshold and the paper's (\texttt{grad\_threshold.py}). Why can the paper's 0.0002 not be used as it is?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:gaussian-splatting:6}
+Why did pruning remove so little? Count the opacities of the grown and pruned fit below 0.005, 0.05 and 0.2; then cap every opacity at 0.01, as the paper's reset does, fit 300 more steps and count again (\texttt{opacities.py}).
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:gaussian-splatting:7}
+Add to the loss a penalty on the logarithm of each \omterm{def:vrs:gaussian-splatting:splat}{splat}'s longest-to-shortest axis ratio beyond 10, with weights $10^{-3}$ and $10^{-2}$, and compare with no penalty on the held-out views of the ring and from above (\texttt{needle\_penalty.py}, about 7 minutes). What does the penalty cost, and what does it fix?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:gaussian-splatting:8}
+Add five training views from 4\,m above, between the five views of \cref{lst:vrs:gaussian-splatting:needles}, and fit again (\texttt{views\_above.py}, about 4 minutes). Compare with \cref{exo:vrs:gaussian-splatting:7}: which remedy would you use for a real capture, and why?
+\end{exercise}
+
+\section{Problem: a turntable viewer}
+
+\begin{problem}[{Weekend problem --- Bytes and milliseconds}]\label{pb:vrs:gaussian-splatting:1}
+An online shop wants every product viewable from any angle in the browser, from photographs taken on a turntable. Each product will be a set of \omterm{def:vrs:gaussian-splatting:splat}{splats} or a small NeRF, downloaded and rendered on the shopper's device. \texttt{weekend.py} runs every part.
+
+\medskip\noindent\textbf{Part I --- An ellipse by hand.}
+\begin{enumerate}
+\item A flat label of scales 0.2, 0.01 and 0.1\,m, turned $60^\circ$ about the vertical, sits 2\,m in front of a camera of focal length 36 pixels. Give its image covariance by hand and check it with the code.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Four \omterm{def:vrs:gaussian-splatting:splat}{splats}.}
+\begin{enumerate}[resume]
+\item Four \omterm{def:vrs:gaussian-splatting:splat}{splats} of alpha 0.6 cover one pixel. Give the weights and the background's share. How many such \omterm{def:vrs:gaussian-splatting:splat}{splats} make a pixel opaque to within $10^{-4}$, the reference rasteriser's stopping rule?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Memory per \omterm{def:vrs:gaussian-splatting:splat}{splat}.}
+\begin{enumerate}[resume]
+\item Give the bytes per \omterm{def:vrs:gaussian-splatting:splat}{splat} with colour only and with degree-3 spherical harmonics, and the download for a million \omterm{def:vrs:gaussian-splatting:splat}{splats}.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- When to stop growing.}
+\begin{enumerate}[resume]
+\item From the grown fit, read how many \omterm{def:vrs:gaussian-splatting:splat}{splats} each event added and the held-out \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} every 250 steps. Propose a rule to stop growing, and say what it would have saved here.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part V --- Bytes and milliseconds.}
+\begin{enumerate}[resume]
+\item For the 500 \omterm{def:vrs:gaussian-splatting:splat}{splats} and the NeRF, at about equal held-out \omterm{def:vrs:neural-radiance-fields:psnr}{PSNR} on this scene, measure the bytes, the time per view on one thread and the multiply-adds per pixel.
+\item Explain the bytes and the multiply-adds from the two models' parameter counts, and explain why the measured times differ by much less than the multiply-adds.
+\item Which would you ship to the shop's viewers, and what would you check first on a real product?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:vrs:gaussian-splatting:1}
+What is a 3D Gaussian \omterm{def:vrs:gaussian-splatting:splat}{splat} made of, and how is one drawn into an image?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:vrs:gaussian-splatting:2}
+Why is a Gaussian's covariance stored as a rotation and three scales rather than as a $3 \times 3$ matrix, and why are the scales stored as logarithms?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:vrs:gaussian-splatting:3}
+Gaussian splatting renders in real time and a NeRF does not. Where does the difference come from, and what does splatting pay for it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:vrs:gaussian-splatting:4}
+Your \omterm{def:vrs:gaussian-splatting:splat}{splat} renders look right from the capture path and full of streaks from a new angle. What is happening, and what would you do?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:vrs:gaussian-splatting:5}
+Sorting \omterm{def:vrs:gaussian-splatting:splat}{splats} once per image by the depth of their centres is an approximation. When does it fail, and what does the failure look like?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, research}]\label{iq:vrs:gaussian-splatting:6}
+\omterm{def:vrs:gaussian-splatting:densification}{Densification} is driven by the screen-space gradient of each \omterm{def:vrs:gaussian-splatting:splat}{splat}'s position. Why that signal, and what goes wrong if the threshold is set too low or too high?
+\end{interviewq}

@@ -1,0 +1,282 @@
+\chapter{Debugging Production Failures}\label{ch:pml:debugging-production-failures}
+
+Five tickets reach the risk team in one week. The block rate went from 1.58\,\% to 2.47\,\%. The mean score of region B's orders doubled. The AUC on matured labels fell from 0.880 to 0.845. The scoring service's 99th percentile latency went from 6.3 to 27.4 milliseconds. And the fraud that got through the model cost \$6\,594 in a week, against \$2\,665 the week before. Behind them are an upstream change of units, a bug in the team's own code, a change in what fraud looks like, a stalled dependency, and nothing at all. The tickets do not say which is which.
+
+Each one is a fault planted in chapter~1's generated shop, so that we know the answer and can check the method. This chapter builds the method first: what moved, a replay that separates code from data, a bisection over the changes released. Then it runs it on the five cases, and ends with the document that closes an incident. Everything is \textbf{measured here}.
+
+\section{A method: data, code or world}\label{sec:pml:debugging-production-failures:method}
+
+The shop is chapter~7's, without its slow drift. The model is trained on days 0 to 179 and its threshold chosen on days 180 to 209. Its inputs come from a small pipeline: the checkout columns of each order, joined to an export of the account service that holds the account's and the card's ages, with $-1$ for an order the join cannot find. A second version of the pipeline, released on day 300, moved that join into a helper.
+
+\omcode{code/production-ml/10-debugging-production-failures/steps/s01_tickets.py}{1}{38}{A new file: the account service's export, the helper of version 2 with its default argument, the pipeline that joins them, and chapter~1's cost.}\label{lst:pml:debugging-production-failures:pipeline}
+\omcode{code/production-ml/10-debugging-production-failures/steps/s01_tickets.py}{40}{74}{The same file, continued: the model of day 180 on a shop with given knobs, and the five tickets, each a normal window and the window it is about. Ticket~1 gets amounts in cents from day 300, ticket~2 the new pipeline, ticket~3 a world in which fraud imitates good orders from day 240.}\label{lst:pml:debugging-production-failures:tickets}
+\omcode{code/production-ml/10-debugging-production-failures/steps/s01_tickets.py}{77}{111}{The same file, continued: a model of the service's latency in four parts, with a stalled store for ticket~4, and the number each ticket is about.}\label{lst:pml:debugging-production-failures:symptoms}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s01_tickets.txt}{The five tickets as the team sees them: a block rate of 1.58\,\% then 2.47\,\%; a mean score in region B of 0.0259 then 0.0511; a matured AUC of 0.880 then 0.845; a scoring p99 of 6.3 then 27.4~ms; fraud passed of \$2\,665 then \$6\,594 in a week.}
+
+A ticket names a symptom, and a symptom has three kinds of cause. The code changed: the team's pipeline, service or model. The data changed: an upstream system sends something different for the same events. Or the world changed: the events themselves are different, and the data describes them faithfully. A fourth answer is always possible: nothing changed, and the number moved by chance. The first step is to see what moved beside the number in the ticket, with chapter~8's monitors: the inputs, the scores, the decisions, the outcomes where the labels are \omterm{def:pml:labels-and-data-quality:maturity}{mature}, and the latency.
+
+\omcodes{code/production-ml/10-debugging-production-failures/steps/s02_triage.py}{3-3,106-135}{Grows from \cref{lst:pml:debugging-production-failures:symptoms}: import the PSI of chapter~7, add a triage of one ticket, and replace the last lines: triage all five on the day each arrives.}\label{lst:pml:debugging-production-failures:triage}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s02_triage.txt}{Ticket~1: the amount's PSI is 8.28. Ticket~2: the account age's PSI is 0.75 and the mean score goes from 0.0210 to 0.0325. Ticket~3: no input moves (PSI 0.00 at most) and the cost per 1\,000 orders goes from 988 to 1\,580. Ticket~4: only the latency moves. Ticket~5: no input, score or decision moves; the cost goes from 533 to 1\,328.}
+
+The triage already sorts the tickets. Tickets~1 and 2 have an input that moved hugely, with a PSI of 8.28 for the amount and 0.75 for the account age, and the outcomes cannot be read yet: on day 307 the labels of the last week are not in. Ticket~3 has outcomes that moved, a cost up by 60\,\%, and inputs that did not. Ticket~4 is a service problem: nothing about the model moved, its block rate went from 1.58\,\% to 1.73\,\%, which is the week-to-week noise. Ticket~5 has outcomes that moved and nothing else. What the triage cannot say is whether a moved input was moved by the code or by the data. A replay can.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,cell/.style={draw,minimum width=3.6cm,minimum height=1.25cm,align=center,font=\footnotesize}]
+\node[cell,fill=gray!8] (oo) at (0,0) {the baseline:\\what was normal};
+\node[cell,fill=omDef!12] (on) at (3.8,0) {symptom here only:\\the data or the world};
+\node[cell,fill=omMeth!12] (no) at (0,-1.45) {symptom here:\\the code};
+\node[cell,fill=gray!8] (nn) at (3.8,-1.45) {the ticket:\\new code, new data};
+\node[font=\footnotesize,anchor=south] at (oo.north) {old data};
+\node[font=\footnotesize,anchor=south] at (on.north) {new data};
+\node[font=\footnotesize,anchor=east] at (oo.west) {old code};
+\node[font=\footnotesize,anchor=east] at (no.west) {new code};
+\node[font=\footnotesize,align=left,anchor=west,text width=4.6cm] at (6.1,-0.72) {Symptom in no cell beyond the noise: nothing changed, or the change is too small to see. In both off-diagonal cells: two causes, or one that needs both.};
+\end{tikzpicture}\par
+\omcaption{The two-by-two replay. The old and the new code, each run on a normal window's data and on the ticket's. The ticket itself is the bottom right cell; the cell where the symptom first appears names the kind of cause.}\label{fig:pml:debugging-production-failures:replay}
+\end{omfigure}
+
+\omcodes{code/production-ml/10-debugging-production-failures/steps/s03_replay.py}{1-3,105-139}{Grows from \cref{lst:pml:debugging-production-failures:triage}: remove the PSI import, add ticket~$k$'s number on any rows and the two-by-two replay, and replace the last lines: replay tickets 1, 2, 3 and 5.}\label{lst:pml:debugging-production-failures:replay}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s03_replay.txt}{Ticket~2 moves with the code: 0.0259 with the old code on the old data, 0.0414 with the new code on the same data. Tickets 1, 3 and 5 move with the data: the new code is the old one, and the symptom appears on the new data with either.}
+
+The replay is a controlled experiment on the system, as Book~16, chapter~22's deterministic replay is for an agent: the same inputs through two versions, and the version is the only difference. It needs the inputs of both windows kept, and every version of the code and the model runnable on them, which chapter~3's \omterm{def:pml:training-serving-skew:logging}{feature logging} and chapter~5's \omterm{def:pml:deploying-models:registry}{model registry} provide. \Cref{fig:pml:debugging-production-failures:replay} reads the result. Ticket~2 is the team's code. Tickets~1, 3 and 5 are not, and the replay cannot say which of data, world or chance each one is; the cases below do that.
+
+A release is rarely one change. When the replay says ``the code'', it means one of the changes released since the last good version, and finding it is a search.
+
+\begin{definition}[Change bisection]\label{def:pml:debugging-production-failures:bisection}
+\emph{Change bisection}\index{change bisection} is the search for the first change, in an ordered list of changes between a good and a bad version, after which a symptom appears, by replaying the system with the first half of the changes applied, keeping the half that contains the transition, and repeating: about $\log_2 n$ replays for $n$ changes.
+\end{definition}
+
+\omcode{code/production-ml/10-debugging-production-failures/steps/s04_bisect.py}{105}{129}{Grows from \cref{lst:pml:debugging-production-failures:symptoms}, not from the previous listing: the twelve changes released between day 293 and day 300, and a replay of last week's orders with the first $n$ of them.}\label{lst:pml:debugging-production-failures:changes}
+\omcode{code/production-ml/10-debugging-production-failures/steps/s04_bisect.py}{131}{149}{The same file, continued, replacing the last lines: the bisection, and a run of it on region B's orders of days 293 to 299.}\label{lst:pml:debugging-production-failures:bisect}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s04_bisect.txt}{Three replays: with changes 1 to 6 bad, 1 to 3 good, 1 to 4 bad. The first bad change is change~4, the account join moved into a helper.}
+
+Three replays instead of twelve. Bisection needs one property: that the symptom, once in, stays in, so that the replays are monotone in the number of changes. It also needs each replay's verdict to be right; the weekend problem measures what happens when it is not. The same search works over data days or model versions, when the code is fixed and the question is which day's data, or which retraining, brought the symptom.
+
+\section{Case 1: a unit changed upstream}\label{sec:pml:debugging-production-failures:case1}
+
+Ticket~1 moved with the data, and its largest input change is the amount. Chapter~4's schema check, the ranges and values that a batch must respect, says what kind of change.
+
+\omcode{code/production-ml/10-debugging-production-failures/steps/s05_case1.py}{105}{128}{Grows from \cref{lst:pml:debugging-production-failures:symptoms}, not from the previous listing: a short form of chapter~4's schema and its check, and the cost of a model's decisions in true dollars.}\label{lst:pml:debugging-production-failures:schema}
+\omcode{code/production-ml/10-debugging-production-failures/steps/s05_case1.py}{130}{145}{The same file, continued, replacing the last lines: check day 300 against the schema, compare medians, and on day 360 retrain on days 240 to 329, half of them in cents.}\label{lst:pml:debugging-production-failures:cents}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s05_case1.txt}{On day 300 the amounts run from 382 to 40\,821, outside the training range of 1.68 to 1\,305.18; the median amount goes from 35.23 to 3\,612.00 and no other column moves. On days 330 to 359 the model of day 180 costs \$772 per 1\,000 orders on amounts in cents and \$647 on dollars; the model retrained on day 360 costs \$673 and \$687.}
+
+The median went up a hundredfold, 102.5 times on days with a slightly different mix of orders: amounts arrive in cents. The model sees every order as very expensive, and expensive orders are riskier, so it blocks more. This is data: nothing in the team's code changed, and the replay agreed. The check that would have stopped it is the schema, run on each day's batch before it is scored; it fails on the first day.
+
+\begin{failure}{wrong}{Retraining to fix a data bug}\label{brk:pml:debugging-production-failures:retrain}
+\textbf{Symptom.} A month after the change, a team that saw the block rate rise retrains on the latest matured data. The new model costs \$673 per 1\,000 orders on the amounts in cents, better than the old model's \$772, and the ticket is closed. When the upstream team fixes the units, it costs \$687 on dollars, against the old model's \$647. \textbf{Cause.} The retrained model learnt the bug: half its training data has amounts a hundred times too large, and it has learnt two scales for the same thing. It hides the symptom without removing the cause, and it is worse than the old model as soon as the cause goes away. \textbf{Fix.} Find the cause before acting on the model. Convert units at ingestion, reject batches that break the schema, and retrain only on data that passes it.
+\end{failure}
+
+\section{Case 2: a join that drops rows}\label{sec:pml:debugging-production-failures:case2}
+
+Ticket~2 moved with the code, and bisection found change~4. Chapter~3's parity check, comparing two pipelines' outputs on the same rows, shows what the change does.
+
+\omcodes{code/production-ml/10-debugging-production-failures/steps/s06_case2.py}{30-35,110-131}{Grows from \cref{lst:pml:debugging-production-failures:symptoms}, not from the previous listing: add version 3 of the pipeline, which passes the regions explicitly, and a parity check by region, and replace the last lines: compare versions 2 and 3 with version 1 on last week's orders.}\label{lst:pml:debugging-production-failures:parity}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s06_case2.txt}{Version 2 differs from version 1 on both ages, on 0\,\% of region A's rows and 100\,\% of region B's; region B's mean score is 0.0414. Version 3 does not differ, and region B's mean score is 0.0259.}
+
+The helper's default argument read region A's export only. Every order of region B got ages of $-1$, which to the model means an account and a card created that day, the strongest fraud signal it knows. The bug is in a default, and the code review that read the helper saw a sensible value for a test. A per-region monitor of the mean score would have paged on the first day; a parity check of each release against the previous version on a frozen sample would have failed before it shipped.
+
+Region B's mean score doubled, and the attribution methods of Book~2 say why at the level of the model. Permutation importance (Book~2, chapter~14) says which inputs the model uses; SHAP values (Book~2, chapter~18) split each score into one part per input, so that the mean SHAP value of each input, before and after, says which inputs carried the change.
+
+\omcode{code/production-ml/10-debugging-production-failures/steps/s10_attribution.py}{105}{117}{Grows from \cref{lst:pml:debugging-production-failures:symptoms}: add the mean SHAP value of each input, from LightGBM's own contributions, and replace the last lines: region B's orders of days 293 to 299 through versions 1 and 2.}\label{lst:pml:debugging-production-failures:shap}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s10_attribution.txt}{The card age's mean SHAP value goes from $+0.042$ to $+3.901$ log-odds, the account age's from $-0.033$ to $-1.502$. Every other input changes by less than 0.45.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[width=11cm,height=6cm,xbar,bar width=6pt,xmin=-2,xmax=4.6,ymin=-0.6,ymax=10.6,y dir=reverse,
+  ytick={0,1,2,3,4,5,6,7,8,9,10},yticklabels={card age,account age,mismatch,new device,amount,hour,region,category,items,device,coupon},
+  xlabel={change in mean SHAP value, version 2 minus version 1 (log-odds)},xmajorgrids,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small}]
+\addplot[fill=omMeth!70,draw=omMeth] coordinates {(3.859,0) (-1.469,1) (-0.433,2) (-0.363,3) (-0.335,4) (-0.228,5) (0.170,6) (-0.099,7) (-0.005,8) (-0.002,9) (0.001,10)};
+\draw[gray] (axis cs:0,-0.6) -- (axis cs:0,10.6);
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{What carried region B's change of score from version 1 to version 2 of the pipeline: the change in each input's mean SHAP value. The two ages, which the bug set to $-1$, carry it; the others move because SHAP shares each score among inputs, and a tree's split on an age changes what the splits after it contribute. Data: \cref{lst:pml:debugging-production-failures:shap}.}\label{fig:pml:debugging-production-failures:shap}
+\end{omfigure}
+
+\Cref{fig:pml:debugging-production-failures:shap} points at the two ages, as the parity check did. The card age alone adds 3.9 log-odds; the account age, oddly, subtracts 1.5. SHAP explains the model, not the bug: a brand-new card is the riskiest thing the model knows, while an account age of $-1$ sits in a region of the tree where few training orders were and whose leaves the card age already dominates. The inputs that the bug did not touch move too, by less, because a SHAP value is a share of a score among inputs that interact. Attribution says where to look; the parity check says what is wrong.
+
+\section{Case 3: the world changed}\label{sec:pml:debugging-production-failures:case3}
+
+Ticket~3 moved with the data and no input moved. If upstream had changed something, the schema or the distributions would show it. A world change shows elsewhere: in the relation between inputs and outcomes, chapter~7's \omterm{def:pml:distribution-shift:concept}{concept shift}, visible only once the labels arrive.
+
+\omcodes{code/production-ml/10-debugging-production-failures/steps/s07_case3.py}{3-3,131-146}{Grows from \cref{lst:pml:debugging-production-failures:cents}: import chapter~7's \omterm{def:pml:distribution-shift:c2st}{classifier two-sample test}, and replace the last lines: on the shop of ticket~3, the schema check, the test on all orders and on the matured frauds alone, and the frauds' profile.}\label{lst:pml:debugging-production-failures:world}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s07_case3.txt}{Days 240 to 269 are valid. A classifier tells the two windows' orders apart with an AUC of 0.524, and their matured frauds with 0.816. The frauds' share of mismatched addresses falls from 39.4\,\% to 22.1\,\%, their mean hour moves from 11.9 to 14.5, their mean amount from \$114 to \$86.}
+
+The data is valid and the orders as a whole are the same: an AUC of 0.524, significant with 22\,000 orders a month and meaningless in size. The frauds are not. A classifier tells last month's frauds from this month's with an AUC of 0.816: fewer mismatched addresses, normal hours, ordinary amounts. Fraud imitates good orders, and the model, which learnt that mismatches and night hours mean fraud, misses them. Nothing is broken; the world has moved, and the fix is the model's: chapter~9's retraining on the new frauds, as soon as enough of them have matured, and features that the new frauds cannot imitate as cheaply.
+
+\section{Case 4: a slow dependency}\label{sec:pml:debugging-production-failures:case4}
+
+Ticket~4 is a latency. Book~8, chapter~18 measured the tail latency of a training step, a high percentile, and why a few slow parts dominate it; the same holds for a request that waits on four parts. The first question is which part.
+
+\omcodes{code/production-ml/10-debugging-production-failures/steps/s08_case4.py}{1-2,107-143}{Grows from \cref{lst:pml:debugging-production-failures:symptoms}, not from the previous listing: import threading, and replace the last lines: a store whose answer never comes, a read with a deadline and a default, the percentiles of each part, a read with no deadline left to run for half a second, and the p99 with a deadline of 5~ms.}\label{lst:pml:debugging-production-failures:latency}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s08_case4.txt}{Every part's median is unchanged; the read's p99 goes from 4.5 to 25.8~ms and the total's from 6.3 to 27.4~ms. With no deadline the read has not returned after 0.5~s; with a deadline of 5~ms it returns $-1.0$. With the deadline the p99 is 6.9~ms and 3.7\,\% of requests are scored with the default.}
+
+The medians did not move, and the total's tail is the read's: 3\,\% of reads wait for a stalled replica of the online store. A percentile by component finds it at once, where an average would have hidden it, since the median request is as fast as before. The cure is a deadline on every remote call, so that a slow dependency costs a known amount of time and not an unknown one.
+
+\begin{failure}{hangs}{A feature read with no deadline}\label{brk:pml:debugging-production-failures:hang}
+\textbf{Symptom.} When a replica of the store stops answering, requests that read from it never return; the service's workers fill up one by one, and the scoring service stops while every other part of it is idle. \textbf{Cause.} The read waits for an answer with no timeout: \texttt{store.read(key)} blocks for as long as the store does not answer, here for ever. The step bounds the demonstration by waiting for the worker for half a second. \textbf{Fix.} A deadline on every remote call, \texttt{read\_feature(store, key, timeout=0.005)}, with a default value when it expires, and a count of the defaults in the monitor.
+\end{failure}
+
+A deadline moves the problem from the latency to the model: 3.7\,\% of requests are now scored without the card age. The default the step returns, $-1$, is what the pipeline gives a missing age, and to this model it means a brand-new card. Exercise~\ref{exo:pml:debugging-production-failures:5} prices it, and the price is not small: the default is a modelling decision, to be chosen as carefully as a feature. The runbook of Book~8, chapter~20, the written steps for a known alert, is where both belong: which deadline, which default, and who owns the store.
+
+\section{Case 5: nothing changed}\label{sec:pml:debugging-production-failures:case5}
+
+Ticket~5 moved with the data and nothing else moved: not an input, not a score, not a decision. The outcome alone did. Before looking for a cause, ask how much the outcome moves when nothing changes.
+
+\omcode{code/production-ml/10-debugging-production-failures/steps/s09_case5.py}{105}{127}{Grows from \cref{lst:pml:debugging-production-failures:symptoms}, not from the previous listing: add the fraud passed in a week, in all or by a column, and replace the last lines: the twelve weeks before the ticket's, and the largest rise by category in this pair of weeks and in earlier ones.}\label{lst:pml:debugging-production-failures:noise}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s09_case5.txt}{The twelve weeks before the ticket's pass between \$2\,665 and \$7\,843 of fraud, \$4\,506 on average; the ticket's week, \$6\,594, is 1.23 standard deviations above. The week it was compared with, \$2\,665, is the lowest of the twelve. Electronics rose by \$2\,676; in 11 earlier pairs of weeks the largest rise by category had a median of \$461, and 2 were larger than \$2\,676.}
+
+The ticket compared a week with the lowest week of the quarter. Fraud comes in bursts on stolen cards, a few dozen frauds pass in a week, and each costs its amount: a week's total varies by a factor of three without any cause. The ticket's week is 1.23 standard deviations above the mean, an ordinary week, and the rise from the previous one is mostly that the previous one was low, regression to the mean in the sense of Book~11, chapter~2.
+
+\begin{failure}{wrong}{Chasing a cause inside the noise}\label{brk:pml:debugging-production-failures:noise}
+\textbf{Symptom.} Slicing the week's losses by category finds electronics up by \$2\,676, and a day is spent on electronics fraud. \textbf{Cause.} Among five categories, one always rises most, and in this shop the largest rise in an ordinary pair of weeks is a few hundred dollars and, two times in eleven, more than this one. A slice chosen after looking is a test with many chances, and the cause found is the noise of one burst. \textbf{Fix.} Compare the number with its own spread first: the weeks before, an interval, the number of slices looked at. Investigate a slice only if it is outside what slices do in normal weeks.
+\end{failure}
+
+Closing a ticket as noise is a finding, and it needs the same evidence as any other: the interval, the reference weeks, and a note to look again if the next weeks stay high. A team that has never closed one this way is probably chasing several.
+
+\section{Writing it up}\label{sec:pml:debugging-production-failures:writeup}
+
+An incident ends with a document. Its purpose is not to record who did what, but to make the next incident of the same kind impossible, or cheaper.
+
+\begin{definition}[Postmortem]\label{def:pml:debugging-production-failures:postmortem}
+A \emph{postmortem}\index{postmortem} is the written review of an incident after it is resolved: what happened and when, its impact, its cause and the evidence for it, how and how late it was detected, what fixed it, and the changes that will prevent or shorten a recurrence, each with an owner. It is \emph{blameless}: it describes the system and the decisions that the system made easy, not the faults of people.
+\end{definition}
+
+\omcodes{code/production-ml/10-debugging-production-failures/steps/s11_postmortem.py}{121-128,130-155}{Grows from \cref{lst:pml:debugging-production-failures:parity}: replace the last lines: the cost of region B's orders on days 300 to 307 with each pipeline, and a \omterm{def:pml:debugging-production-failures:postmortem}{postmortem} of case~2 written from the run.}\label{lst:pml:debugging-production-failures:postmortem}
+\omoutput{code/production-ml/10-debugging-production-failures/outputs/s11_postmortem.txt}{Region B cost \$3\,762 in eight days against \$2\,248 with the old pipeline, \$1\,514 more; region A cost \$2\,006 with either. The cause, the parity evidence, a detection delay of 7 days, and the fixes done and to do.}
+
+Every number in it comes from the run: the impact from a replay of the incident's days with the old pipeline, the evidence from the parity check, the timeline from the bisection. The fixes answer the detection as well as the cause. The bug took one release to introduce; it took seven days to see because the schema check ran on the raw export and not on the model's inputs, and because no monitor watched the score by region. The prevention list is where most of the value is.
+
+\begin{paperfile}{Breck, Cai, Nielsen, Salib and Sculley, 2017, The ML Test Score: A Rubric for ML Production Readiness and Technical Debt Reduction}\label{pap:pml:debugging-production-failures:breck}
+\sfield{The problem} ``Testing and monitoring are key considerations for ensuring the production-readiness of an ML system'', and ML systems fail in ways that the tests of ordinary software do not catch: through their data, their models and the coupling between training and serving.
+\sfield{The key idea} A checklist with a score. The paper presents ``28 specific tests and monitoring needs, drawn from experience with a wide range of production ML systems'', in four sections: data, model, ML infrastructure and monitoring. A test earns ``half a point'' when it is run by hand with its results documented, ``a full point'' when a system runs it automatically and repeatedly.
+\sfield{The derivation} No derivation: a rubric from experience. Its one design decision is the aggregate: each section's points are summed, and the score is ``the minimum of the scores aggregated for each of the 4 sections'', because ``all four sections are important''.
+\sfield{What actually mattered} The minimum: a team with excellent model tests and no monitoring scores as low as its monitoring. Four of this chapter's five cases fall under its tests: a schema that the data must match (case~1), training and serving that are not skewed (case~2, by a parity check), computing performance that has not regressed (case~4), and prediction quality on served data (case~3).
+\sfield{What superseded it} The tests became features of ML platforms (chapter~11): \omterm{def:pml:labels-and-data-quality:validation}{data validation}, feature parity and model monitoring as services rather than checklists. The rubric remains a good audit.
+\sfield{A small reproduction} \Cref{lst:pml:debugging-production-failures:schema,lst:pml:debugging-production-failures:parity,lst:pml:debugging-production-failures:latency}: three of the tests, run on the planted faults. The paper's scoring of real systems is not reproduced.
+\end{paperfile}
+
+\Cref{fig:pml:debugging-production-failures:traces} shows the five tickets as the monitors drew them. Four of the five were visible in a monitor on their first day, and the fifth was visible as nothing. The method of the chapter turns those traces into causes: triage what moved, replay to separate the code from the rest, bisect the changes, then the case's own check, schema, parity, outcome test, percentiles by component or the interval, and a \omterm{def:pml:debugging-production-failures:postmortem}{postmortem} whose fixes close the detection gap.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{groupplot}[group style={group size=2 by 3,horizontal sep=1.7cm,vertical sep=1.5cm},
+  width=6.4cm,height=3.6cm,grid=major,grid style={gray!20},tick label style={font=\scriptsize},
+  label style={font=\scriptsize},title style={font=\footnotesize,yshift=-1ex}]
+\nextgroupplot[title={1: block rate (\%)},xmin=280,xmax=320,ymin=0,ymax=5.5,xtick={280,290,300,310,320}]
+\addplot[omMeth,thick] table[x=day,y=block_rate,col sep=comma]{figdata/production-ml/10-debugging-production-failures/daily.csv};
+\draw[gray,dashed] (axis cs:300,0) -- (axis cs:300,5.5);
+\nextgroupplot[title={2: region B's mean score},xmin=280,xmax=320,ymin=0,ymax=0.09,xtick={280,290,300,310,320},scaled y ticks=false,yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2}]
+\addplot[omMeth,thick] table[x=day,y=score_b,col sep=comma]{figdata/production-ml/10-debugging-production-failures/daily.csv};
+\draw[gray,dashed] (axis cs:300,0) -- (axis cs:300,0.09);
+\nextgroupplot[title={3: matured AUC, 10-day windows},xmin=180,xmax=270,ymin=0.8,ymax=0.9,xtick={180,210,240,270},yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2}]
+\addplot[omMeth,thick,mark=*,mark size=1.2pt] table[x=mid,y=auc,col sep=comma]{figdata/production-ml/10-debugging-production-failures/auc.csv};
+\draw[gray,dashed] (axis cs:240,0.8) -- (axis cs:240,0.9);
+\nextgroupplot[title={4: scoring p99 (ms)},xmin=280,xmax=320,ymin=0,ymax=32,xtick={280,290,300,310,320}]
+\addplot[omMeth,thick] table[x=day,y=p99,col sep=comma]{figdata/production-ml/10-debugging-production-failures/daily.csv};
+\draw[gray,dashed] (axis cs:300,0) -- (axis cs:300,32);
+\nextgroupplot[title={5: fraud passed a week (\$ thousands)},xmin=178,xmax=276,ymin=0,ymax=9,xtick={182,210,238,266},xlabel={first day of the week}]
+\addplot[omMeth,thick,mark=*,mark size=1.2pt] table[x=start,y expr=\thisrow{passed}/1000,col sep=comma]{figdata/production-ml/10-debugging-production-failures/weekly.csv};
+\nextgroupplot[group/empty plot]
+\end{groupplot}
+\end{tikzpicture}\par
+\omcaption{The five tickets' monitor traces, by day (dashed: when the planted change starts). 1: the block rate with amounts in cents from day 300. 2: region B's mean score with version 2 of the pipeline from day 300. 3: the AUC of 10-day windows on the labels known on day 300, fraud imitating good orders from day 240. 4: the scoring service's p99, the store stalled from day 300. 5: the fraud passed each week, with nothing changed; the last two points are the ticket's pair. Data: \texttt{figures/fig\_ch10.py}.}\label{fig:pml:debugging-production-failures:traces}
+\end{omfigure}
+
+\begin{omsources}
+\item E.~Breck, S.~Cai, E.~Nielsen, M.~Salib and D.~Sculley, ``The ML Test Score: A Rubric for ML Production Readiness and Technical Debt Reduction'', \textit{Proceedings of IEEE Big Data}, 2017; \texttt{research.google/\allowbreak pubs/\allowbreak the-ml-test-score-\allowbreak a-rubric-for-ml-production-\allowbreak readiness-and-technical-\allowbreak debt-reduction}, accessed 2026-11-15.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:debugging-production-failures:1}
+From \cref{lst:pml:debugging-production-failures:triage}: for each of the five tickets, which of the five signals moved, and which could not be read on the day the ticket arrived? Which signal would have been enough on its own to tell ticket~3 from ticket~5, and how late does it arrive?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:debugging-production-failures:2}
+A release has $n$ changes. How many replays does bisection need at most, for $n = 12$, 50 and 200? In \cref{lst:pml:debugging-production-failures:bisect} it needed 3 for 12: why fewer than the maximum? What goes wrong if the symptom needs two changes together, say changes 4 and 9, and how would the bisection report it?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:debugging-production-failures:3}
+From \cref{lst:pml:debugging-production-failures:postmortem}: what did case~2 cost a day in region B? If a monitor of the mean score by region had paged on day 300 and the fix had shipped the next day, what would the incident have cost? Over a year with one such release bug a quarter, what is a parity check in the release tests worth?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:debugging-production-failures:4}
+\texttt{exercises/other\_faults.py} plants three other upstream faults from day 300: the card age missing, a renamed category, duplicated rows. For each, read the schema breaches, the largest input PSI, the mean score and the block rate. Which would raise a ticket, and which would be invisible to every monitor of this chapter? Which check would catch the invisible one?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:debugging-production-failures:5}
+\texttt{exercises/deadline.py} runs the store read with deadlines from 3 to 20~ms and prices the defaults on days 300 to 329, with a default card age of $-1$, a missing value, and the training days' median. Read the table. Which deadline and which default would you choose? Why is a missing value no better than $-1$ for this model?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:debugging-production-failures:6}
+\texttt{exercises/noise\_weeks.py} counts, over 26 weeks of the shop with nothing wrong, the weeks whose fraud passed is more than twice the week before, and those outside two standard deviations of the twelve weeks before them. How many tickets like ticket~5 would a rule ``losses doubled week on week'' raise in a year? Propose a rule that raises fewer, and say what it would miss.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:debugging-production-failures:7}
+\texttt{exercises/shap\_cents.py} runs the SHAP attribution of \cref{lst:pml:debugging-production-failures:shap} on ticket~1 and on ticket~3, for all orders and for the matured frauds alone. Which inputs does it point at in each case? Why does it find case~1's cause and not case~3's on all orders? What does the frauds-only attribution say, and why is that still not the cause?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:debugging-production-failures:8}
+\texttt{exercises/replay\_noise.py} applies the replay's rule, a number that moves by more than 10\,\%, to the weekly fraud passed of 11 pairs of normal weeks. How often does it say ``moves with the data''? From the spread of the log ratio, propose a tolerance for this number, and say whether ticket~5's ratio passes it. How should the replay of \cref{lst:pml:debugging-production-failures:replay} set its tolerance for each kind of number?
+\end{exercise}
+
+\section{Problem: Data, code or world}
+
+\begin{problem}[{Weekend problem --- Data, code or world}]\label{pb:pml:debugging-production-failures:1}
+A ticket says a number moved. A replay can cross the old and the new code with the old and the new data, and a bisection can search the changes. \texttt{exercises/replay\_table.py} counts the replays a bisection needs over $n$ changes, for culprits drawn at random, and how often it ends on the wrong change when each replay's verdict is wrong with probability $q$, with one replay or a majority of three at each step.
+
+\medskip\noindent\textbf{Part I --- The table.}
+\begin{enumerate}
+\item Write the four outcomes of the two-by-two replay of \cref{fig:pml:debugging-production-failures:replay} and the conclusion each allows. Place the chapter's tickets 1, 2, 3 and 5 in it from \cref{lst:pml:debugging-production-failures:replay}.
+\item The new data's cell cannot tell data, world and chance apart. Give for each the check that separates it from the others, from the chapter's cases.
+\item Ticket~4 does not fit the table. What is the replay of a latency, and what plays the role of the old and new code?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Bisection.}
+\begin{enumerate}[resume]
+\item Show that bisection over $n$ changes needs at most $\lceil \log_2 n \rceil$ replays when the symptom is monotone. Read the measured means and maxima for $n = 4$, 12, 50 and 200, and explain why the mean is below the maximum.
+\item Compare with replaying each change alone, in order. When is the linear search better?
+\item The search can run over data days or model versions as well as code changes. Over 30 days and 4 model versions with the code fixed, how many replays at most?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Noisy replays.}
+\begin{enumerate}[resume]
+\item With $n = 12$ and each verdict wrong with probability $q$, read the share of wrong answers for $q = 0.05$ and 0.10. Compare with $1 - (1 - q)^{k}$ for the number $k$ of replays, and explain any gap.
+\item With a majority of three replays at each step, what is the probability that a step is wrong? Check the measured shares, and say what the votes cost.
+\item From the chapter's cases, which tickets' replays are noisy, and how would you make a replay's verdict reliable before bisecting?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item What must be kept for every release so that the replay and the bisection are possible a month later?
+\item Write the order in which you would run the chapter's checks on a new ticket, and why that order.
+\item State \emph{the replay table} as a result: the four outcomes of crossing old and new code with old and new data, the cause each assigns, the checks that separate data, world and chance within the new-data cell, and the number of replays a bisection over $n$ changes needs, exact and with noisy verdicts.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied, infra}]\label{iq:pml:debugging-production-failures:1}
+Your model's metrics got worse this week. What do you do, in order?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:debugging-production-failures:2}
+The block rate doubled overnight. Would you retrain the model?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:pml:debugging-production-failures:3}
+A release with forty changes made one region's predictions wrong. How do you find the change?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:pml:debugging-production-failures:4}
+How do you tell a data bug from a real change in the world?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:pml:debugging-production-failures:5}
+Your scoring service's p99 latency tripled but the median did not move. Where do you look?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, infra}]\label{iq:pml:debugging-production-failures:6}
+How do you write a \omterm{def:pml:debugging-production-failures:postmortem}{postmortem} for an ML incident, and what makes one useful?
+\end{interviewq}

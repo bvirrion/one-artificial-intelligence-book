@@ -1,0 +1,309 @@
+\chapter{Real-Time Voice}\label{ch:gii:real-time-voice}
+
+A spoken turn ends when the user stops talking, and the system's answer starts when its first sound reaches the user's ear. Everything in between is the system's delay, and people notice it: in conversation, the next speaker usually starts within a few hundred milliseconds. This chapter chains chapter~12's recogniser, Book~9's assistant, chapter~14's synthesiser and chapter~10's \omterm{def:gii:neural-vocoders:gan}{GAN vocoder} into a voice loop, measures where the time goes, and finds that on this laptop it is not where one would guess. Then it streams each stage, decides when the user has finished, lets the user interrupt, and keeps the system from interrupting itself. Nothing is trained in this chapter: every model is a cached run of an earlier one.
+
+\section{The latency budget of a turn}
+
+\begin{definition}[Latency budget (of a voice turn)]\label{def:gii:real-time-voice:budget}
+The \emph{latency budget}\index{latency budget!of a voice turn} of a voice turn is the delay allowed from the end of the user's speech to the first sound of the reply, divided among the stages that lie between them: deciding that the turn is over, recognising it, writing the answer, synthesising and vocoding its start, and the audio path in and out. A stage that overruns its share takes it from the others.
+\end{definition}
+
+\texttt{rt.py} wraps the four models. The user's turn is a sentence from \texttt{lab.speech} followed by 1.5\,s of silence, the time a user waits for an answer; the synthesiser speaks only \texttt{lab.speech}'s invented language, so it says a sentence of that language with as many words as the assistant's answer. Book~9's assistant never learnt the invented language and answers noise: here only the timing is measured, never the meaning. Every time is process time of one thread.
+
+\omcode{code/generative-media/17-real-time-voice/steps/rt.py}{1}{35}{\texttt{rt}: the four cached models, a warm-up pass (the first call of each pays one-off costs), and a clock of process time.}\label{lst:gii:real-time-voice:rt}
+\omcode{code/generative-media/17-real-time-voice/steps/rt.py}{110}{145}{\texttt{rt}: energy voice activity per 10-ms frame, the silence-based endpoint, and a user's turn, with an optional pause after the second word.}\label{lst:gii:real-time-voice:turn}
+
+The simplest loop is a cascade: wait until the user has been silent for 800\,ms, then run each stage in full, one after the other.
+
+\omcode{code/generative-media/17-real-time-voice/steps/s01_cascade.py}{1}{28}{A new file: one turn through the cascade, stage by stage.}\label{lst:gii:real-time-voice:cascade}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s01_cascade.txt}{The recogniser hears \emph{numo phoniu la vo ra} for \emph{numo phoniu lavo ra}; the assistant writes noise. The endpoint waits 0.804\,s; the recogniser, the assistant, the synthesiser and the \omterm{def:gii:neural-vocoders:vocoder}{vocoder} together take 0.044\,s; the first sound comes 0.848\,s after the end of speech, measured on a shared laptop.}
+
+One turn could be unlucky; twenty give the budget.
+
+\omcode{code/generative-media/17-real-time-voice/steps/s02_budget.py}{1}{30}{A new file: the cascade on 20 questions, the mean and the share of each stage.}\label{lst:gii:real-time-voice:budget}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s02_budget.txt}{The endpoint wait is 0.802\,s on average, 96.1\,\% of the delay; the four models take 0.033\,s together, the assistant the most of them at 0.012\,s. The total is 0.835\,s, and the slowest turn 0.857\,s. Measured on a shared laptop.}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=11cm,font=\footnotesize]
+\fill[omDef!15] (0,0) rectangle (0.802,0.5);
+\node at (0.40,0.25) {endpoint: 800\,ms of silence};
+\foreach \a/\b/\c in {0.802/0.810/omThm,0.810/0.822/omProp,0.822/0.825/omMeth,0.825/0.835/omExo}
+  \fill[\c] (\a,0) rectangle (\b,0.5);
+\draw (0,0) rectangle (0.835,0.5);
+\draw[->] (0,-0.25) -- (0.9,-0.25) node[right] {s};
+\foreach \t in {0,0.2,0.4,0.6,0.8} \draw (\t,-0.3) -- (\t,-0.2) node[below=3pt] {\t};
+\node[anchor=south west,align=left] at (0.5,0.95) {recogniser 8\,ms, assistant 12\,ms,\\synthesiser 3\,ms, vocoder 10\,ms};
+\draw[->] (0.82,0.95) -- (0.82,0.55);
+\node[anchor=east] at (0,0.25) {end of speech};
+\node[anchor=west] at (0.84,0.25) {first sound};
+\end{tikzpicture}
+
+\omcaption{Where the 0.835\,s of the cascade go, on the mean of the 20 turns of \cref{lst:gii:real-time-voice:budget}, to scale: the endpoint wait is the long bar; the four models are the thin slices at its end, 33\,ms together. Times measured on a shared laptop.}\label{fig:gii:real-time-voice:budget}
+\end{omfigure}
+
+The surprise is the shape of the budget (\cref{fig:gii:real-time-voice:budget}). Our models are tiny, so their compute is a few tens of milliseconds; the time goes into waiting to be sure the user has finished. With the models of Book~10, a recogniser of hundreds of millions of parameters and an assistant whose time to first token alone is hundreds of milliseconds, the compute share grows and streaming each stage matters more; the wait does not shrink by itself. Both halves of the budget are attacked in this chapter: the compute by streaming, the wait by better endpointing and by not waiting at all.
+
+\section{Streaming each stage}
+
+\begin{definition}[Streaming recognition]\label{def:gii:real-time-voice:streaming-asr}
+\emph{Streaming recognition}\index{streaming recognition} transcribes speech while it arrives, in chunks, each read with some past context and possibly a little future (a lookahead), so that when the user stops only the last chunk is left to read. Its delay is about half a chunk plus the lookahead plus the time to read one chunk.
+\end{definition}
+
+Chapter~12's recogniser was trained on whole utterances, and its GRU reads them in both directions. Fed in chunks, it loses the future it was trained to see.
+
+\omcode{code/generative-media/17-real-time-voice/steps/rt.py}{36}{53}{\texttt{rt.recognise}: the whole wave at once, or chunk by chunk, each with \texttt{left} frames of past and \texttt{right} frames of future, keeping only the chunk's own outputs.}\label{lst:gii:real-time-voice:recognise}
+\omcode{code/generative-media/17-real-time-voice/steps/s03_streaming_asr.py}{1}{24}{A new file: 40 turns read whole and in chunks of 160\,ms with 1\,s of past.}\label{lst:gii:real-time-voice:streaming}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s03_streaming_asr.txt}{Read whole, the turns have a WER of 21.9\,\%; in chunks of 160\,ms, 60.0\,\%. The chunked reading merges words and swaps sounds at the chunk edges: \emph{taveferali} for \emph{cavefe rali}. The last chunk takes 0.0047\,s to read, measured on a shared laptop.}
+
+A model trained on whole utterances cannot be streamed as it is. Two remedies: bigger chunks, which see more future on average, or a lookahead, which gives every chunk the same small future.
+
+\omcode{code/generative-media/17-real-time-voice/steps/s04_chunk_sweep.py}{1}{21}{A new file: chunks of 80 to 640\,ms, then 160-ms chunks with a lookahead of 160 to 640\,ms; the WER, the time to read one chunk, and the delay.}\label{lst:gii:real-time-voice:chunks}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s04_chunk_sweep.txt}{Without lookahead, the WER falls from 76.2\,\% at 80\,ms to 32.5\,\% at 640\,ms, for an expected delay of 0.045 to 0.328\,s. With 160-ms chunks, a lookahead of 320\,ms gives 24.4\,\% at 0.406\,s, and 640\,ms gives 21.9\,\%, as good as the whole utterance, at 0.727\,s. Reading one chunk takes 5 to 8\,ms, measured on a shared laptop.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=6cm,xlabel={delay added by chunking (ms)},ylabel={WER (\%)},xmin=0,xmax=760,ymin=0,ymax=80,
+  tick label style={font=\small},label style={font=\small},legend style={font=\footnotesize,at={(0.5,-0.25)},anchor=north,legend columns=3,draw=none},
+  table/col sep=comma]
+\addplot[omDef,thick,mark=*] table[x=delay_ms,y=wer,restrict expr to domain={\coordindex}{0:3}]{figdata/generative-media/17-real-time-voice/chunks.csv};
+\addplot[omThm,thick,mark=square*] table[x=delay_ms,y=wer,restrict expr to domain={\coordindex}{4:6}]{figdata/generative-media/17-real-time-voice/chunks.csv};
+\addplot[gray,densely dotted,domain=0:760] {21.9};
+\legend{bigger chunks,160-ms chunks with lookahead,whole utterance}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{\omterm{def:gii:real-time-voice:streaming-asr}{Streaming recognition}: the WER of 40 turns against the delay the chunking adds, half a chunk plus the lookahead. Bigger chunks (80 to 640\,ms) fall to 32.5\,\%; a lookahead of 160 to 640\,ms on 160-ms chunks falls faster, to 24.4\,\% at 400\,ms and to the whole-utterance 21.9\,\% at 720\,ms. Data: \texttt{fig\_chunks.py}; computed on a laptop.}\label{fig:gii:real-time-voice:chunks}
+\end{omfigure}
+
+The lookahead is the better spend (\cref{fig:gii:real-time-voice:chunks}): for the same added delay it buys more accuracy than bigger chunks, because every chunk sees a little future instead of some chunks seeing a lot. A recogniser built to stream is trained with the chunks and the lookahead it will be served with, so it loses less; ours shows the price of serving a model differently from how it was trained. The lookahead is no loss in this loop: the endpoint waits 800\,ms of silence anyway, and a lookahead shorter than that is spent inside the wait.
+
+\begin{definition}[Streaming synthesis]\label{def:gii:real-time-voice:streaming-tts}
+\emph{Streaming synthesis}\index{streaming synthesis} starts speaking the reply before it is fully written or fully synthesised: the first words go through the synthesiser and the \omterm{def:gii:neural-vocoders:vocoder}{vocoder} while the assistant writes the rest, so the first sound waits only for the first words, not for the whole reply.
+\end{definition}
+
+\omcode{code/generative-media/17-real-time-voice/steps/s06_streaming_tts.py}{1}{34}{A new file: time to the first sound, the whole reply against its first word.}\label{lst:gii:real-time-voice:streaming-tts}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s06_streaming_tts.txt}{Writing, synthesising and vocoding the whole reply, 1.08\,s of speech on average, takes 0.0223\,s before the first sound; the first word alone, 0.0101\,s. Measured on a shared laptop.}
+
+Streaming the reply halves its share of the delay; on these models that is 12 milliseconds, and on Book~10's it is the difference between the whole answer's generation time and the time to first token. Synthesising word by word has a cost the clock does not show: a word synthesised alone has no next word to shape its end, and chapter~14's prosody is planned over the sentence. Real systems synthesise a few words at a time, enough for the prosody, and keep the synthesiser's state across the chunks.
+
+The \omterm{def:gii:neural-vocoders:vocoder}{vocoder} can stream too: it is convolutional, so it can vocode the first 32 frames while the rest are synthesised.
+
+\omcode{code/generative-media/17-real-time-voice/steps/rt.py}{82}{107}{\texttt{rt.vocode\_chunks}: the \omterm{def:gii:neural-vocoders:vocoder}{vocoder} on chunks of frames, each seeing \texttt{overlap} frames of its neighbours, the joins cross-faded.}\label{lst:gii:real-time-voice:vocode-chunks}
+\omcode{code/generative-media/17-real-time-voice/steps/s07_vocoder_chunks.py}{1}{27}{A new file: one sentence vocoded whole and in chunks of 32 frames with an overlap of 0, 4 and 8 frames.}\label{lst:gii:real-time-voice:vocoder}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s07_vocoder_chunks.txt}{Without overlap, the error against whole vocoding is 0.0925 within 5\,ms of a join and 0.0112 elsewhere, against a signal of RMS 0.083; with an overlap of 4 frames, 0.0070 and 0.0019; with 8, 0.0000 and 0.0014. The first chunk takes about 2\,ms, measured on a shared laptop.}
+
+\omlisten{s07_vocoder_chunks}{chunks_0.wav}{The sentence vocoded in chunks of 32 frames, no overlap: a click every 0.32\,s.}
+\omlisten{s07_vocoder_chunks}{chunks_8.wav}{The same with an overlap of 8 frames and a cross-fade.}
+
+\begin{failure}{wrong}{A click at every join}\label{brk:gii:real-time-voice:clicks}
+Vocoded in chunks of 32 frames with no overlap, the sentence is wrong exactly at the joins: within 5\,ms of a join the error is 0.0925, larger than the signal's own RMS of 0.083, against 0.0112 elsewhere. Each chunk starts from silence, since the \omterm{def:gii:neural-vocoders:vocoder}{vocoder}'s convolutions see zeros where the previous frames were, and ends abruptly; at 0.32\,s apart the joins are heard as a regular click. An overlap of 8 frames, 80\,ms that each chunk vocodes and throws away, removes it: 0.0000 near the joins. Stream a convolutional model with as much context on each side as its receptive field needs, and cross-fade what is left.
+\end{failure}
+
+\section{Knowing when the user has finished}
+
+\begin{definition}[End-of-turn detection]\label{def:gii:real-time-voice:endpoint}
+\emph{End-of-turn detection}\index{end-of-turn detection} (endpointing) decides when the user has finished speaking and the system may answer. The simplest rule declares the turn over after a fixed silence; better detectors also use the words so far, the pitch and what a turn usually sounds like when it ends.
+\end{definition}
+
+The 800\,ms the cascade waits is a safety margin: people pause inside a turn, to think or to breathe. \texttt{rt.turn} can put a 600-ms pause after the second word.
+
+\omcode{code/generative-media/17-real-time-voice/steps/s05_endpoint.py}{1}{21}{A new file: a silence-based endpoint after 200, 500 and 800\,ms, on 40 fluent turns and 40 with a pause.}\label{lst:gii:real-time-voice:endpoint}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s05_endpoint.txt}{On fluent turns no threshold cuts anyone off, and the wait after the real end is 0.203, 0.503 and 0.803\,s. Turns with a pause are all cut off at 200 and 500\,ms, 40 out of 40, and none at 800\,ms.}
+
+\begin{failure}{wrong}{Tuned on fluent speech, it cuts off every user who pauses}\label{brk:gii:real-time-voice:cutoff}
+On fluent turns a 200-ms threshold looks perfect: no user is cut off and the system waits only 0.203\,s after the end. On turns with a 600-ms pause after the second word, it cuts off all 40, and so does 500\,ms; the system answers half a question. A fixed silence threshold must be longer than the longest pause a user makes inside a turn, here 600\,ms, so 800\,ms it is, and every turn then pays 0.8\,s. Tune the endpoint on turns with pauses, hesitations and slow speakers, and count the cut-offs as well as the delay: a user cut off once learns to speak in a hurry, or to stop using the system.
+\end{failure}
+
+The fixed threshold buys safety with delay. Detectors that look at more than the silence break this trade: a turn that ends on a falling pitch and a complete phrase is probably over after 200\,ms, and one that stops on \emph{and} is not. Exercise~\ref{exo:gii:real-time-voice:6} builds a crude one from what the recogniser has heard.
+
+\section{Interruption}
+
+\begin{definition}[Barge-in]\label{def:gii:real-time-voice:barge-in}
+A \emph{barge-in}\index{barge-in} is the user starting to speak while the system is speaking. A system that supports it listens while it talks and stops its own output, within a short and bounded delay, when it detects the user's speech.
+\end{definition}
+
+The system plays its reply in 10-ms frames and listens to the microphone at the same time. When three frames in a row are louder than $-45$\,\omterm{def:gii:sound-as-data:dbfs}{dBFS}, it stops at the end of the current frame. First, with a headset: the microphone hears only the user.
+
+\omcode{code/generative-media/17-real-time-voice/steps/rt.py}{148}{173}{\texttt{rt}: the system's spoken reply, the \omterm{def:gii:real-time-voice:barge-in}{barge-in} detector (three active frames in a row), and a simulated room between loudspeaker and microphone.}\label{lst:gii:real-time-voice:room}
+\omcode{code/generative-media/17-real-time-voice/steps/s08_barge_in.py}{1}{34}{A new file: 40 users who start talking 0.5 to 1.3\,s into a 2.5-s reply; the stop latency.}\label{lst:gii:real-time-voice:barge-in}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s08_barge_in.txt}{All 40 \omterm{def:gii:real-time-voice:barge-in}{barge-ins} are heard, none before the user spoke. The system stops 49\,ms after the user's first sound on average, 100\,ms at most; a minute of room noise at $-60$\,\omterm{def:gii:sound-as-data:dbfs}{dBFS} triggers nothing.}
+
+Without a headset the microphone also hears the loudspeaker, through the room: \texttt{rt.room} delays the reply by 20\,ms and blurs it with a 30-ms decaying echo. The fix is to subtract the echo: the system knows exactly what it played, so it can learn the room's response and predict what the microphone hears of it. An NLMS filter does this one sample at a time.
+
+\omcode{code/generative-media/17-real-time-voice/steps/s09_echo.py}{1}{30}{A new file: echo cancellation by normalised LMS, with an optional double-talk hold.}\label{lst:gii:real-time-voice:nlms}
+\omcode{code/generative-media/17-real-time-voice/steps/s09_echo.py}{32}{45}{The trials: one reply through the room, with or without a user starting 1\,s in.}\label{lst:gii:real-time-voice:echo}
+\omcode{code/generative-media/17-real-time-voice/steps/s09_echo.py}{46}{72}{\texttt{s09\_echo.py}, continued: 40 replies with no user and 40 with one, with four ways of handling the echo.}\label{lst:gii:real-time-voice:echo-runs}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s09_echo.txt}{With no echo handling, the system interrupts itself on all 40 replies, and no real \omterm{def:gii:real-time-voice:barge-in}{barge-in} is told apart. An NLMS filter that starts from zero each reply still fires on 39 of 40 and hears 5 real \omterm{def:gii:real-time-voice:barge-in}{barge-ins}. Kept from reply to reply, it fires on none but hears only 14 of 40; with a double-talk hold, none and 39 of 40, 33\,ms after the user's first sound.}
+
+\begin{failure}{wrong}{The system hears its own voice and interrupts itself}\label{brk:gii:real-time-voice:echo}
+With no echo handling, the \omterm{def:gii:real-time-voice:barge-in}{barge-in} detector fires on all 40 replies with no user at all: the loudspeaker's sound, 20\,ms later and through the room, is louder than $-45$\,\omterm{def:gii:sound-as-data:dbfs}{dBFS} at the microphone, and the system stops after its first syllable every time. An echo canceller that starts afresh each reply does no better, 39 of 40, because NLMS takes most of a second to learn the room and the detector fires in the first fraction of it. The canceller has to run all the time, and it has to stop learning while the user talks: kept from reply to reply, it learns the user's voice as if it were echo during every \omterm{def:gii:real-time-voice:barge-in}{barge-in}, and the next replies interrupt themselves or miss the user, 14 of 40 heard. A double-talk detector that holds the filter when the microphone is louder than the echo could be brings it to 39 of 40 and no false \omterm{def:gii:real-time-voice:barge-in}{barge-in}.
+\end{failure}
+
+\section{Full duplex}
+
+\begin{definition}[Half-duplex and full-duplex]\label{def:gii:real-time-voice:duplex}
+A \emph{half-duplex}\index{half-duplex} voice system lets one party speak at a time: the turn passes from the user to the system and back, and user speech during the system's turn ends it. A \emph{full-duplex}\index{full-duplex} system listens and speaks at once on two channels, so that both can talk together, as people do with back-channels (\emph{mm}, \emph{yes}) and overlaps, and it decides from what it hears whether to go on, pause or yield.
+\end{definition}
+
+A \omterm{def:gii:real-time-voice:duplex}{half-duplex} system treats every sound from the user as a \omterm{def:gii:real-time-voice:barge-in}{barge-in}. A listener's \emph{mm} is not one: the user means \emph{go on}. A simulator with two channels, the system's playback and the user's microphone, compares the \omterm{def:gii:real-time-voice:duplex}{half-duplex} rule, stop after 30\,ms of user sound, with rules that wait longer before yielding.
+
+\omcode{code/generative-media/17-real-time-voice/steps/s10_full_duplex.py}{1}{25}{A new file: 20 replies during which the user only says \emph{ma}, a back-channel, and 20 during which the user cuts in with a sentence.}\label{lst:gii:real-time-voice:channels}
+\omcode{code/generative-media/17-real-time-voice/steps/s10_full_duplex.py}{27}{45}{The policies: stop after 30, 100, 200 or 300\,ms of user sound; what each does to back-channels, to \omterm{def:gii:real-time-voice:barge-in}{barge-ins}, and how long both talk at once.}\label{lst:gii:real-time-voice:duplex}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s10_full_duplex.txt}{The back-channel lasts 0.26\,s of sound. Stopping after 30, 100 or 200\,ms of user sound, the system stops at every back-channel, 20 of 20; after 300\,ms, at none. Every rule stops at every \omterm{def:gii:real-time-voice:barge-in}{barge-in}: 51\,ms after the user's first sound with the 30-ms rule, 423\,ms with the 300-ms rule. Both talk at once 0.04\,s on average with the first, 0.33\,s with the last.}
+
+Only the 300-ms rule lets the back-channel pass, and only because this \emph{ma} lasts 0.26\,s: it is a rule tuned on one sound. It pays at every \omterm{def:gii:real-time-voice:barge-in}{barge-in}, yielding 423\,ms after the user starts instead of 51 and talking over the user for a third of a second. A longer \emph{mm-hm} would pass for a \omterm{def:gii:real-time-voice:barge-in}{barge-in}, and a short \emph{no} for a back-channel. \Cref{fig:gii:real-time-voice:duplex} shows the two channels.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=3.2cm,font=\footnotesize]
+\node[anchor=east] at (0,1) {system};
+\node[anchor=east] at (0,0) {user};
+\fill[omDef!40] (0,0.8) rectangle (1.6,1.2);
+\fill[omDef!40] (1.75,0.8) rectangle (3.0,1.2);
+\fill[omMeth!50] (0.9,-0.2) rectangle (1.05,0.2);
+\node[above] at (0.975,0.2) {\emph{ma}};
+\fill[omThm!50] (1.5,-0.2) rectangle (2.3,0.2);
+\node[below] at (1.9,-0.2) {barge-in};
+\draw[omThm,thick] (1.6,1.35) -- (1.6,-0.45);
+\node[omThm,right] at (1.6,1.45) {yield};
+\draw[densely dotted] (1.5,1.35) -- (1.5,-0.45);
+\node[align=center] at (1.4,1.65) {both talk};
+\node[align=center] at (0.975,1.65) {goes on};
+\draw[->] (0,-0.75) -- (3.2,-0.75) node[right] {time};
+\end{tikzpicture}
+
+\omcaption{Two channels at once. The user's back-channel \emph{ma} overlaps the system, which goes on; the user's \omterm{def:gii:real-time-voice:barge-in}{barge-in} overlaps it for a moment, and the system yields; then the system speaks again, perhaps to answer the interruption. A \omterm{def:gii:real-time-voice:duplex}{half-duplex} system stops at the \emph{ma} as well. A schematic, not a measurement.}\label{fig:gii:real-time-voice:duplex}
+\end{omfigure}
+
+Rules on the sound alone can only trade back-channels against \omterm{def:gii:real-time-voice:barge-in}{barge-in} delay. A \omterm{def:gii:real-time-voice:duplex}{full-duplex} model learns the trade from conversations: it hears both channels as streams of tokens and generates its own speech token by token, so that going on, pausing and yielding are what it predicts next, from the words and the prosody of both sides. The paper file on Moshi describes one.
+
+\section{What the budget allows}
+
+The whole loop, now on 200 turns with one user in four pausing for 600\,ms inside the turn: the cascade with an 800-ms endpoint, the streaming loop with the same endpoint, and the streaming loop with a 500-ms endpoint.
+
+\omcode{code/generative-media/17-real-time-voice/steps/s11_tail.py}{1}{33}{A new file: one turn's delays, cascade or streaming: streaming leaves only the last chunk, the first four tokens, one word and 40 \omterm{def:gii:neural-vocoders:vocoder}{vocoder} frames after the endpoint.}\label{lst:gii:real-time-voice:tail}
+\omcode{code/generative-media/17-real-time-voice/steps/s11_tail.py}{35}{48}{200 turns each way: the median, the 95th percentile, the cut-offs, and the stages' shares.}\label{lst:gii:real-time-voice:tail-main}
+\omoutput{code/generative-media/17-real-time-voice/outputs/s11_tail.txt}{The cascade: a median of 0.835\,s, a 95th percentile of 0.852\,s, no user cut off, and the endpoint 96.0\,\% of the delay. Streaming with the same endpoint: 0.821 and 0.831\,s, the endpoint 97.7\,\%. With a 500-ms endpoint: 0.518 and 0.531\,s, but 50 of the 200 users cut off. In all three the slowest model is the assistant. Measured on a shared laptop.}
+
+The named result: the streaming loop answers within 0.831\,s at the 95th percentile, and the endpoint wait dominates it, 97.7\,\% of the delay. Streaming saved 21 milliseconds at the 95th percentile, all the compute these small models leave to save. The 500-ms endpoint saves 0.3\,s and cuts off 50 users of 200, every one of the turns with a pause. \Cref{fig:gii:real-time-voice:tail} shows how narrow the distribution is: the wait is fixed and the models are fast. With large models it is the assistant's time to first token, and its tail, that spreads it, as Book~10 measured.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=6cm,ybar interval,xlabel={end of speech to first sound (ms)},ylabel={turns},
+  xmin=800,xmax=870,ymin=0,xtick={800,810,820,830,840,850,860,870},tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,-0.3)},anchor=north,legend columns=2,draw=none},table/col sep=comma]
+\addplot+[hist={bins=14,data min=800,data max=870},fill=omDef!40,draw=omDef] table[y=cascade_ms]{figdata/generative-media/17-real-time-voice/measured_tail.csv};
+\addplot+[hist={bins=14,data min=800,data max=870},fill=omThm!40,draw=omThm,opacity=0.7] table[y=streaming_ms]{figdata/generative-media/17-real-time-voice/measured_tail.csv};
+\legend{cascade,streaming}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The delay of each of the 200 turns, both loops with the 800-ms endpoint, in bins of 5\,ms, from a run of \texttt{bench\_tail.py} apart from \cref{lst:gii:real-time-voice:tail-main}: the cascade from 813 to 863\,ms, with its median at 831; streaming from 805 to 833\,ms, with its median at 819. Both sit just above the 800\,ms the endpoint waits. Measured on a shared laptop, other jobs running.}\label{fig:gii:real-time-voice:tail}
+\end{omfigure}
+
+Against people's usual gap between turns, about 200\,ms in the study of the dated box, this loop is four times slower, and what is left to cut is the wait. Two ways remain, and neither waits for a fixed silence: an endpoint that predicts the end of the turn from the words and the voice, or a \omterm{def:gii:real-time-voice:duplex}{full-duplex} model that has no turns to end.
+
+\begin{dated}{2026-11}{Delays people and standards expect}\label{dat:gii:real-time-voice:numbers}
+In a study of conversations in ten languages, Stivers and colleagues (2009) found that speakers avoid overlapping talk and keep the silence between turns short: across the whole dataset the mean response offset was $+208$\,ms and the overall mode 0\,ms, with language means from $+7$\,ms (Japanese) to $+469$\,ms (Danish). For telephone networks, ITU-T Recommendation G.114 recommends not exceeding a one-way delay of 400\,ms for general network planning, and notes that below 150\,ms most applications experience essentially transparent interactivity. Moshi's authors report a theoretical latency of 160\,ms and 200\,ms in practice. These are the figures as published on the dates in the ledger.
+\end{dated}
+
+\begin{paperfile}{D\'efossez, Mazar\'e, Orsini, Royer, P\'erez, J\'egou, Grave and Zeghidour, 2024, Moshi: a speech-text foundation model for real-time dialogue}\label{pap:gii:real-time-voice:moshi}
+\sfield{The problem} Voice assistants built as cascades of recogniser, language model and synthesiser add up their stages' delays, lose what is not in the words, and, in the authors' words, ``do not take into account overlapping speech, interruptions and interjections''.
+\sfield{The key idea} One model that listens and speaks at once: it models ``its own speech and that of the user into parallel streams'' of audio tokens, which ``allows for the removal of explicit speaker turns'', and predicts the text of its own speech before its audio tokens as an inner monologue.
+\sfield{The derivation} A text language model is extended to audio codec tokens, with one stream for the system and one for the user, generated jointly frame by frame; the model's latency is then that of one frame of tokens rather than a chain of stages.
+\sfield{What actually mattered} Full duplex: back-channels, overlaps and interruptions become things the model predicts rather than rules around it, at a latency of ``160ms, 200ms in practice'', as the abstract states.
+\sfield{What superseded it} Too recent to say on the date in the ledger; chapter~23 builds audio into a language model, the step before a \omterm{def:gii:real-time-voice:duplex}{full-duplex} one.
+\sfield{A small reproduction} Not a model: \cref{lst:gii:real-time-voice:duplex} simulates the two channels with hand-written rules, and shows what a \omterm{def:gii:real-time-voice:duplex}{full-duplex} model must learn to do better: tell a back-channel from a \omterm{def:gii:real-time-voice:barge-in}{barge-in} without waiting 300\,ms.
+\end{paperfile}
+
+\begin{omsources}
+\item A. D\'efossez, L. Mazar\'e, M. Orsini, A. Royer, P. P\'erez, H. J\'egou, E. Grave and N. Zeghidour, ``Moshi: a speech-text foundation model for real-time dialogue'', 2024, arXiv:2410.00037: abstract.
+\item T. Stivers, N.~J. Enfield, P. Brown, C. Englert, M. Hayashi, T. Heinemann, G. Hoymann, F. Rossano, J.~P. de~Ruiter, K.-E. Yoon and S.~C. Levinson, ``Universals and cultural variation in turn-taking in conversation'', PNAS 106(26), 2009: abstract and results.
+\item ITU-T Recommendation G.114 (05/2003), ``One-way transmission time'', section~4; in force with Amendment~2 (11/09).
+\item Every voice of this chapter is made by \texttt{lab.speech}; the room, the echo and the users are simulated.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gii:real-time-voice:1}
+From \cref{lst:gii:real-time-voice:budget}, what share of the cascade's delay is compute? If every model were ten times slower, what would the delay be, and what share would the endpoint then take?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gii:real-time-voice:2}
+In \cref{lst:gii:real-time-voice:chunks}, which configuration comes within 3 points of the whole-utterance WER with the least delay? Why is its lookahead free in the loop of this chapter, and when would it stop being free?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gii:real-time-voice:3}
+In \cref{lst:gii:real-time-voice:endpoint}, users pause for 600\,ms inside a turn. What is the shortest fixed silence threshold that cuts none of them off, and what does every fluent turn then pay? What happens to a user who pauses for 900\,ms?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:real-time-voice:4}
+In \cref{lst:gii:real-time-voice:duplex} the system can only stop or go on. Propose a policy with a third action, lowering its voice or pausing for a moment as soon as the user makes a sound, and decide at 300\,ms whether to yield or resume. What would it do to the back-channel and to the \omterm{def:gii:real-time-voice:barge-in}{barge-in} of the listing, and what does it cost?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:real-time-voice:5}
+Run \texttt{exercises/aec\_taps.py}: the echo canceller of \cref{lst:gii:real-time-voice:echo}, kept and with the hold, with 200, 400 or 800 taps, in a room whose echo lasts 50\,ms. Explain the result from what the filter can represent.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:real-time-voice:6}
+Run \texttt{exercises/smart\_endpoint.py}: after 200\,ms of silence it reads what was said, and ends the turn if it has three words or more; otherwise it waits for 800\,ms. Compare it with the fixed thresholds on the 200 turns of \cref{lst:gii:real-time-voice:tail}. Why does it work here, and why would it not work as it is on real users?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gii:real-time-voice:7}
+The NLMS filter of \cref{lst:gii:real-time-voice:nlms} minimises the squared residual $e_n = m_n - w^\top x_n$, where $x_n$ is the vector of recent played samples. Show that its update is a gradient step on $e_n^2 / 2$ with step size $\mu / \lVert x_n \rVert^2$, and that with $\mu = 1$ it makes the residual for the current sample exactly zero. Then suppose the microphone also hears the user, $m_n = h^\top x_n + u_n$. What does the expected update do to $w$, and why does the double-talk hold help?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gii:real-time-voice:8}
+Write the \omterm{def:gii:real-time-voice:budget}{latency budget} of a voice assistant built from large models, for a target of 500\,ms at the 95th percentile from the end of speech to first sound: an endpoint, a streaming recogniser with a 160-ms chunk, an assistant whose time to first token has a median of 200\,ms and a 95th percentile of 350\,ms, a synthesiser and \omterm{def:gii:neural-vocoders:vocoder}{vocoder} that need 80\,ms for the first word, and 60\,ms of audio path. Does it fit? Which stage would you change first, and how?
+\end{exercise}
+
+\begin{problem}[{Weekend problem --- A second or less}]\label{pb:gii:real-time-voice:1}
+From the budget, the chunk sizes, the endpoints and the 200 turns, find the named result: the 95th percentile of the streaming loop's delay, and the stage that dominates it.
+\begin{enumerate}
+\item What are the four models of the loop, and which chapter or book does each come from (\cref{lst:gii:real-time-voice:rt})?
+\item Why does the assistant answer noise, and why does it not matter here?
+\item How long does one turn of the cascade take from the end of speech to the first sound (\cref{lst:gii:real-time-voice:cascade})?
+\item On 20 turns, what share of the delay is the endpoint, and how long do the four models take together (\cref{lst:gii:real-time-voice:budget})?
+\item What WER does the recogniser reach on whole utterances, and in chunks of 160\,ms (\cref{lst:gii:real-time-voice:streaming})?
+\item Why does chunking hurt this recogniser so much?
+\item Copy the chunk sweep of \cref{lst:gii:real-time-voice:chunks}: WER and expected delay.
+\item Which buys more accuracy for the same delay, bigger chunks or a lookahead?
+\item How long does the first sound take with the whole reply, and with its first word (\cref{lst:gii:real-time-voice:streaming-tts})?
+\item What does synthesising word by word cost that the clock does not show?
+\item What error does vocoding in chunks without overlap make near the joins, and with an overlap of 8 frames (\cref{lst:gii:real-time-voice:vocoder})?
+\item Which silence thresholds cut off users who pause, and what does each wait after a real end (\cref{lst:gii:real-time-voice:endpoint})?
+\item How fast does the system stop when a user with a headset barges in (\cref{lst:gii:real-time-voice:barge-in})?
+\item Without a headset, what happens with no echo handling, with an echo canceller started afresh, kept, and kept with a hold (\cref{lst:gii:real-time-voice:echo})?
+\item Which rule lets a back-channel pass, and what does it cost at \omterm{def:gii:real-time-voice:barge-in}{barge-ins} (\cref{lst:gii:real-time-voice:duplex})?
+\item The cascade on 200 turns: median, 95th percentile, cut-offs, and the endpoint's share (\cref{lst:gii:real-time-voice:tail-main}).
+\item The named result: the streaming loop's 95th percentile, and the stage that dominates it.
+\item How much did streaming save at the 95th percentile, and why so little?
+\item What does a 500-ms endpoint save, and whom does it cut off?
+\item Compare the result with the human gap between turns in the dated box, and name the two ways left to close it.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied, inference}]\label{iq:gii:real-time-voice:1}
+Design the \omterm{def:gii:real-time-voice:budget}{latency budget} of a voice assistant: which stages lie between the end of the user's speech and the first sound of the answer, and how would you measure each?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:gii:real-time-voice:2}
+How should a voice assistant handle the user interrupting it? What must it detect, how fast, and what goes wrong without a headset?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:gii:real-time-voice:3}
+A speech recogniser trained on whole utterances loses a lot of accuracy when served in chunks. Why, and how would you train one meant for streaming?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals}]\label{iq:gii:real-time-voice:4}
+How would you evaluate an end-of-turn detector? Which errors matter, how do you trade them, and on what data?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:gii:real-time-voice:5}
+A voice product's median response delay is fine but users complain. What would you look at, and how would you serve the stages to bring the tail down?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gii:real-time-voice:6}
+Compare a cascade of recogniser, language model and synthesiser with a \omterm{def:gii:real-time-voice:duplex}{full-duplex} speech model: what does each do well, and what does each make hard?
+\end{interviewq}

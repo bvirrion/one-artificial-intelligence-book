@@ -137,7 +137,7 @@ So read every caption against the CSV, and against the function that scores the 
 - The chapter gate checks neither listing ranges nor module names. Run the book gate before declaring a chapter done.
 - `inspect.getsource` reads the file at call time. If you edit a module while a job that imported it still runs, the job's cache stems drift, or it dies with an IndentationError.
 - A run cache keyed on the source of `train()` retrains everything when a helper beside it changes. Keep helpers that change in a separate file.
-- **One build at a time is easy to break.** A `ps | grep latexmk` or `pgrep -f latexmk` waiter matches its own command line. Use `pgrep -f "perl.*[l]atexmk"`.
+- **One build at a time is easy to break.** A `ps | grep latexmk` or `pgrep -f latexmk` waiter matches its own command line, and so does `pgrep -f "perl.*[l]atexmk"` when the same shell command also runs latexmk. Use `pgrep -f "^perl .*latexmk"`, or wait in a separate command.
 - An unquoted here-document (`<<EOF`) turns LaTeX's backtick quotes into command substitution and deletes them. Use `<<'EOF'`.
 
 **Experiments and claims.**
@@ -158,6 +158,44 @@ So read every caption against the CSV, and against the function that scores the 
 
 **Measured outputs.** With four other writers running, the laptop's load was 4–7. Book 16 ch. 1's `s12` timing was captured under that load: recapture such steps on an idle machine at the end of the run.
 
+## What Books 12–15 and 20 taught (2026-11-14 to 11-16)
+
+Run file `sources/BATCH_BOOKS_12-15_20.md`. Four lesson books came in 31 %, 44 %, 38 % and 34 % over their outline pages (556, 644, 659 and 602 against 426, 446, 478 and 448). The extra pages were printed outputs and listings, not extra topics.
+
+**Running and resources.**
+
+- **A step run bare escapes the cap.** The watchdog killed three steps at 4.2–6.6 GB, all run straight from a shell rather than through `capture_output.py` or `systemd-run ... MemoryMax=4G`. A budget or scaling step should count FLOPs and bytes analytically, or on one small layer, and never build the large model.
+- **A writer that waits on a background job can end its turn and sit idle for hours.** Book 12 sat from 01:55 to 08:25. Keep working on the next chapter while a job runs, and check on it between edits.
+- **Never give a server a fixed port in 32768–60999.** That is Linux's range for outgoing connections, so on a busy machine `bind` fails now and then with "Address already in use". This run's whole port plan, 35000–38999, sat inside it. Bind port 0, read `server.server_port`, and give clients a timeout well above the default 2 s.
+- **A training run in a step needs a CPU budget.** Book 13 averaged about 2 h a chapter on its audio part, then about 35 min once each new run was capped at about 10 min of CPU.
+
+**Gates and tests.**
+
+- **The term-link pass breaks quoted-phrase tests:** it wraps defined terms in `\omterm`. Strip `\omterm{id}{text}` to its text inside every prose and solution test, and rerun them after linking.
+- **`tools/gates.sh chapter` does not run `check_steps.py` or the "laptop" caption rule of `check_outputs.py`.** Run `check_steps.py <slug>` and `check_outputs.py --no-run <slug>` at each chapter's end: they take seconds. Every measured output's caption says what it was timed on.
+- **`\omcode{..}{1}{END}` passes the chapter gate but prints nothing.** Give the last line as a number.
+- **pgfplots tick lists written with `...` trip the "drafty" gate.** Write the list out.
+- **One flaky step is found only by a full rerun on a busy machine.** Book 15's ch. 6 server failed once in many runs. The main session's own full `test_code.sh` under load found it.
+- **A module-level `torch.set_default_dtype` leaks across test files.** Set it in an autouse fixture that restores the default.
+- **Running pytest over a whole `code/<slug>` tree** hits import clashes between chapters that reuse module names such as `common`. Run one directory at a time, as `test_code.sh` does.
+
+**Numbers and claims.**
+
+- **A number from one seeded run is one draw.** Book 20's readers found many single-seed figures quoted as general, some at the edge of their spread. Rerun every hook and every quoted simulation on more seeds. Print the spread, or say it is one run.
+- **Two errors can cancel.** Check each estimate on its own, not only the end result.
+- **Quantiles do not add,** neither across pipeline stages nor across items.
+- **A planned failure may not happen at small scale,** such as memorisation of planted duplicates or over-strong guidance. Say so in print rather than staging it, and keep a positive control that shows the detector works.
+
+**Interview books.**
+
+- Fresh expert readers, eight of them in shuffled order, found 111 defects in 655 answers that had passed every gate. The writer confirmed all 111. The common kinds:
+  - single-seed numbers read as general;
+  - stems missing an assumption the answer uses;
+  - `\iqwrong` boxes whose "classic mistake" was not a mistake;
+  - independence errors, such as the two views of one image counted as independent negatives.
+- Batch all readers' findings into one writer stint. Readers took 5–15 minutes each.
+- Interview chapters about books not yet written need their originality and box check rerun once those books land.
+
 ## Still open
 
 See "Open points" in `OUTLINE.md`.
@@ -166,4 +204,4 @@ See "Open points" in `OUTLINE.md`.
 
 User ruling, 2026-11-05. Generate a small sample in the script (seeded, with any defect planted, and say in the text that it is generated), or use our own text, or a super-established teaching table that ships with scikit-learn (iris, wine, breast cancer, diabetes, digits, the bundled sample image `china.jpg`). **No dataset is downloaded.** If a chapter truly can't work that way, list the dataset under "Data to approve" in `PROGRESS.md` with its host and contents and write the chapter on generated data meanwhile; the user rules. Never real people's private messages, e-mails or forum posts, raw web crawls or photographs of people.
 
-**Any dataset download needs the user's manual approval first** (user rule, 2026-11-05). That covers every book and repo, test downloads and probes during planning, mirrors, partial downloads and pretrained weights, and scripts as well as agents. Before fetching, name the dataset, its host and URL, its contents, its licence and why it is needed, then wait for a yes. No answer means no. Agents ask through their report and never decide this themselves. Papers and web pages read for fact-checking are not datasets. Scikit-learn's bundled tables need no download. **Approved so far:** Fashion-MNIST, NIST StRD Longley and Filip (2026-11-05); for Book 19, the Epoch AI "Notable AI Models" CSV and the public Greenhouse and Ashby job-board JSON of five labs, derived tables only (2026-11-13).
+**Any dataset download needs the user's manual approval first** (user rule, 2026-11-05). That covers every book and repo, test downloads and probes during planning, mirrors, partial downloads and pretrained weights, and scripts as well as agents. Before fetching, name the dataset, its host and URL, its contents, its licence and why it is needed, then wait for a yes. No answer means no. Agents ask through their report and never decide this themselves. Papers and web pages read for fact-checking are not datasets. Scikit-learn's bundled tables need no download. **Approved so far:** Fashion-MNIST, NIST StRD Longley and Filip (2026-11-05); for Book 19, the Epoch AI "Notable AI Models" CSV and the public Greenhouse and Ashby job-board JSON of five labs, derived tables only (2026-11-13); for Books 13–15 and 20 (2026-11-14), MovieLens ml-latest-small, QM9 (a derived table of at most 20,000 molecules), about 20 RCSB PDB entries, LJ Speech 1.1 (at most 1 h, derived caches only) and Book 20's local harvest of public interview-question pages (gitignored).

@@ -1,0 +1,311 @@
+\chapter{Project: An End-to-End ML Service}\label{ch:pml:project-an-end-to-end-ml-service}
+
+Chapters 2 to 5 each found a way for a correct model to make wrong decisions: a window that counted the order being scored, a clock set to the wrong time zone, a label read before it was known, a feature redefined under the same name. Each was found by a check written for it. This chapter puts the pieces together into one service and writes, before anything else, one test that every one of those bugs must fail: on a replayed day of real orders, the score the service returns over HTTP must equal, bit for bit, the score the training pipeline computes for the same order.
+
+We build the order-risk service whole, in six stages: a pipeline that turns events into validated features, a model trained on matured labels and registered with its feature versions, a small HTTP service that loads the model by alias and reads the online store, a client that replays a day, a load test, and the mutants: the bugs of chapters 2 to 5 planted one at a time. Everything is \textbf{measured here}, on the generated shop of chapter~1; the timings are of one laptop and say so.
+
+\section{The goal and the acceptance test}\label{sec:pml:project-an-end-to-end-ml-service:goal}
+
+\begin{definition}[Prediction service]\label{def:pml:project-an-end-to-end-ml-service:service}
+A \emph{prediction service}\index{prediction service} is a long-running program that answers requests for a model's predictions one at a time: it receives the request's raw fields, builds the model's features from them and from the stores it reads, calls the model that its registry alias names, and returns the prediction with the version that made it, within a latency budget. It owns the serving path; the training pipeline owns the other.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  box/.style={draw=omDef,fill=omDef!6,rounded corners=2pt,minimum height=0.95cm,align=center,text width=2.3cm},
+  st/.style={draw=omMeth,fill=omMeth!10,rounded corners=2pt,minimum height=0.95cm,align=center,text width=2.3cm},
+  tst/.style={draw=omThm,fill=omThm!8,rounded corners=2pt,minimum height=0.8cm,align=center,text width=3.1cm},
+  arr/.style={-{Stealth[length=2mm]},thick,gray!70}]
+\node[st] (ev) at (0,0) {event log\\(orders, declines)};
+\node[box] (pipe) at (3.2,0) {pipeline\\schema, features};
+\node[box] (train) at (6.4,0) {training\\matured labels};
+\node[st] (reg) at (9.6,0) {registry\\versions, alias};
+\node[st] (fs) at (3.2,-2.0) {feature store\\offline and online};
+\node[box] (svc) at (9.6,-2.0) {prediction\\service (HTTP)};
+\node[box] (cli) at (13.6,-2.0) {checkout\\client};
+\node[st] (log) at (9.6,-3.9) {feature log\\(JSONL)};
+\draw[arr] (ev) -- (pipe); \draw[arr] (pipe) -- (train); \draw[arr] (train) -- (reg);
+\draw[arr] (ev) -- (fs); \draw[arr] (fs) -- node[above,font=\scriptsize]{online read} (svc);
+\draw[arr] (fs.north east) -- node[left,font=\scriptsize,pos=0.4]{as of} (pipe.south east);
+\draw[arr] (reg) -- node[right,font=\scriptsize]{by alias} (svc);
+\draw[arr] (cli.170) -- node[above,font=\scriptsize]{order} (svc.10);
+\draw[arr] (svc.350) -- node[below,font=\scriptsize]{score} (cli.190);
+\draw[arr] (svc) -- (log);
+\node[tst] (t1) at (3.2,-3.9) {\textbf{acceptance}: served\\$=$ batch, p99 $\le$ 50\,ms};
+\node[tst] (t2) at (13.4,-3.9) {\textbf{mutants}: each bug\\of ch.~2--5 turns it red};
+\draw[densely dashed,omThm] (t1) -- (log); \draw[densely dashed,omThm] (t2) -- (cli);
+\end{tikzpicture}\par
+\omcaption{The service of this chapter. The training path (top) and the serving path (middle) read the same event log through the same \omterm{def:pml:data-and-features:featurestore}{feature store}, one as of each order's time and one live. The acceptance test compares what the service logged with what the pipeline computes for the same orders; the mutants are the bugs of chapters 2 to 5, planted one at a time.}\label{fig:pml:project-an-end-to-end-ml-service:service}
+\end{omfigure}
+
+The test comes first. It knows nothing about how the service is built: it posts each order of a day to a URL, and asks three things. Every request is answered; every score equals the score the batch path computes for that order, compared with \texttt{!=}, not within a tolerance; and the 99th-percentile latency (Book~10, chapter~1) is within the shop's budget of 50\,ms. Exercise~\ref{exo:pml:project-an-end-to-end-ml-service:5} measures what a tolerance would let through.
+
+\omcode{code/production-ml/06-project-an-end-to-end-ml-service/steps/s01_acceptance.py}{1}{33}{A new file: the acceptance test, and a first run of it against a port where nothing listens.}\label{lst:pml:project-an-end-to-end-ml-service:acceptance}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s01_acceptance.txt}{The test stops at the first request: nothing listens on port 38060.}
+
+\begin{failure}{crashes}{The test before the service}\label{brk:pml:project-an-end-to-end-ml-service:first}
+\textbf{Symptom.} \texttt{ACCEPTANCE FAILED: no service at http://127.0.0.1:38060 ([Errno 111] Connection refused)}. \textbf{Cause.} There is no service yet; this is the point. A test that has never failed has not been shown to test anything. \textbf{Fix.} None now: the rest of the chapter makes this test pass, and then makes it fail again on purpose, once per planted bug.
+\end{failure}
+
+The test turns a refused connection into a stated failure, not a traceback, and it is the same function in every later step. What it compares with is the batch score: the pipeline's features for the order, as of its timestamp, through the model the service claims to be serving. If the two paths agree on a day of real orders, every bug that makes them disagree on that day is excluded; nothing more is promised, and the last section says what is left.
+
+\section{Stage 1: the pipeline}\label{sec:pml:project-an-end-to-end-ml-service:pipeline}
+
+The pipeline reads the event log of chapter~2 into a \omterm{def:pml:data-and-features:featurestore}{feature store} with two views: the card's orders in the last 24 hours and its declined attempts in the last hour. It validates the orders against a schema learned from the history before day~210, as chapter~4 did, with the one reviewed rule that an age is never negative, and builds the feature table with \texttt{batch\_features}: the checkout columns, the shop's local hour by the one function both paths call (chapter~3), and the views as of each order.
+
+\omcodes{code/production-ml/06-project-an-end-to-end-ml-service/steps/s02_pipeline.py}{5-7,34-55}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:acceptance}: import the store, the service module's batch path and the shop, and replace the last lines: the store with two views, the schema, the rows that break it, and the feature table.}\label{lst:pml:project-an-end-to-end-ml-service:pipeline}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s02_pipeline.txt}{56 orders before day~210 break the schema and none on day~270; the first three orders of day~270 with their 13 features.}
+
+The 56 rows are chapter~4's negative account ages and card ages, which the generated shop produces for a few orders (a defect of the generator recorded in chapter~4, kept so that the schema has something to catch). The table is what the model will see; every column of it is computed by a function the service also calls, except the views, which the service reads from the online side of the same store.
+
+\section{Stage 2: training and registration}\label{sec:pml:project-an-end-to-end-ml-service:train}
+
+Production starts on day~270. On that day the chargebacks known are those filed by then, so the labels are \texttt{labels\_known\_at(270)}, and chapter~4's \omterm{def:pml:labels-and-data-quality:maturity}{label maturity} decides what to train on: orders before day~180, at least 90 days old, with the schema's bad rows dropped. The threshold is chosen on days 180 to 209 with chapter~1's costs. The manifest of chapter~5 records the weights, the feature versions, the columns in order, the training days and the day the labels were read.
+
+\omcodes{code/production-ml/06-project-an-end-to-end-ml-service/steps/s03_train.py}{1-1,5-5,8-8,10-10,55-81}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:pipeline}: import \texttt{hashlib}, LightGBM, the registry and the AUC, and add the matured labels, the time split, the model, the threshold, the manifest, and the registration with a promotion that checks the feature versions.}\label{lst:pml:project-an-end-to-end-ml-service:train}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s03_train.txt}{52 rows dropped, 118\,067 orders trained on; version~1 has a validation AUC of 0.908, costs \$502 per 1\,000 orders, and blocks above 0.26. Production points at it.}
+
+The promotion goes through \texttt{Registry.promote}, which refuses a model whose feature versions the store does not serve (chapter~5, \cref{lst:pml:deploying-models:refuse}); this store serves version~1 of both views. Version~1 of this chapter is not chapter~5's version~1: it is trained on fewer days, with matured labels and a second view, and its numbers are not comparable with chapter~5's.
+
+\section{Stage 3: the service}\label{sec:pml:project-an-end-to-end-ml-service:service}
+
+The service lives in \texttt{lab/shopservice.py}, a module of the lab written in this chapter: chapter~13 attacks it with drift and chapter~28 extends it. Its \texttt{ScoringService} loads the model that an alias points at, builds one order's features, and scores it. The feature function is the serving twin of \texttt{batch\_features}: the same checkout columns, the same \texttt{hour\_local}, and each view read from the online store at the order's own timestamp.
+
+\omcode{code/lab/shopservice.py}{130}{141}{The serving path's features for one order, in \texttt{lab/shopservice.py}: the checkout columns, the shop's hour, and each view read online; \texttt{fault} plants the bugs of chapters 2 and 3 for the mutants of \cref{sec:pml:project-an-end-to-end-ml-service:mutants}.}\label{lst:pml:project-an-end-to-end-ml-service:features}
+
+The two \texttt{fault} branches are there for this chapter's tests and nowhere else: \texttt{utc\_hour} reads the hour from a clock set to UTC, the server clock of chapter~3, and \texttt{leaky\_window} reads the store one second after the order, so that the window counts the order being scored, chapter~2's inclusive window. A service built without them would be the same code, a few lines shorter.
+
+\omcode{code/lab/shopservice.py}{156}{168}{Scoring, in \texttt{lab/shopservice.py}: the model's probability, the decision at the manifest's threshold, the version, and one line of the feature log per request.}\label{lst:pml:project-an-end-to-end-ml-service:score}
+
+Every answer carries the version that made it, and every request leaves a line in the feature log (chapter~3): the order, the version, the score and every feature exactly as the model saw it. The log is what the acceptance test can be run against after the fact, and what chapter~8 monitors.
+
+\omcode{code/lab/shopservice.py}{191}{198}{The request handler's POST, in \texttt{lab/shopservice.py}: a request that breaks the schema gets a 422 and the list of its breaches; any other request is scored.}\label{lst:pml:project-an-end-to-end-ml-service:post}
+
+The service speaks JSON over HTTP with Python's standard library, which is enough to read every part of the path and is not a production server; the box below says what its documentation promises. We start it in a background thread on port~0, which asks the operating system for any free port: a fixed number such as 38060 lies, on Linux, in the range the system hands out to outgoing connections, so on a busy machine another program's connection can hold it and the server fails to start, one run in many. Then we check its health and send it one order.
+
+\omcodes{code/production-ml/06-project-an-end-to-end-ml-service/steps/s04_service.py}{4-4,9-19,88-97}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:train}: import \texttt{Path} and the service's pieces, and replace the last lines: start the service with a fresh feature log, ask for its health, and score the first order of day~270.}\label{lst:pml:project-an-end-to-end-ml-service:start}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s04_service.txt}{The service is up and serves version~1; the first order of day~270 scores 0.0031 and is not blocked.}
+
+\begin{dated}{2026-11}{What the standard library's server and client promise}\label{dat:pml:project-an-end-to-end-ml-service:stdlib}
+The Python documentation opens its page on \texttt{http.server} with a warning: ``\texttt{http.server} is not recommended for production. It only implements basic security checks.'' Its \texttt{ThreadingHTTPServer} ``is identical to HTTPServer but uses threads to handle requests''. On the client side, \texttt{urllib.request.urlopen} takes an optional timeout that ``specifies a timeout in seconds for blocking operations like the connection attempt (if not specified, the global default timeout setting will be used)'', and the \texttt{socket} module's default is \texttt{None}, which ``indicates that new socket objects have no timeout''. Quoted as stated on the Python~3 documentation pages read in November 2026; not reproduced here.
+\end{dated}
+
+\section{Stage 4: parity and contract tests}\label{sec:pml:project-an-end-to-end-ml-service:parity}
+
+A checkout sends one request per order, as the orders arrive. The client replays day~270 in order of time, all 721 orders, and the service logs each.
+
+\omcodes{code/production-ml/06-project-an-end-to-end-ml-service/steps/s05_client.py}{9-18,88-99}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:start}: drop \texttt{get} from the imports, and replace the last lines: replay the 721 orders of day~270 against the service and read back the feature log.}\label{lst:pml:project-an-end-to-end-ml-service:client}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s05_client.txt}{721 orders scored by version~1, 9 of them blocked; the feature log has one line per order.}
+
+Nine blocks in 721 orders is 1.25\,\%, about what the validation month predicted. That is the kind of check a dashboard makes, and it says little: the next service passes it too. The serving store of a real system is refreshed by a job, not updated by every event, and our store can be told to refresh hourly. We serve from such a store, ask the service whether it is healthy, and run the acceptance test.
+
+\omcodes{code/production-ml/06-project-an-end-to-end-ml-service/steps/s06_stale.py}{9-19,89-105}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:client}: import \texttt{get} again, and replace the last lines: compute the batch scores, serve from a store refreshed every hour, check health, and run the acceptance test.}\label{lst:pml:project-an-end-to-end-ml-service:stale}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s06_stale.txt}{The service is healthy and fails acceptance on 25 orders. The second failure is a fraud the batch path scores at 0.711 and the service at 0.0108.}
+
+\begin{failure}{wrong}{A healthy service scoring from a stale store}\label{brk:pml:project-an-end-to-end-ml-service:stale}
+\textbf{Symptom.} \texttt{/health} answers \texttt{ok}, every request gets a 200 and a score, the block rate looks normal, and 25 of 721 scores differ from the batch path's. Order 183\,360, a fraud on a taken-over account, scores 0.711 in batch and 0.0108 served, below the threshold of 0.26, so it passes. \textbf{Cause.} The online store publishes its views once an hour. A card that ordered or was declined since the last refresh is read as it was at the top of the hour; the burst of declines that gave this fraud away had not been published. \textbf{Fix.} Serve from a store that is fresh to the second (\cref{lst:pml:project-an-end-to-end-ml-service:parity}), or train on what the store will serve; and test parity, not health: a health check asks whether the process answers, not whether its answers are the pipeline's.
+\end{failure}
+
+Only 25 orders differ because only orders whose card had an event earlier in the same hour can differ; for the other 696, the hourly snapshot is already exact. Exercise~\ref{exo:pml:project-an-end-to-end-ml-service:2} counts the decisions it changed. We go back to the store the pipeline used, which serves events to the second, and run the same test.
+
+\omcodes{code/production-ml/06-project-an-end-to-end-ml-service/steps/s07_parity.py}{88-99}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:client}, not from the previous listing: compute the batch scores, and replace the last lines: serve from the fresh store and run the acceptance test.}\label{lst:pml:project-an-end-to-end-ml-service:parity}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s07_parity.txt}{Served equals batch on all 721 orders: the acceptance test passes.}
+
+This is the \omterm{def:pml:training-serving-skew:parity}{feature parity check} of chapter~3, run through the service's front door instead of inside one process: the request is serialised to JSON and back, the order's fields arrive as the checkout sends them, and the store is read as the service reads it. Bit-equality holds because both paths call the same functions on the same values, and LightGBM gives the same result for the same row whether it is alone or in a table. If it did not, the test would say so on the first order, which is better than a tolerance that would say nothing.
+
+\section{Stage 5: under load}\label{sec:pml:project-an-end-to-end-ml-service:load}
+
+A service that answers is not yet a service that answers in time. Before measuring its latency, we look at the client's side of a slow answer. A checkout calls the service and waits; if the service stops answering, how long does the checkout wait? We point the client at a socket that accepts connections and never replies.
+
+\omcodes{code/production-ml/06-project-an-end-to-end-ml-service/steps/s08_timeout.py}{2-3,11-18,93-112}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:parity}: import \texttt{socket} and \texttt{threading}, drop the service from the imports, and replace the last lines: call a silent server once without a timeout, in a thread we stop watching after 3 seconds, and once with a timeout of one second.}\label{lst:pml:project-an-end-to-end-ml-service:timeout}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s08_timeout.txt}{Without a timeout the call is still waiting after 3 seconds; with a timeout of one second it raises \texttt{TimeoutError}.}
+
+\begin{failure}{hangs}{A client with no timeout}\label{brk:pml:project-an-end-to-end-ml-service:timeout}
+\textbf{Symptom.} The checkout hangs on the scoring call; nothing is logged, nothing fails. In the step, the thread is still waiting when we stop watching it after 3 seconds. \textbf{Cause.} \texttt{urlopen} without a timeout falls back to the socket module's default, which is no timeout at all (box above): a service that accepted the connection and then stopped is waited for forever. \textbf{Fix.} Every call across a network gets a timeout shorter than the caller's own budget, and the caller decides what to do when it fires. \texttt{lab.shopservice.post} defaults to 2 seconds; exercise~\ref{exo:pml:project-an-end-to-end-ml-service:6} prices failing open and failing closed.
+\end{failure}
+
+Now the latency. An open-loop load test (Book~10, chapter~9) sends requests at random times at a fixed average rate, whether or not earlier ones have been answered, as checkouts do; a closed loop that waits for each answer before sending the next would hide the queue. We run three rates on this laptop, 400 requests each, with the client in the same process as the server.
+
+\omcodes{code/production-ml/06-project-an-end-to-end-ml-service/steps/s09_load.py}{2-2,94-118}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:parity}: import \texttt{threading}, and replace the last lines: serve, and at 10, 40 and 80 requests a second send 400 orders at random times, each in its own thread, timing each from its scheduled arrival.}\label{lst:pml:project-an-end-to-end-ml-service:load}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s09_load.txt}{On this laptop, one run: p99 of 19.7\,ms at 10 requests a second, 32.1\,ms at 40 and 1\,100.9\,ms at 80; no request timed out.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=11cm,height=5.6cm,xmin=0,xmax=85,ymin=4,ymax=2000,
+  xtick={10,20,40,60,70,80},ytick={5,10,20,50,100,1000},yticklabels={5,10,20,50,100,1\,000},
+  xlabel={requests per second (open loop)},ylabel={latency (ms)},grid=major,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,-0.3)},anchor=north,fill=white,legend columns=4,
+    /tikz/every even column/.append style={column sep=0.35cm}},
+  table/col sep=comma]
+\addplot[omMeth,thick,mark=*,mark size=1.3pt] table[x=rate,y=p50_ms]{figdata/production-ml/06-project-an-end-to-end-ml-service/measured_load.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.3pt] table[x=rate,y=p90_ms]{figdata/production-ml/06-project-an-end-to-end-ml-service/measured_load.csv};
+\addplot[omThm,thick,mark=triangle*,mark size=1.6pt] table[x=rate,y=p99_ms]{figdata/production-ml/06-project-an-end-to-end-ml-service/measured_load.csv};
+\addplot[gray,dashed,thick,domain=0:85] {50};
+\legend{p50,p90,p99,budget 50\,ms}
+\end{semilogyaxis}
+\end{tikzpicture}\par
+\omcaption{Latency percentiles of the service on this laptop under open-loop load, 1\,000 requests per rate, measured once by \texttt{figures/bench\_latency.py} (a separate run from \cref{lst:pml:project-an-end-to-end-ml-service:load}). The median barely moves until 70 requests a second; the 99th percentile crosses the budget near 60 and is above a second at 80. Data: \texttt{measured\_load.csv}, MEASURED, laptop.}\label{fig:pml:project-an-end-to-end-ml-service:load}
+\end{omfigure}
+
+The median hides the queue and the tail shows it. One request takes about 6\,ms when it is alone; at 80 a second the arrivals come every 12.5\,ms on average, and since they come at random, bursts arrive faster than the server can drain them. The server and the client share one Python process and one core here, so the service is slower under load than its one-request time predicts; exercise~\ref{exo:pml:project-an-end-to-end-ml-service:8} compares the measurement with the simplest queue model. At the shop's own traffic none of this binds: its busiest hour has 153 orders, one every 24 seconds. The weekend problem turns the measurements into the largest model the budget allows.
+
+\section{Stage 6: the mutants}\label{sec:pml:project-an-end-to-end-ml-service:mutants}
+
+A passing test is evidence only if it would have failed. Book~8, chapter~24 called this fault injection; here the faults are the specific bugs of the four chapters before, planted into the service or its inputs one at a time, each with the rest of the system correct. The time-zone and window bugs are the service's \texttt{fault} switches. The feature version is chapter~5's: a store that serves \texttt{card\_orders\_24h} counting every card event, under version~2. The unit change is chapter~4's: the checkout sends amounts in cents.
+
+\omcode{code/production-ml/06-project-an-end-to-end-ml-service/steps/s10_mutants.py}{93}{110}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:parity}: replace the last lines: build the store with the redefined view and the orders in cents, and run the acceptance test against each of the four mutants in turn.}\label{lst:pml:project-an-end-to-end-ml-service:mutants}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s10_mutants.txt}{All four mutants fail: the time zone on 711 orders, the leaky window on 720, the feature version on all 721, and the cents on all 721, the first with a 422 from the schema.}
+
+\begin{omfigure}
+\centering\small
+\begin{tabular}{@{}llrl@{}}
+\toprule
+mutant (chapter) & what changes & orders failed & what catches it\\
+\midrule
+time zone (3) & the hour from a UTC clock & 711 of 721 & parity\\
+leaky window (2) & the order counts itself & 720 of 721 & parity\\
+feature version (5) & a view counts every card event & 721 of 721 & parity; promotion check\\
+amounts in cents (4) & \texttt{amount} $\times 100$ & 721 of 721 & schema (673, a 422); parity (48)\\
+stale store (6) & views published hourly & 25 of 721 & parity only\\
+no client timeout (6) & a silent service & --- & the caller's timeout\\
+\bottomrule
+\end{tabular}\par
+\omcaption{The mutants of \cref{lst:pml:project-an-end-to-end-ml-service:mutants} and the failures of \cref{lst:pml:project-an-end-to-end-ml-service:stale,lst:pml:project-an-end-to-end-ml-service:timeout}, with the test that catches each. Parity catches every bug that changes a feature; the schema catches the unit change on the 673 orders whose amount in cents falls outside the range seen in training (exercise~\ref{exo:pml:project-an-end-to-end-ml-service:4}); only the timeout bounds a service that stops.}\label{fig:pml:project-an-end-to-end-ml-service:mutants}
+\end{omfigure}
+
+The counts are as informative as the verdicts. A UTC clock moves every order's hour by five, yet 10 orders score the same, because the trees do not split on the hour at the values those orders have. The leaky window adds one to every count; one order's score does not change. A test that sampled ten orders would have caught all four mutants here, but the stale store failed on 25 of 721, and a sample of ten would miss it about seven times in ten. The cents never reach the model on 673 orders: the schema answers 422 first, which is the best way to fail, loudly and before a decision.
+
+With the mutants reverted, the service is the one of \cref{lst:pml:project-an-end-to-end-ml-service:parity}. The last step runs it once more and prints a fingerprint of the run (Book~6, chapter~13): the hash of every score it served, next to the model's.
+
+\omcodes{code/production-ml/06-project-an-end-to-end-ml-service/steps/s11_green.py}{2-2,95-103}{Grows from \cref{lst:pml:project-an-end-to-end-ml-service:parity}: import \texttt{json}, and replace the last lines: run the acceptance test on the clean service and fingerprint the served scores.}\label{lst:pml:project-an-end-to-end-ml-service:green}
+\omoutput{code/production-ml/06-project-an-end-to-end-ml-service/outputs/s11_green.txt}{The acceptance test passes; the run's fingerprint and the model's, over 721 served scores.}
+
+Two runs with the same fingerprint served the same scores to the same orders. When a later chapter changes the service, a different fingerprint says that something changed before anyone asks what.
+
+\section{What this does not prove}\label{sec:pml:project-an-end-to-end-ml-service:limits}
+
+The acceptance test proves one thing: on day~270, for these 721 orders, the service computes what the pipeline computes, fast enough, on this laptop. It does not prove that what the pipeline computes is right: a model trained on the wrong labels passes it, and so does a model that is good on average and harmful to one region. Chapter~4 checks the labels and chapter~12 the slices.
+
+It does not prove that tomorrow will pass. A replayed day contains the bugs that day happens to trigger; a daylight-saving change, a new category, a card with ten thousand orders would each need their own day. Exercise~\ref{exo:pml:project-an-end-to-end-ml-service:7} shows that random orders, the property-based tests of Book~8, chapter~24, catch the time-zone bug on every order and the leaky window on none, because a random order never sits in the event log at its own timestamp. Replay and random inputs find different bugs, and a service needs both.
+
+It does not say what happens under real traffic: the service is one process with a standard-library server and no authentication, the clients run beside it, and the timings are of one laptop. It does not watch the service once it runs; chapter~8 does. And the labels that would say whether version~1's decisions were good arrive over the next 60 days, after the test has passed.
+
+\begin{omsources}
+\item Python documentation, ``http.server --- HTTP servers'', \texttt{docs.python.org/\allowbreak 3/\allowbreak library/\allowbreak http.server.html}, accessed 2026-11-15.
+\item Python documentation, ``urllib.request --- Extensible library for opening URLs'', \texttt{docs.python.org/\allowbreak 3/\allowbreak library/\allowbreak urllib.request.html}, accessed 2026-11-15.
+\item Python documentation, ``socket --- Low-level networking interface'', \texttt{docs.python.org/\allowbreak 3/\allowbreak library/\allowbreak socket.html}, accessed 2026-11-15.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:project-an-end-to-end-ml-service:1}
+From \cref{lst:pml:project-an-end-to-end-ml-service:train,lst:pml:project-an-end-to-end-ml-service:client}: at the validation cost of \$502 per 1\,000 orders, what should day~270's 721 orders cost? The service blocked 9 of them: what share is that, and why can you not yet say whether those were the right nine? When will you be able to?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:project-an-end-to-end-ml-service:2}
+In \cref{lst:pml:project-an-end-to-end-ml-service:stale}, 25 of 721 served scores differed. Which orders can differ when the views are published hourly, and which cannot? The second failure was a fraud of \$75.49 that the batch path would have blocked: what did passing it cost with chapter~1's costs? What would \texttt{/health} have to report for the failure to show there, and why would that still not replace the parity test?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:project-an-end-to-end-ml-service:3}
+In \cref{lst:pml:project-an-end-to-end-ml-service:mutants}, the time-zone mutant failed on 711 orders, not 721, and the leaky window on 720. Explain both from how a tree ensemble uses a feature. Would an acceptance test that compared only the block decisions have caught each mutant? Use the counts of exercise~\ref{exo:pml:project-an-end-to-end-ml-service:5}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:project-an-end-to-end-ml-service:4}
+\texttt{exercises/cents\_no\_schema.py} sends day~270 in cents to a service without a schema, and to one with it. How many orders does each block or reject? How many amounts in cents still fall inside the schema's range, and what does the parity test say about those? What would have happened on a day of only small orders?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:project-an-end-to-end-ml-service:5}
+\texttt{exercises/tolerance.py} scores day~270 with each mutant and with the stale store, and prints the largest and the median gap to the batch score, the block decisions changed, and the orders over four tolerances. Which bugs would an acceptance test with a tolerance of $10^{-3}$ still catch, and on how many orders? Which would a test of decisions only catch? Argue for exact equality, and say when it is the wrong test.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:project-an-end-to-end-ml-service:6}
+\texttt{exercises/timeouts.py} assumes that one call in a hundred times out on the test days and compares what the checkout can do then: pass the order (fail open), block it (fail closed), or apply a fallback rule. Which is cheapest with chapter~1's costs, and by how much per 1\,000 orders? Why might a fraud team still refuse to fail open?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:project-an-end-to-end-ml-service:7}
+\texttt{exercises/property\_test.py} draws 500 random orders inside the schema, at random times and on real cards, and compares the served score with the batch score for the clean service and the two planted faults. Which fault does it catch, and on how many orders? Explain why it misses the other, and design a generator of random orders that would catch it.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:project-an-end-to-end-ml-service:8}
+\texttt{exercises/queue\_model.py} reads the measured mean time of one request and the load measurements of \cref{fig:pml:project-an-end-to-end-ml-service:load}, and compares the measured p99 with an M/M/1 queue, whose time in the system is exponential with rate $\mu - \lambda$. At what rate does the model put the p99 at 50\,ms? Where does it overestimate the measurement, where does it underestimate it, and why in each case?
+\end{exercise}
+
+\section{Problem: The latency budget}
+
+\begin{problem}[{Weekend problem --- The latency budget}]\label{pb:pml:project-an-end-to-end-ml-service:1}
+The service must answer within 50\,ms at the 99th percentile. How much of that may the model spend? \texttt{figures/bench\_latency.py} measured, on this laptop, the parts of one request alone, the cost of one prediction for LightGBM models of 7, 31 and 127 leaves and up to 2\,000 trees, and the load test of \cref{fig:pml:project-an-end-to-end-ml-service:load}; \texttt{exercises/latency\_budget.py} reads the three tables. \Cref{fig:pml:project-an-end-to-end-ml-service:model} draws the model's cost against its size, measured in node visits: the sum over the trees of the mean depth of their leaves, the comparisons one prediction makes.
+
+\medskip\noindent\textbf{Part I --- Where the time goes.}
+\begin{enumerate}
+\item Read the median and the p99 of each part. Which part is the largest, and which is smallest? Is it the model?
+\item The three parts do not add up to the whole request. What is the rest, from \cref{lst:pml:project-an-end-to-end-ml-service:post}?
+\item Reading the two views from the store takes microseconds, and building the one-row feature frame around them takes over a millisecond. What is the frame doing, and how would you remove it?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- What a tree costs.}
+\begin{enumerate}[resume]
+\item For each number of leaves, the script fits the one-row median cost as a fixed part plus a cost per node visit. Read both. Why is the fixed part almost the same for every model?
+\item The batch column times all 721 orders in one call. Compare its cost per node visit with the one-row slope. Why is a visit cheaper in a batch?
+\item From the room left under the budget by the whole request at its p99, the script computes the largest model the budget would hold. Read it, and say how far it extrapolates beyond what was measured.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The peak.}
+\begin{enumerate}[resume]
+\item The script counts the shop's busiest hour and busiest minute. What is the utilisation of the service then?
+\item The M/M/1 model puts the p99 of an idle service at $\ln 100$ times the mean service time. Compare with the measured idle p99 and explain the gap.
+\item At what measured rate does the queue, not the model, break the budget? Compare it with the shop's peak.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The latency budget.}
+\begin{enumerate}[resume]
+\item A server core is perhaps two to three times faster than this laptop's for the model, and the same for Python's overhead. Which way does the largest model move on a server, and does the answer to the previous question move with it?
+\item Name two changes that would let a much larger model fit, one in the service and one in how it is called.
+\item State \emph{the latency budget} as a result: the largest model, in node visits, that keeps the p99 under the budget at the peak rate, as a function of the budget, the p99 of everything else, the cost per node visit and the queue; give its value here, and say which term decides it at the shop's traffic and which at 80 requests a second.
+\end{enumerate}
+\end{problem}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.4cm,xmin=0,xmax=15500,ymin=0,ymax=3.2,
+  xlabel={node visits per prediction},ylabel={one-row median (ms)},grid=major,grid style={gray!20},
+  scaled x ticks=false,xtick={0,4000,8000,12000},
+  xticklabels={0,4\,000,8\,000,12\,000},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,-0.3)},anchor=north,fill=white,legend columns=3,
+    /tikz/every even column/.append style={column sep=0.4cm}},
+  table/col sep=comma]
+\addplot[omMeth,thick,mark=*,mark size=1.3pt,restrict expr to domain={\thisrow{leaves}}{7:7}] table[x=node_visits,y=p50_ms]{figdata/production-ml/06-project-an-end-to-end-ml-service/measured_model.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.3pt,restrict expr to domain={\thisrow{leaves}}{31:31}] table[x=node_visits,y=p50_ms]{figdata/production-ml/06-project-an-end-to-end-ml-service/measured_model.csv};
+\addplot[omThm,thick,mark=triangle*,mark size=1.6pt,restrict expr to domain={\thisrow{leaves}}{127:127}] table[x=node_visits,y=p50_ms]{figdata/production-ml/06-project-an-end-to-end-ml-service/measured_model.csv};
+\legend{7 leaves,31 leaves,127 leaves}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{The median time of one LightGBM prediction on a one-row frame, against the model's size in node visits, for 50 to 2\,000 trees of 7, 31 and 127 leaves. Almost all of it is a fixed cost of about 1.6\,ms that does not depend on the trees. Data: \texttt{measured\_model.csv} from \texttt{figures/bench\_latency.py}, MEASURED, laptop.}\label{fig:pml:project-an-end-to-end-ml-service:model}
+\end{omfigure}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied, infra}]\label{iq:pml:project-an-end-to-end-ml-service:1}
+What would you test before launching a model behind an HTTP service?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:project-an-end-to-end-ml-service:2}
+Your service's health check is green and its block rate is normal. Can its scores still be wrong? How would you know?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, infra}]\label{iq:pml:project-an-end-to-end-ml-service:3}
+Design the online scoring service for a fraud model at checkout: what it reads, what it returns, what it logs, and what it does when a dependency is slow.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:pml:project-an-end-to-end-ml-service:4}
+Your p50 latency is 8\,ms and your p99 is a second. What is happening, and what do you measure first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, evals}]\label{iq:pml:project-an-end-to-end-ml-service:5}
+Why compare served and batch scores exactly rather than within a tolerance? When is a tolerance right?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, infra}]\label{iq:pml:project-an-end-to-end-ml-service:6}
+How do you know that your test suite would catch a \omterm{def:pml:training-serving-skew:skew}{training-serving skew} you have not thought of yet?
+\end{interviewq}

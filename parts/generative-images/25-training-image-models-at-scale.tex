@@ -1,0 +1,230 @@
+\chapter{Training Image Models at Scale}\label{ch:gi:training-image-models-at-scale}
+
+The models of this book trained for minutes on one processor. The models people use train for weeks on thousands of accelerators, on billions of captioned images, and a handful of practices separate a run that works at that size from one that wastes it: averaging the weights, training at low resolution first, cleaning the captions, removing duplicates, and making the run reproducible and resumable. Each can be measured at the small size of this book, on Fashion-MNIST at $16 \times 16$, with the classifier's Frechet distance of \cref{ch:gi:measuring-image-models} as the yardstick: the measurements tell which practices pay at once and which pay only at scale.
+
+\section{What changes with scale}\label{sec:gi:training-image-models-at-scale:what}
+
+Three things change. Compute stops being free, so a better use of the same compute (a resolution schedule, an average of weights) is worth more than a longer run. Data stops being curated by hand: LAION-5B, a public dataset of the kind such models were trained on, holds ``5.85 billion CLIP-filtered image-text pairs, of which 2.32B contain English language'', with captions written by whoever posted the image. And a run outlives the processes that run it, so it must survive restarts and spread over many workers without changing its result.
+
+Every run in this chapter shares one network, a \omterm{def:gi:u-nets-and-diffusion-transformers:unet}{U-Net} of base width 16 (\cref{ch:gi:u-nets-and-diffusion-transformers}), one \omterm{def:gi:denoising-diffusion:forward}{noise schedule} (the rescaled schedule of \cref{ch:gi:project-from-points-to-small-images}, 100 steps, $v$ target), batches of 128, and one training loop that keeps the raw weights and several averages of them, saved every 500 steps.
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s01_ema.py}{1}{30}{The data at $16 \times 16$ and the network. A new file.}\label{lst:gi:training-image-models-at-scale:setup}
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s01_ema.py}{32}{61}{One training loop for the chapter: the raw weights and an EMA per half-life, saved every 500 steps and cached. Continues \cref{lst:gi:training-image-models-at-scale:setup}.}\label{lst:gi:training-image-models-at-scale:train}
+
+\section{Averaging weights}\label{sec:gi:training-image-models-at-scale:ema}
+
+\begin{definition}[EMA model]\label{def:gi:training-image-models-at-scale:ema}
+The \emph{EMA model} of a training run is a copy of the network whose weights follow the trained ones by an exponential moving average, $\bar w \leftarrow \beta\,\bar w + (1 - \beta)\,w$ after every optimiser step. It is never trained itself; samples are drawn from it instead of from the raw weights.
+\end{definition}
+
+\begin{definition}[EMA half-life]\label{def:gi:training-image-models-at-scale:halflife}
+The \emph{EMA half-life} is the number of steps after which a weight's contribution to the average has halved: $h = \ln 2 / \ln(1/\beta)$, so $\beta = 2^{-1/h}$. A half-life of 100 steps is $\beta = 0.99309$.
+\end{definition}
+
+The raw weights at any step carry the noise of the last few minibatches; the average keeps their common direction and cancels much of the noise. A half-life too short keeps the noise; one too long keeps old, worse weights. Karras and his co-authors made the choice cheap with ``a method for setting the exponential moving average (EMA) parameters post-hoc'', after the run; here five averages are simply kept side by side.
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s01_ema.py}{64}{90}{Sampling, the Frechet distance through the same $16 \times 16$ bottleneck, and one run scored with its raw weights and four averages. Continues \cref{lst:gi:training-image-models-at-scale:train}.}\label{lst:gi:training-image-models-at-scale:ema}
+\omoutput{code/generative-images/25-training-image-models-at-scale/outputs/s01_ema.txt}{Averages with half-lives of 25 and 100 steps take the distance from 58.7 to 51.6 and 51.8; 400 steps is slightly worse than the raw weights, and 1\,600 steps is far worse, 341.7. Real images \omterm{def:gi:score-matching:score}{score} 1.1 at this sample count.}
+
+The two short averages buy 7 points for no compute at all: five copies of a 130\,000-parameter network in memory and one update each per step. The long one shows the other side. \texttt{lab.gentrain.EMA} starts from the initial weights, and after 3\,000 steps an average with a half-life of 1\,600 still gives them a weight of $2^{-3000/1600} = 0.27$ (\cref{exo:gi:training-image-models-at-scale:1}): it averages a trained network with an untrained one. A common remedy is to warm the decay up from 0; a half-life should be a small fraction of the run, and the only way to know which one is to \omterm{def:gi:score-matching:score}{score} several, which is what Karras and his co-authors made cheap.
+
+\begin{failure}{wrong}{An EMA with its decay inverted}\label{brk:gi:training-image-models-at-scale:inverted}
+Writing the update as $\bar w \leftarrow (1 - \beta)\,\bar w + \beta\,w$ is a one-character slip, and nothing fails: the average exists, is saved and is sampled. It is the raw weights, give or take a step.
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s02_ema_bug.py}{1}{26}{The same run with the update inverted in every average. A new file.}\label{lst:gi:training-image-models-at-scale:inverted}
+\omoutput{code/generative-images/25-training-image-models-at-scale/outputs/s02_ema_bug.txt}{The two runs agree to the bit at step 3\,000; the inverted averages differ from the raw weights by $1.4 \times 10^{-6}$ and \omterm{def:gi:score-matching:score}{score} 58.7, exactly the raw weights' \omterm{def:gi:score-matching:score}{score}, where the right average \omterm{def:gi:score-matching:score}{scores} 51.8.}
+
+No number in the run looks wrong: the loss is the raw model's, the average is saved and loads, and it samples. Only a comparison with the raw weights shows that it is them. A second slip of the same family happened while this chapter was written: the loop first saved each average with \texttt{state\_dict()}, which returns the live tensors, so every snapshot held the final average, and the average at step 1\,000 scored exactly what the one at step 3\,000 did. The \texttt{clone} in \cref{lst:gi:training-image-models-at-scale:train} is the fix. Both are caught by one test: an average that \omterm{def:gi:score-matching:score}{scores} exactly like the raw weights, or exactly like itself at another step, is not averaging.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5cm,xmode=log,ymode=log,xmin=15,xmax=2600,ymin=40,ymax=450,
+  xlabel={EMA half-life (steps)},ylabel={FID at step 3\,000},xtick={25,100,400,1600},
+  xticklabels={25,100,400,{1\,600}},ytick={50,100,200,400},yticklabels={50,100,200,400},
+  legend style={at={(0.03,0.97)},anchor=north west,font=\scriptsize}]
+\addplot[omDef,thick,mark=*] table[x=half_life,y=fid,col sep=comma] {figdata/generative-images/25-training-image-models-at-scale/ema.csv};
+\addplot[omThm,thick,dashed] table[x=half_life,y=raw,col sep=comma] {figdata/generative-images/25-training-image-models-at-scale/ema.csv};
+\legend{EMA, raw weights}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{FID of the averages of one run against their half-life, on logarithmic axes, with the raw weights' 58.7 dashed. Half-lives of 25 and 100 steps are 7 points better than the raw weights; the curve turns up at 400 and the average of half-life 1\,600, a quarter of which is still the untrained network, \omterm{def:gi:score-matching:score}{scores} 341.7. Data: \texttt{fig\_charts.py}.}\label{fig:gi:training-image-models-at-scale:ema}
+\end{omfigure}
+
+\section{Resolution stages}\label{sec:gi:training-image-models-at-scale:stages}
+
+\begin{definition}[Resolution stage]\label{def:gi:training-image-models-at-scale:stage}
+A \emph{resolution stage} is a part of a training run in which every image is shown at one resolution; a staged run trains at low resolution first, where a step costs a fraction of the compute, and continues the same weights at the target resolution.
+\end{definition}
+
+A convolutional network has no fixed input size, so the weights learnt at $8 \times 8$ are a starting point at $16 \times 16$. Large models train this way, and SDXL's report also trains ``on multiple aspect ratios'' and adds ``a refinement model'' for the last stage of detail. Here a step at $8 \times 8$ costs a quarter of one at $16 \times 16$ (\cref{lst:gi:training-image-models-at-scale:budget} counts 4.05 times the FLOPs), so 2\,000 steps at $8 \times 8$ and 2\,500 at $16 \times 16$ cost what 3\,000 at $16 \times 16$ do.
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s03_stages.py}{1}{18}{Staged and unstaged training at equal compute, scored every 500 units. A new file.}\label{lst:gi:training-image-models-at-scale:stages}
+\omoutput{code/generative-images/25-training-image-models-at-scale/outputs/s03_stages.txt}{At equal compute the staged run is behind while it is at $8 \times 8$ (470.9 against 239.9 at 500 units, sampled at $16 \times 16$) and ahead from 1\,500 units on: 46.8 against 51.8 at 3\,000.}
+
+The 2\,000 low-resolution steps cost 500 units, a sixth of the budget, and the network that comes out of them draws badly at $16 \times 16$: it has never seen that size. Five hundred steps at the full size are enough to pass the plain run, and the lead holds to the end, 5 points at 3\,000 units, about what the plain run gains in its last 500 steps. A plausible reading is that layout and coarse shape, learnt cheaply at $8 \times 8$, are most of what the model needs from the early steps, and only detail needs the full size. The comparison is fair only at equal compute: counted in steps, the staged run has taken 4\,500 where the plain one has taken 3\,000.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5cm,ymode=log,xmin=300,xmax=3200,ymin=40,ymax=550,
+  xlabel={compute (steps at $16 \times 16$)},ylabel={FID, EMA 100},
+  xtick={500,1000,1500,2000,2500,3000},xticklabels={500,{1\,000},{1\,500},{2\,000},{2\,500},{3\,000}},
+  ytick={50,100,200,400},yticklabels={50,100,200,400},
+  legend style={at={(0.97,0.97)},anchor=north east,font=\scriptsize}]
+\addplot[omThm,thick,mark=square*] table[x=compute,y=plain,col sep=comma] {figdata/generative-images/25-training-image-models-at-scale/stages.csv};
+\addplot[omDef,thick,mark=*] table[x=compute,y=staged,col sep=comma] {figdata/generative-images/25-training-image-models-at-scale/stages.csv};
+\legend{{$16 \times 16$ throughout}, {$8 \times 8$, then $16 \times 16$}}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{FID of the plain and the staged run at equal compute, on a logarithmic axis. The staged run starts far behind, while it has seen only $8 \times 8$ images, crosses the plain run before 1\,500 units and ends 5 points ahead. Data: \texttt{fig\_charts.py}.}\label{fig:gi:training-image-models-at-scale:stages}
+\end{omfigure}
+
+\section{Data: captions, filters, duplicates}\label{sec:gi:training-image-models-at-scale:data}
+
+Scraped captions describe the page an image was found on as often as the image. The fix the field adopted is to write them again with a model.
+
+\begin{definition}[Recaptioning]\label{def:gi:training-image-models-at-scale:recaptioning}
+\emph{Recaptioning} replaces the captions of a training set by captions that a model writes from the images themselves, so that the text describes what is in the picture.
+\end{definition}
+
+PixArt-$\alpha$'s authors, for instance, ``leverage a large Vision-Language model to auto-label dense pseudo-captions to assist text-image alignment learning''. The class labels of Fashion-MNIST stand in for captions here: a conditional model trained on labels of which 40\,\% are wrong, against one trained on labels written again by the classifier.
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s04_relabel.py}{1}{30}{Scraped labels against labels written by a model: how often the conditional model draws the class it is asked for. A new file.}\label{lst:gi:training-image-models-at-scale:relabel}
+\omoutput{code/generative-images/25-training-image-models-at-scale/outputs/s04_relabel.txt}{Trained on labels of which 60.2\,\% are right, the model draws the class it is asked for 39.6\,\% of the time; trained on the classifier's labels, 91.3\,\% right, it does so 78.3\,\% of the time.}
+
+Cleaning the labels doubles how often the model draws what it is asked for, with the same images, network and compute. The comparison has a flaw worth seeing, because it is the flaw of recaptioning at scale: the grader is the classifier that wrote the new labels. The model trained on its labels has learnt its view of the classes, errors included, and is graded by the same view, so 0.783 is flattered by an amount this experiment cannot measure. A fair test grades with a second, independent reader, or with people; at scale, prompt-following benchmarks should not use the captioning model that wrote the training captions.
+
+\section{Memorisation in image models}\label{sec:gi:training-image-models-at-scale:memorisation}
+
+\begin{definition}[Data duplication rate]\label{def:gi:training-image-models-at-scale:duprate}
+The \emph{data duplication \omterm{def:gi:project-a-vae-on-small-images:rate}{rate}} of a training set is the share of its images that are copies, exact or near, of another image in it; an image repeated $c$ times is seen $c$ times as often as the others.
+\end{definition}
+
+Carlini and his co-authors showed that ``\omterm{def:gi:denoising-diffusion:forward}{diffusion models} memorize individual images from their training data'' and extracted ``over a thousand training examples from state-of-the-art models''; Somepalli and her co-authors used image retrieval to ``detect when content has been replicated''. The experiment plants 100 images in 5\,000, 25 each at 1, 4, 16 and 64 copies, and asks which come back among 4\,000 samples: a planted image is \emph{returned} when some sample is closer to it than to any of 100 unseen images.
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s05_duplicates.py}{1}{40}{Planted duplicates, a model trained on them, and the \omterm{def:gi:what-generative-modelling-is:copycheck}{copy check}. A new file.}\label{lst:gi:training-image-models-at-scale:duplicates}
+\omoutput{code/generative-images/25-training-image-models-at-scale/outputs/s05_duplicates.txt}{None of the 100 planted images comes back, even those with 64 copies: their nearest samples sit at medians of 3.10 to 3.41, where unseen images sit at 3.43, and none is closer than the closest unseen image, 1.83. An exact copy added to the samples is flagged.}
+
+The result is negative, and it is the expected one at this size. An image with 64 copies is drawn about 3\,450 times in this run, 64 times as often as a base image (\cref{exo:gi:training-image-models-at-scale:3}), and the model still draws nothing closer to it than to an image it never saw. A plausible reading is that a network of 130\,000 parameters, still far from fitting its data (FID 52), has no capacity to spare for single images. The experiment does not show that small duplication \omterm{def:gi:project-a-vae-on-small-images:rate}{rates} are safe at scale. What it gives is the check itself, ready for a model large enough to fail it: planted images, unseen ones for scale, and a threshold set by the unseen ones. A check that has never fired is not known to work, so the listing ends with a positive control: one planted image added to the samples, which the check flags.
+
+Deduplication is still cheap insurance, and its cost is the images it removes that were not copies. An average hash of $16 \times 16$ bits, one per pixel of a small version above or below its own mean, gives exact and near copies the same hash.
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s06_dedup.py}{1}{30}{Deduplication by a perceptual hash, counted against the planted copies. A new file.}\label{lst:gi:training-image-models-at-scale:dedup}
+\omoutput{code/generative-images/25-training-image-models-at-scale/outputs/s06_dedup.txt}{The hash removes 2\,056 images against 2\,025 planted copies: every planted image keeps one copy, and 31 distinct images are merged with another.}
+
+The 31 false merges are 0.6\,\% of the distinct images, the price of this hash at this size. A coarser hash is not a safer one: at $8 \times 8$, 64 bits, the same rule merges 2\,085 of the 5\,000 base images (\cref{exo:gi:training-image-models-at-scale:5}), and deduplicating with it would have removed 40\,\% of the real data with the copies. A deduplication threshold, like a copy-check threshold, is set by measuring it on data known to hold no copies.
+
+\section{Distributed and reproducible runs}\label{sec:gi:training-image-models-at-scale:distributed}
+
+The tools of Book~8 apply unchanged: every worker draws the same global batch, keeps its slice, and the gradients are averaged before the step. For a \omterm{def:gi:denoising-diffusion:forward}{diffusion model} the batch is not only the images: the noise levels and the noise are drawn too, and they must be drawn for the global batch and sliced, or the workers train on different problems.
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s07_ddp.py}{1}{25}{The global batch with its noise levels and noise, drawn alike on every rank. A new file.}\label{lst:gi:training-image-models-at-scale:ddp}
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s07_ddp.py}{27}{42}{One loop for one process or for a rank of two: its slice of the batch, and the gradients averaged before each step. Continues \cref{lst:gi:training-image-models-at-scale:ddp}.}\label{lst:gi:training-image-models-at-scale:ddprun}
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s07_ddp.py}{45}{60}{Two ranks launched as processes, against one process on the same 64 images. Continues \cref{lst:gi:training-image-models-at-scale:ddprun}.}\label{lst:gi:training-image-models-at-scale:ddpmain}
+\omoutput{code/generative-images/25-training-image-models-at-scale/outputs/s07_ddp.txt}{The two ranks hold the same bits after 20 steps; one process on the same 64 images ends within $1.2 \times 10^{-3}$ of them, not bit for bit.}
+
+The two halves' mean gradient is the full batch's in exact arithmetic, but not in floating point: the sums are taken in another order. After one step the two runs differ by $2.3 \times 10^{-10}$, after five by $8 \times 10^{-5}$ and after twenty by $1.2 \times 10^{-3}$ (\cref{exo:gi:training-image-models-at-scale:6}). A likely reason for the growth is Adam, which divides each update by the root of the squared gradients' average, so that a rounding difference in a small gradient becomes a difference of the update's full size. The test that matters is the one that passes exactly: the ranks agree with each other, so no worker drifted.
+
+A checkpoint must hold everything the rest of the run depends on (Book~6, chapter~13). For an image model that includes the average.
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s08_checkpoint.py}{1}{39}{A run whose checkpoint holds the weights and the EMA as one module, saved with \texttt{lab.checkpoint} and resumed in a new state. A new file.}\label{lst:gi:training-image-models-at-scale:checkpoint}
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s08_checkpoint.py}{42}{50}{The restart test, and the resume that saves the weights only. Continues \cref{lst:gi:training-image-models-at-scale:checkpoint}.}\label{lst:gi:training-image-models-at-scale:restart}
+\omoutput{code/generative-images/25-training-image-models-at-scale/outputs/s08_checkpoint.txt}{Saving the weights and the EMA as one module makes the resume exact. Saving the weights alone keeps them exact, but the EMA restarts from the resumed weights and ends $3.1 \times 10^{-3}$ away.}
+
+\begin{failure}{wrong}{A resume that forgets the EMA}\label{brk:gi:training-image-models-at-scale:resume}
+\texttt{lab.checkpoint} saves the model, the optimiser, the data \omterm{def:gi:generative-adversarial-networks:gan}{generator} and the step: everything a language model's run needs, and its restart test passes. An image model samples from a second network that the optimiser never touches. Resumed without it, the average is rebuilt from the current weights and forgets every step before the restart, a jump in the samples that no loss curve shows, because the loss is computed on the raw weights. The restart test catches it only if it compares the average too; here the digests of the raw weights agree and those of the averages do not. The fix in \cref{lst:gi:training-image-models-at-scale:checkpoint} puts both networks in one \texttt{ModuleDict}, so that one atomic file holds both.
+\end{failure}
+
+\section{What a GPU changes}\label{sec:gi:training-image-models-at-scale:gpu}
+
+\omcode{code/generative-images/25-training-image-models-at-scale/steps/s09_budget.py}{1}{22}{FLOPs per step counted on one image and scaled, for the chapter's runs and for the same network at $64 \times 64$. A new file.}\label{lst:gi:training-image-models-at-scale:budget}
+\omoutput{code/generative-images/25-training-image-models-at-scale/outputs/s09_budget.txt}{A step at $16 \times 16$ costs 4.05 times one at $8 \times 8$, so the two runs cost the same $2.35 \times 10^{13}$ FLOPs. The same network at $64 \times 64$ costs 22.1 times a step at $16 \times 16$.}
+
+The ratios are not the pixel ratios because the network's middle block attends over all its positions, which costs the square of their number; at $64 \times 64$ that part has grown 256 times where the convolutions grew 16 times (\cref{exo:gi:training-image-models-at-scale:2}). A $64 \times 64$ run of 100\,000 steps, $1.7 \times 10^{16}$ FLOPs, is about 740 times this chapter's plain run. A GPU changes the unit, not the arithmetic: at an assumed sustained $10^{14}$ FLOP/s, an assumption and not a measurement, it is a few minutes of compute, and the practices of this chapter are what keeps those minutes, scaled to a real model and data set, from being wasted. Mixed \omterm{def:gi:measuring-image-models:precision}{precision} (bfloat16) and the GPU itself are Book~7's subject.
+
+The average's length is the one choice of this chapter that a run cannot easily defer, and the post-hoc method of Karras and his co-authors defers it: it ``allows precise tuning of EMA length without the cost of performing several training runs''. Keeping five averages, as here, is the simple form of the same idea; \cref{exo:gi:training-image-models-at-scale:7} shows why a few snapshots of the raw weights, 500 steps apart, are not a substitute.
+
+\begin{omsources}
+\item T.~Karras and others, ``Analyzing and improving the training dynamics of diffusion models'', CVPR 2024, arXiv:\allowbreak 2312.02696: the abstract.
+\item N.~Carlini and others, ``Extracting training data from diffusion models'', USENIX Security 2023, arXiv:\allowbreak 2301.13188: the abstract.
+\item G.~Somepalli and others, ``Diffusion art or digital forgery? Investigating data replication in diffusion models'', CVPR 2023, arXiv:\allowbreak 2212.03860: the abstract.
+\item D.~Podell and others, ``SDXL: improving latent diffusion models for high-resolution image synthesis'', 2023, arXiv:\allowbreak 2307.01952: the abstract.
+\item C.~Schuhmann and others, ``LAION-5B: an open large-scale dataset for training next generation image-text models'', NeurIPS 2022, arXiv:\allowbreak 2210.08402: the abstract (not downloaded).
+\item J.~Chen and others, ``PixArt-$\alpha$: fast training of diffusion transformer for photorealistic text-to-image synthesis'', ICLR 2024, arXiv:\allowbreak 2310.00426: the abstract.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gi:training-image-models-at-scale:1}
+Give the decay $\beta$ for half-lives of 25, 400 and 1\,600 steps. In the EMA of half-life 1\,600, what share of the average at step 3\,000 still comes from the weights the network was initialised with?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:training-image-models-at-scale:2}
+A step at $8 \times 8$ has a quarter of the pixels of one at $16 \times 16$, yet \cref{lst:gi:training-image-models-at-scale:budget} counts 4.05 times the FLOPs between them, and 22.1 times between $16 \times 16$ and $64 \times 64$ rather than 16. Explain both numbers from the network's layers.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:training-image-models-at-scale:3}
+In \cref{lst:gi:training-image-models-at-scale:duplicates}, how many times on average is a training image drawn in 3\,000 batches of 128 from the 7\,125 images, for an image with 1, 4, 16 and 64 copies?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:training-image-models-at-scale:4}
+\texttt{exercises/ema\_over\_time.py} \omterm{def:gi:score-matching:score}{scores} the raw weights and the EMA of half-life 100 every 500 steps of the plain run. When does the average help most, and does its advantage shrink as training goes on?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:training-image-models-at-scale:5}
+\texttt{exercises/hash\_collisions.py} counts how many images the average hash merges at $8 \times 8$ and at $16 \times 16$, on 5\,000 and on all 60\,000 training images. What would deduplicating with the $8 \times 8$ hash have done to this chapter's training set?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:training-image-models-at-scale:6}
+\texttt{exercises/ddp\_steps.py} compares one process with two after 1, 5 and 20 steps. How does the largest difference grow, and why is a bit-for-bit agreement between the two ranks still a useful test when one process and two do not agree bit for bit?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:training-image-models-at-scale:7}
+\texttt{exercises/snapshot\_average.py} averages the raw weights saved every 500 steps, over the last 1\,000 steps and over the last 2\,000, a post-hoc average built from snapshots. Compare it with the EMAs of \cref{lst:gi:training-image-models-at-scale:ema}, and say what a run should save to choose its average afterwards.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:training-image-models-at-scale:8}
+Plan the training of a $64 \times 64$ text-to-image model on 10 million captioned images with this chapter's practices: the averages to keep, the resolution stages, the caption pipeline, the deduplication and its threshold, the \omterm{def:gi:what-generative-modelling-is:copycheck}{copy check}, the checkpoint contents and the workers. Use \cref{lst:gi:training-image-models-at-scale:budget} for the compute.
+\end{exercise}
+
+\section{Problem: Where the compute goes}
+
+\begin{problem}[{Weekend problem --- Where the compute goes}]\label{pb:gi:training-image-models-at-scale:1}
+A team has the compute of this chapter's plain run, 3\,000 steps at $16 \times 16$, and must decide how to spend it.
+\begin{enumerate}
+\item From \cref{lst:gi:training-image-models-at-scale:ema,lst:gi:training-image-models-at-scale:inverted}, what does an average of the weights buy, at no compute, and what does a wrong one cost?
+\item From \cref{lst:gi:training-image-models-at-scale:stages}, what does a resolution stage buy at equal compute, and at which point of the run?
+\item From \cref{lst:gi:training-image-models-at-scale:relabel}, what is a clean label worth, measured by the class the model draws?
+\item From \cref{lst:gi:training-image-models-at-scale:duplicates,lst:gi:training-image-models-at-scale:dedup}, at which duplication count does this model start returning its training images, and what does deduplication cost?
+\item Name the result: the duplication count at which this model returns its training images, with the evidence.
+\item Write the run plan for the same compute: average, stages, labels, deduplication, checkpoint, in that order of value, with the number that justifies each.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, pretraining}]\label{iq:gi:training-image-models-at-scale:1}
+Why do \omterm{def:gi:denoising-diffusion:forward}{diffusion models} sample from an exponential moving average of the weights, and how do you choose its length?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:gi:training-image-models-at-scale:2}
+Why train an image model at low resolution first? What can go wrong when the resolution changes?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, applied}]\label{iq:gi:training-image-models-at-scale:3}
+Scraped alt-text is noisy. What does recaptioning change, and what new risk does it bring?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{safety, pretraining}]\label{iq:gi:training-image-models-at-scale:4}
+How do image models come to reproduce training images, and what do you do about it before and after training?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:gi:training-image-models-at-scale:5}
+What must a checkpoint of a diffusion training run contain, and how do you test that a resume is exact?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, pretraining}]\label{iq:gi:training-image-models-at-scale:6}
+Two data-parallel runs of the same \omterm{def:gi:denoising-diffusion:forward}{diffusion model}, one on 8 workers and one on 16 with the same global batch, end with different weights. Is that a bug? How do you tell?
+\end{interviewq}

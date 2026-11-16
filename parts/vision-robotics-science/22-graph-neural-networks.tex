@@ -1,0 +1,350 @@
+\chapter{Graph Neural Networks}\label{ch:vrs:graph-neural-networks}
+
+Number the atoms of a molecule another way, and a multilayer perceptron that reads them in order gives another answer for the same molecule: on 500 generated test molecules, renumbering moves its predictions by 0.33 on average, more than the error of always answering the mean. A network that passes messages along the bonds gives the same answer however the atoms are numbered, to the seventh decimal, and halves the error. This chapter builds that network in plain torch, then asks what it cannot do: two molecules that every network of its kind confuses, aggregators that cannot count, eight layers after which every node looks alike, and a tree whose root cannot hear its leaves. It ends on a \omterm{def:vrs:graph-neural-networks:graph}{graph} of 100\,000 nodes, too large to train whole under the memory cap.
+
+\section{Graphs as data}\label{sec:vrs:graph-neural-networks:graphs}
+
+\begin{definition}[Graph]\label{def:vrs:graph-neural-networks:graph}
+A \emph{graph}\index{graph} is a set of \emph{nodes} and a set of \emph{edges}, each edge joining two nodes. Here the edges have no direction: an edge from $i$ to $j$ is also one from $j$ to $i$. The nodes have no order; numbering them is a choice made to store the graph, not a property of it.
+\end{definition}
+
+\begin{definition}[Adjacency matrix]\label{def:vrs:graph-neural-networks:adjacency-matrix}
+The \emph{adjacency matrix}\index{adjacency matrix} of a \omterm{def:vrs:graph-neural-networks:graph}{graph} with nodes numbered $0$ to $n - 1$ is the $n \times n$ matrix $A$ with $A_{ij} = 1$ if $i$ and $j$ are joined by an edge and 0 otherwise; for a \omterm{def:vrs:graph-neural-networks:graph}{graph} without directions it is symmetric. Renumbering the nodes by a permutation matrix $P$ changes it to $P A P^\top$.
+\end{definition}
+
+\begin{definition}[Node feature]\label{def:vrs:graph-neural-networks:node-feature}
+A \emph{node feature}\index{node feature} is a vector attached to each node: what is known about that node by itself, here an atom's element, the hydrogens it carries, its number of bonds and whether it lies on a ring. The features of all nodes, stacked in the nodes' order, form a matrix $X$ with one row per node.
+\end{definition}
+
+The molecules of this chapter come from \texttt{lab/molgraphs.py}, written for it: heavy atoms C, N and O joined by single and double bonds under the valence rules (4, 3 and 2 bonds), N and O bonded only to carbon, the hydrogens each atom still needs counted on it. The property to predict is a Hückel-style gap: the eigenvalues of the matrix with each element's on-site energy on the diagonal (0 for C, $-0.5$ for N, $-1$ for O) minus the \omterm{def:vrs:graph-neural-networks:adjacency-matrix}{adjacency matrix}, filled from the lowest with one electron per atom, and the gap between the highest filled level and the next. It is a toy of the gap between occupied and empty orbitals of conjugated molecules, computed exactly in microseconds; it is not a measurement of real chemistry, and depends on the whole arrangement of the bonds.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s01_graphs.py}{1}{19}{A new file: one generated molecule's atoms, bonds and \omterm{def:vrs:graph-neural-networks:adjacency-matrix}{adjacency matrix}, and a dataset of 2\,000.}\label{lst:vrs:graph-neural-networks:s01}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s01_graphs.txt}{Nine heavy atoms, from 0:CH0 to 8:NH1, with nine bonds, two of them double (0=8 and 2=3); the \omterm{def:vrs:graph-neural-networks:adjacency-matrix}{adjacency matrix} row by row with each atom's degree; 2\,000 molecules of 5 to 15 heavy atoms, mean 10.1, of which 769 have no ring, 722 one and 509 two; a gap of mean 0.508, from 0 to 2.236.}
+
+The molecule has nine heavy atoms and nine bonds: one more bond than a tree on nine atoms would have, so one ring, through atoms 0, 1, 2, 4 and 5. Atom 5 carries a methyl, atom 6, and a hydroxyl, atom 7; atom 0 is double-bonded to a nitrogen, atom 8. The matrix is symmetric and each row sums to the atom's degree.
+
+The obvious way to give a molecule to a multilayer perceptron is to lay its atoms' features end to end in their order, padded with zeros to the largest molecule, 15 atoms of 7 features: a vector of 105 numbers.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s02_mlp.py}{1}{38}{A new file: an MLP on the padded atom list, trained on 2\,000 molecules, and tested on 500 others, as generated and renumbered.}\label{lst:vrs:graph-neural-networks:s02}
+
+\begin{failure}{wrong}{Two answers for one molecule}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s02_mlp.txt}{A mean test error of 0.249 with the atoms as generated, 0.329 renumbered, against 0.297 for always answering the training mean; the two numberings' answers differ by 0.330 on average and 1.610 at most; molecule 0, of gap 2.236, gets 2.066 and then 2.159.}
+The MLP's error on the molecules as generated, 0.249, beats the mean by a little. Renumber their atoms and it is 0.329, worse than answering the mean every time, and the same molecule gets answers that differ by 0.33 on average and by 1.61 at worst, more than half the whole range of the gap. The MLP learnt something about the generator's order: the first atom is always a carbon, and the first atoms are the trunk the others grew from. Nothing about a molecule says which atom comes first, so a model whose answer depends on it has learnt about the file, not the molecule.
+\end{failure}
+
+What is needed is the property of Book~3's chapter~19: a function of the nodes that is permutation-equivariant, its output for each node renumbered with the nodes, and a summary of the \omterm{def:vrs:graph-neural-networks:graph}{graph} that is invariant, as \cref{ch:vrs:depth-and-point-clouds}'s point networks are for a set of points. A \omterm{def:vrs:graph-neural-networks:graph}{graph} has more than a set: its edges, renumbered with its nodes.
+
+\section{Message passing}\label{sec:vrs:graph-neural-networks:message-passing}
+
+\begin{definition}[Message passing]\label{def:vrs:graph-neural-networks:message-passing}
+A \emph{message-passing}\index{message passing} layer updates every node's vector from its own vector and the vectors of its neighbours: each neighbour $j$ of node $i$ sends a message, a function of $h_j$ (and possibly of $h_i$ and of the edge), the messages arriving at $i$ are combined into one, and $i$'s new vector is a function of $h_i$ and that combination. The same functions are used at every node.
+\end{definition}
+
+\begin{definition}[Aggregation function]\label{def:vrs:graph-neural-networks:aggregation-function}
+The \emph{aggregation function}\index{aggregation function} is the function that combines the messages arriving at a node into one: a sum, a mean or a maximum. It must not depend on the order of the messages, since a node's neighbours have none.
+\end{definition}
+
+\begin{definition}[Graph neural network]\label{def:vrs:graph-neural-networks:gnn}
+A \emph{graph neural network}\index{graph neural network}, GNN, is a network built of layers that each act on a \omterm{def:vrs:graph-neural-networks:graph}{graph}'s node vectors through its edges, usually by \omterm{def:vrs:graph-neural-networks:message-passing}{message passing}, so that renumbering the nodes renumbers its node outputs and leaves its \omterm{def:vrs:graph-neural-networks:graph}{graph} outputs unchanged.
+\end{definition}
+
+Ours is the simplest useful layer: $h_i' = \mathrm{relu}(W_s h_i + W_m \sum_{j \in N(i)} h_j)$, the neighbours' vectors summed. In plain torch, a batch of \omterm{def:vrs:graph-neural-networks:graph}{graphs} is one \omterm{def:vrs:graph-neural-networks:graph}{graph}: their features stacked, their edges in both directions with the nodes renumbered, and for each node the index of its \omterm{def:vrs:graph-neural-networks:graph}{graph}. Summing along edges is then one \texttt{index\_add\_}: each edge copies its source's vector into the row of its target.
+
+\omcode{code/lab/molgraphs.py}{225}{242}{From \texttt{lab/molgraphs.py}: a batch of molecules as one \omterm{def:vrs:graph-neural-networks:graph}{graph}, and the sum by index that every layer of this chapter is built on.}\label{lst:vrs:graph-neural-networks:batch}
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/gnn.py}{24}{43}{From \texttt{gnn.py}: the three aggregators, and a \omterm{def:vrs:graph-neural-networks:message-passing}{message-passing} layer. A node with no neighbour receives zeros from the maximum, not $-\infty$.}\label{lst:vrs:graph-neural-networks:layer}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}[font=\small,node/.style={circle,draw,minimum size=0.75cm,inner sep=0pt},>=stealth]
+\node[node,fill=omDef!20] (i) at (0,0) {$h_i$};
+\node[node] (a) at (-1.8,1.1) {$h_a$};
+\node[node] (b) at (-1.9,-1.0) {$h_b$};
+\node[node] (c) at (1.6,1.2) {$h_c$};
+\node[node,draw=gray,text=gray] (d) at (3.2,1.9) {$h_d$};
+\draw (c) -- (d);
+\draw[->,thick,omThm] (a) -- (i);
+\draw[->,thick,omThm] (b) -- (i);
+\draw[->,thick,omThm] (c) -- (i);
+\node[align=left,anchor=west] at (2.0,-0.7) {$m_i = h_a + h_b + h_c$\\$h_i' = \mathrm{relu}(W_s h_i + W_m m_i)$};
+\end{tikzpicture}\par
+\omcaption{One round of \omterm{def:vrs:graph-neural-networks:message-passing}{message passing} at node $i$: its three neighbours send their vectors, which are summed, and the sum is mixed with $i$'s own vector. Node $d$ is two bonds away and reaches $i$ only in the next round, through $c$. Schematic.}\label{fig:vrs:graph-neural-networks:round}
+\end{omfigure}
+
+\begin{definition}[Readout]\label{def:vrs:graph-neural-networks:readout}
+The \emph{readout}\index{readout} of a \omterm{def:vrs:graph-neural-networks:graph}{graph} is the function that turns its node vectors into one vector for the whole \omterm{def:vrs:graph-neural-networks:graph}{graph}, for a prediction about the \omterm{def:vrs:graph-neural-networks:graph}{graph}: a sum, a mean or a maximum over its nodes, invariant to their order.
+\end{definition}
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s03_message.py}{1}{27}{A new file: three \omterm{def:vrs:graph-neural-networks:message-passing}{message-passing} layers and a sum \omterm{def:vrs:graph-neural-networks:readout}{readout}; the renumbering test before training, then the gap.}\label{lst:vrs:graph-neural-networks:s03}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s03_message.txt}{Before training, atom outputs that agree with the renumbered ones to $3.9 \times 10^{-7}$, and molecule outputs equal to six decimals; trained, a test error of 0.132, the same renumbered, with predictions that move by at most $3.3 \times 10^{-7}$.}
+
+Renumbering the atoms renumbers the atom outputs and leaves the molecule's output alone, to the rounding of 32-bit floats, before any training: it is a property of the layer, not something learnt. Trained on the same 2\,000 molecules as the MLP, three layers reach a test error of 0.132 against the MLP's 0.249, and renumbering changes nothing. The network has fewer things to learn: it cannot depend on the order, so it does not have to learn not to.
+
+\section{Graph convolutions}\label{sec:vrs:graph-neural-networks:convolutions}
+
+\begin{definition}[Graph convolutional network]\label{def:vrs:graph-neural-networks:gcn}
+A \emph{graph convolutional network}\index{graph convolutional network}, GCN, is a GNN whose layers compute $H' = \sigma(\hat A H W)$ with $\hat A = \tilde D^{-1/2} (A + I) \tilde D^{-1/2}$, where $\tilde D$ is the diagonal matrix of the degrees of $A + I$: each node averages its own and its neighbours' transformed vectors, each message from $j$ to $i$ weighted by $1 / \sqrt{\tilde d_i \tilde d_j}$.
+\end{definition}
+
+Kipf and Welling reached that rule from spectral \omterm{def:vrs:graph-neural-networks:graph}{graph} convolutions, filters defined through the eigenvectors of the \omterm{def:vrs:graph-neural-networks:graph}{graph}'s Laplacian, by keeping only a first-order approximation; adding the identity before normalising is what they call the renormalization trick. Written as messages, it is \omterm{def:vrs:graph-neural-networks:message-passing}{message passing} with one weight per edge and a self-loop, and the weights come from the degrees.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/gnn.py}{46}{61}{From \texttt{gnn.py}: the GCN's edge weights, self-loops included, and its layer as weighted messages.}\label{lst:vrs:graph-neural-networks:gcn}
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s04_gcn.py}{1}{27}{A new file: the layer against the matrix formula, the weights on one atom's messages, and three layers trained on the gap.}\label{lst:vrs:graph-neural-networks:s04}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s04_gcn.txt}{The layer as messages and as a matrix product agree to $3.0 \times 10^{-8}$; atom 1's messages, from atoms 0 and 2 weighted 0.289 each and from itself 0.333; three GCN layers, a test error of 0.147.}
+
+The two ways of computing the layer agree to rounding. Atom 1, the oxygen of the ring, has two bonds and so a degree of 3 with its self-loop; atoms 0 and 2 have three bonds, 4 with theirs, and the weights are $1/\sqrt{3 \times 4} = 0.289$ and $1/\sqrt{3 \times 3} = 0.333$. On the gap, three GCN layers do a little worse than three of \cref{lst:vrs:graph-neural-networks:layer}'s, 0.147 against 0.132: the GCN averages, with weights fixed by the degrees, where the plain layer sums, and keeps one weight matrix for a node and its neighbours where the other keeps two.
+
+Kipf and Welling's experiments classify the nodes of citation networks from a few labels: ``For training, we only use 20 labels per class, but all feature vectors.'' A generated \omterm{def:vrs:graph-neural-networks:graph}{graph} does the same job here: three communities of 200 nodes, about six neighbours inside a node's own community and one outside, and features that are the community's one-hot vector at half strength under noise of unit spread, so that a node's own features say little about it.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s05_nodes.py}{1}{26}{A new file: node classification from 20 labels per community, two GCN layers against an MLP that reads no edge.}\label{lst:vrs:graph-neural-networks:s05}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s05_nodes.txt}{600 nodes and 2\,032 edges, 88\,\% of them inside a community, 60 labelled; on the 540 others, the MLP is right for 43.3\,\%, two GCN layers for 83.1\,\%.}
+
+A node's own features name its community for 43.3\,\% of the unlabelled nodes, against 33\,\% by chance: the signal is there, and weak. Two GCN layers average each node's features with those of its neighbours and theirs, and 88\,\% of the edges stay inside a community, so the average is mostly of the node's own community, and the noise, independent from node to node, shrinks. The right answer goes from 43.3 to 83.1\,\%, from the same 60 labels.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s06_depth.py}{1}{15}{A new file: a bag of atoms, no messages at all, against 1, 2 and 4 rounds of \omterm{def:vrs:graph-neural-networks:message-passing}{message passing}, on the gap.}\label{lst:vrs:graph-neural-networks:s06}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s06_depth.txt}{Test errors on the gap: 0.228 for a bag of atoms, 0.189 after one round, 0.170 after two, 0.146 after four.}
+
+A bag of atoms already does better than the MLP, 0.228 against 0.249: summing the atoms' features is a function of the molecule, whatever the order, and the features already hold each atom's degree and whether it lies on a ring. Every round of messages lowers the error further, to 0.146 at four. The gap is a property of the whole arrangement of the bonds, and each round lets an atom take in one bond more of it.
+
+\begin{paperfile}{Kipf and Welling 2017, ``Semi-Supervised Classification with Graph Convolutional Networks''}\label{pap:vrs:graph-neural-networks:kipf}
+\sfield{The problem} Classifying the nodes of a \omterm{def:vrs:graph-neural-networks:graph}{graph} when only a few are labelled, using both every node's features and the edges between them, at a cost that grows with the \omterm{def:vrs:graph-neural-networks:graph}{graph}.
+\sfield{The key idea} A layer motivated by ``a localized first-order approximation of spectral graph convolutions'': each node averages its neighbours' and its own transformed features, with weights $1/\sqrt{\tilde d_i \tilde d_j}$ from the degrees of $A + I$, the renormalization trick.
+\sfield{The derivation} A spectral filter is a function of the \omterm{def:vrs:graph-neural-networks:graph}{graph} Laplacian's eigenvalues; truncating it to first order and tying its two parameters gives $I + D^{-1/2} A D^{-1/2}$, whose repeated application is unstable, which the trick replaces by $\tilde D^{-1/2} (A + I) \tilde D^{-1/2}$. Two layers, trained with a cross-entropy on the labelled nodes only.
+\sfield{What actually mattered} A rule that is a sparse matrix product, so that ``Our model scales linearly in the number of graph edges'', and the semi-supervised setting, which it fits: the labels spread along the edges.
+\sfield{What superseded it} \omterm{def:vrs:graph-neural-networks:message-passing}{Message passing} in general, which takes the GCN as one case; attention over neighbours; and the awareness, after it, that deep GCNs smooth (\cref{sec:vrs:graph-neural-networks:depth}).
+\sfield{A small reproduction} \Cref{lst:vrs:graph-neural-networks:s04,lst:vrs:graph-neural-networks:s05}: the rule checked against the matrix formula, and two layers on a generated \omterm{def:vrs:graph-neural-networks:graph}{graph} of communities from 20 labels per class. Their citation datasets are not used.
+\end{paperfile}
+
+\section{How much can a GNN tell apart?}\label{sec:vrs:graph-neural-networks:power}
+
+A \omterm{def:vrs:graph-neural-networks:message-passing}{message-passing} network sees a node only through what its neighbours send it, and they see only their own neighbours. Two \omterm{def:vrs:graph-neural-networks:graph}{graphs} whose nodes all have the same features and the same number of neighbours are therefore seen the same way, layer after layer.
+
+\begin{definition}[Weisfeiler-Lehman test]\label{def:vrs:graph-neural-networks:wl-test}
+The \emph{Weisfeiler-Lehman test}\index{Weisfeiler-Lehman test} of two \omterm{def:vrs:graph-neural-networks:graph}{graphs} colours every node by its features, then repeatedly recolours each node by the pair of its colour and the multiset of its neighbours' colours. If at some round the two \omterm{def:vrs:graph-neural-networks:graph}{graphs}' counts of colours differ, the \omterm{def:vrs:graph-neural-networks:graph}{graphs} are not isomorphic; if they never differ, the test cannot tell them apart, which does not prove them isomorphic.
+\end{definition}
+
+Xu and co-authors proved that a \omterm{def:vrs:graph-neural-networks:message-passing}{message-passing} GNN can tell two \omterm{def:vrs:graph-neural-networks:graph}{graphs} apart only if the test can: their Lemma~2 says that if a GNN maps two non-isomorphic \omterm{def:vrs:graph-neural-networks:graph}{graphs} to different embeddings, ``the Weisfeiler-Lehman graph isomorphism test also decides G1 and G2 are not isomorphic''. The smallest example is a ring of six atoms against two rings of three.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s07_wl.py}{1}{37}{A new file: one ring of six carbons and two rings of three, through a network with random weights and through the test.}\label{lst:vrs:graph-neural-networks:s07}
+
+\begin{failure}{wrong}{Two molecules every \omterm{def:vrs:graph-neural-networks:message-passing}{message-passing} network confuses}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s07_wl.txt}{Both \omterm{def:vrs:graph-neural-networks:graph}{graphs}: one kind of atom, two neighbours each, and the same four outputs from the network, $-0.8773$, $-0.5591$, $-0.7383$ and $1.6323$; the Weisfeiler-Lehman colour counts equal after three rounds.}
+The two molecules get the same four outputs to the last digit, and they are not the same molecule: one ring of six, two rings of three, and any chemist, or any count of rings, tells them apart. The test explains why. At every round, every atom of both \omterm{def:vrs:graph-neural-networks:graph}{graphs} has the colour of a carbon whose two neighbours have that same colour, so the colours never split, in one \omterm{def:vrs:graph-neural-networks:graph}{graph} or the other. Training cannot help: whatever the weights, a \omterm{def:vrs:graph-neural-networks:message-passing}{message-passing} network computes the same thing at every atom of both. The bound is on the architecture, not on the run.
+\end{failure}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}[font=\small,atom/.style={circle,draw,fill=gray!15,minimum size=0.55cm,inner sep=0pt}]
+\foreach \k in {0,...,5} \node[atom] (h\k) at ({90+60*\k}:1.1) {C};
+\foreach \k [evaluate=\k as \j using {int(mod(\k+1,6))}] in {0,...,5} \draw (h\k) -- (h\j);
+\node at (0,-1.75) {one ring of six};
+\begin{scope}[xshift=4.2cm]
+\foreach \k in {0,1,2} \node[atom] (a\k) at ({90+120*\k}:0.75) {C};
+\draw (a0) -- (a1) -- (a2) -- (a0);
+\end{scope}
+\begin{scope}[xshift=6.4cm]
+\foreach \k in {0,1,2} \node[atom] (b\k) at ({90+120*\k}:0.75) {C};
+\draw (b0) -- (b1) -- (b2) -- (b0);
+\end{scope}
+\node at (5.3,-1.75) {two rings of three};
+\end{tikzpicture}\par
+\omcaption{Two \omterm{def:vrs:graph-neural-networks:graph}{graphs} that the \omterm{def:vrs:graph-neural-networks:wl-test}{Weisfeiler-Lehman test}, and so every \omterm{def:vrs:graph-neural-networks:message-passing}{message-passing} GNN, cannot tell apart: six carbons, each with two hydrogens and two neighbours like itself. Schematic.}\label{fig:vrs:graph-neural-networks:wl}
+\end{omfigure}
+
+\begin{definition}[Graph isomorphism network]\label{def:vrs:graph-neural-networks:gin}
+A \emph{graph isomorphism network}\index{graph isomorphism network}, GIN, is the GNN of Xu and co-authors whose layer is $h_v' = \mathrm{MLP}((1 + \epsilon) h_v + \sum_{u \in N(v)} h_u)$, with a sum \omterm{def:vrs:graph-neural-networks:readout}{readout}: a sum aggregator followed by a multilayer perceptron, which they showed is as powerful as the \omterm{def:vrs:graph-neural-networks:wl-test}{Weisfeiler-Lehman test}, the most a \omterm{def:vrs:graph-neural-networks:message-passing}{message-passing} network can be.
+\end{definition}
+
+The sum matters. A mean of messages sees only their proportions, and a maximum only which values occur: ``max-pooling considers multiple nodes with the same feature as only one node'', in Xu and co-authors' words. Stars of identical nodes show it, a centre with 2 to 7 leaves, to be sorted into fewer than five leaves or more.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s08_aggregate.py}{1}{32}{A new file: the same network with the sum, the mean and the maximum, in its layers and its \omterm{def:vrs:graph-neural-networks:readout}{readout}, on stars.}\label{lst:vrs:graph-neural-networks:s08}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s08_aggregate.txt}{The sum: 100\,\% right, six different outputs for the six stars; the mean and the maximum: 50\,\%, one output for all six.}
+
+With the mean or the maximum, every star gives the same output, so the network can do no better than answering one class for all of them, half right. Every node is the same, and the mean or the maximum of copies of one vector is that vector whether there are two or seven. The sum of seven copies is not the sum of two, and the network with sums tells all six stars apart and sorts them perfectly. Features here carry nothing; that is what isolates the aggregator. Real \omterm{def:vrs:graph-neural-networks:node-feature}{node features} differ, and the mean is often good enough, but it cannot count.
+
+\begin{paperfile}{Xu, Hu, Leskovec and Jegelka 2019, ``How Powerful are Graph Neural Networks?''}\label{pap:vrs:graph-neural-networks:gin}
+\sfield{The problem} GNNs worked, but nobody could say which \omterm{def:vrs:graph-neural-networks:graph}{graphs} they could tell apart, or why one aggregator beat another.
+\sfield{The key idea} Treat a node's neighbours as a multiset, and a layer as a function of multisets. A GNN can distinguish no more than the \omterm{def:vrs:graph-neural-networks:wl-test}{Weisfeiler-Lehman test}, and it reaches that bound when its aggregation and its update are injective on multisets.
+\sfield{The derivation} Lemma~2 bounds every aggregation-based GNN by the test. A sum of a suitable function of the elements is injective on multisets of bounded size, and an MLP can learn that function, hence GIN's layer. Mean and max are not injective: they confuse multisets with the same proportions, or the same distinct elements.
+\sfield{What actually mattered} A ceiling that explains failures in advance: popular variants ``cannot learn to distinguish certain simple graph structures'', and no amount of training changes that.
+\sfield{What superseded it} Networks beyond the test: higher-order variants that pass messages between tuples of nodes, and features that count cycles or substructures, at a higher cost.
+\sfield{A small reproduction} \Cref{lst:vrs:graph-neural-networks:s07,lst:vrs:graph-neural-networks:s08}: two \omterm{def:vrs:graph-neural-networks:graph}{graphs} the test cannot separate and a network that cannot either; the sum against the mean and the maximum on stars. Their benchmarks are not used.
+\end{paperfile}
+
+\section{Depth: over-smoothing and over-squashing}\label{sec:vrs:graph-neural-networks:depth}
+
+Each layer lets a node hear one edge further, so a network that must combine information from far apart needs many layers. Two things go wrong when it has them.
+
+\begin{definition}[Over-smoothing]\label{def:vrs:graph-neural-networks:over-smoothing}
+\emph{Over-smoothing}\index{over-smoothing} is the convergence of all node vectors of a deep GNN towards the same vector, or the same vector scaled by a function of each node's degree, as layers are added: each layer averages neighbours, and repeated averaging erases the differences between nodes that the task needs.
+\end{definition}
+
+Li, Han and Wu showed that the GCN's layer is ``a special form of Laplacian smoothing'', and warned of ``over-smoothing with many convolutional layers''. The propagation alone shows it, $\hat A^k X$ without any weight: $\hat A$ is symmetric with largest eigenvalue 1, its eigenvector proportional to the square roots of the degrees, and every other component shrinks at each step by its eigenvalue, the slowest by the second largest.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s09_smoothing.py}{1}{28}{A new file: $\hat A^k X$ on s05's \omterm{def:vrs:graph-neural-networks:graph}{graph}, what is left of it outside the top eigenvector and how well the class means classify it; then GCNs of 2, 8 and 32 layers, plain and with residual connections.}\label{lst:vrs:graph-neural-networks:s09}
+
+\begin{failure}{nolearn}{Eight layers, and every node alike}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s09_smoothing.txt}{$\hat A^k X$, left outside the top eigenvector: 1, 0.4126, 0.2666, 0.1690, 0.1003, 0.0416, 0.0073 and 0.0002 at $k$ = 0, 1, 2, 4, 8, 16, 32 and 64; the nearest class mean right for 48.0, 68.3, 83.5, 97.0, 98.7, 98.5, 65.0 and 36.7\,\%. Trained GCNs: plain, 83.5\,\% with 2 layers, 32.4 with 8, 32.6 with 32; with residual connections, 83.3, 95.7 and 96.9\,\%.}
+Plain GCNs of 8 and 32 layers are right for 32.4 and 32.6\,\% of the nodes, chance for three communities: they learnt nothing. With residual connections, the same depths reach 95.7 and 96.9\,\%, better than two layers. The propagation alone says why. A few rounds help: they average away the noise, and the nearest class mean goes from 48.0\,\% to 98.7\,\% after 8 rounds. Then the communities fade too, and by 64 rounds only 0.0002 of the features is left outside the top eigenvector, which is proportional to the square root of each node's degree: every node's vector is then the same vector, scaled by its degree, and the class means classify 36.7\,\%. In a trained plain network each layer's weights could undo some of that, in principle; in practice eight layers of averaging were enough to leave the gradient nothing to work with.
+\end{failure}
+
+A residual connection adds each layer's output to its input, so the node's own vector is carried through unchanged and the averaging is added to it rather than replacing it, Book~3's chapter~17's remedy for depth applied to a new cause. The shrinking has a rate. Between 16 and 64 rounds, what is left outside the top eigenvector falls by a factor of about 0.9 per round, and the second largest eigenvalue of $\hat A$ for this \omterm{def:vrs:graph-neural-networks:graph}{graph} is 0.899 (\cref{fig:vrs:graph-neural-networks:smoothing}); the weekend problem derives it.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[name=left,width=6.6cm,height=5.4cm,ymode=log,xmin=0,xmax=64,xlabel={rounds $k$},ylabel={left outside the top eigenvector},
+  tick label style={font=\scriptsize},label style={font=\small},legend style={font=\scriptsize,at={(0.03,0.03)},anchor=south west},table/col sep=comma]
+\addplot[omDef,thick] table[x=k,y=outside]{figdata/vision-robotics-science/22-graph-neural-networks/smoothing.csv};
+\addlegendentry{measured}
+\addplot[gray,dashed,thick] table[x=k,y=predicted]{figdata/vision-robotics-science/22-graph-neural-networks/smoothing.csv};
+\addlegendentry{$\lambda_2^k$, from $k = 16$}
+\end{axis}
+\begin{axis}[at={(left.east)},anchor=west,xshift=1.6cm,width=6.6cm,height=5.4cm,xmin=0,xmax=64,ymin=0.25,ymax=1.02,xlabel={rounds $k$},ylabel={nearest class mean},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma]
+\addplot[omThm,thick] table[x=k,y=accuracy]{figdata/vision-robotics-science/22-graph-neural-networks/smoothing.csv};
+\addplot[gray,dotted,domain=0:64] {1/3};
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{\omterm{def:vrs:graph-neural-networks:over-smoothing}{Over-smoothing} on \cref{lst:vrs:graph-neural-networks:s05}'s \omterm{def:vrs:graph-neural-networks:graph}{graph}. Left, the part of $\hat A^k X$ outside $\hat A$'s top eigenvector, relative to that of $X$ (log scale), with the decay $\lambda_2^k$ of the second eigenvalue, 0.899, drawn through the value at $k = 16$. Right, the nearest class mean of the 60 labelled nodes, right for most nodes after a few rounds and back to chance (dotted) after many. Data: \texttt{fig\_gnn.py} (\texttt{smoothing.csv}).}\label{fig:vrs:graph-neural-networks:smoothing}
+\end{omfigure}
+
+\begin{definition}[Over-squashing]\label{def:vrs:graph-neural-networks:over-squashing}
+\emph{Over-squashing}\index{over-squashing} is the loss of information from distant nodes when a node's receptive field grows faster than the vectors that carry it: after $k$ layers a node depends on every node within $k$ edges, and in a tree that number grows exponentially while its vector stays the same size.
+\end{definition}
+
+Alon and Yahav put it as ``the over-squashing of exponentially growing information into fixed-size vectors''. Their test is a tree whose root must find one leaf: each leaf holds a key and a label, the root one key, and the answer is the label of the leaf with that key.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/gnn.py}{192}{211}{From \texttt{gnn.py}: a batch of trees, each leaf with a one-hot key and label, the root with one key.}\label{lst:vrs:graph-neural-networks:trees}
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s10_squashing.py}{1}{23}{A new file: trees of depth 2, 3 and 4, a network of as many layers 64 wide, fresh trees for every batch.}\label{lst:vrs:graph-neural-networks:s10}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s10_squashing.txt}{Depth 2, 4 leaves: 100.0\,\% right, chance 25.0\,\%; depth 3, 8 leaves: 32.6\,\% against 12.5; depth 4, 16 leaves: 12.5\,\% against 6.2.}
+
+Two levels are learnt perfectly. At three the network is right for a third of the trees, and at four for one in eight, twice chance and far from the answer. The answer is always there to be found: the leaf with the key is exactly \emph{depth} bonds away, and the network has exactly that many layers. What grows is what must reach the root through the same 64 numbers: at depth 4, the keys and labels of 16 leaves, any of which may be the one asked for, merged by sums at every level. Whether the 64 numbers are too few is a separate question: \cref{exo:vrs:graph-neural-networks:4} widens them sixteenfold, and finds that here it is not the room that runs out. \Cref{exo:vrs:graph-neural-networks:7} puts the same distance on a chain, where only one node arrives per layer.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=7.5cm,height=5cm,ybar=2pt,bar width=12pt,ymin=0,ymax=1.08,xtick=data,xlabel={depth of the tree},ylabel={accuracy at the root},
+  enlarge x limits=0.3,tick label style={font=\scriptsize},label style={font=\small},legend style={font=\scriptsize,at={(0.97,0.97)},anchor=north east},table/col sep=comma]
+\addplot[fill=omDef!60,draw=omDef!60!black] table[x=depth,y=accuracy]{figdata/vision-robotics-science/22-graph-neural-networks/squashing.csv};
+\addlegendentry{network}
+\addplot[fill=gray!40,draw=gray] table[x=depth,y=chance]{figdata/vision-robotics-science/22-graph-neural-networks/squashing.csv};
+\addlegendentry{chance}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{\omterm{def:vrs:graph-neural-networks:over-squashing}{Over-squashing}: the tree task's accuracy at the root against the depth of the tree, for networks of as many layers 64 wide, with chance, one over the number of leaves. Data: \texttt{fig\_gnn.py} (\texttt{squashing.csv}).}\label{fig:vrs:graph-neural-networks:squashing}
+\end{omfigure}
+
+\section{Large graphs: sampling neighbours}\label{sec:vrs:graph-neural-networks:large}
+
+Full-batch training holds every node's vector, and every edge's message, for every layer, until the backward pass. For a \omterm{def:vrs:graph-neural-networks:graph}{graph} of 100\,000 nodes that is too much for this laptop's cap of 1.5\,GB per process, and real \omterm{def:vrs:graph-neural-networks:graph}{graphs} are larger.
+
+\begin{definition}[Neighbour sampling]\label{def:vrs:graph-neural-networks:neighbour-sampling}
+\emph{Neighbour sampling}\index{neighbour sampling} trains a GNN on minibatches of target nodes, each computed from a fixed number of neighbours drawn at random at each layer instead of all of them, so that the cost of a batch is bounded by the batch size and the numbers drawn, whatever the \omterm{def:vrs:graph-neural-networks:graph}{graph}'s size or its nodes' degrees.
+\end{definition}
+
+GraphSAGE, by Hamilton, Ying and Leskovec, learns ``a function that generates embeddings by sampling and aggregating features from a node's local neighborhood''. A sampler needs each node's neighbours together: the edges sorted by target, and for each node the range of its edges.
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/gnn.py}{160}{189}{From \texttt{gnn.py}: drawing neighbours with replacement from the sorted edges, and the subgraph two sampled layers need, renumbered.}\label{lst:vrs:graph-neural-networks:sampler}
+
+\omcode{code/vision-robotics-science/22-graph-neural-networks/steps/s11_large.py}{1}{38}{A new file: the full batch estimated and refused, then the same network trained on sampled subgraphs.}\label{lst:vrs:graph-neural-networks:s11}
+
+\begin{failure}{crashes}{A full batch that would not fit, refused before it starts}
+\omoutput{code/vision-robotics-science/22-graph-neural-networks/outputs/s11_large.txt}{99\,999 nodes and 339\,988 edges; full batch would need about 2.8\,GB for its messages alone, over the cap of 1.5\,GB, and is not run; sampled, 400 batches in 29\,s on the laptop, at most 2\,394 nodes in a batch, and 70.5\,\% right on 2\,000 unlabelled nodes.}
+The step does its arithmetic before it allocates anything: two layers 256 wide each keep, for the backward pass, two arrays with a row of 256 four-byte numbers for every one of the 679\,976 directed edges, $2 \times 2 \times 679\,976 \times 256 \times 4$ bytes, about 2.8\,GB. The cap is 1.5\,GB, so it prints the limit and goes on without the full batch. Every process on this laptop runs under that cap, and a step that would cross it must stop itself with a message rather than be killed by the system halfway.
+\end{failure}
+
+Sampled, each batch of 128 labelled nodes needs at most 2\,394 nodes, whatever the size of the \omterm{def:vrs:graph-neural-networks:graph}{graph}, and 400 batches take half a minute. The sampled network is right for 70.5\,\% of 2\,000 unlabelled nodes. That is below what a smaller network reaches full batch on the same \omterm{def:vrs:graph-neural-networks:graph}{graph}, which \cref{exo:vrs:graph-neural-networks:6} measures: sampling five of about seven neighbours, twice, makes every layer's mean noisier, and 400 batches see each labelled node about 17 times. Sampling buys a bounded cost, not accuracy for free.
+
+\begin{omsources}
+\item T.~N.~Kipf and M.~Welling, ``Semi-Supervised Classification with Graph Convolutional Networks'', arXiv:1609.02907, 2016, ICLR 2017, \url{https://arxiv.org/abs/1609.02907}.
+\item K.~Xu, W.~Hu, J.~Leskovec and S.~Jegelka, ``How Powerful are Graph Neural Networks?'', arXiv:1810.00826, 2018, ICLR 2019, \url{https://arxiv.org/abs/1810.00826}; the Weisfeiler-Lehman test is cited through it.
+\item J.~Gilmer, S.~S.~Schoenholz, P.~F.~Riley, O.~Vinyals and G.~E.~Dahl, ``Neural Message Passing for Quantum Chemistry'', arXiv:1704.01212, 2017, \url{https://arxiv.org/abs/1704.01212}: the framework of message passing neural networks, into which they ``reformulate existing models''.
+\item Q.~Li, Z.~Han and X.-M.~Wu, ``Deeper Insights into Graph Convolutional Networks for Semi-Supervised Learning'', arXiv:1801.07606, 2018, \url{https://arxiv.org/abs/1801.07606}: over-smoothing.
+\item U.~Alon and E.~Yahav, ``On the Bottleneck of Graph Neural Networks and its Practical Implications'', 2020, arXiv:2006.05205, \url{https://arxiv.org/abs/2006.05205}: over-squashing.
+\item W.~L.~Hamilton, R.~Ying and J.~Leskovec, ``Inductive Representation Learning on Large Graphs'', arXiv:1706.02216, 2017, \url{https://arxiv.org/abs/1706.02216}: GraphSAGE and neighbour sampling.
+\item Permutation equivariance and attention: Book~3, chapter~19; multilayer perceptrons: Book~3, chapter~7; residual connections: Book~3, chapter~17; eigenvalues: Book~1, chapter~6; stochastic matrices and Markov chains: Book~1, chapter~9; point networks: \cref{ch:vrs:depth-and-point-clouds}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:vrs:graph-neural-networks:1}
+A path of three nodes $a - b - c$ carries the scalar features 1, 2 and 3. Compute one round of \cref{lst:vrs:graph-neural-networks:layer}'s layer at every node with $W_s = 1$, $W_m = 0.5$ and no bias, with the sum and with the mean. Then compute the GCN's weights $1/\sqrt{\tilde d_i \tilde d_j}$ on every message of the path, self-loops included.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:graph-neural-networks:2}
+Explain the three weights that \cref{lst:vrs:graph-neural-networks:s04} prints for the messages into atom 1 from the degrees in \cref{lst:vrs:graph-neural-networks:s01}. Why does a GCN layer weight a message from a node with many neighbours less?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:graph-neural-networks:3}
+Run the \omterm{def:vrs:graph-neural-networks:wl-test}{Weisfeiler-Lehman test} by hand, for two rounds, on a path of four nodes and on a star of a centre and three leaves, all nodes alike. After which round do the colour counts differ? Then explain, in the terms of the test, why \cref{lst:vrs:graph-neural-networks:s07}'s two \omterm{def:vrs:graph-neural-networks:graph}{graphs} never differ.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:graph-neural-networks:4}
+\omterm{def:vrs:graph-neural-networks:over-squashing}{Over-squashing} is usually told as a vector too small for what it must carry. \texttt{wider.py} trains the tree task of depth 3 with layers 64, 256 and 1\,024 wide. Does width rescue it? Count the bits the root must receive to answer, and compare with what the network's last layer can carry.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:graph-neural-networks:5}
+\texttt{fanout.py} samples 2, 5 and 10 neighbours per node per layer on \cref{lst:vrs:graph-neural-networks:s11}'s \omterm{def:vrs:graph-neural-networks:graph}{graph}. Report the nodes per batch, the time and the accuracy. Why does doubling the fanout from 5 to 10 less than double the nodes a batch needs, on this \omterm{def:vrs:graph-neural-networks:graph}{graph} whose mean degree is 6.8, and what does the accuracy say about the cost of sampling?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:graph-neural-networks:6}
+\texttt{full\_batch.py} trains \cref{lst:vrs:graph-neural-networks:s11}'s \omterm{def:vrs:graph-neural-networks:graph}{graph} full batch with layers 32 wide, which fit under the cap. Compare its accuracy and its time with the sampled run, and say what the comparison does and does not show about sampling, given that the two differ in width, in steps and in what each step sees.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:graph-neural-networks:7}
+\texttt{chain.py} asks the first node of a chain to name the colour of the last, through every colour between, on chains of 5 and 9. Compare with the trees of \cref{lst:vrs:graph-neural-networks:s10}: how many nodes can reach the first node of the chain within $k$ layers, and the root of the tree? Is the depth or the receptive field's growth what fails?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:graph-neural-networks:8}
+\texttt{ring\_feature.py} gives every atom of \cref{lst:vrs:graph-neural-networks:s07}'s two \omterm{def:vrs:graph-neural-networks:graph}{graphs} one more feature, the size of the smallest ring through it. Does the same untrained network now tell them apart? Is the bound of Xu and co-authors broken, or has the input changed? Say what such a feature costs to compute on a molecule of $n$ atoms, and name the kind of structure it still cannot see.
+\end{exercise}
+
+\section{Problem: failures in a power grid}
+
+\begin{problem}[{Weekend problem --- The over-smoothing rate}]\label{pb:vrs:graph-neural-networks:1}
+A grid operator wants to predict which substations fail together in a storm. The network is a \omterm{def:vrs:graph-neural-networks:graph}{graph}: substations are nodes, lines are edges, and each node's features are its load and its age. A GNN is to be trained on the record of past storms. \texttt{weekend.py} builds a generated grid of $20 \times 20$ substations joined to their neighbours, with 30 long lines added at random, and compares it with \cref{lst:vrs:graph-neural-networks:s05}'s \omterm{def:vrs:graph-neural-networks:graph}{graph}.
+\begin{enumerate}
+\item \emph{One round by hand.} For a corner substation of the grid, with two neighbours, write the GCN's weights on its three incoming messages, self-loop included, and its new feature after one round if its load is 1 and its neighbours' are 0.
+\end{enumerate}
+\begin{enumerate}[resume]
+\item \emph{Colours.} Run two rounds of the \omterm{def:vrs:graph-neural-networks:wl-test}{Weisfeiler-Lehman test} on a $3 \times 3$ grid with no long line. How many colours are there, and which substations share one?
+\end{enumerate}
+\begin{enumerate}[resume]
+\item \emph{The spread after $k$ rounds.} Write $X$ in the eigenvectors of $\hat A$, and show that after $k$ rounds the part of $\hat A^k X$ outside the top eigenvector shrinks at least as fast as $\lambda_2^k$, where $\lambda_2$ is the second largest eigenvalue in absolute value. How many rounds shrink it by a factor of 10?
+\end{enumerate}
+\begin{enumerate}[resume]
+\item \emph{Sampling.} A layer that averages $s$ sampled neighbours estimates the mean over all of them without bias. Does a layer that sums them, scaled by the degree over $s$, estimate the sum without bias? Does one that takes their maximum?
+\end{enumerate}
+\begin{enumerate}[resume]
+\item \emph{The \omterm{def:vrs:graph-neural-networks:over-smoothing}{over-smoothing} rate.} Run \texttt{weekend.py}. For both \omterm{def:vrs:graph-neural-networks:graph}{graphs}, compare $\lambda_2$ with the measured shrinking per round, and the rounds to shrink by 10. Which \omterm{def:vrs:graph-neural-networks:graph}{graph} tolerates the deeper network before its nodes look alike, and what do the long lines do to $\lambda_2$?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:vrs:graph-neural-networks:1}
+Why can you not feed a molecule to an MLP as a list of its atoms?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:vrs:graph-neural-networks:2}
+Which pairs of \omterm{def:vrs:graph-neural-networks:graph}{graphs} can a \omterm{def:vrs:graph-neural-networks:message-passing}{message-passing} GNN not tell apart, and what would you add to the model to separate them?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:vrs:graph-neural-networks:3}
+Why does GIN sum its messages, where GraphSAGE and the GCN average them?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:vrs:graph-neural-networks:4}
+Your GNN gets worse beyond four layers. Name two different causes, and how you would tell which one you have.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:vrs:graph-neural-networks:5}
+Estimate the memory of full-batch training of a two-layer GNN, 256 wide, on a \omterm{def:vrs:graph-neural-networks:graph}{graph} of ten million nodes and a hundred million edges, and say how you would train it instead.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, applied}]\label{iq:vrs:graph-neural-networks:6}
+A \omterm{def:vrs:graph-neural-networks:graph}{graph} network beats a strong \omterm{def:vrs:graph-neural-networks:graph}{non-graph} baseline on molecules by a wide margin on a random split. What would you check before believing that it has learnt something about chemistry?
+\end{interviewq}

@@ -1,0 +1,422 @@
+\chapter{Object Detection}\label{ch:vrs:object-detection}
+
+A classifier trained on our scenes can say that a circle is in the picture and not say where. Asked for a box instead of a label, the simplest network one can write, a few convolutions and four numbers out, does well while every scene holds one object: its boxes overlap the truth by 72\,\% on average. Give it scenes of two objects and the same network, trained the same way, puts its box between them, on neither, and its average overlap falls to 20\,\%. Detection is the problem of saying \emph{what} and \emph{where} for an unknown number of things at once, and the rest of the chapter is the machinery that problem needs: a measure of how good a box is, a way to propose many boxes and keep the right ones, an honest score for the whole list, and finally a model that predicts a set directly.
+
+All the evidence here is measured on generated scenes: $64 \times 64$ images of one to four flat shapes (circles, squares, triangles, crosses) in three colours on a textured background, drawn from a seed by the lab's \texttt{detscenes} module, with the true box, class, mask and depth of every object. Nothing is downloaded. The scenes are easy next to photographs, and the numbers say what happens on them; the papers' numbers, on real photographs, are quoted where they are compared.
+
+\section{From labels to boxes}\label{sec:vrs:object-detection:boxes}
+
+\begin{definition}[Object detection, bounding box]\label{def:vrs:object-detection:detection}
+\emph{Object detection}\index{object detection} is the task of finding, in an image, every object of a given set of classes, and giving for each its class, a box around it and a score, the model's confidence. A \emph{bounding box}\index{bounding box} is the smallest rectangle aligned with the image axes that contains the object's visible pixels, written $(x_0, y_0, x_1, y_1)$ in pixels with $x_0 \le x_1$ and $y_0 \le y_1$.
+\end{definition}
+
+Our boxes follow the pixel convention of \cref{ch:vrs:cameras-and-image-formation}: pixel $(i, j)$ covers the square from $(j, i)$ to $(j + 1, i + 1)$, so a box drawn around the pixels of columns 26 to 36 runs from $x_0 = 26$ to $x_1 = 37$. A box surrounds what is \emph{visible}: an object half hidden behind another gets the box of its visible half, as in the usual human annotations.
+
+\omcode{code/lab/detscenes.py}{71}{109}{From \texttt{lab/detscenes.py}: one scene. Objects are placed so that their boxes overlap by an IoU of at most \texttt{max\_overlap}, later objects are nearer and drawn on top, and the truth is computed from the visible pixels after the drawing.}\label{lst:vrs:object-detection:scene}
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/s01_scenes.py}{1}{17}{A new file: one scene with its truth, then counts over a thousand.}\label{lst:vrs:object-detection:scenes}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s01_scenes.txt}{Scene 6 has four objects; the red circle has 21\,\% of its pixels hidden by the cross drawn after it. Over a thousand scenes the counts of one to four objects and of the four classes are close to even, and box sides go from 1 to 25 pixels, with a median of 15.}
+
+The smallest box, one pixel wide, is an object almost entirely hidden: its visible sliver is what the truth records. Keep it in mind when we score detectors; a box of one or two pixels is very hard to hit, and the scenes contain a few.
+
+\subsection*{One box, regressed}
+
+The most direct detector predicts the box's four numbers with a convolutional network (Book~3, chapter~16) and a regression loss. We use the smooth L1 loss, the Huber loss of Book~2, chapter~6 under another name: quadratic for errors below a threshold $\beta$, linear above, so that a few large errors at the start of training do not dominate. On scenes of exactly one object the target is unambiguous.
+
+\begin{definition}[Box regression]\label{def:vrs:object-detection:regression}
+\emph{Box regression}\index{box regression} trains a network to output the numbers that describe a box, directly or as offsets from a reference box, with a regression loss such as the smooth L1 loss on each number.
+\end{definition}
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/s02_one_box.py}{1}{32}{A new file: a network of three strided convolutions and one linear layer regresses $(x_0, y_0, x_1, y_1)/64$ on 2\,000 scenes of one object, for 2\,000 steps; then its boxes are scored on 300 held-out scenes by their overlap with the truth, defined in \cref{sec:vrs:object-detection:measure}.}\label{lst:vrs:object-detection:onebox}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s02_one_box.txt}{The loss falls from 0.033 to 0.006. The mean overlap with the true box is 0.716, and 92\,\% of the boxes overlap their object by more than half; the first held-out box is within a pixel of the truth on every side.}
+
+\begin{failure}{wrong}{One box for two objects}\label{brk:vrs:object-detection:average}
+Train the same network on scenes of exactly two objects, asking for the box of the first one drawn, which is the one behind if they overlap and otherwise either one.
+\omcodes{code/vision-robotics-science/02-object-detection/steps/s03_two_boxes.py}{1-1,10-11,28-40}{In \cref{lst:vrs:object-detection:onebox}, change the scenes to two objects each, and add scores of each predicted box against both objects and against the mean of their two boxes.}\label{lst:vrs:object-detection:twobox}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s03_two_boxes.txt}{Mean overlap 0.096 with the requested object and 0.199 with the nearer of the two; only 8\,\% of the boxes overlap either object by more than half. The predicted centres sit 9.8 pixels from the centre of the mean box and 16.9 from the requested object.}
+Nothing crashed and the loss fell. The network cannot tell which object was drawn first, so the box that minimises the expected loss is a compromise between the two, and it is closer to their average than to either. It is a good answer to the question asked; the question was wrong. A scene of $n$ objects needs $n$ boxes, $n$ varies, and the outputs must be matched to objects somehow. The rest of the chapter is three answers to that: many boxes and a rule to keep some (\cref{sec:vrs:object-detection:onestage,sec:vrs:object-detection:nms}), proposals that a second stage refines (\cref{sec:vrs:object-detection:twostage}), and a fixed set of slots matched to objects during training (\cref{sec:vrs:object-detection:set}).
+\end{failure}
+
+\section{Measuring a box: IoU, matching and average precision}\label{sec:vrs:object-detection:measure}
+
+\begin{definition}[Intersection over union]\label{def:vrs:object-detection:iou}
+The \emph{intersection over union}\index{intersection over union} (IoU) of two boxes $A$ and $B$ is the area of their intersection over the area of their union,
+\[
+\mathrm{IoU}(A, B) = \frac{|A \cap B|}{|A| + |B| - |A \cap B|},
+\]
+a number in $[0, 1]$: 1 for identical boxes, 0 for boxes that do not overlap.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[scale=0.6]
+\fill[omDef!25] (0,0) rectangle (6,4);
+\fill[omThm!25] (3,1.5) rectangle (9,5.5);
+\fill[omDef!55!omThm!55] (3,1.5) rectangle (6,4);
+\draw[omDef,very thick] (0,0) rectangle (6,4);
+\draw[omThm,very thick] (3,1.5) rectangle (9,5.5);
+\node[font=\small,omDef] at (1.3,0.6) {$A$};
+\node[font=\small,omThm] at (7.9,4.9) {$B$};
+\node[font=\small,align=center] at (4.5,2.75) {$A \cap B$};
+\node[font=\small,anchor=west] at (10,4.2) {$|A| = 24$, $|B| = 24$};
+\node[font=\small,anchor=west] at (10,3.2) {$|A \cap B| = 3 \times 2.5 = 7.5$};
+\node[font=\small,anchor=west] at (10,2.2) {union $= 24 + 24 - 7.5 = 40.5$};
+\node[font=\small,anchor=west] at (10,1.2) {IoU $= 7.5 / 40.5 = 0.185$};
+\end{tikzpicture}\par
+\omcaption{\omterm{def:vrs:object-detection:iou}{Intersection over union}. Two boxes of $6 \times 4$ shifted by 3 and 1.5: they share 7.5 of their 40.5 square units, an IoU of 0.185, although each covers half the other's width. IoU punishes a shift in proportion to the box's size: the same shift on boxes of $60 \times 40$ would leave an IoU of 0.84.}\label{fig:vrs:object-detection:iou}
+\end{omfigure}
+
+The width of the intersection is $\min(x_1^A, x_1^B) - \max(x_0^A, x_0^B)$, negative when the boxes miss each other in $x$, and the same for the height; the intersection is the product of the two clamped at zero.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/s04_iou.py}{1}{26}{A new file: IoU by hand, on four pairs, then the lab's vectorised \texttt{iou} on two sets of 400 random boxes against the loop.}\label{lst:vrs:object-detection:iou}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s04_iou.txt}{Boxes that touch along an edge or do not meet have IoU 0; a $5 \times 5$ box inside a $10 \times 10$ one has 0.25; a box shifted by half its width, 0.3333. The vectorised version agrees with the loop on all 160\,000 pairs, of which 10.6\,\% overlap.}
+
+The half-shifted pair is worth remembering: two boxes that share half their area have an IoU of only one third, because the union counts the shared half once and the two unshared halves as well. An IoU of 0.5 is a tighter requirement than it sounds. The lab's \texttt{iou} computes every pair of two sets at once by broadcasting, and clamps each box's area at zero, for a reason the next failure shows.
+
+\begin{failure}{wrong}{Boxes turned inside out}\label{brk:vrs:object-detection:flipped}
+A head that predicts the four corners directly, as offsets added to a reference box, can return $x_1 < x_0$; early in training, when its outputs are noise, it often does. We expected the IoU to go above 1 or to nan on such boxes.
+\omcodes{code/vision-robotics-science/02-object-detection/steps/s05_flipped.py}{1-3,14-26}{In \cref{lst:vrs:object-detection:iou}, replace the hand-made pairs by 10\,000 boxes whose corners are a reference box plus Gaussian noise of 8 pixels, as an untrained corner head gives.}\label{lst:vrs:object-detection:flipped}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s05_flipped.txt}{1\,553 of the 10\,000 boxes are inside out. All have IoU 0 with the truth; one of them has IoU $-0.0$ with itself, and NMS keeps all ten copies of it where it keeps one of ten copies of a proper box.}
+The run decided against our guess. The clamp on the intersection makes it zero, so the IoU stays at 0 and nothing crashes; the trouble is that the inside-out box has IoU 0 with \emph{everything}, itself included, since its area is negative and so is the union. It is invisible to every rule built on overlap: the suppression of \cref{sec:vrs:object-detection:nms} never removes its copies, and evaluation counts each as a false positive. The fix is in the parameterisation. Predict a centre and the logarithm of a width, and decode the width as an exponential, which is positive whatever the network outputs (\cref{lst:vrs:object-detection:offsets}).
+\end{failure}
+
+\subsection*{Matching and average precision}
+
+A detector returns a list of scored boxes per image. To grade it we must decide which of them found an object. The rule used since the PASCAL VOC challenge goes through the predictions from the highest score down; each takes the unmatched true box of its class that it overlaps most, if their IoU is at least 0.5; otherwise it is a false positive. A true box can be matched once. The challenge's paper is explicit about duplicates: ``5 detections of a single object counted as 1 correct detection and 4 false detections''.
+
+Walking down the ranked list, after the $k$-th prediction we have a \emph{precision}, the share of the $k$ predictions that are true positives, and a \emph{recall}, the share of all true objects found so far: the precision and recall of Book~2, chapter~9, at every possible score threshold at once.
+
+\begin{definition}[Average precision, mean average precision]\label{def:vrs:object-detection:ap}
+For one class, rank all predictions over all images by score and match them as above. With recall $r_k$ and precision $p_k$ after the $k$-th prediction, replace each precision by the best precision at that recall or beyond, $\tilde p_k = \max_{j \ge k} p_j$, and sum the areas: the \emph{average precision}\index{average precision (detection)} is $\mathrm{AP} = \sum_k (r_k - r_{k-1})\, \tilde p_k$, with $r_0 = 0$. The \emph{mean average precision}\index{mean average precision} (mAP) is the mean of the APs of the classes. Both depend on the IoU threshold used for matching, written as a subscript, $\mathrm{AP}_{50}$ for 0.5, when it matters.
+\end{definition}
+
+AP is the area under the precision--recall curve after the curve has been made non-increasing, so that a detector is not penalised for a dip in precision that it recovers from further down the list. This is the rule of the VOC challenge from 2010; before that it sampled the curve at the eleven recalls $0, 0.1, \ldots, 1$ (\cref{exo:vrs:object-detection:2}). A recall never reached contributes nothing, so missing objects lower AP as surely as false boxes do.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/s06_ap.py}{1}{38}{A new file, first part: the matching and AP by the all-points rule, then a ranking of six predictions over two images small enough to check by hand.}\label{lst:vrs:object-detection:ap}
+\omcode{code/vision-robotics-science/02-object-detection/steps/s06_ap.py}{41}{69}{The rest of the new file: a simulated detector that finds 85\,\% of the objects with jittered boxes, repeats some, and adds false boxes; its AP per class against the lab's \texttt{mean\_ap}, then at stricter IoU thresholds.}\label{lst:vrs:object-detection:apsim}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s06_ap.txt}{The small ranking's AP is 0.6667. The simulated detector's mAP is 0.6904, by both implementations; at an IoU threshold of 0.75 it falls to 0.1786, at 0.9 to 0.0010, and its mean over the thresholds 0.50 to 0.95 is 0.2944.}
+
+Check the small case by hand. Three true boxes; the ranked predictions are true, false (a second box on an object already taken), false (a box on nothing), true, false, true. Recall rises to $1/3$ at rank 1, $2/3$ at rank 4 and 1 at rank 6, where the precisions are $1$, $2/4$ and $3/6$; the best precision at or after each of those ranks is 1, 0.5 and 0.5, so $\mathrm{AP} = \tfrac13 (1 + 0.5 + 0.5) = 0.6667$.
+
+The simulated detector shows what the IoU threshold does. Its boxes are jittered by 1.5 pixels on each side, which hardly matters for an IoU of 0.5 but is a large error on boxes of 15 pixels when 0.75 or 0.9 is asked. The COCO benchmark averages AP over the ten thresholds $0.50, 0.55, \ldots, 0.95$ and calls the result AP, making no distinction between AP and mAP; ``averaging over IoUs rewards detectors with better localization''. Always say which AP a number is.
+
+\begin{failure}{wrong}{Matching a true box twice}\label{brk:vrs:object-detection:twice}
+Take out the bookkeeping that removes a matched true box from reach.
+\omcodes{code/vision-robotics-science/02-object-detection/steps/s07_double_match.py}{1-1,12-12,62-72}{In \cref{lst:vrs:object-detection:ap}, change the matching to let every prediction match its best true box whether taken or not; then score the simulated detector, and a detector that outputs each of its boxes three times.}\label{lst:vrs:object-detection:twice}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s07_double_match.txt}{The small ranking's AP becomes 1.1389, and its recall reaches 1.333. The simulated detector scores 0.9391 instead of 0.6904; the detector that repeats every box three times scores 2.8172 instead of 0.2379.}
+An AP above 1 is a loud bug; the 0.94 is the dangerous one, plausible and wrong. With duplicates counted as hits, a detector is rewarded for the very boxes the next section's suppression exists to remove, and a model that skips that step looks better than one that does it. Any evaluation code is worth one test of this kind: feed it each prediction twice and check that the score goes down, not up.
+\end{failure}
+
+\section{Anchors and a one-stage detector}\label{sec:vrs:object-detection:onestage}
+
+To predict several boxes, give the network many outputs, each responsible for a region of the image. Our backbone of three stride-2 convolutions turns a $64 \times 64$ image into an $8 \times 8$ feature map: each cell sees a region around its own $8 \times 8$ patch, its receptive field (Book~3, chapter~16). At each cell we place a few reference boxes, and the network predicts, for each, whether an object is there, which class, and how to move the box onto it.
+
+\begin{definition}[Anchor box]\label{def:vrs:object-detection:anchor}
+An \emph{anchor box}\index{anchor box} is a fixed reference box at a fixed position, one of several of different sizes or shapes placed at every cell of a feature map. A detector predicts, for each anchor, a score for each class (or for ``object'') and the offsets that turn the anchor into the predicted box.
+\end{definition}
+
+Faster R-CNN, the detector that introduced the name, uses ``3 scales and 3 aspect ratios, yielding $k = 9$ anchors at each sliding position'', with areas of $128^2$, $256^2$ and $512^2$ pixels on images rescaled so that their shorter side is 600 pixels. Our objects are 1 to 25 pixels across and nearly square, so we use one square anchor of each of three sizes, 10, 16 and 24 pixels, at each of the 64 cells: 192 anchors per image.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/detector.py}{28}{45}{From \texttt{detector.py}, the chapter's helper module: the anchors, row by row, then column, then size; and the assignment of each anchor to an object, to the background, or to neither.}\label{lst:vrs:object-detection:assign}
+
+Training needs a target for every anchor. An anchor whose IoU with some true box is at least 0.5 is a positive for that object; one whose best IoU is below 0.4 is background; in between, ignored by the loss. These are the thresholds of the \omterm{def:vrs:object-detection:focal}{focal loss} paper; Faster R-CNN's are 0.7 and 0.3. With thresholds alone, an object that no anchor overlaps enough gets no positive at all, so each object also claims the anchor it overlaps most. Faster R-CNN adds this rule ``for the reason that in some rare cases the second condition may find no positive sample''.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/s08_anchors.py}{1}{19}{A new file: the 192 anchors and their targets on 2\,000 scenes, with and without the best-anchor rule.}\label{lst:vrs:object-detection:anchors}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s08_anchors.txt}{By thresholds alone, 3.33 anchors per image are positive, 185.0 negative and 3.65 ignored, and 1\,430 of the 4\,936 objects, with a median side of 11 pixels, have no positive anchor. With the best-anchor rule, 4.04 positives per image and 4 objects without one.}
+
+On our scenes the rare case is not rare: 29\,\% of the objects, mostly small ones between two anchor centres, would never be learnt. The four left over share their best anchor with another object, and the later object overwrites the earlier. The counts also show the imbalance that shapes the rest of the section: 46 negatives for every positive. Faster R-CNN, on a $1\,000 \times 600$ image, lays ``roughly 20\,000'' anchors (\cref{exo:vrs:object-detection:3}); the \omterm{def:vrs:object-detection:focal}{focal loss} paper counts ``$\sim$100k'' locations per image.
+
+\begin{omfigure}
+\includegraphics[width=6.2cm]{figdata/vision-robotics-science/02-object-detection/anchors.png}\par
+\omcaption{The $8 \times 8$ grid over a held-out scene, enlarged five times. White: the true boxes, around the visible pixels; the triangle at the top left is mostly hidden by the blue square. Yellow: the four anchors that the assignment of \cref{lst:vrs:object-detection:assign} makes positive, one per object here, each at most 4 pixels off-centre and within a factor of 1.5 in size. Data: \texttt{fig\_boxes.py}.}\label{fig:vrs:object-detection:anchors}
+\end{omfigure}
+
+The network predicts offsets, not corners. With an anchor of centre $(x_a, y_a)$ and size $(w_a, h_a)$, the box of centre $(x, y)$ and size $(w, h)$ is encoded as
+\[
+t_x = \frac{x - x_a}{w_a}, \quad t_y = \frac{y - y_a}{h_a}, \quad t_w = \log \frac{w}{w_a}, \quad t_h = \log \frac{h}{h_a},
+\]
+the parameterisation of Faster R-CNN. The shift is measured in anchor widths, so the same numbers mean the same thing for a small and a large anchor, and the size as a log ratio, so that decoding by an exponential can never give a negative width (\cref{brk:vrs:object-detection:flipped}).
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/detector.py}{48}{62}{From \texttt{detector.py}: a box as offsets from its anchor, and back.}\label{lst:vrs:object-detection:offsets}
+
+\begin{definition}[One-stage detector]\label{def:vrs:object-detection:onestage}
+A \emph{one-stage detector}\index{one-stage detector} predicts classes and boxes for every anchor or grid cell in a single pass of one network, then keeps the confident predictions; there is no separate step that first proposes regions.
+\end{definition}
+
+YOLO, published in 2015 and 2016, is the \omterm{def:vrs:object-detection:onestage}{one-stage detector} that made the idea famous. It ``divides the input image into an $S \times S$ grid'', and on PASCAL VOC used $S = 7$ cells with $B = 2$ boxes each and 20 classes, a $7 \times 7 \times 30$ output, at 45 frames per second. Ours is the same shape at a smaller size: an $8 \times 8$ grid with three anchors per cell and nine numbers per anchor.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/detector.py}{65}{83}{From \texttt{detector.py}: the \omterm{def:vrs:object-detection:onestage}{one-stage detector}, four convolutions and a $1 \times 1$ head with nine outputs per anchor, reshaped to one row per anchor in the order of \cref{lst:vrs:object-detection:assign}.}\label{lst:vrs:object-detection:model}
+
+The loss has three parts. The objectness is a binary cross-entropy (Book~1, chapter~23) over positive and negative anchors; the class is a cross-entropy over the positives; the box is a smooth L1 loss on the four offsets of the positives. All three are summed and divided by the number of positives, so that an image with many objects does not weigh more than one with few.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/detector.py}{99}{116}{From \texttt{detector.py}: the objectness loss, with the focal option of \cref{sec:vrs:object-detection:focal}, and the three-part loss.}\label{lst:vrs:object-detection:loss}
+
+The training loop is the usual one, Adam with a learning rate of $2 \times 10^{-3}$ on batches of 32 scenes drawn from 2\,000, and every 250 steps the mAP on 300 held-out scenes. It runs once in a subprocess and stores its weights and log in the lab's cache, so later listings load it in a second instead of training again.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/detector.py}{148}{174}{From \texttt{detector.py}: the training run, cached by \texttt{trained} under a name made from its settings and the code.}\label{lst:vrs:object-detection:train}
+\omcode{code/vision-robotics-science/02-object-detection/steps/s09_one_stage.py}{1}{9}{A new file: train the \omterm{def:vrs:object-detection:onestage}{one-stage detector}, or read it from the cache, and print its log.}\label{lst:vrs:object-detection:onestagerun}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s09_one_stage.txt}{The objectness loss falls from 1.919 to 0.627 and the class loss from 1.232 to 0.399; the mAP at IoU 0.5 rises from 0.130 after 250 steps to 0.724 after 2\,000.}
+
+The losses printed are those of the last batch, so they are noisy; the mAP is measured on the held-out scenes and rises steadily. The run takes about half a minute on the laptop.
+
+\begin{failure}{nolearn}{Anchors for another camera}\label{brk:vrs:object-detection:scale}
+Copy Faster R-CNN's anchor sizes into our detector, a natural first try when porting a published configuration.
+\omcode{code/vision-robotics-science/02-object-detection/steps/s10_big_anchors.py}{1}{17}{In \cref{lst:vrs:object-detection:onestagerun}, change the anchors to 128, 256 and 512 pixels, and add a look at the assignment on three scenes.}\label{lst:vrs:object-detection:biganchors}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s10_big_anchors.txt}{Exactly one positive anchor per image, always anchor 0. The objectness loss falls to 0.004; the class loss stays near 1.38 and the box loss near 0.5; the mAP is 0.000 at every step. The objects' best IoUs with any anchor are between 0.002 and 0.034.}
+The loss curve looks like learning: one of its three parts falls by a factor of four hundred. What it learnt is that anchor 0 is always positive and every other anchor never is. An anchor of 128 pixels contains a whole $64 \times 64$ image, so every anchor that covers an object overlaps it by the same IoU, the object's area over the anchor's; \texttt{argmax} returns the first of the tied anchors, and every object of every image claims anchor 0, the last overwriting the others. The class loss sits at $\ln 4 = 1.386$, chance among four classes, because that one anchor must name a different object in each image. The best-anchor rule hid the problem instead of failing loudly; without it, the run has no positives at all (an exercise worth five minutes). The check that catches this is the count printed in \cref{lst:vrs:object-detection:anchors}: positives per image, and objects with none, before any training.
+\end{failure}
+
+\section{Too many boxes: non-maximum suppression}\label{sec:vrs:object-detection:nms}
+
+The trained detector scores every anchor. Neighbouring anchors see almost the same patch and learn to agree, so an object is usually covered by several confident boxes.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/detector.py}{119}{130}{From \texttt{detector.py}: decoding. The score of a box is its objectness times its best class probability; boxes below \texttt{threshold} are dropped, and NMS (below) runs on the rest unless \texttt{nms\_at} is \texttt{None}.}\label{lst:vrs:object-detection:detect}
+\omcode{code/vision-robotics-science/02-object-detection/steps/s11_no_nms.py}{1}{21}{A new file: decode the 300 held-out scenes with nothing suppressed, and count.}\label{lst:vrs:object-detection:nonms}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s11_no_nms.txt}{8.0 boxes per image score above 0.05 and 3.6 above 0.5, for 2.47 objects per image. Each object has 1.41 confident boxes on it on average and up to 6; only 45.2\,\% of the confident boxes are true positives. mAP 0.504 without NMS, 0.724 with it.}
+
+\begin{definition}[Non-maximum suppression]\label{def:vrs:object-detection:nms}
+\emph{Non-maximum suppression}\index{non-maximum suppression} (NMS) keeps, from a list of scored boxes, the box of highest score, removes every remaining box whose IoU with it exceeds a threshold, and repeats on what is left, until no box remains. The kept boxes are the detections.
+\end{definition}
+
+\omcode{code/lab/detection.py}{25}{36}{From \texttt{lab/detection.py}: greedy NMS.}\label{lst:vrs:object-detection:nmscode}
+
+\begin{omfigure}
+\includegraphics[width=\linewidth]{figdata/vision-robotics-science/02-object-detection/nms.png}\par
+\omcaption{The \omterm{def:vrs:object-detection:onestage}{one-stage detector} on three held-out scenes, each shown twice: all boxes scoring above 0.3 (left of each pair), and those kept by NMS at 0.5 (right). NMS leaves one box per object found. In the first scene it also shows a miss: the green cross under the red circle has no box above 0.3, and the circle's box has grown towards it. Data: \texttt{fig\_boxes.py}.}\label{fig:vrs:object-detection:nms}
+\end{omfigure}
+
+The threshold is a trade. Too low, and two true objects that overlap suppress each other; too high, and duplicates survive. Our training scenes keep objects' boxes apart, so to see the first effect we draw crowded scenes, where objects may overlap up to an IoU of 0.7.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/s12_nms.py}{1}{20}{A new file: NMS at three thresholds on the held-out scenes and on crowded ones, with the recall of the objects that overlap another true object at an IoU above 0.3.}\label{lst:vrs:object-detection:nmsrun}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s12_nms.txt}{On crowded scenes, the recall of the 35 overlapping objects is 0.743 at a threshold of 0.3, 0.829 at 0.5 and 0.914 at 0.7. The number of boxes per image grows from 2.4 to 5.3 and the mAP is best at 0.5 on both sets.}
+
+NMS at 0.7 finds more of the crowded objects and pays with duplicates: 5.3 boxes per image for 2.5 objects, and a lower mAP. The weekend problem derives where two equal boxes side by side start suppressing each other, a limit that no threshold can lift without letting duplicates through. That limit is one reason detectors were later built to output a set of boxes without NMS (\cref{sec:vrs:object-detection:set}).
+
+\subsection*{The imbalance, and the focal loss}\label{sec:vrs:object-detection:focal}
+
+Back to the 46 negatives per positive. Most negatives are easy: plain background that the detector soon scores near zero. Each then contributes a small loss, but there are many, and in a detector of a hundred thousand anchors their sum can outweigh the positives. The class imbalance of Book~2, chapter~9 appears here at its most extreme. \omterm{def:vrs:object-detection:twostage}{Two-stage detectors} and many one-stage ones answered it by sampling a balanced subset of anchors for each batch; the \omterm{def:vrs:object-detection:focal}{focal loss} answered it in the loss itself.
+
+\begin{definition}[Focal loss]\label{def:vrs:object-detection:focal}
+For a binary label and a predicted probability $p$ of the positive class, let $p_t = p$ for a positive and $1 - p$ for a negative, the probability given to the right answer. The \emph{focal loss}\index{focal loss} is
+\[
+\mathrm{FL}(p_t) = -\alpha_t\, (1 - p_t)^{\gamma} \log p_t ,
+\]
+with $\alpha_t = \alpha$ for a positive and $1 - \alpha$ for a negative. With $\gamma = 0$ and $\alpha = 1/2$ it is half the cross-entropy; with $\gamma > 0$, an example the model already gets right, $p_t$ near 1, has its loss scaled down by $(1 - p_t)^\gamma$.
+\end{definition}
+
+Lin and co-authors found that ``$\gamma = 2$'' works best, and that ``for $\gamma = 2$, $\alpha = 0.25$ works best'': the weight of the rare positives goes \emph{down}, because the modulating factor has already removed most of the negatives' weight. An easy negative with $p_t = 0.99$ keeps $10^{-4}$ of its cross-entropy. Our \texttt{objectness\_loss} implements it in four lines (\cref{lst:vrs:object-detection:loss}); the rest of the detector is unchanged.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/s13_focal.py}{1}{12}{A new file: the \omterm{def:vrs:object-detection:onestage}{one-stage detector} trained with cross-entropy and with the \omterm{def:vrs:object-detection:focal}{focal loss} for its objectness, five seeds each, all from the cache after the first run.}\label{lst:vrs:object-detection:focalrun}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s13_focal.txt}{After 2\,000 steps, cross-entropy reaches mAP 0.717 to 0.744 (median 0.724) over five seeds, and the \omterm{def:vrs:object-detection:focal}{focal loss} 0.805 to 0.864 (median 0.813). After 1\,000 steps the medians are 0.531 and 0.665.}
+
+The lowest focal run is above the highest cross-entropy run, so the gap is not seed noise. It is larger early: the \omterm{def:vrs:object-detection:focal}{focal loss} reaches at 1\,000 steps what cross-entropy needs about 1\,500 for. \Cref{exo:vrs:object-detection:6} measures where the loss goes. With cross-entropy, the 92\,000 easy negatives of 500 training scenes carry 6.5\,\% of the objectness loss of the trained detector; the \omterm{def:vrs:object-detection:focal}{focal loss} cuts that to 0.1\,\%. On our 192 anchors the easy negatives never dominate, and the gain comes from the \omterm{def:vrs:object-detection:focal}{focal loss}'s other effect, which shifts the weight from the easy positives to the hard examples of both kinds. On a detector of $10^5$ anchors, the same mix would give the easy negatives most of the cross-entropy, which is the case the paper was written for.
+
+\section{Two stages: proposals, then classification}\label{sec:vrs:object-detection:twostage}
+
+A \omterm{def:vrs:object-detection:onestage}{one-stage detector} decides class and box from one cell's features, which see a fixed patch whatever the object's size. A \omterm{def:vrs:object-detection:twostage}{two-stage detector} first asks where objects might be, and then looks again at each candidate with features taken from inside its own box.
+
+\begin{definition}[Region proposal, two-stage detector]\label{def:vrs:object-detection:twostage}
+A \emph{region proposal}\index{region proposal} is a box that a first model marks as likely to contain an object of any class. A \emph{two-stage detector}\index{two-stage detector} produces a few hundred region proposals per image, then, for each, extracts features from inside the proposed box and runs a second network that decides its class, or background, and refines the box.
+\end{definition}
+
+Faster R-CNN's \omterm{def:vrs:object-detection:twostage}{region proposal} network is a \omterm{def:vrs:object-detection:onestage}{one-stage detector} of ``object or not'', and our trained detector's objectness is one too. For each held-out image we decode all 192 anchors, suppress at 0.7, a loose threshold, and keep the ten best boxes as proposals. For each proposal we sample the stride-4 feature map of the same backbone at a $4 \times 4$ grid of points spread inside the box, by bilinear interpolation, so that the features follow the box exactly whatever its size and position. Faster R-CNN pooled a fixed grid of cells instead, rounding the box to the feature grid; \cref{exo:vrs:object-detection:8} measures what rounding costs here. The second stage is a small network on these $32 \times 16 = 512$ numbers, trained on 20\,000 proposals from the training scenes, with the backbone frozen.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/s14_two_stage.py}{1}{39}{A new file, first part: proposals from the trained detector's objectness, and features sampled inside each proposal with \texttt{grid\_sample}.}\label{lst:vrs:object-detection:proposals}
+\omcode{code/vision-robotics-science/02-object-detection/steps/s14_two_stage.py}{42}{69}{The new file, second part: each proposal labelled by the truth it overlaps at 0.5 or more, or as background, and a second head trained for 3\,000 steps on its class and on offsets from the proposal to the truth.}\label{lst:vrs:object-detection:secondstage}
+\omcode{code/vision-robotics-science/02-object-detection/steps/s14_two_stage.py}{71}{91}{The end of the new file: the two stages on the held-out scenes, against the \omterm{def:vrs:object-detection:onestage}{one-stage detector} alone.}\label{lst:vrs:object-detection:twostageeval}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s14_two_stage.txt}{56.4\,\% of the training proposals are objects; 95.4\,\% of the held-out objects have a proposal at IoU 0.5 or more. mAP 0.724 for the \omterm{def:vrs:object-detection:onestage}{one-stage detector}, 0.897 with the second stage. The times are measured on the laptop, one thread, and change from run to run.}
+
+The second stage lifts the mAP from 0.724 to 0.897 without retraining the backbone. Two things do it: features read from inside the proposal, at its scale, and a second look at the box, refined from a starting point that is already close. The cost is the second pass. Measured on the laptop, one thread, the one stage takes 0.41 milliseconds per held-out image and the two stages 10.1, about 25 times as long; our second stage is written to be read, with a loop over images, and a faster one would still pay for a second network on every proposal. Faster R-CNN, at 300 proposals per image on a GPU, ran at 5 frames per second, YOLO at 45. The proposals bound what the second stage can find: an object without a proposal at 0.5 is lost, and here that is 4.6\,\% of them.
+
+\section{Detection as set prediction}\label{sec:vrs:object-detection:set}
+
+Every detector so far outputs more boxes than objects and relies on two hand-made rules: the assignment of anchors to objects during training, and NMS after. The failure of \cref{brk:vrs:object-detection:average} suggests another way. A fixed number of output slots, more than the objects in any image, can be trained against the objects \emph{if we decide during training which slot answers for which object}, choosing the pairing that makes the loss smallest.
+
+\begin{definition}[Bipartite matching, Hungarian algorithm]\label{def:vrs:object-detection:hungarian}
+Given $n$ predictions, $m \le n$ targets and a cost $C_{ij}$ for pairing prediction $i$ with target $j$, a \emph{bipartite matching}\index{bipartite matching} is a set of pairs in which each prediction and each target appears at most once; the assignment problem asks for the matching of all $m$ targets with the least total cost. The \emph{Hungarian algorithm}\index{Hungarian algorithm}, published by Kuhn in 1955, solves it exactly in a number of steps polynomial in $n$, where trying every pairing takes $n!$.
+\end{definition}
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/s15_hungarian.py}{1}{29}{A new file: the assignment of least cost on a $5 \times 5$ matrix, against all 120 orders and against a greedy pass; then 8 boxes matched to 3 objects with the cost $1 - \mathrm{IoU}$.}\label{lst:vrs:object-detection:hungariancode}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s15_hungarian.txt}{The solver and the brute force agree on the same assignment, of total cost 1.03; a greedy pass, each row taking its cheapest free column, pays 2.21. The three queries nearest the objects are matched to them, with IoUs of 0.761, 0.808 and 0.820, whatever their order in the list.}
+
+Greedy pays twice as much because its first rows take columns that later rows needed more. The detection-evaluation matching of \cref{sec:vrs:object-detection:measure} is greedy too, by design: it rewards the highest-scored box first, which is what a user of the ranked list sees. \Cref{exo:vrs:object-detection:7} builds a case where it finds fewer true positives than the best matching would.
+
+\begin{dated}{2026-11}{The assignment solver in SciPy}\label{dat:vrs:object-detection:scipy}
+In SciPy 1.18, \texttt{scipy.optimize.linear\_sum\_assignment} solves ``the linear sum assignment problem'', ``also known as minimum weight matching in bipartite graphs'', for square or rectangular cost matrices, and returns the row and column indices of the optimal pairs. Its documentation describes the method as ``a modified Jonker--Volgenant algorithm with no initialization'', citing Crouse (2016): a descendant of Kuhn's method with the same answer and a better constant. The lab's \texttt{hungarian} wraps it, keeping the name the detection literature uses. Earlier releases used a different algorithm; read the current page.
+\end{dated}
+
+\begin{definition}[Object query]\label{def:vrs:object-detection:query}
+An \emph{object query}\index{object query} is a learnt vector that a transformer decoder turns into one prediction slot: through cross-attention to the image's features (Book~3, chapter~20) and self-attention to the other queries, each query produces one class, which may be ``no object'', and one box. A set-prediction detector has a fixed number of queries, larger than the number of objects expected in an image.
+\end{definition}
+
+DETR, published by Carion and co-authors in 2020, is the detector built this way. A CNN backbone gives a grid of features; a transformer encoder mixes them; a decoder turns $N = 100$ object queries into 100 predictions; during training, the predictions are matched to the objects by the \omterm{def:vrs:object-detection:hungarian}{Hungarian algorithm} on a cost that combines the class probability and the box distance, and the loss is a cross-entropy for every query, with ``no object'' for the unmatched ones, plus a box loss on the matched. No anchors are assigned and ``DETR does not need NMS by design'': two queries that answered the same object would both be matched only if there were two objects, so training pushes duplicates towards ``no object''.
+
+Ours is the same at the scale of our scenes: the backbone of the \omterm{def:vrs:object-detection:onestage}{one-stage detector} projected to 64 dimensions, a learnt position for each of the 64 cells, one encoder layer, two decoder layers, eight queries. The matching cost is $-p(\text{class}) + 5\,\lVert b - \hat b \rVert_1$ on boxes written as centre and size over 64; DETR adds a term on the generalised IoU, which we leave out. The ``no object'' class is down-weighted ``by a factor 10'', as in the paper.
+
+\omcode{code/vision-robotics-science/02-object-detection/steps/detr.py}{26}{45}{From \texttt{detr.py}, the chapter's second helper module: the set-prediction detector.}\label{lst:vrs:object-detection:detr}
+\omcode{code/vision-robotics-science/02-object-detection/steps/detr.py}{53}{69}{From \texttt{detr.py}: the set loss. Each image's queries are matched to its objects by \texttt{hungarian}, the matched queries learn their object's class and box, and all the others learn ``no object''.}\label{lst:vrs:object-detection:setloss}
+\omcode{code/vision-robotics-science/02-object-detection/steps/s16_set_detector.py}{1}{37}{A new file: the set-prediction detector trained for 20\,000 steps (15 minutes on the laptop, once), its mAP against step beside the two \omterm{def:vrs:object-detection:onestage}{one-stage detectors} trained for 10\,000, then with NMS added after the fact, and its eight queries on one held-out scene.}\label{lst:vrs:object-detection:setrun}
+\omoutput{code/vision-robotics-science/02-object-detection/outputs/s16_set_detector.txt}{The set detector's mAP is 0.603 after 2\,000 steps, between 0.720 and 0.773 from 4\,000 on, and 0.744 at the end; the \omterm{def:vrs:object-detection:onestage}{one-stage detectors}, trained for 10\,000 steps, end at 0.830 with cross-entropy and 0.845 with the \omterm{def:vrs:object-detection:focal}{focal loss}. NMS lowers the set detector's mAP from 0.744 to 0.725. On held-out scene~2, three queries claim objects, the two crosses and the square; the other five say ``no object'', two of them on the square and one beside the circle, which is missed.}
+
+The set loss does what it promised. Three queries ended on the square: one says ``square'' and two say ``no object'' with probability 0.98 and 1.00. No rule removed the two; during training, whichever of them was not matched to the square was taught that it was wrong. NMS added afterwards has no duplicates left to remove, and since removing a wrong box can never lower an AP, its cost of 0.019 is correct boxes that it suppressed because they overlap a higher-scoring one.
+
+The price is training. After 2\,000 steps the set detector is at 0.603, against 0.724 and 0.813 for the \omterm{def:vrs:object-detection:onestage}{one-stage detectors}; after 20\,000 steps, 15 minutes against the 3 minutes of a 10\,000-step one-stage run, it is still below them, and from 4\,000 steps on its mAP wanders between 0.720 and 0.773. This is one seed of each long run, so the numbers are one run's; but the gap at the end, 0.09 and 0.10, is larger than that whole range. The paper reports the same direction at full scale: DETR needed 500 epochs where Faster R-CNN's longest schedule was 109. It also reports that at full scale, with 100 queries, a generalised-IoU term and auxiliary losses, DETR matched Faster R-CNN on COCO, and nothing here says otherwise. What this run shows is narrower: at our scale and budget, the set predictor learns to remove its own duplicates, and learns everything more slowly.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.6cm},width=6.2cm,height=5.4cm,
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,ymin=0,ymax=1.02]
+\nextgroupplot[xlabel={recall},ylabel={precision},xmin=0,xmax=1,
+  legend style={font=\scriptsize,at={(1.12,1.04)},anchor=south,legend columns=3,draw=none}]
+\addplot[omDef,thick] table[x=recall,y=precision]{figdata/vision-robotics-science/02-object-detection/pr_ce.csv};
+\addplot[omThm,thick,densely dashed] table[x=recall,y=precision]{figdata/vision-robotics-science/02-object-detection/pr_focal.csv};
+\addplot[black,thick,densely dotted] table[x=recall,y=precision]{figdata/vision-robotics-science/02-object-detection/pr_set.csv};
+\legend{{one stage, cross-entropy\quad},{one stage, focal\quad},{set prediction}}
+\nextgroupplot[xlabel={training step},ylabel={mAP (IoU 0.5)},xmin=0,xmax=20000,
+  scaled x ticks=false,xticklabel style={/pgf/number format/1000 sep={\,}}]
+\addplot[omDef,thick] table[x=step,y=map]{figdata/vision-robotics-science/02-object-detection/map_ce.csv};
+\addplot[omThm,thick,densely dashed] table[x=step,y=map]{figdata/vision-robotics-science/02-object-detection/map_focal.csv};
+\addplot[black,thick,densely dotted] table[x=step,y=map]{figdata/vision-robotics-science/02-object-detection/map_set.csv};
+\end{groupplot}
+\end{tikzpicture}\par
+\omcaption{Left: precision against recall on the 300 held-out scenes, all classes pooled, for the \omterm{def:vrs:object-detection:onestage}{one-stage detector} after 2\,000 steps with cross-entropy and with the \omterm{def:vrs:object-detection:focal}{focal loss}, and for the set-prediction detector after 20\,000 steps. At a recall of 0.7 the precision is about 0.79 with cross-entropy, 0.89 with the \omterm{def:vrs:object-detection:focal}{focal loss} and 0.81 for the set predictor; the focal detector reaches the highest recall, 0.87. Right: mAP against training step, the \omterm{def:vrs:object-detection:onestage}{one-stage detectors} to 10\,000 steps, the set-prediction one to 20\,000. The set predictor is below both \omterm{def:vrs:object-detection:onestage}{one-stage detectors} at every step they share, and still below their 10\,000-step values after 20\,000. Data: \texttt{fig\_pr.py}.}\label{fig:vrs:object-detection:curves}
+\end{omfigure}
+
+\begin{paperfile}{Ren, He, Girshick and Sun 2015, ``Faster R-CNN: Towards Real-Time Object Detection with Region Proposal Networks''}\label{pap:vrs:object-detection:fasterrcnn}
+\sfield{The problem} \omterm{def:vrs:object-detection:twostage}{Two-stage detectors} of 2014 and 2015 took their \omterm{def:vrs:object-detection:twostage}{region proposals} from a separate, hand-designed method; the most popular, Selective Search, took about 2 seconds per image on a CPU, ten times as long as the detection network.
+\sfield{The key idea} Make the proposals with a small network on the detector's own convolutional features, the \omterm{def:vrs:object-detection:twostage}{region proposal} network: at every position, anchors of several scales and aspect ratios, each scored as object or not and moved by regressed offsets. The two networks share the backbone, so proposals cost almost nothing more.
+\sfield{The derivation} Anchors labelled positive above an IoU of 0.7 or as an object's best anchor, negative below 0.3; offsets $t_x, t_y, t_w, t_h$ as in \cref{lst:vrs:object-detection:offsets}; a loss of a classification term and a smooth L1 box term; the second stage classifies RoI-pooled features of each proposal, after NMS at 0.7 among proposals.
+\sfield{What actually mattered} Sharing the features: proposals became nearly free and learnt, and the whole system ran at 5 frames per second on a GPU with 300 proposals per image. The anchor, its offsets and the best-anchor rule were taken up by most of the detectors that followed, one-stage ones included.
+\sfield{What superseded it} Mask R-CNN's RoIAlign, which samples the features inside each box bilinearly instead of rounding the box to the feature grid, a change its authors found has ``a large impact''; \omterm{def:vrs:object-detection:onestage}{one-stage detectors} trained with the \omterm{def:vrs:object-detection:focal}{focal loss}; and set predictors without anchors or NMS.
+\sfield{A small reproduction} \Cref{lst:vrs:object-detection:proposals,lst:vrs:object-detection:secondstage}: proposals from a trained objectness, features sampled inside each box, a second head for class and refinement; the mAP rises from 0.724 to 0.897. The backbone is frozen and not shared in training, and the proposals are ten per image, not three hundred.
+\end{paperfile}
+
+\begin{paperfile}{Redmon, Divvala, Girshick and Farhadi 2016, ``You Only Look Once: Unified, Real-Time Object Detection''}\label{pap:vrs:object-detection:yolo}
+\sfield{The problem} Detection pipelines of separate stages were slow and hard to optimise as a whole.
+\sfield{The key idea} One network, one pass: divide the image into an $S \times S$ grid, and have each cell predict $B$ boxes with a confidence each, and class probabilities, as a single regression from pixels to a tensor.
+\sfield{The derivation} On PASCAL VOC, $S = 7$, $B = 2$ and 20 classes give a $7 \times 7 \times 30$ output; the loss is a weighted sum of squared errors on the coordinates, on the square roots of width and height, on the confidences and on the class probabilities.
+\sfield{What actually mattered} Speed: 45 frames per second for the base model, 155 for a smaller one, at a lower accuracy than the best \omterm{def:vrs:object-detection:twostage}{two-stage detectors}. Each cell predicts few boxes and one class, so, in the paper's words, the model ``struggles with small objects that appear in groups, such as flocks of birds''.
+\sfield{What superseded it} Its own later versions and other \omterm{def:vrs:object-detection:onestage}{one-stage detectors}, among them those trained with the \omterm{def:vrs:object-detection:focal}{focal loss}, which closed the accuracy gap with \omterm{def:vrs:object-detection:twostage}{two-stage detectors}.
+\sfield{A small reproduction} \Cref{lst:vrs:object-detection:model,lst:vrs:object-detection:onestagerun}: a grid of cells, each predicting boxes, classes and a confidence in one pass. Ours uses anchors and cross-entropy rather than the original's squared errors.
+\end{paperfile}
+
+\begin{paperfile}{Carion, Massa, Synnaeve, Usunier, Kirillov and Zagoruyko 2020, ``End-to-End Object Detection with Transformers''}\label{pap:vrs:object-detection:detr}
+\sfield{The problem} Detectors depended on hand-made parts, anchors with their assignment rules and NMS with its threshold, that had to be tuned per dataset and were not part of what was learnt.
+\sfield{The key idea} Predict a set: a fixed number of object queries decoded by a transformer, matched one-to-one to the objects by the \omterm{def:vrs:object-detection:hungarian}{Hungarian algorithm} during training, so that duplicates are penalised by the loss itself.
+\sfield{The derivation} A matching cost of class probability, L1 box distance and generalised IoU; the Hungarian loss on the matched pairs, with the ``no object'' class down-weighted by 10; box loss weights 5 for L1 and 2 for IoU; $N = 100$ queries; auxiliary losses after every decoder layer.
+\sfield{What actually mattered} The pipeline lost its hand-made parts and matched Faster R-CNN on COCO, at the price of training time: 300 epochs for the ablations, taking 3 days on 16 GPUs, and 500 epochs for the comparison with Faster R-CNN.
+\sfield{What superseded it} Variants that converge faster, such as Deformable DETR, whose attention modules ``only attend to a small set of key sampling points around a reference'' and which beat DETR ``with 10 times less training epochs''.
+\sfield{A small reproduction} \Cref{lst:vrs:object-detection:detr,lst:vrs:object-detection:setloss,lst:vrs:object-detection:setrun}: eight queries, one encoder and two decoder layers, Hungarian matching on class and L1 cost. It removes its own duplicates without NMS; after 20\,000 steps, one seed, its mAP of 0.744 is below the \omterm{def:vrs:object-detection:onestage}{one-stage detectors}'. No generalised-IoU term and no auxiliary losses.
+\end{paperfile}
+
+\begin{omsources}
+\item S.~Ren, K.~He, R.~Girshick and J.~Sun, ``Faster R-CNN: Towards Real-Time Object Detection with Region Proposal Networks'', arXiv:1506.01497 (v3), sections 3.1 and 3.3.
+\item J.~Redmon, S.~Divvala, R.~Girshick and A.~Farhadi, ``You Only Look Once: Unified, Real-Time Object Detection'', arXiv:1506.02640, sections 1 and 2.
+\item N.~Carion, F.~Massa, G.~Synnaeve, N.~Usunier, A.~Kirillov and S.~Zagoruyko, ``End-to-End Object Detection with Transformers'', arXiv:2005.12872 (v3), sections 3 and 4 and appendix A.4.
+\item T.-Y.~Lin, P.~Goyal, R.~Girshick, K.~He and P.~Doll\'ar, ``Focal Loss for Dense Object Detection'', arXiv:1708.02002, sections 3 and 4.
+\item M.~Everingham, L.~Van Gool, C.~K.~I.~Williams, J.~Winn and A.~Zisserman, ``The PASCAL Visual Object Classes (VOC) Challenge'', International Journal of Computer Vision 88, 2010, section 4.2; and the VOC2012 development kit documentation, section 3.4.1, for the AP rule used from 2010.
+\item The COCO detection evaluation page, \url{https://cocodataset.org/#detection-eval}, read from its source in the site's repository.
+\item H.~W.~Kuhn, ``The Hungarian method for the assignment problem'', Naval Research Logistics Quarterly 2, 83--97, 1955 (bibliographic record only).
+\item SciPy documentation, \texttt{scipy.optimize.linear\_sum\_assignment}, version 1.18.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:vrs:object-detection:1}
+Compute by hand the IoU of the boxes $(0, 0, 8, 6)$ and $(4, 2, 12, 10)$. Then show that two $s \times s$ boxes side by side with their centres $d$ apart have IoU $(s - d)/(s + d)$ for $0 \le d \le s$, and find how far two $10 \times 10$ boxes must be apart for their IoU to drop to 0.5.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:object-detection:2}
+A detector's ranked predictions for one class are, from the highest score down, TP, TP, FP, TP, FP, FP, TP, FP, and the images contain five true objects. Compute the precision and recall after each prediction, the AP by the all-points rule of \cref{def:vrs:object-detection:ap}, and the AP by VOC 2007's eleven-point rule, the mean over $r = 0, 0.1, \ldots, 1$ of the best precision at recall $r$ or more.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:object-detection:3}
+How many anchors does our detector lay on a $64 \times 64$ image? How many does Faster R-CNN lay on a $1\,000 \times 600$ image, with a stride of 16 and nine anchors per position? Compare with the paper's own count.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:object-detection:4}
+Show that \texttt{decode} inverts \texttt{encode} (\cref{lst:vrs:object-detection:offsets}) and check it numerically. Show that adding 0.1 to $t_w$ multiplies the width by the same factor for a box of 4, 16 or 64 pixels, and say why a corner head that predicts $x_1 - x_0$ directly does not have this property. What does an offset of $-1.2$ do to a box of width 1 under each parameterisation?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:object-detection:5}
+Our NMS ignores classes: a box suppresses any box it overlaps, whatever their classes. Run it class by class instead, on the crowded scenes, at thresholds 0.3 and 0.5. Compare the mAP and the number of boxes per image, and explain which way each moves.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:object-detection:6}
+On 500 training scenes and the trained \omterm{def:vrs:object-detection:onestage}{one-stage detector}, find the share of the objectness loss carried by the easy negatives, those with $p < 0.1$, under cross-entropy and under the \omterm{def:vrs:object-detection:focal}{focal loss} with $\gamma = 2$, $\alpha = 0.25$. Then estimate the share if there were as many anchors as in the \omterm{def:vrs:object-detection:focal}{focal loss} paper, with the same mix. What does this say about when the \omterm{def:vrs:object-detection:focal}{focal loss} should help?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:object-detection:7}
+The matching of \cref{lst:vrs:object-detection:ap} is greedy by score. Build two true boxes and two predictions for which it finds one true positive while the matching of largest total IoU, among pairs at IoU 0.5 or more, finds two. Is the greedy rule a mistake? Argue from what AP is meant to measure.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:object-detection:8}
+In the \omterm{def:vrs:object-detection:twostage}{two-stage detector} of \cref{lst:vrs:object-detection:proposals}, move every sample point to the centre of the stride-4 feature cell it falls in, as pooling over a rounded box does, and retrain the second stage. How much mAP is lost? Why should the loss be larger for small objects, and what would you change in the experiment to show that?
+\end{exercise}
+
+\section{Problem: a warehouse counter}
+
+\begin{problem}[{Weekend problem --- A warehouse counter}]\label{pb:vrs:object-detection:1}
+A camera above a shelf counts the boxes on it with a detector followed by NMS. The boxes are all $16 \times 16$ pixels in the image and stand side by side, sometimes so close that they overlap in the picture, and the count is sometimes short. This problem works through the pieces by hand, then finds where greedy NMS starts losing boxes.
+
+\medskip\noindent\textbf{Part I --- Overlap by hand.}
+\begin{enumerate}
+\item Two boxes of side 16 have their centres 6 pixels apart horizontally. Compute their intersection, union and IoU.
+\item Show that for side $s$ and horizontal distance $d \le s$ the IoU is $(s - d)/(s + d)$, and that it falls below $t$ when $d > s\,(1 - t)/(1 + t)$.
+\item Two boxes of side 16 are 6 pixels apart horizontally \emph{and} vertically. Is their IoU larger or smaller than in question 1? Compute it.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- NMS on a list.}
+\begin{enumerate}[resume]
+\item Five predicted boxes of side 16 stand at $x = 0, 1, 6, 12, 30$ on the same row, with scores 0.90, 0.95, 0.60, 0.80, 0.70. Compute the IoUs of the pairs that overlap.
+\item Run greedy NMS by hand at a threshold of 0.5. Which boxes are kept, in which order?
+\item Repeat at 0.3 and at 0.7. Which threshold keeps the box at $x = 6$, and is it a true box or a duplicate if the true boxes are at $x = 0, 12, 30$?
+\item The true boxes are in fact at $x = 0, 6, 12, 30$. Which threshold counts correctly now, and what does that say about choosing a threshold from one shelf?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Scoring the counter.}
+\begin{enumerate}[resume]
+\item On a shelf of four true boxes at $x = 0, 20, 40, 60$, the detector returns, by decreasing score 0.9, 0.85, 0.7, 0.6, 0.5, the boxes $(1, 0, 17, 16)$, $(21, 1, 37, 17)$, $(10, 0, 26, 16)$, $(41, 0, 57, 16)$ and $(0, 1, 16, 17)$. Mark each as a true or false positive at IoU 0.5.
+\item Compute precision and recall after each, and the AP.
+\item Which of the five boxes would NMS at 0.5 have removed before scoring, and what would the AP be then?
+\item The counter reports the number of boxes kept. Is AP the right number to judge it by? Propose a measure that a warehouse would care about.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The crowding limit of greedy NMS.}
+\begin{enumerate}[resume]
+\item A perfect detector puts one box on each true box, with corners jittered by Gaussian noise of 0.5 pixels, and random scores. Explain why, on a row of six boxes $d$ apart, greedy NMS at threshold $t$ removes true boxes when $d < s\,(1 - t)/(1 + t)$.
+\item Simulate 200 shelves of six boxes for $d = 2, 3, \ldots, 14$ and thresholds 0.3, 0.5 and 0.7, and record the mean count.
+\item For each threshold, find the smallest $d$ at which every box is counted, and compare with the limit of question 12. Why is it a pixel or two above the limit?
+\item Below the limit the count is not simply one: explain why greedy NMS on a row of boxes that each suppress their neighbours keeps about a third to a half of them.
+\item State the crowding limit of greedy NMS as a result: the largest overlap between two true objects that a detector followed by NMS at threshold $t$ can resolve, whatever its accuracy.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{evals, applied}]\label{iq:vrs:object-detection:1}
+What does ``AP'' mean on COCO, and how does it differ from the AP of PASCAL VOC? Why do the numbers differ so much for the same detector?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals}]\label{iq:vrs:object-detection:2}
+After a refactor of the evaluation code, a detector's mAP goes from 0.61 to 0.83 with no change to the model. What do you check first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, applied}]\label{iq:vrs:object-detection:3}
+Why does a \omterm{def:vrs:object-detection:onestage}{one-stage detector} need something like the \omterm{def:vrs:object-detection:focal}{focal loss}, and why did \omterm{def:vrs:object-detection:twostage}{two-stage detectors} not need it as much?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:vrs:object-detection:4}
+You port a published detector to $96 \times 96$ thermal images of people. Training loss falls nicely and recall on the validation set is zero. What is the most likely cause, and how would you have caught it before training?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, inference}]\label{iq:vrs:object-detection:5}
+A crowd-counting product undercounts people standing close together. Where in the pipeline is the count lost, and what are your options?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:vrs:object-detection:6}
+How does DETR avoid NMS? What does it pay for that?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{inference, applied}]\label{iq:vrs:object-detection:7}
+You must run a detector at 30 frames per second on a phone. Compare a \omterm{def:vrs:object-detection:onestage}{one-stage detector}, a \omterm{def:vrs:object-detection:twostage}{two-stage detector} and a DETR-like one for this, and say what you would measure.
+\end{interviewq}

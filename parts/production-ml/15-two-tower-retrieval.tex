@@ -1,0 +1,341 @@
+\chapter{Two-Tower Retrieval}\label{ch:pml:two-tower-retrieval}
+
+Trained against every item of the catalogue, a \omterm{def:pml:two-tower-retrieval:twotower}{two-tower model} finds a customer's next item in its top 50 for 38.9\,\% of the shop's customers. The same towers trained the cheap way, each example scored only against the other items of its batch, find it for 10.8\,\%. Popular items sit in nearly every batch as somebody's negative, so the cheap model learned to push them down, and it now recommends from the long tail. One line, subtracting the log of each item's sampling probability from its logit, brings the recall back to 39.3\,\%. This chapter builds the towers, stages the bias, corrects it, and serves the result from an index; it ends by asking whether the correction measured the thing the shop wants.
+
+\section{Candidate generation}\label{sec:pml:two-tower-retrieval:candidates}
+
+Chapter~14 scored every one of the 2\,000 items for every customer, which a shop of two thousand items can afford. A shop of ten million cannot, and neither can a model that spends a millisecond on each item. Large recommenders therefore work in two stages, as the retrieval systems of Book~16, chapter~8 do: a cheap model picks a few hundred candidates from the whole catalogue, and an expensive one orders them. Covington, Adams and Sargin's account of YouTube's recommender in 2016 is organised the same way: ``first, we detail a deep \omterm{def:pml:two-tower-retrieval:candgen}{candidate generation} model and then describe a separate deep ranking model''. Chapter~16 builds the second stage; this chapter builds the first.
+
+\begin{definition}[Candidate generation]\label{def:pml:two-tower-retrieval:candgen}
+\emph{Candidate generation}\index{candidate generation} is the first stage of a recommender: from the whole catalogue it selects a few hundred items for a request, quickly enough to run on every request, so that a slower ranking model only scores those. Whatever it misses, no later stage can recommend.
+\end{definition}
+
+A candidate generator is judged by its recall at the number of candidates it hands on, since that recall is a ceiling for everything after it. It must also be fast: its cost per request may not grow with the catalogue.
+
+\section{Two towers}\label{sec:pml:two-tower-retrieval:towers}
+
+\begin{definition}[Two-tower model]\label{def:pml:two-tower-retrieval:twotower}
+A \emph{two-tower model}\index{two-tower model} scores a user and an item by the dot product of two vectors computed separately: a user tower maps what is known of the user (history, context) to $u(x)$, and an item tower maps what is known of the item (identifier, features) to $v(y)$, with $s(x, y) = \langle u(x), v(y) \rangle$. Because neither tower sees the other's input, every item's vector can be computed once and indexed, and a request needs only the user tower and a nearest-neighbour search. It is the dual encoder of Book~13, chapter~21, used for retrieval.
+\end{definition}
+
+The \omterm{def:pml:collaborative-filtering:mf}{matrix factorisation} of chapter~14 is the smallest \omterm{def:pml:two-tower-retrieval:twotower}{two-tower model}: each tower is one embedding lookup, a user's row of $X$ and an item's row of $Y$. The towers here add what the factorisation lacked. The user tower reads the customer's last 20 views, so a new customer has a vector after their first view without a solve; the item tower reads the item's category, price and launch day beside its identifier, so an item launched this morning has a vector before its first view.
+
+The split is chapter~14's: each customer's last view of an item new to them is the test. Training examples come from the views before it, one per view of a new item, each paired with the views that came before it in time.
+
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s01_towers.py}{1}{20}{A new file: the generated shop of chapter~14 and its split, each customer's last view of an item new to them held out.}\label{lst:pml:two-tower-retrieval:split}
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s01_towers.py}{23}{45}{The same file, continued: add each customer's last 20 views padded to a fixed length, and one training example per view of an item new to the customer.}\label{lst:pml:two-tower-retrieval:data}
+
+\omcodes{code/production-ml/15-two-tower-retrieval/steps/s01_towers.py}{47-76,78-87}{The same file, continued: add the item features, the two towers, each ending in a unit vector, and print the sizes of the data and of the towers.}\label{lst:pml:two-tower-retrieval:towers}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s01_towers.txt}{73\,964 training examples and 4\,061 test customers. The user tower has 68\,864 parameters and the item tower 68\,912. A batch of users gives vectors of 32 numbers, and so does every one of the 2\,000 items; untrained, the scores are cosines near 0.}
+
+The user tower averages the vectors of the viewed items, as Book~3, chapter~18's embedding layer of a bag of words does, adds the share of each category among the views, and passes both through two layers. Both towers end with a normalisation: every vector has length 1, so the score is a cosine between $-1$ and $1$.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,
+  box/.style={draw,rounded corners=2pt,minimum width=2.6cm,minimum height=0.55cm,align=center}]
+\node[box,fill=omMeth!8] (uh) at (0,0) {last 20 views};
+\node[box,fill=omMeth!8] (uc) at (0,0.75) {share by category};
+\node[box,fill=omMeth!18] (um) at (0,1.75) {two layers, normalise};
+\node[box,fill=omMeth!30] (u) at (0,2.7) {$u(x)$, 32 numbers};
+\node[box,fill=omDef!8] (ii) at (3.6,0) {item id};
+\node[box,fill=omDef!8] (if) at (3.6,0.75) {category, price, launch};
+\node[box,fill=omDef!18] (im) at (3.6,1.75) {two layers, normalise};
+\node[box,fill=omDef!30] (v) at (3.6,2.7) {$v(y)$, 32 numbers};
+\draw[->] (uh) -- (uc); \draw[->] (uc) -- (um); \draw[->] (um) -- (u);
+\draw[->] (if) -- (im); \draw[->] (im) -- (v);
+\draw[->] (uh.west) to[out=150,in=210] (um.west); \draw[->] (ii.east) to[out=30,in=-30] (im.east);
+\node[draw,circle,inner sep=1pt] (dot) at (1.8,3.6) {$\cdot$};
+\draw[->] (u) -- (dot); \draw[->] (v) -- (dot);
+\node[above=1pt of dot] {$s(x, y) = \langle u, v\rangle/\tau$};
+\node[font=\scriptsize,anchor=west] at (-1.3,-0.65) {user tower};
+\node[font=\scriptsize,anchor=west] at (2.3,-0.65) {item tower};
+\begin{scope}[shift={(6.3,0.2)}]
+\foreach \r in {0,...,4} {\foreach \c in {0,...,4} {
+  \pgfmathsetmacro{\shade}{\r==\c ? 45 : 6}
+  \fill[omMeth!\shade] (\c*0.55,-\r*0.55+2.2) rectangle ++(0.55,0.55);
+  \draw[gray!50] (\c*0.55,-\r*0.55+2.2) rectangle ++(0.55,0.55);}}
+\node[font=\scriptsize,anchor=south] at (1.375,2.8) {items of the batch, $v(y_1), \ldots, v(y_B)$};
+\node[font=\scriptsize,rotate=90,anchor=south] at (-0.1,0.55) {users of the batch};
+\node[font=\scriptsize,align=left,anchor=west] at (2.9,1.4) {diagonal:\\ positives};
+\node[font=\scriptsize,align=left,anchor=west] at (2.9,0.4) {elsewhere:\\ in-batch\\ negatives};
+\end{scope}
+\end{tikzpicture}\par
+\omcaption{The two towers and the score matrix of one batch. Each tower ends in a unit vector; the score is their dot product divided by the temperature $\tau$. In a batch of $B$ examples, row $r$ scores user $r$ against the $B$ items of the batch: the diagonal holds each user's own item, the rest serve as negatives. Schematic.}\label{fig:pml:two-tower-retrieval:towers}
+\end{omfigure}
+
+\section{The full softmax}\label{sec:pml:two-tower-retrieval:full}
+
+The model is trained as a classifier over the catalogue: given a customer's history, which item comes next? The loss is the cross-entropy of a softmax over all 2\,000 items, the softmax of Book~2, chapter~7, with the cosines divided by a temperature $\tau = 0.05$ so that the logits can range over $[-20, 20]$. Without the temperature a softmax over cosines could put at most $e^2/(e^2 + 1\,999 e^{-1})$, or 1.0\,\%, on any one item.
+
+\omcodes{code/production-ml/15-two-tower-retrieval/steps/s02_full_softmax.py}{6-6,79-103}{Grows from \cref{lst:pml:two-tower-retrieval:towers}: import the recall and the bootstrap of \texttt{lab.rankmetrics}, and add the temperature, the full-softmax loss and a training loop of five epochs in batches of 512.}\label{lst:pml:two-tower-retrieval:fit}
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s02_full_softmax.py}{106}{128}{The same file, continued: every test customer's scores, their 50 best unseen items, the recall at 50 with an interval, and replace the sizes with a training run and two recalls.}\label{lst:pml:two-tower-retrieval:full}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s02_full_softmax.txt}{The loss falls from 6.799 in the first epoch to 6.206 in the fifth. Recall at 50: the best sellers 28.24\,\% [26.94, 29.67]; the towers 38.86\,\% [37.40, 40.29].}
+
+A uniform guess over 2\,000 items has a loss of $\ln 2\,000 = 7.60$; the towers reach 6.21. The recall at 50 is ten points above the best sellers', a wider margin than chapter~14's ALS had at 20. This model is the reference for the rest of the chapter, and it is affordable only because the catalogue is small: each training step runs the item tower over every item.
+
+\section{In-batch negatives}\label{sec:pml:two-tower-retrieval:inbatch}
+
+A catalogue of ten million items cannot go through the item tower at every step. The cheap alternative reuses what the batch already computed: the items of the other examples.
+
+\begin{definition}[In-batch negative]\label{def:pml:two-tower-retrieval:inbatch}
+An \emph{in-batch negative}\index{in-batch negative} is the positive item of another example in the same training batch, used as a negative for this one. A batch of $B$ examples gives each example $B - 1$ negatives at no extra cost of the item tower, and the loss is a softmax over the $B$ items of the batch, the score matrix of \cref{fig:pml:two-tower-retrieval:towers} read row by row.
+\end{definition}
+
+It is the contrastive loss of Book~3, chapter~24, InfoNCE with the other pairs of the batch as negative pairs. The negatives are not chosen; they arrive with the data.
+
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s03_in_batch.py}{125}{146}{Grows from \cref{lst:pml:two-tower-retrieval:full}: add the in-batch loss and each item's popularity decile by training positives, and replace the two recalls with the recall of both losses in each decile.}\label{lst:pml:two-tower-retrieval:inbatch}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s03_in_batch.txt}{2\,002 of the 4\,061 test customers hold out an item of the top decile. The full softmax finds 38.9\,\% overall, 70.9\,\% in the top decile and almost nothing below the fifth. The in-batch model finds 10.8\,\% overall, between 9.0\,\% and 13.4\,\% in every decile, the top one included.}
+
+\begin{failure}{wrong}{\omterm{def:pml:two-tower-retrieval:inbatch}{In-batch negatives} punish popular items}\label{brk:pml:two-tower-retrieval:bias}
+\textbf{Symptom.} The towers trained with \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives} have a recall at 50 of 10.8\,\% against 38.9\,\% for the same towers trained with a full softmax, and their recall is flat across popularity deciles: 9.7\,\% on the 200 most popular items, where half the held-out items are, against 70.9\,\% for the full softmax. Their lists are drawn from the whole catalogue, and the best sellers are missing. \textbf{Cause.} An item is a negative in a batch as often as it is somebody's positive in it. The most popular decile supplies half the positives, so it supplies half the negatives, where the full softmax uses each item as a negative equally. The model learns to score a popular item down by how much more often it meets it as a negative. \textbf{Fix.} Lower each logit by the log of its item's sampling probability during training, so that the batch softmax estimates the full one: the logQ correction of \cref{sec:pml:two-tower-retrieval:logq}.
+\end{failure}
+
+\section{The sampling bias}\label{sec:pml:two-tower-retrieval:bias}
+
+The failure's cause can be counted, and its effect on the scores measured.
+
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s04_bias.py}{141}{171}{Grows from \cref{lst:pml:two-tower-retrieval:inbatch}: add a count of each item's \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives} over one epoch and the slope of a logit difference against log popularity, and replace the deciles with the shares of positives and negatives, the slope and the popularity of what each model recommends.}\label{lst:pml:two-tower-retrieval:count}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s04_bias.txt}{One epoch uses 37\,916\,856 \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives}, 100\,694 of them the row's own item met again. The top decile holds 49.8\,\% of the positives and 49.8\,\% of the \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives}, against 10\,\% of the full softmax's. The in-batch logits sit below the full softmax's by 0.90 per unit of log popularity. The full softmax recommends items of mean popularity rank 137, the in-batch model 957.}
+
+The two rows of shares are equal, not by chance: an item that appears $c$ times in a batch is a negative for $c(B - 1)$ rows. The full softmax uses every item as a negative of every example, so its shares are uniform, a tenth per decile. Over an epoch, item $j$ with $n_j$ positives out of $n$ examples is an \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negative} $n_j (B - 1)$ times and a full-softmax negative about $n$ times; the ratio is $(B - 1)\, q_j$ with $q_j = n_j/n$, and the model compensates by lowering item $j$'s logit by about $\log q_j$ plus a constant. The slope of $-0.90$ is that compensation, measured: per unit of $\log q_j$ the in-batch logit falls by 0.90 against the full softmax's. The weekend problem derives it.
+
+\begin{definition}[Sampling-bias correction (logQ)]\label{def:pml:two-tower-retrieval:logq}
+The \emph{sampling-bias correction (logQ)}\index{sampling-bias correction (logQ)} trains a softmax over sampled negatives with each logit lowered by the log of its item's sampling probability, $s^c(x, y_j) = s(x, y_j) - \log q_j$. A softmax over items drawn with probabilities $q$ then estimates the softmax over the whole catalogue; the correction is used in training only, and the uncorrected score $s$ ranks at serving time. For \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives}, $q_j$ is the share of training examples whose item is $j$.
+\end{definition}
+
+The correction is an importance weight in the sense of Book~1, chapter~20, applied in log space: dividing $e^{s}$ by $q_j$ reweights a sample drawn from $q$ into an estimate of a sum over every item. It is the same idea as Book~5, chapter~2's correction of negative sampling for word vectors, met here with the sampling distribution set by the data, not chosen.
+
+\section{Correcting it}\label{sec:pml:two-tower-retrieval:logq}
+
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s05_logq.py}{160}{180}{Grows from \cref{lst:pml:two-tower-retrieval:count}: add each item's log sampling probability and the corrected in-batch loss, one subtraction away from the uncorrected one, and replace the counts with the three losses side by side.}\label{lst:pml:two-tower-retrieval:logq}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s05_logq.txt}{Recall at 50, its value in the top decile and in the other nine, the true utility of the 50 items, the share of the catalogue recommended to someone, and the slope against log popularity: full softmax 38.86\,\%, 70.9\,\%, 7.7\,\%, 0.2499, 32.7\,\%, 0.00; in-batch 10.83\,\%, 9.7\,\%, 11.9\,\%, 0.2641, 100\,\%, $-0.90$; in-batch with logQ 39.33\,\%, 71.6\,\%, 7.9\,\%, 0.2486, 33.4\,\%, 0.01.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[width=10cm,height=6cm,ybar,bar width=4.2pt,xmin=0.4,xmax=10.6,ymin=0,ymax=0.8,grid=major,grid style={gray!20},
+  xlabel={popularity decile of the held-out item (1: the 200 most viewed)},ylabel={recall at 50},
+  xtick={1,2,3,4,5,6,7,8,9,10},tick label style={font=\small},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.97,0.97)},anchor=north east,draw=none},legend cell align=left]
+\addplot[fill=gray!60,draw=none] table[x=decile,y=full,col sep=comma]{figdata/production-ml/15-two-tower-retrieval/deciles.csv};
+\addplot[fill=omDef,draw=none] table[x=decile,y=inbatch,col sep=comma]{figdata/production-ml/15-two-tower-retrieval/deciles.csv};
+\addplot[fill=omMeth,draw=none] table[x=decile,y=logq,col sep=comma]{figdata/production-ml/15-two-tower-retrieval/deciles.csv};
+\legend{full softmax,in-batch,in-batch with logQ}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Recall at 50 by the popularity decile of the held-out item, for the three losses. Half the test customers hold out an item of the first decile. The uncorrected in-batch model is flat, near 0.1 everywhere; the corrected one follows the full softmax, high on the head and near zero below the sixth decile. Data: \cref{lst:pml:two-tower-retrieval:logq} through \texttt{figures/fig\_ch15.py}.}\label{fig:pml:two-tower-retrieval:deciles}
+\end{omfigure}
+
+One subtraction gives back everything the full softmax had (\cref{fig:pml:two-tower-retrieval:deciles}): the recall, the head and the tail, the coverage, and a slope of 0.01. The corrected model costs what the uncorrected one costs.
+
+The columns that are not recall tell a second story. The uncorrected model's 50 items have a higher true utility, 0.2641 against 0.2486: in removing the popularity from the scores it recommends items that suit each customer, as chapter~14's oracle did. The held-out view is a draw from a log in which popularity counts as much as taste, so the recall rewards the model that reproduces the popularity, and the logQ correction makes the model reproduce it. Which list the shop wants is a question for the ranking stage and for an experiment (chapter~22), not for the recall; exercise~\ref{exo:pml:two-tower-retrieval:1} shows that a half correction sits between the two.
+
+\begin{paperfile}{Yi et al., 2019, Sampling-Bias-Corrected Neural Modeling for Large Corpus Item Recommendations}\label{pap:pml:two-tower-retrieval:yi}
+\sfield{The problem} Retrieval for YouTube, from ``a corpus with tens of millions of videos'', with two towers trained on \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives}. ``In-batch items are normally sampled from a power-law distribution'', and the batch softmax then has ``a large bias towards full softmax: popular items are overly penalized as negatives due to the high probability of being included in a batch''.
+\sfield{The key idea} The logQ correction of sampled softmax, applied to \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives}: ``$s^c(x_i, y_j) = s(x_i, y_j) - \log(p_j)$. Here $p_j$ denotes the sampling probability of item $j$ in a random batch.''
+\sfield{The derivation} The probability $p_j$ is estimated from the stream of training batches without a fixed vocabulary: two hashed arrays record the last step at which each item was seen and a running average of the number of steps between its appearances, $\delta \leftarrow (1 - \alpha)\delta + \alpha \Delta$, and $p_j = 1/\delta$. The paper bounds the estimate's bias and variance and uses several hash functions to reduce collisions.
+\sfield{What actually mattered} The correction. On a Wikipedia link task over 5.3 million pages, recall at 50 rose from 0.2259 to 0.3202 at $\tau = 0.05$; on 10 million YouTube videos, from 0.4586 to 0.5322. Normalising the towers' outputs and tuning $\tau$ mattered too: ``normalizing the output layers always improves model performance and training stability''.
+\sfield{What superseded it} Nothing has replaced the correction; later work mixes \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives} with negatives drawn uniformly from the catalogue, so that rarely seen items are negatives too, and corrects the mixture's probabilities in the same way (exercise~\ref{exo:pml:two-tower-retrieval:7}).
+\sfield{A small reproduction} \Cref{lst:pml:two-tower-retrieval:inbatch,lst:pml:two-tower-retrieval:count,lst:pml:two-tower-retrieval:logq}: the bias, its slope and the correction with exact counts on the generated shop; exercise~\ref{exo:pml:two-tower-retrieval:5} replaces the counts with the paper's streaming estimate.
+\end{paperfile}
+
+\section{The cost of the full softmax}\label{sec:pml:two-tower-retrieval:scale}
+
+The full softmax was affordable here. How fast it stops being affordable is worth measuring, with the same item tower and a batch of 512, as the catalogue grows.
+
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s06_scale.py}{1}{32}{A new file, not from the previous listing: time one training step of the item tower, forward and backward, over the whole catalogue and over the batch's positives only, for catalogues of 2\,000, 10\,000 and 50\,000 items.}\label{lst:pml:two-tower-retrieval:scale}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s06_scale.txt}{MEASURED on this laptop, one thread. For 2\,000 items a full-softmax step takes 8.4\,ms and an in-batch step 2.1\,ms; for 10\,000 items 35.2\,ms against 2.2\,ms; for 50\,000 items 326.2\,ms against 3.1\,ms, with 98\,MB of logits for the full softmax.}
+
+The full softmax's step grows with the catalogue, the in-batch step does not: at 50\,000 items it is 105 times slower, and at YouTube's ten million it would need about 20\,GB of logits per batch of 512. The towers can still be trained on a large catalogue, but only with sampled negatives, so only with a correction.
+
+\section{Serving from an index}\label{sec:pml:two-tower-retrieval:index}
+
+At serving time the two towers part. The item tower runs offline over the catalogue, and its vectors go into an index; the user tower runs on each request, and its vector is the query. Because both vectors have length 1, the best dot products are the nearest neighbours, and Book~5, chapter~5's indexes apply unchanged: exact search, an inverted file and HNSW, all in \texttt{lab.retrieval}. A customer's viewed items are filtered out after the search, so each query asks for 50 more than the customer has viewed.
+
+\omcodes{code/production-ml/15-two-tower-retrieval/steps/s07_index.py}{2-2,10-10,172-201}{Grows from \cref{lst:pml:two-tower-retrieval:logq}: import the clock and three indexes of \texttt{lab.retrieval}, add the vectors as arrays and a search of an index for each test customer, and replace the three losses with the corrected towers served from each index.}\label{lst:pml:two-tower-retrieval:index}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s07_index.txt}{MEASURED on this laptop. Exact search: no build, 0.074\,ms per query, recall at 50 of 39.33\,\%. An inverted file reading 8 of its 40 cells: 0.01\,s to build, 0.071\,ms per query, 78.9\,\% of the exact top 50 found, recall 33.69\,\%. HNSW with $M = 16$: 1.19\,s to build, 0.500\,ms per query, 96.0\,\% of the exact top 50, recall 38.81\,\%.}
+
+At 2\,000 items exact search is as fast as the inverted file and seven times faster than HNSW: one matrix product in NumPy against a search written in Python, step by step. The comparison that matters is the overlap, and it would hold at any size: HNSW finds 96\,\% of the exact top 50 and loses half a point of recall, the inverted file finds 79\,\% and loses five and a half. Book~5, chapter~5 measured how the approximate indexes overtake exact search as the collection grows; the cost of an exact query grows with the catalogue, an HNSW query's with its logarithm.
+
+\section{Recall against cost}\label{sec:pml:two-tower-retrieval:cost}
+
+Two numbers set what the first stage costs: how many candidates it hands on, and how hard the index searches for them.
+
+\omcodes{code/production-ml/15-two-tower-retrieval/steps/s08_candidates.py}{10-10,189-201}{Grows from \cref{lst:pml:two-tower-retrieval:index}: drop the inverted file from the import, and replace the three indexes with the recall of exact search at six candidate counts, and the recall and time of HNSW at four beam widths.}\label{lst:pml:two-tower-retrieval:candidates}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s08_candidates.txt}{MEASURED on this laptop. Recall of exact search at 10, 20, 50, 100, 200 and 500 candidates: 18.32\,\%, 26.18\,\%, 39.33\,\%, 50.33\,\%, 63.48\,\% and 81.24\,\%. HNSW at beams of 50, 100, 200 and 400: recall at 50 of 38.81\,\%, 39.03\,\%, 39.20\,\% and 39.30\,\%, overlaps of 0.960 to 1.000, and 0.536, 0.697, 1.164 and 1.915\,ms per query.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[name=left,width=6.6cm,height=5.6cm,xmode=log,xmin=1,xmax=600,ymin=0,ymax=0.9,grid=major,grid style={gray!20},
+  xlabel={candidates kept, $k$},ylabel={recall at $k$},xtick={1,10,100,500},xticklabels={1,10,100,500},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none},legend cell align=left]
+\addplot[thick,mark=*,mark size=1.2pt,omMeth] table[x=k,y=logq,col sep=comma]{figdata/production-ml/15-two-tower-retrieval/candidates.csv};
+\addplot[thick,mark=square*,mark size=1.1pt,omDef] table[x=k,y=inbatch,col sep=comma]{figdata/production-ml/15-two-tower-retrieval/candidates.csv};
+\legend{in-batch with logQ,in-batch}
+\end{axis}
+\begin{axis}[at={(left.east)},anchor=west,xshift=1.4cm,width=6.6cm,height=5.6cm,xmode=log,xmin=0.04,xmax=3,ymin=0.1,ymax=0.42,
+  xtick={0.05,0.1,0.2,0.5,1,2},xticklabels={0.05,0.1,0.2,0.5,1,2},
+  grid=major,grid style={gray!20},xlabel={milliseconds per query (MEASURED)},ylabel={recall at 50},
+  yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.97,0.03)},anchor=south east,draw=none},legend cell align=left]
+\addplot[thick,mark=*,mark size=1.2pt,omMeth] table[x=ms,y=recall,col sep=comma]{figdata/production-ml/15-two-tower-retrieval/measured_hnsw.csv};
+\addplot[thick,mark=square*,mark size=1.1pt,omDef] table[x=ms,y=recall,col sep=comma]{figdata/production-ml/15-two-tower-retrieval/measured_ivf.csv};
+\addplot[only marks,mark=star,mark size=3pt,black] table[x=ms,y=recall,col sep=comma]{figdata/production-ml/15-two-tower-retrieval/measured_exact.csv};
+\legend{HNSW,inverted file,exact}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Left: recall against the number of candidates kept, for the corrected and the uncorrected towers, by exact search. The ranker of chapter~16 can reorder the candidates but never recover an item outside them. Right: recall at 50 against the time per query, MEASURED on this laptop, for exact search, an inverted file reading 1 to 16 of 40 cells, and HNSW with beams of 50 to 400. Data: \texttt{figures/fig\_ch15.py} (left) and \texttt{figures/bench\_search.py} (right).}\label{fig:pml:two-tower-retrieval:cost}
+\end{omfigure}
+
+The candidate count is the larger lever (\cref{fig:pml:two-tower-retrieval:cost}). Handing on 500 candidates instead of 50 lifts the share of customers whose next item survives the first stage from 39\,\% to 81\,\%, and that share is the ceiling of every ranker after it: a perfect ranker over 500 candidates could put the held-out item first for 81\,\% of customers and no more. The price is paid by the ranker, which scores ten times as many items. The beam is the smaller lever: once HNSW finds 96\,\% of the exact top 50, a beam eight times wider buys half a point and costs three and a half times the time. A team tuning a first stage should spend its milliseconds on candidates, not on the index's last per cent.
+
+\section{A new item}\label{sec:pml:two-tower-retrieval:fresh}
+
+Chapter~14's factorisation gave an item launched after training a zero row, and every customer a score of 0 for it. The item tower reads the item's category, price and launch day as well as its identifier, so an item never viewed still gets a vector. Whether that vector is any good depends on whether the tower learned to use the features or only the identifier. To find out, 100 items are removed from the log entirely, as if added after training, and the tower is trained twice: once as before, and once with a quarter of the identifiers hidden behind a shared row, so that the features must carry the item.
+
+\omcodes{code/production-ml/15-two-tower-retrieval/steps/s09_fresh_item.py}{13-15,62-84}{Grows from \cref{lst:pml:two-tower-retrieval:logq}, not from the previous listing: remove 100 items from the log, add a shared identifier row for unknown items, and let the item tower hide a share of the identifiers during training.}\label{lst:pml:two-tower-retrieval:freshtower}
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s09_fresh_item.py}{177}{199}{The same file, continued: replace the three losses with how well each tower's scores of known and fresh items agree with the customers' true affinities.}\label{lst:pml:two-tower-retrieval:fresh}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s09_fresh_item.txt}{100 items added after training and 4\,031 test customers. Trained as before: recall at 50 of 39.94\,\%, and agreements of 0.462 for a known item by its own row, 0.446 with its identifier hidden, 0.426 for a fresh item by its untrained row and 0.418 with its identifier hidden. With a quarter of the identifiers hidden in training: recall 40.31\,\%, and agreements of 0.550, 0.568, 0.524 and 0.560.}
+
+The agreement is a correlation, across the 4\,031 customers, between the model's score of an item and the customer's true affinity for it, which only the simulator knows; it says whether the model would show the item to the right customers. Trained as before, a fresh item's vector is worse than a known item's, whichever row stands for its identifier: the untrained row is noise, and the shared row was never trained either. With identifiers hidden a quarter of the time, a fresh item embedded from its features alone agrees with the customers' affinities at 0.560, better than a known item by its own row did in the first model. Hiding the identifiers did not cost recall; it gained 0.4 points, as dropout on any input does when the other inputs carry the same signal. In this shop the features carry much of it, since the generator draws each item near its category's centre, the same caveat as chapter~14's: the gain from features will be smaller where items of a category differ more.
+
+\section{Serving the towers}\label{sec:pml:two-tower-retrieval:serving}
+
+A request carries a customer. The service reads their last 20 views, runs the user tower once, asks the index for the best items, and drops the ones already viewed. The item tower and the index build run offline, when the catalogue or the model changes.
+
+\omcodes{code/production-ml/15-two-tower-retrieval/steps/s10_serving.py}{10-10,189-211}{Grows from \cref{lst:pml:two-tower-retrieval:index}, not from the previous listing: import only HNSW, add the offline build and one request served end to end, and replace the comparison of indexes with the latency of 1\,000 requests.}\label{lst:pml:two-tower-retrieval:serving}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s10_serving.txt}{MEASURED on this laptop, one thread. The offline part, the item tower over 2\,000 items and the HNSW build, takes 1.3\,s. Over 1\,000 requests the user tower takes 0.254\,ms at the median and 0.764\,ms at the 99th percentile, the index search 0.521\,ms and 1.291\,ms, and the whole request 0.785\,ms and 1.967\,ms.}
+
+The percentile latency of Book~10, chapter~1 is the measure, and the 99th percentile is two and a half times the median: heavy customers' queries ask for 50 more items than they have viewed, so the search goes deeper. Both parts of the request are independent of the catalogue's size to first order, which is the point of the design. What a real service adds, the network and the feature reads of chapter~6, would dominate both.
+
+The two towers are now two artefacts with two lifecycles: the user tower is deployed with the service, the item vectors with the index. Nothing in the code above makes them agree.
+
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s11_dimension.py}{207}{209}{Grows from \cref{lst:pml:two-tower-retrieval:serving}: replace the latency with a configuration change that widens the towers to 64 numbers, a retrained model deployed with it, and one request against the index built last night.}\label{lst:pml:two-tower-retrieval:dimension}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s11_dimension.txt}{A traceback ending in \texttt{lab/retrieval.py}: the index's matrix product fails because the query has 64 numbers and the indexed vectors 32.}
+
+\begin{failure}{crashes}{The towers widened, the index did not}\label{brk:pml:two-tower-retrieval:dimension}
+\textbf{Symptom.} After a configuration change and a retraining, every request fails with a \texttt{ValueError} from \texttt{matmul}, ``size 64 is different from 32'', raised inside the index's search. \textbf{Cause.} The new model's user tower produces vectors of 64 numbers; the index still holds the old model's item vectors of 32, built before the change and due to be rebuilt overnight. The two artefacts were deployed on different schedules from one configuration. \textbf{Fix.} Deploy the user tower and the index together, as one versioned unit, or refuse to serve when the query's dimension and the index's differ: a check at load time, not at the first request.
+\end{failure}
+
+A crash is the kind outcome. The same mistake with an unchanged dimension does not crash.
+
+\omcode{code/production-ml/15-two-tower-retrieval/steps/s12_stale_index.py}{207}{217}{Grows from \cref{lst:pml:two-tower-retrieval:serving}, not from the previous listing: replace the latency with a model retrained from another seed on the same data, queried against yesterday's index and against its own.}\label{lst:pml:two-tower-retrieval:stale}
+
+\omoutput{code/production-ml/15-two-tower-retrieval/outputs/s12_stale_index.txt}{Yesterday's index with yesterday's queries: recall at 50 of 38.81\,\%. Yesterday's index with today's queries: 3.45\,\%. Today's index with today's queries: 37.48\,\%. An item's two vectors have a mean cosine of $-0.142$; two items of one model, 0.661.}
+
+\begin{failure}{wrong}{Queries from one model, an index from another}\label{brk:pml:two-tower-retrieval:stale}
+\textbf{Symptom.} After the nightly retraining is deployed, the first stage's recall at 50 drops from 38.8\,\% to 3.5\,\%, an eighth of what the best sellers alone would give, and no error is raised: every request returns 50 items. \textbf{Cause.} The user tower was replaced and the index was not. Two trainings from different seeds learn spaces that are each fine and mutually arbitrary: an item's two vectors have a mean cosine of $-0.142$, while two different items of the same model have 0.661. Today's query lands at a meaningless place in yesterday's space. \textbf{Fix.} Version the embedding space: stamp the user tower and the index with the model version that produced them, have the service refuse a mismatch, and switch both at once (or keep both indexes and route by version during the change). Monitor the first stage's recall on a fixed sample of customers after every deployment.
+\end{failure}
+
+The mean cosine of 0.661 between two items of one model shows how the trained vectors sit: in a narrow cone, not spread over the sphere, which is why a random query still finds something. Exercise~\ref{exo:pml:two-tower-retrieval:8} asks whether a rotation can carry one model's space onto the other's.
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:two-tower-retrieval:1}
+\texttt{exercises/partial\_correction.py} lowers each in-batch logit by $\beta \log q_j$ for $\beta$ from 0 to 1. Read how recall, the head and tail recalls, the true utility and the coverage move. Which $\beta$ would you ship as the first stage of a recommender whose ranker is trained on purchases, and why is the answer not the one with the highest recall?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:two-tower-retrieval:2}
+The output of \cref{lst:pml:two-tower-retrieval:towers} gives each tower's parameter count. Derive both from the layer sizes: embeddings of 2\,001 and 2\,000 rows of 32, a category embedding of 10 rows of 8, and two linear layers per tower. Which part of each tower grows with the catalogue, and how large would the item tower be for ten million items?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:two-tower-retrieval:3}
+\texttt{exercises/against\_als.py} scores the towers at chapter~14's list length of 20, on chapter~14's split. Compare with chapter~14's ALS at 24.60\,\% and its interval. What do the towers have that the factorisation did not, and what did the factorisation have that a sampled loss gives up?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:two-tower-retrieval:4}
+\texttt{exercises/batch\_size.py} trains the plain and the corrected in-batch losses with batches of 128, 512 and 2\,048. How does the uncorrected model's slope against $\log q$ depend on the batch size, and the corrected model's recall? Explain the first from the weekend problem's count.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:two-tower-retrieval:5}
+\texttt{exercises/streaming\_frequency.py} estimates each item's sampling probability as Yi et al. do, from the mean gap in steps between two batches that contain it, and trains with that estimate in place of the exact counts. How well does the estimate track the exact chance of being in a batch, and what does it cost in recall? Which items does it under-correct, and why?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:two-tower-retrieval:6}
+In one epoch, 100\,694 of the \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives} are the row's own item met again (\cref{lst:pml:two-tower-retrieval:count}). \texttt{exercises/own\_item.py} masks them out of the corrected loss. What share of the negatives are they, which items do they fall on, and what does masking them change?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:two-tower-retrieval:7}
+\texttt{exercises/mixed\_negatives.py} adds $M$ items drawn uniformly from the catalogue to each batch's negatives and lowers every logit by the log of its probability under the mixture of the two samplers. Write that probability, and compare $M = 0$, 128 and 512 on recall, head, tail and utility. Why would the uniform part matter more in a catalogue of ten million than in this one?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:two-tower-retrieval:8}
+\texttt{exercises/align\_spaces.py} fits an orthogonal rotation $W$ that carries today's item vectors onto yesterday's (orthogonal Procrustes, from one SVD) and applies it to today's queries against yesterday's index. How much of the stale index's loss does the rotation recover? Would you use it in production to skip a rebuild, and what would you check first?
+\end{exercise}
+
+\section{Problem: The popularity tax}
+
+\begin{problem}[{Weekend problem --- The popularity tax}]\label{pb:pml:two-tower-retrieval:1}
+\omterm{def:pml:two-tower-retrieval:inbatch}{In-batch negatives} charge each item for its popularity. This problem counts the charge, derives the shift in the logits it causes, checks it against the chapter's slope, and finds what the correction refunds. \texttt{exercises/popularity\_tax.py} prints the counts used below.
+
+\medskip\noindent\textbf{Part I --- The count.}
+\begin{enumerate}
+\item An epoch of $n$ examples is cut into batches of about $B$. Show that an item with $n_j$ positives is an \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negative} $n_j (B - 1)$ times per epoch when every batch has $B$ rows, and a full-softmax negative $n - n_j$ times.
+\item The chapter's epoch has 73\,964 examples in 144 batches. Find the batch sizes, and check the 37\,916\,856 negatives of \cref{lst:pml:two-tower-retrieval:count} as the sum over batches of size times size minus one.
+\item For the most popular item and for the least popular item with a positive, compute the ratio of in-batch to full-softmax negatives, and express it as $(B - 1)\, q_j$ up to a factor close to 1.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The shift.}
+\begin{enumerate}[resume]
+\item The batch softmax's denominator for row $r$ is $\sum_{c \in \text{batch}} e^{s_{rc}}$. Write its expectation when the batch's items are drawn independently with probabilities $q$, and show that weighting each term by $1/q_c$ turns it into $B$ times the full softmax's denominator.
+\item Deduce that a model trained without the weights learns logits close to the full softmax's minus $\log q_j$, up to a constant per row: a predicted slope of $-1$ against $\log q_j$.
+\item The chapter measured $-0.90$. The towers' logits are cosines over $\tau$; give the widest span of logits the model can express, compare it with the span of $\log q_j$ over the items with a positive, and say which way the bound pushes the slope. Use \texttt{exercises/temperature.py}'s slopes at four temperatures to test your answer.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The refund.}
+\begin{enumerate}[resume]
+\item Show that subtracting $\log q_j$ from each logit during training removes the predicted shift, and why subtracting $\log (B q_j)$ instead would change nothing. Check against the slope of 0.01 in \cref{lst:pml:two-tower-retrieval:logq}.
+\item Yi et al.'s $p_j$ is the chance that item $j$ is in a batch, $1 - (1 - q_j)^B$. Evaluate it for the most popular item and for the 1\,000th, and compare $\log p_j$ with $\log (B q_j)$ for each. Which items does the streaming estimate under-correct?
+\item Why is the correction applied in training only, and the uncorrected score used to rank at serving time?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item From exercise~\ref{exo:pml:two-tower-retrieval:1}, describe the full curve of recall and true utility against the share $\beta$ of the tax refunded.
+\item A colleague proposes to keep the uncorrected model and add $\log q_j$ back at serving time instead. Is it equivalent? Consider what the item tower learned during training.
+\item State \emph{the popularity tax} as a result: what each item is charged, in negatives and in logit, what sets the rate, and what the logQ correction refunds and what it does not decide.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:two-tower-retrieval:1}
+Why do large recommenders use two stages, and what is each stage judged on?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:two-tower-retrieval:2}
+Design \omterm{def:pml:two-tower-retrieval:candgen}{candidate generation} for a catalogue of 50 million items and 100 million users, with a budget of 20 milliseconds per request.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:pml:two-tower-retrieval:3}
+You train a \omterm{def:pml:two-tower-retrieval:twotower}{two-tower model} with \omterm{def:pml:two-tower-retrieval:inbatch}{in-batch negatives} and it never recommends popular items. Why, and what is the fix?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:two-tower-retrieval:4}
+Why normalise the towers' outputs and divide by a temperature? What happens with $\tau = 1$?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, infra}]\label{iq:pml:two-tower-retrieval:5}
+After a nightly retraining, the recommender's click-through rate halves and no error appears in the logs. Where do you look first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:pml:two-tower-retrieval:6}
+The logQ-corrected model has the higher recall offline; the uncorrected one recommends items users value more in a simulator. How can both be true, and which would you test online?
+\end{interviewq}
+
+\begin{omsources}
+\item X.~Yi, J.~Yang, L.~Hong, D.~Z.~Cheng, L.~Heldt, A.~Kumthekar, Z.~Zhao, L.~Wei and E.~Chi, ``Sampling-Bias-Corrected Neural Modeling for Large Corpus Item Recommendations'', Proceedings of the 13th ACM Conference on Recommender Systems (RecSys '19), pp.~269--277; text read at \texttt{storage.googleapis.com/\allowbreak gweb-research2023-media/\allowbreak pubtools/\allowbreak 5716.pdf}, metadata at \texttt{api.crossref.org/\allowbreak works/\allowbreak 10.1145/\allowbreak 3298689.3346996}, accessed 2026-11-15.
+\item P.~Covington, J.~Adams and E.~Sargin, ``Deep Neural Networks for YouTube Recommendations'', Proceedings of the 10th ACM Conference on Recommender Systems (RecSys '16), pp.~191--198, the two-stage design of candidate generation and ranking; abstract read at \texttt{research.google/\allowbreak pubs/\allowbreak deep-neural-networks-\allowbreak for-youtube-\allowbreak recommendations}, metadata at \texttt{api.crossref.org/\allowbreak works/\allowbreak 10.1145/\allowbreak 2959100.2959190}, accessed 2026-11-15.
+\end{omsources}

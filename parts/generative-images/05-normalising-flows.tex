@@ -1,0 +1,268 @@
+\chapter{Normalising Flows}\label{ch:gi:normalising-flows}
+
+A flow maps a Gaussian onto the two moons and reports an exact log-likelihood for any point, to the last digit. Ask it for the ring of eight separated Gaussians and it draws thin bridges between them that the data never had: a continuous invertible map cannot tear one blob into eight pieces, so it stretches it. Exact and limited; this chapter measures both.
+
+The VAE of \cref{ch:gi:variational-autoencoders} gave a bound, and the PixelCNN of \cref{ch:gi:autoregressive-image-models} an exact likelihood at the price of one network call per pixel when sampling. A flow gives an exact likelihood and samples in one pass. We derive it from the change of variables, build the layer that makes its determinant cheap, train it on points and on digits, and stage the three ways it goes wrong.
+
+\section{Change of variables}\label{sec:gi:normalising-flows:change}
+
+Push a random variable through a function and its density changes. If $x$ has density $p_X$ and $y = f(x)$ with $f$ increasing and differentiable, then the probability in a small interval is preserved, $p_Y(y)\,|dy| = p_X(x)\,|dx|$, so $p_Y(y) = p_X(x) / |f'(x)|$ at $x = f^{-1}(y)$. Where $f$ stretches, the density thins; where it squeezes, the density piles up.
+
+\omcode{code/generative-images/05-normalising-flows/steps/s01_1d.py}{1}{39}{A standard Gaussian pushed through $\tanh$ and through $x^3 + x$: a histogram of a million samples against the formula, averaged over each bin. A new file.}\label{lst:gi:normalising-flows:1d}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s01_1d.txt}{The formula matches the histogram to within 0.006 on densities of up to 0.74.}
+
+The $\tanh$ squeezes the whole line into $(-1, 1)$, and the density it produces has two peaks near the ends, where it squeezes hardest; \cref{fig:gi:normalising-flows:1d} draws both. In $d$ dimensions the derivative becomes the Jacobian matrix, and the stretch of a small volume is the absolute value of its determinant.
+
+\begin{definition}[Change-of-variables formula]\label{def:gi:normalising-flows:cov}
+If $x = g(z)$ with $g$ invertible and differentiable, $f = g^{-1}$ and $z$ has density $p_Z$, then
+\[
+\log p_X(x) = \log p_Z\big(f(x)\big) + \log \left| \det \frac{\partial f(x)}{\partial x} \right| .
+\]
+The \emph{change-of-variables formula}\index{change-of-variables formula} turns any invertible map with a computable Jacobian determinant into a density with an exact likelihood.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\foreach \name/\file/\shift/\lo/\hi in {{$\tanh(x)$}/tanh/0/-1/1,{$x^3 + x$}/cubic/6.4/-6/6} {
+\begin{axis}[at={(\shift cm,0)},width=6.2cm,height=4.6cm,title={\name},title style={font=\small},
+  tick label style={font=\scriptsize},xmin=\lo,xmax=\hi,ymin=0,table/col sep=comma,grid=major,grid style={gray!25}]
+\addplot[ybar interval,fill=gray!30,draw=gray!60] table[x=left,y=histogram]{figdata/generative-images/05-normalising-flows/oned_\file.csv};
+\addplot[omDef,thick] table[x=y,y=formula]{figdata/generative-images/05-normalising-flows/oned_\file_curve.csv};
+\end{axis}}
+\end{tikzpicture}
+
+\omcaption{A standard Gaussian pushed through two increasing maps: histograms of a million samples (grey) and the \omterm{def:gi:normalising-flows:cov}{change-of-variables formula} (blue). The $\tanh$ piles mass near $\pm 1$, where it squeezes hardest. Data: \texttt{fig\_1d.py}.}\label{fig:gi:normalising-flows:1d}
+\end{omfigure}
+
+A linear map in two dimensions shows the determinant at work. Draw $x \sim \mathcal{N}(0, I)$, map it by a matrix $A$ with $\det A = 3$, and count the samples in small boxes.
+
+\omcode{code/generative-images/05-normalising-flows/steps/s02_2d_jacobian.py}{1}{25}{A linear map of a 2D Gaussian: the density by the formula, and by counting two million samples in boxes of side 0.1. A new file.}\label{lst:gi:normalising-flows:linear}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s02_2d_jacobian.txt}{Counting agrees with the formula. Leaving out the determinant makes every density three times too large.}
+
+Without the determinant every density is three times too large, and it no longer integrates to 1: areas grew by 3 and the density must shrink to match. A model that leaves out the determinant is not a density at all, and \cref{sec:gi:normalising-flows:train} will show what training one does.
+
+\section{Invertible layers with cheap determinants}\label{sec:gi:normalising-flows:cheap}
+
+A deep network $f$ from $\mathbb{R}^d$ to $\mathbb{R}^d$ has a $d \times d$ Jacobian. Building it takes $d$ backward passes, and its determinant an $O(d^3)$ factorisation.
+
+\omcode{code/generative-images/05-normalising-flows/steps/s03_general_cost.py}{1}{33}{The log-determinant of a general residual network, by building its Jacobian with autograd and factorising it, timed from $d = 64$ to 1\,024. A new file.}\label{lst:gi:normalising-flows:cost}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s03_general_cost.txt}{Each doubling of $d$ costs about eight times more by $d = 1\,024$: cubic. Timed on one core of a laptop, one thread, 16 points.}
+
+The ratio climbs towards 8 per doubling, the cubic cost, and at $d = 1\,024$ one point already takes 80\,ms. A $28 \times 28$ image has 784 dimensions and a $256 \times 256$ colour image 196\,608: a flow must be built from layers whose determinant is cheap by construction. The trick is to make the Jacobian triangular, so that its determinant is the product of its diagonal.
+
+\begin{definition}[Normalising flow, base distribution]\label{def:gi:normalising-flows:flow}
+A \emph{normalising flow}\index{normalising flow} is a density model $x = g(z)$, $z \sim p_Z$, where $g$ is a composition of invertible layers $g = g_1 \circ \cdots \circ g_L$, each with a tractable inverse and log-determinant. The \emph{base distribution}\index{base distribution} $p_Z$ is simple, usually $\mathcal{N}(0, I)$. By the change of variables, $\log p_X(x)$ is $\log p_Z(z)$ plus the sum of the layers' log-determinants along the way from $x$ to $z$: scoring runs the layers' inverses once, sampling runs the layers once.
+\end{definition}
+
+\section{Coupling layers}\label{sec:gi:normalising-flows:coupling}
+
+Dinh, Krueger and Bengio (2014) found a layer for which ``computing the Jacobian determinant and inverse transform is trivial'': split the coordinates in two, leave one half alone, and transform the other half by a function of the first.
+
+\begin{definition}[Coupling layer, affine coupling layer]\label{def:gi:normalising-flows:coupling}
+A \emph{coupling layer}\index{coupling layer} splits $x$ into $(x_a, x_b)$ by a fixed mask and outputs $y_a = x_a$, $y_b = h(x_b; \theta(x_a))$, where $h$ is invertible in $x_b$ for any parameters $\theta$ and $\theta$ is any network. An \emph{affine coupling layer}\index{affine coupling layer} uses $h(x_b) = x_b \odot \exp(s(x_a)) + t(x_a)$. Its Jacobian is triangular with diagonal $(1, \dots, 1, e^{s_1}, \dots, e^{s_k})$, so $\log|\det| = \sum_j s_j(x_a)$, and its inverse is $x_b = (y_b - t(y_a)) \odot \exp(-s(y_a))$, since $y_a = x_a$. Neither needs to invert or differentiate the networks $s$ and $t$.
+\end{definition}
+
+\omcode{code/generative-images/05-normalising-flows/steps/s04_coupling.py}{1}{31}{An \omterm{def:gi:normalising-flows:coupling}{affine coupling layer}: forward with its log-determinant, and inverse. The log-scale can be bounded by $\pm b \tanh(\cdot / b)$. A new file.}\label{lst:gi:normalising-flows:coupling}
+\omcode{code/generative-images/05-normalising-flows/steps/s04_coupling.py}{33}{42}{Its Jacobian at one point, by autograd. Continues \cref{lst:gi:normalising-flows:coupling}.}\label{lst:gi:normalising-flows:couplingjac}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s04_coupling.txt}{Rows 1 and 3, the kept coordinates, are rows of the identity; the other rows depend only on kept coordinates and themselves.}
+
+The $2 \times 2$ blocks tell the story: the kept coordinates pass through, and each transformed coordinate depends on itself only through its own scale. Before training anything we test the two promises, that the inverse undoes the layer and that the log-determinant is right, against autograd's full Jacobian in double precision.
+
+\omcode{code/generative-images/05-normalising-flows/steps/s05_invert.py}{1}{21}{The inverse and the log-determinant, checked before any training. A new file.}\label{lst:gi:normalising-flows:invert}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s05_invert.txt}{Both agree to rounding error, $10^{-16}$, for two masks.}
+
+One layer leaves half the coordinates unchanged, so a flow alternates the halves: what one layer kept, the next transforms.
+
+\section{Training by exact likelihood}\label{sec:gi:normalising-flows:train}
+
+Stack eight couplings with alternating masks, each with a small two-layer network and a log-scale bounded in $\pm 2$, and train by maximising the exact log-likelihood of the two moons of \cref{ch:gi:what-generative-modelling-is}, whose true density \texttt{lab.toy2d} knows.
+
+\omcode{code/generative-images/05-normalising-flows/steps/s06_stack.py}{1}{35}{A flow: alternating couplings, the exact log-likelihood, and sampling through the inverses. A new file.}\label{lst:gi:normalising-flows:flow}
+\omcode{code/generative-images/05-normalising-flows/steps/s06_stack.py}{37}{57}{Maximum likelihood on 4\,000 points of the two moons, scored on 4\,000 others. Continues \cref{lst:gi:normalising-flows:flow}.}\label{lst:gi:normalising-flows:fit}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s06_stack.txt}{The flow's test log-likelihood is $-1.268$ per point, against $-1.196$ for the true density. Any single point gets an exact number.}
+
+The flow is within 0.072 nats per point of the true density, and every number it reports is exact for the model it is: no bound as in \cref{ch:gi:variational-autoencoders}, no estimate. Two lines decide everything, the base log-density and the sum of log-determinants. Drop the second.
+
+\omcode{code/generative-images/05-normalising-flows/steps/s07_broken_det.py}{1}{27}{The same training with the log-determinant left out of the loss. A new file.}\label{lst:gi:normalising-flows:broken}
+
+\begin{failure}{wrong}{A loss that reaches its floor and a density that is not one}\label{brk:gi:normalising-flows:det}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s07_broken_det.txt}{Without the log-determinant the loss falls to its floor while the true log-likelihood is $-13.4$, and samples spread over thousands of units.}
+
+The broken loss falls to 1.838, which is $\log 2\pi$: its floor, reached when every $f(x)$ is at the origin. The flow does exactly that: the spread of $f(x)$ is 0.003. A density computed honestly from the same model, with its determinant, is $-13.4$ per point, twelve nats per point worse than the correct model's; and sampling, which runs the map backwards from $\mathcal{N}(0, I)$, blows a unit Gaussian up to a spread of 6\,097. The loss looked better behaved than ever. Nothing crashes. The determinant is what makes the map pay for squeezing; without it the cheapest map squeezes everything to a point. A test that compares the model's log-density against counting, as \cref{lst:gi:normalising-flows:linear} does, catches it before training.
+\end{failure}
+
+\section{What a flow cannot do}\label{sec:gi:normalising-flows:cannot}
+
+The ring of eight Gaussians is no harder than the moons for a density estimator, but it is for a flow. The flow is a continuous bijection from the plane to the plane, and continuous maps keep connected sets connected: the image of the Gaussian's single blob is a single blob. To put its mass on eight separate clusters it must stretch thin bridges between them.
+
+\omcode{code/generative-images/05-normalising-flows/steps/s08_ring.py}{1}{21}{The same flow on the moons and on the ring: test log-likelihood against the truth, and where 20\,000 samples land. A new file.}\label{lst:gi:normalising-flows:ring}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s08_ring.txt}{On the moons 98\,\% of samples land near the data; on the ring only 84\,\%. The rest lie on bridges.}
+
+On the ring the flow covers all eight modes, but only 83.5\,\% of its samples land within 3 standard deviations of a mode, where the data put $1 - e^{-9/2} = 98.9\,\%$; the other 16.5\,\% sit on the bridges between neighbouring clusters, and its test log-likelihood trails the truth by 0.42 nats, against 0.07 on the moons. \Cref{fig:gi:normalising-flows:ring} draws the learned densities. Cornish et al.\ (2019) proved the general form of this: flows ``become pathological when used to model targets whose supports have complicated topologies'', and to approximate them well they must become ``arbitrarily numerically noninvertible''. More layers make the bridges thinner, never absent.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\foreach \name/\shift in {moons/0,ring8/6.4} {
+\begin{axis}[at={(\shift cm,0)},width=6.2cm,height=6.2cm,axis equal image,xmin=-3,xmax=3,ymin=-3,ymax=3,
+  title={\name},title style={font=\small},tick label style={font=\scriptsize},xtick={-2,0,2},ytick={-2,0,2},
+  enlargelimits=false]
+\addplot graphics[xmin=-3,xmax=3,ymin=-3,ymax=3]{figdata/generative-images/05-normalising-flows/density_\name.png};
+\end{axis}}
+\end{tikzpicture}
+
+\omcaption{The flow's learned density on the moons and on the ring, on a log scale clipped at $10^{-4}$; darker is higher. On the ring, thin ridges of density join neighbouring clusters around the circle; the moons get a faint spur in their gap. Data: \texttt{fig\_density.py}.}\label{fig:gi:normalising-flows:ring}
+\end{omfigure}
+
+\section{Dequantisation}\label{sec:gi:normalising-flows:dequant}
+
+Images are not continuous. The 8x8 digits of \cref{ch:gi:autoregressive-image-models} store each pixel as an integer from 0 to 16, and a flow is a density on $\mathbb{R}^{64}$. Train one on the integers, scaled by $1/17$, and see what its likelihood does; train it first with an unbounded log-scale, as \cref{lst:gi:normalising-flows:coupling} allows.
+
+\omcode{code/generative-images/05-normalising-flows/steps/s09_dequant.py}{1}{38}{Digits as vectors of 64 integers, bits per pixel for a dequantised density, and a training loop that can add uniform noise to each pixel. A new file.}\label{lst:gi:normalising-flows:dequant}
+\omcode{code/generative-images/05-normalising-flows/steps/s09_dequant.py}{41}{51}{Three runs: raw integers with an unbounded log-scale, raw integers with a bounded one, and dequantised. Continues \cref{lst:gi:normalising-flows:dequant}.}\label{lst:gi:normalising-flows:dequantrun}
+
+\begin{failure}{crashes}{Raw pixels: not a number, then not a likelihood}\label{brk:gi:normalising-flows:dequant}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s09_dequant.txt}{An unbounded log-scale gives \texttt{nan} by step 500. Bounded, the training likelihood climbs to 164.5 nats while the test likelihood swings to $-996$. Dequantised, both stay near 70.}
+
+With an unbounded log-scale the run is \texttt{nan} by step 500. Many pixels are exactly 0, in every digit, and a density can grow without limit on a set of measure zero: the flow learns to squeeze those coordinates towards a point, the log-scales run off to $-\infty$, their exponentials and gradients overflow, and the first \texttt{inf} turns everything to \texttt{nan}. Bounding the log-scale to $\pm 2$ per layer stops the overflow, not the problem: the training likelihood keeps rising, 136.8, 159.0, 164.5 nats per digit, because a continuous density can put ever taller spikes on the integers. On test digits the same spikes miss, and the likelihood swings to $-996$. A density on a lattice has no maximum likelihood, and the number it reports means nothing.
+\end{failure}
+
+\begin{definition}[Dequantisation]\label{def:gi:normalising-flows:dequant}
+\emph{Dequantisation}\index{dequantisation} turns integer data into continuous data by adding noise inside each integer's bin: $y = (x + u)/L$ with $u \sim \mathcal{U}[0, 1)^d$ and $L$ levels. For any density $p$ on $y$, the probability the model gives the integers, $P(x) = \int_{[0,1)^d} p\big((x + u)/L\big) L^{-d}\,du$, satisfies
+\[
+\log P(x) \;\ge\; \mathbb{E}_u\big[\log p\big((x + u)/L\big)\big] - d \log L
+\]
+by Jensen's inequality. Maximising the right side cannot make spikes pay: a spike thinner than a bin gains nothing.
+\end{definition}
+
+Dequantised, training and test likelihoods stay together, 86.8 and 65.4 nats per digit, and the bound converts to 2.612 bits per pixel. That is a number we can compare with \cref{ch:gi:autoregressive-image-models}: its gated PixelCNN reached 1.801 on the same test digits, and independent pixels 2.433. This flow, a stack of fully connected couplings on 1\,400 training digits, does worse than independent pixels.
+
+\section{Flows on images}\label{sec:gi:normalising-flows:images}
+
+Fully connected couplings ignore that neighbouring pixels are related. Real NVP split images with a checkerboard mask and computed the scale and shift of the black squares with a convolutional network over the white ones, then the reverse.
+
+\omcode{code/generative-images/05-normalising-flows/steps/s10_images.py}{1}{29}{A checkerboard coupling with a three-layer convolutional network. A new file.}\label{lst:gi:normalising-flows:conv}
+\omcode{code/generative-images/05-normalising-flows/steps/s10_images.py}{31}{49}{Eight of them, alternating colours, with the exact log-likelihood and sampling. Continues \cref{lst:gi:normalising-flows:conv}.}\label{lst:gi:normalising-flows:convflow}
+\omcode{code/generative-images/05-normalising-flows/steps/s10_images.py}{51}{72}{Training on dequantised digits, and bits per pixel on test digits. Continues \cref{lst:gi:normalising-flows:convflow}.}\label{lst:gi:normalising-flows:convrun}
+\omoutput{code/generative-images/05-normalising-flows/outputs/s10_images.txt}{2.212 bits per pixel: better than independent pixels, 2.433, and than the fully connected flow, 2.612; worse than the gated PixelCNN, 1.801.}
+
+Convolutions help: 2.212 bits per pixel against 2.612 for the fully connected couplings, with a smaller network. The flow still loses to \cref{ch:gi:autoregressive-image-models}'s gated PixelCNN by 0.41 bits per pixel, 26 bits per digit. Each of the PixelCNN's 64 conditionals sees every earlier pixel through a deep stack; each coupling sees half the pixels through three small convolutions, and eight couplings give each pixel only four chances to be transformed. That is the price of a single pass in both directions, which the weekend problem puts in figures. Flows on real images close part of the gap with multi-scale architectures and learned channel mixing (Glow, below), but the ordering held: on image likelihood the autoregressive models stayed ahead.
+
+\begin{paperfile}{Dinh, Sohl-Dickstein and Bengio 2016, ``Density estimation using Real NVP''}\label{pap:gi:normalising-flows:realnvp}
+\sfield{The problem} \omterm{def:gi:what-generative-modelling-is:generative}{Generative models} with tractable likelihoods were either slow to sample (autoregressive) or limited in what they could express (earlier volume-preserving flows such as NICE, whose additive couplings had unit determinant).
+\sfield{The key idea} ``A set of powerful invertible and learnable transformations'': \omterm{def:gi:normalising-flows:coupling}{affine coupling layers}, whose scale makes the determinant non-trivial yet cheap, arranged with checkerboard and channel masks and a multi-scale architecture for images.
+\sfield{The derivation} The \omterm{def:gi:normalising-flows:cov}{change-of-variables formula} with triangular Jacobians: the log-determinant is the sum of the log-scales, and the inverse never inverts a network.
+\sfield{What actually mattered} The combination it names: ``exact log-likelihood computation, exact sampling, exact inference of latent variables, and an interpretable latent space''. One model gave all four.
+\sfield{What superseded it} Glow (below) and later flows raised the likelihoods; on image likelihood autoregressive models stayed ahead, and on sample quality GANs and then diffusion models did. The idea of a learned invertible map survives in flow matching (\cref{ch:gi:flow-matching}), which trains a continuous-time flow without ever computing a determinant.
+\sfield{A small reproduction} \Cref{lst:gi:normalising-flows:coupling,lst:gi:normalising-flows:flow,lst:gi:normalising-flows:convflow}: affine couplings with alternating and checkerboard masks, trained by exact likelihood on points and on dequantised digits.
+\end{paperfile}
+
+\begin{paperfile}{Kingma and Dhariwal 2018, ``Glow: Generative Flow with Invertible 1x1 Convolutions''}\label{pap:gi:normalising-flows:glow}
+\sfield{The problem} Couplings transform half the coordinates, and fixed permutations decide which half; the order of the channels was chosen by hand.
+\sfield{The key idea} ``A simple type of generative flow using an invertible $1 \times 1$ convolution'': a learned linear mixing of the channels between couplings, whose log-determinant is that of a $C \times C$ matrix, times the number of pixels, cheap because $C$ is small.
+\sfield{The derivation} A $1 \times 1$ convolution applies the same matrix $W$ at every pixel, so $\log|\det| = H W \log|\det W|$ for an image of $H \times W$ pixels: one small determinant, not one per pixel.
+\sfield{What actually mattered} The paper reports ``a significant improvement in log-likelihood on standard benchmarks'': a learned mixing of channels is worth more than any fixed order.
+\sfield{What superseded it} Diffusion models and flow matching overtook flows for sample quality; Glow's learned channel mixing is now a standard flow component.
+\sfield{A small reproduction} Not in this chapter's steps: \cref{exo:gi:normalising-flows:3} computes the log-determinant of a $1 \times 1$ convolution by hand.
+\end{paperfile}
+
+\begin{omsources}
+\item L.~Dinh, J.~Sohl-Dickstein and S.~Bengio, ``Density estimation using Real NVP'', ICLR 2017, arXiv:\allowbreak 1605.08803: the abstract.
+\item D.~P.~Kingma and P.~Dhariwal, ``Glow: generative flow with invertible 1x1 convolutions'', NeurIPS 2018, arXiv:\allowbreak 1807.03039: the abstract.
+\item L.~Dinh, D.~Krueger and Y.~Bengio, ``NICE: non-linear independent components estimation'', arXiv:\allowbreak 1410.8516, 2014: the abstract.
+\item G.~Papamakarios, E.~Nalisnick, D.~J.~Rezende, S.~Mohamed and B.~Lakshminarayanan, ``Normalizing flows for probabilistic modeling and inference'', JMLR 2021, arXiv:\allowbreak 1912.02762: the abstract.
+\item R.~Cornish, A.~L.~Caterini, G.~Deligiannidis and A.~Doucet, ``Relaxing bijectivity constraints with continuously indexed normalising flows'', ICML 2020, arXiv:\allowbreak 1909.13833: the abstract.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gi:normalising-flows:1}
+Let $x \sim \mathcal{N}(0, 1)$. Give the density of $y = \tanh(x)$ at $y = 0$ and at $y = 0.9$, and of $y = x^3 + x$ at $y = 0$ and $y = 2$. Where does $\tanh$ pile the mass up, and why?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:normalising-flows:2}
+Recompute the formula column of \cref{lst:gi:normalising-flows:linear} at the origin by hand. Why is the column without the determinant exactly three times larger in every row?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:normalising-flows:3}
+A $1 \times 1$ convolution applies a $3 \times 3$ matrix $W$ to the channels of every pixel of a $32 \times 32$ image. Give its log-determinant in terms of $W$. For $W$ with $\det W = 2$, what is it? Compare the cost with a general $3\,072 \times 3\,072$ Jacobian, using \cref{lst:gi:normalising-flows:cost}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:normalising-flows:4}
+\texttt{exercises/layers.py} trains flows with 2, 4, 8 and 16 couplings on the ring. Do more layers thin the bridges? Does the likelihood approach the truth?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:normalising-flows:5}
+\texttt{exercises/invertible.py} sends a grid of points through the trained ring flow and back, and prints the round-trip error and the range of the log-determinant. Is the flow numerically invertible? Where does it squeeze hardest, and what does that have to do with the bridges?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:normalising-flows:6}
+\texttt{exercises/temperature.py} samples the ring flow from $\mathcal{N}(0, T^2 I)$ with $T < 1$. What happens to the share of samples near a mode, and to the number of modes? Is the result still a sample from the model?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:normalising-flows:7}
+\texttt{exercises/dequant\_bound.py} scores the test digits with $k$ \omterm{def:gi:normalising-flows:dequant}{dequantisation} draws each, averaging either the log-likelihoods or the likelihoods. Show that both are lower bounds on $\log P(x)$ in expectation, and that the second is tighter. How much do they differ here, and what does that say about the reported bits per pixel?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:normalising-flows:8}
+\texttt{exercises/mixture\_base.py} replaces the Gaussian base by a mixture of eight Gaussians on a circle. Do the bridges go? Explain with the topology argument, and say what this costs in generality.
+\end{exercise}
+
+\section{Problem: The cost of an exact density}
+
+\begin{problem}[{Weekend problem --- The cost of an exact density}]\label{pb:gi:normalising-flows:1}
+A flow and a PixelCNN both give exact likelihoods. What does each pay for it? \texttt{exercises/ledger.py} measures the checkerboard flow of \cref{lst:gi:normalising-flows:convflow} on the 8x8 digits, its bits per pixel, parameters, and the time to score and to sample 64 digits, and then trains ring flows of 8 and 32 couplings and counts the samples off the clusters. Chapter~\ref{ch:gi:autoregressive-image-models} measured the gated PixelCNN: 1.801 bits per pixel, 99\,473 parameters, 29.8\,ms for one forward pass on 64 digits and 1\,833\,ms to sample them.
+
+\medskip\noindent\textbf{Part I --- The likelihood.}
+\begin{enumerate}
+\item Run the script. How many bits per pixel, and per digit, does the flow lose to the PixelCNN? How do the two models compare in parameters?
+\item The flow's figure is a \omterm{def:gi:normalising-flows:dequant}{dequantisation} bound and the PixelCNN's an exact discrete likelihood. Using \cref{exo:gi:normalising-flows:7}, how much of the gap could be the bound's slack?
+\item Each coupling of the flow transforms half the pixels from the other half; each conditional of the PixelCNN sees all earlier pixels. Which dependencies can the flow's eight couplings represent, and why is it at a disadvantage per parameter?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The time.}
+\begin{enumerate}[resume]
+\item Compare the time to score 64 digits with the flow and with the PixelCNN. How many network passes does each need?
+\item Compare the time to sample 64 digits. By what factor is the flow faster, and where does the factor come from?
+\item For a $256 \times 256$ colour image, how many sequential passes does each model need to sample one image? Which cost grows with the image and which does not?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The topology.}
+\begin{enumerate}[resume]
+\item What share of the ring flows' samples lies off the clusters with 8 and with 32 couplings, against 0.011 for the data? How many parameters did the extra couplings cost?
+\item Combine these with \cref{exo:gi:normalising-flows:4}. How does the share off the clusters fall with the number of couplings, and does it look like it reaches the data's 0.011?
+\item The log-scale of each coupling is bounded in $\pm 2$. What does that bound imply for how sharply a flow of $L$ couplings can separate a cluster from its bridge?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item State the result: what an exact likelihood in a single pass each way costs a flow, in likelihood and in what it can represent, against an autoregressive model.
+\item You need to flag unusual digits by their likelihood, scoring a million a day, and occasionally to sample some. Which model, and why?
+\item You need to generate a million digits a day, and the likelihood matters less. What does this chapter say, and what would you try next?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gi:normalising-flows:1}
+State the \omterm{def:gi:normalising-flows:cov}{change-of-variables formula} a \omterm{def:gi:normalising-flows:flow}{normalising flow} is trained with. What goes wrong if you leave out the log-determinant?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gi:normalising-flows:2}
+Why are flows built from \omterm{def:gi:normalising-flows:coupling}{coupling layers}? Give the forward map, the inverse and the log-determinant of an affine coupling.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, evals}]\label{iq:gi:normalising-flows:3}
+Your flow's log-likelihood on 8-bit images keeps rising without limit during training. What is happening, and how do you report a likelihood that can be compared with other models?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gi:normalising-flows:4}
+A flow trained on data with several separated clusters puts mass between them. Why can it not avoid this, and what are the ways around it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, inference}]\label{iq:gi:normalising-flows:5}
+Compare a \omterm{def:gi:normalising-flows:flow}{normalising flow} with an autoregressive model for images: cost to score, cost to sample, likelihood, and what each architecture constrains.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:gi:normalising-flows:6}
+Flows give an exact likelihood and diffusion models do not. Why did diffusion models win for image generation anyway?
+\end{interviewq}

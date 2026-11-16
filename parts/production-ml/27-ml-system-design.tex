@@ -1,0 +1,300 @@
+\chapter{ML System Design}\label{ch:pml:ml-system-design}
+
+Three design reviews in one week: a fraud check for the shop's checkout, a home feed of recommended items, and the retrieval step of a support assistant. Each document is long and confident. Asked the same seven questions in the same order, each turns out to have a requirement nobody wrote down and a number that does not add up: a request rate that is the day's average, a \omterm{def:pml:ml-system-design:budget}{latency budget} met at the median and missed at the tail, a model retrained on orders whose labels have not arrived. None of these needs a cluster to find. A page of arithmetic with its units, and a small simulation, find all three.
+
+This chapter is a method for designing an ML system and for reviewing someone else's design. It uses the rest of this book as its parts list: each question sends the designer to the chapters that answer it. Every workload here is \textbf{generated} or stated as an assumption, and every unit cost is a round number chosen for the arithmetic, not any provider's price.
+
+\section{A repeatable method}\label{sec:pml:ml-system-design:method}
+
+\omcode{code/production-ml/27-ml-system-design/steps/s01_method.py}{1}{17}{A new file: the method's seven questions, in order, each with the chapters of this book that answer it.}\label{lst:pml:ml-system-design:method}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s01_method.txt}{1. requirements: what must it do, for whom, how fast, how often right? 2. estimates: requests at peak, bytes, compute. 3. data and labels: which inputs exist at decision time; where do labels come from, and how late? 4. model: the baseline, and the simplest model that beats it. 5. serving: where it runs, each stage's share of the \omterm{def:pml:ml-system-design:budget}{latency budget}, the fallback. 6. monitoring: what says it broke before the labels arrive? 7. cost and rollout: what a request costs, how it ships and is tested.}
+
+\begin{omfigure}
+\begin{tikzpicture}[node distance=4mm and 3mm,
+  box/.style={draw=omMeth,thick,rounded corners=2pt,fill=omMeth!6,align=center,
+    font=\footnotesize,minimum height=12mm,text width=19mm},
+  ch/.style={font=\scriptsize\itshape,text=gray,align=center,text width=19mm}]
+\node[box] (r) {1\\requirements};
+\node[box,right=of r] (e) {2\\estimates};
+\node[box,right=of e] (d) {3\\data and labels};
+\node[box,right=of d] (m) {4\\model};
+\node[box,below=12mm of m] (s) {5\\serving};
+\node[box,below=12mm of d] (o) {6\\monitoring};
+\node[box,below=12mm of e] (c) {7\\cost and rollout};
+\node[ch,above=0.5mm of r] {ch.~1};
+\node[ch,above=0.5mm of e] {ch.~27};
+\node[ch,above=0.5mm of d] {ch.~2--4};
+\node[ch,above=0.5mm of m] {ch.~15, 16, 24};
+\node[ch,below=0.5mm of s] {ch.~5--6};
+\node[ch,below=0.5mm of o] {ch.~7--8};
+\node[ch,below=0.5mm of c] {ch.~22, 26};
+\draw[-{Stealth},thick,gray] (r) -- (e);
+\draw[-{Stealth},thick,gray] (e) -- (d);
+\draw[-{Stealth},thick,gray] (d) -- (m);
+\draw[-{Stealth},thick,gray] (m) -- (s);
+\draw[-{Stealth},thick,gray] (s) -- (o);
+\draw[-{Stealth},thick,gray] (o) -- (c);
+\draw[-{Stealth},thick,dashed,omDef] (c.north) -- node[left,font=\scriptsize,align=right,text=omDef]{numbers that do not fit:\\back to the estimates} (e.south);
+\end{tikzpicture}\par
+\omcaption{The method's seven questions in order, with the chapters of this book behind each. A number that does not fit at a later question, a budget, a cost, sends the design back to the estimates and the requirements.}\label{fig:pml:ml-system-design:method}
+\end{omfigure}
+
+The order matters. Estimates come before the model because the model's cost and latency must fit numbers that exist before any model does. Data and labels come before the model because chapter~4's \omterm{def:pml:labels-and-data-quality:delay}{label delay} decides what a model can learn and how fast. Monitoring comes before launch because a system that cannot see its own failure will be found failing by its users. And the questions are answered with numbers: a design that says ``low latency'' has not answered question 1.
+
+\section{Requirements}\label{sec:pml:ml-system-design:requirements}
+
+\begin{definition}[Functional requirement]\label{def:pml:ml-system-design:functional}
+A \emph{functional requirement}\index{functional requirement} states what a system must do: its inputs, its outputs and their meaning, such as ``for each order at checkout, return allow, review or block, and the score behind it''. It is met or not, whatever the system's speed or cost.
+\end{definition}
+
+\begin{definition}[Non-functional requirement]\label{def:pml:ml-system-design:nonfunctional}
+A \emph{non-functional requirement}\index{non-functional requirement} states how well a system must do it, as a number with a unit and a percentile or a period: latency (``p99 under 50\,ms''), throughput at peak, availability, freshness of its data, accuracy at a stated operating point, and cost per request. Book~10's service-level objectives are non-functional requirements written down and measured.
+\end{definition}
+
+An ML system has \omterm{def:pml:ml-system-design:nonfunctional}{non-functional requirements} an ordinary service does not: how fresh its features must be, how late its labels may arrive, how far its accuracy may drift before someone acts. Each becomes a number the design must meet, and the review's first question is whether every one is stated, with its unit.
+
+\section{Estimates on the back of an envelope}\label{sec:pml:ml-system-design:estimates}
+
+\begin{definition}[Back-of-the-envelope estimate]\label{def:pml:ml-system-design:envelope}
+A \emph{back-of-the-envelope estimate}\index{back-of-the-envelope estimate} is an approximate value of a design quantity, requests per second, bytes stored, cores or dollars, computed from a few stated inputs by multiplication and division, with its units, to the nearest factor of two or so. Its purpose is to decide between designs and to catch impossible ones before anything is built.
+\end{definition}
+
+Estimates go wrong in their units more often than in their arithmetic. The listings carry each number with its unit, through a small helper.
+
+\omcode{code/production-ml/27-ml-system-design/steps/envelope.py}{10}{30}{Quantities with units, in \texttt{steps/envelope.py}: the units it knows, and the parser that turns ``req/s'' or ``GB*month'' into a scale and a set of dimensions.}\label{lst:pml:ml-system-design:units}
+
+\omcode{code/production-ml/27-ml-system-design/steps/envelope.py}{32}{50}{A quantity, in \texttt{steps/envelope.py}: multiplying and dividing add and subtract the dimensions.}\label{lst:pml:ml-system-design:quantity}
+
+\omcode{code/production-ml/27-ml-system-design/steps/envelope.py}{51}{73}{Checking dimensions, in \texttt{steps/envelope.py}: adding, comparing and reading a quantity in a unit all require the same dimensions, or raise.}\label{lst:pml:ml-system-design:check}
+
+\omcode{code/production-ml/27-ml-system-design/steps/s02_qps.py}{1}{19}{A new file: requests a day and at peak for the three systems, from daily users, actions and a peak-over-mean factor.}\label{lst:pml:ml-system-design:qps}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s02_qps.txt}{Fraud check: 1.2 M requests a day, mean 13.9 req/s, peak at 3 times the mean 41.7 req/s. Home feed: 160.0 M a day, mean 1\,851.9, peak at 2.5 times 4\,629.6 req/s. Assistant retrieval: 6.0 M a day, mean 69.4, peak at 4 times 277.8 req/s.}
+
+The peak factor is the input that matters most and is known least. It comes from the product's traffic, measured where there is some, as exercise~\ref{exo:pml:ml-system-design:5} measures it on a generated day; a design that uses the day's mean has sized itself for the quiet afternoon.
+
+\omcode{code/production-ml/27-ml-system-design/steps/s03_storage.py}{1}{16}{A new file: storage for features, embeddings, chunks and request logs, by how many there are and the bytes each takes.}\label{lst:pml:ml-system-design:storage}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s03_storage.txt}{Fraud features per customer 24.00 GB. Feed item embeddings float32 12.80 GB, int8 3.20 GB; user embeddings 5.12 GB. Retrieval chunk vectors 2.46 GB, chunk text 3.20 GB. Feed request logs, 90 days at 2 KB each at the peak rate: 72 TB.}
+
+The embeddings fit in one machine's memory, more so as int8; the logs do not fit anywhere cheaply, and they are what the next model trains on. Storage estimates usually find that the model is small and its data are not.
+
+\section{A latency budget}\label{sec:pml:ml-system-design:budget}
+
+\begin{definition}[Latency budget]\label{def:pml:ml-system-design:budget}
+A \emph{latency budget}\index{latency budget} is a request's end-to-end latency requirement divided among the stages it passes through, each stage given a share it must meet at the stated percentile. Shares are set at the percentile of the requirement, the tail latency of Book~8 and not the median, and a stage that waits for several parallel calls must meet its share with the slowest of them.
+\end{definition}
+
+The home feed has 100\,ms for the page's recommendations. Its candidate stage fans out to $k$ shards of the item index and waits for all of them.
+
+\omcode{code/production-ml/27-ml-system-design/steps/s04_budget.py}{1}{25}{A new file: the feed's budget by stage, and the candidate stage fanned out to $k$ shards, each lognormal around 6\,ms with one call in a hundred stalled by 20 to 60\,ms.}\label{lst:pml:ml-system-design:fanout}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s04_budget.txt}{Budget: network in 5, features 15, candidates 30, ranker 40, filters 5, network out 5, total 100 ms. Slowest of $k$ shards, p50 and p99 ms and share over 30 ms: $k$ = 1: 6.0, 27.8, 0.010; 2: 7.3, 46.8, 0.018; 4: 8.6, 55.3, 0.035; 8: 10.0, 61.2, 0.071; 16: 11.4, 63.9, 0.136; 32: 13.3, 65.7, 0.254; 64: 18.1, 67.1, 0.441. One shard over 30 ms: 0.0091; all 64 under it: 0.552.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xmode=log,log basis x=2,xmin=0.8,xmax=80,ymin=0,ymax=75,
+  xlabel={shards the stage waits for, $k$},ylabel={ms, slowest shard},grid=major,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small},xtick={1,2,4,8,16,32,64},xticklabels={1,2,4,8,16,32,64},
+  legend style={font=\footnotesize,draw=none,at={(0.5,-0.3)},anchor=north,legend columns=3},
+  legend cell align=left,table/col sep=comma]
+\addplot[omMeth,thick,mark=*,mark size=1.3pt] table[x=k,y=p50]{figdata/production-ml/27-ml-system-design/fanout.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.2pt] table[x=k,y=p99]{figdata/production-ml/27-ml-system-design/fanout.csv};
+\addplot[black,dashed,thin] coordinates {(0.8,30) (80,30)};
+\legend{p50,p99,stage budget 30 ms}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{The candidate stage's latency when it waits for the slowest of $k$ shards, simulated. The median stays far inside the 30\,ms budget up to 64 shards; the 99th percentile leaves it at two. Data: \cref{lst:pml:ml-system-design:fanout} through \texttt{figures/fig\_ch27.py}, SIMULATED.}\label{fig:pml:ml-system-design:fanout}
+\end{omfigure}
+
+\begin{failure}{wrong}{A \omterm{def:pml:ml-system-design:budget}{latency budget} that ignores fan-out}\label{brk:pml:ml-system-design:fanout}
+\textbf{Symptom.} The design gives the candidate stage 30\,ms, measures one shard at 6\,ms median, and splits the index into 32 shards: ``in parallel, 6\,ms''. In service, a quarter of requests miss the stage's budget, 0.254 of them, and the p99 is 65.7\,ms. \textbf{Cause.} A stage that waits for 32 calls waits for the slowest. One call in 110 goes over 30\,ms, 0.0091 of them, so a request with 32 calls meets at least one with probability $1 - (1 - 0.0091)^{32} = 0.25$; the median of the maximum also creeps up, from 6.0 to 13.3\,ms. \textbf{Fix.} Budget the stage at its percentile for the maximum of $k$ calls, simulated or measured, not at one call's median; then shrink $k$, give each shard replicas and hedge slow calls (exercise~\ref{exo:pml:ml-system-design:4}), or return partial results after a deadline. Book~8's chapter on tail latency has the serving-side tools.
+\end{failure}
+
+\section{Worked: fraud}\label{sec:pml:ml-system-design:fraud}
+
+The shop of this worked example takes 1.2 million orders a day; the fraud check must answer within 50\,ms of checkout's 300\,ms, and its errors cost what chapter~1 assumed, \$25 for a good order blocked and the amount plus a \$15 fee for a fraud passed. Here 0.5\,\% of orders are frauds, of \$80 on average, and the service answers in 20\,ms at the median.
+
+\omcode{code/production-ml/27-ml-system-design/steps/s05_fraud.py}{1}{27}{A new file: the fraud check's peak rate, requests in flight by Little's law, the daily cost of its errors, and the share of frauds its training data labels as fraud under two retraining plans.}\label{lst:pml:ml-system-design:fraud}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s05_fraud.txt}{Peak 41.7 req/s; in flight at once by Little's law 0.83. Errors at 1\,\% of good orders blocked and 80\,\% of frauds caught: \$412,500 a day. Retrain weekly on the last 30 days: frauds labelled as fraud in training 0.47, newest training order 0 days old. Retrain weekly on days 60 to 150 back: 1.00, newest 60 days old.}
+
+The load is small: Book~8's Little's law puts less than one request in flight at the peak. The cost is not: at these assumed rates the errors cost four hundred thousand dollars a day, so every point of recall is worth far more than the servers. And the first retraining plan cannot learn.
+
+\begin{failure}{wrong}{A design with no plan for labels}\label{brk:pml:ml-system-design:labels}
+\textbf{Symptom.} The design retrains weekly on the last 30 days of orders ``to keep up with new fraud''. Only 47\,\% of the frauds in its training data are labelled fraud; the others are labelled good, and the model learns that most fraud is fine. \textbf{Cause.} A fraud becomes a label when its chargeback arrives, here on average 20 days and up to 60 days after the order: chapter~4's \omterm{def:pml:labels-and-data-quality:delay}{label delay}. A window of the last 30 days is mostly immature. \textbf{Fix.} Train on orders whose labels have matured, days 60 to 150 back, which are fully labelled; for fresher signal, add labels that arrive fast, such as a review team's decisions on a sample, or weight each young order by its probability of being labelled yet. Write in the design where every label comes from, how late, and what the model trains on at each retraining.
+\end{failure}
+
+A small simulation checks the serving numbers. Requests arrive at random at the peak rate and wait for a free worker; each takes a network hop, a feature fetch, one in a hundred of them slow, and the model.
+
+\omcode{code/production-ml/27-ml-system-design/steps/s06_fraud_sim.py}{1}{33}{A new file: the fraud service simulated, first come first served, at the peak and at ten times it, with 1 to 8 workers: p50, p99, the share over 50\,ms and how busy the workers are.}\label{lst:pml:ml-system-design:fraudsim}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s06_fraud_sim.txt}{At 41.7 req/s: one worker, p50 13.3 ms, p99 58.3 ms, 0.0204 over 50 ms, busy 0.48; two workers, 11.3, 38.8, 0.0001, 0.24. At 417 req/s: four workers, p50 49\,795.5 ms, 0.9997 over, busy 1.21; eight workers, 11.4, 38.2, 0.0000, 0.61.}
+
+One worker, busy half the time, misses the p99 budget: waiting behind another request, or behind a slow fetch, is enough. Two meet it. At ten times the peak, a sale day, four workers are over-subscribed, 1.21 of their capacity, and the queue grows without bound; eight bring it back. The estimate said ``less than one request in flight''; the simulation says what that means at the tail, and what a busy day needs.
+
+\section{Worked: a feed}\label{sec:pml:ml-system-design:feed}
+
+\begin{omfigure}
+\begin{tikzpicture}[node distance=3mm and 4mm,
+  st/.style={draw=omMeth,thick,rounded corners=2pt,fill=omMeth!6,align=center,font=\footnotesize,minimum height=10mm,text width=20mm},
+  src/.style={draw=gray,rounded corners=2pt,fill=gray!8,align=center,font=\scriptsize,text width=17mm,minimum height=6mm},
+  ms/.style={font=\scriptsize\itshape,text=omDef}]
+\node[st] (in) {request\\user, context};
+\node[st,right=8mm of in] (feat) {features\\feature store};
+\node[src,above right=1mm and 8mm of feat] (s1) {two-tower};
+\node[src,below=1mm of s1] (s2) {co-purchase};
+\node[src,below=1mm of s2] (s3) {trending};
+\node[src,below=1mm of s3] (s4) {followed shops};
+\node[st,right=8mm of s2,yshift=-3.5mm] (rank) {ranker\\2\,000 candidates};
+\node[st,right=6mm of rank] (filt) {filters\\stock, policy};
+\node[st,below=8mm of filt] (out) {page};
+\node[st,below=8mm of in] (log) {impression log};
+\draw[-{Stealth}] (in) -- (feat);
+\foreach \s in {s1,s2,s3,s4} {\draw[-{Stealth}] (feat.east) -- (\s.west); \draw[-{Stealth}] (\s.east) -- (rank.west);}
+\draw[-{Stealth}] (rank) -- (filt);
+\draw[-{Stealth}] (filt) -- (out);
+\draw[-{Stealth},dashed,gray] (out) -- node[below,font=\scriptsize]{what was shown, and the response} (log);
+\node[ms,above=0.5mm of in] {5 ms};
+\node[ms,above=0.5mm of feat] {15 ms};
+\node[ms,above=0.5mm of s1] {30 ms, 4 sources};
+\node[ms,above=0.5mm of rank] {40 ms};
+\node[ms,above=0.5mm of filt] {5 ms};
+\node[ms,right=0.5mm of out] {5 ms};
+\end{tikzpicture}\par
+\omcaption{The home feed as designed: four candidate sources in parallel (chapter~15's two-tower retrieval among them), a ranker over their 2\,000 candidates (chapter~16), filters, and the impression log that every later model trains on. The budget of each stage at p99, out of 100\,ms, in italics.}\label{fig:pml:ml-system-design:feed}
+\end{omfigure}
+
+\omcode{code/production-ml/27-ml-system-design/steps/s07_feed.py}{1}{17}{A new file: the feed's peak rate, the ranker's CPU per request and the cores it needs, the candidate index and the impression log.}\label{lst:pml:ml-system-design:feedcalc}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s07_feed.txt}{Peak 4\,630 req/s; ranking 40 ms of CPU a request; 241 cores at peak with 30\,\% headroom. One request ranked on one core: 40 ms of the ranker's 40 ms; split over 4 cores: 10 ms. Candidate index 3.2 GB of int8 vectors, one copy per replica. Impression log at peak rate 800 GB a day.}
+
+The ranker's 2\,000 candidates at 20\,\textmu s each take the whole of its 40\,ms share on one core, before any queueing: the design must split each request across cores, rank fewer candidates, or use a cheaper first-pass ranker. That is the kind of finding an estimate exists for. The rest fits: the index is a few gigabytes per replica, and the log is large but ordinary.
+
+\begin{failure}{wrong}{A units slip makes a design a thousand times too small}\label{brk:pml:ml-system-design:units}
+\textbf{Symptom.} A second estimate of the same feed, in plain numbers, finds 4.63 requests a second at peak and a quarter of a core. The design asks for one small server. \textbf{Cause.} The number of seconds in a day was copied from a sheet that keeps every time in milliseconds: 86\,400\,000, not 86\,400. Nothing in a plain number says which; the result is a thousand times too small, and nobody's intuition for ``requests per second of a feed'' is sharp enough to object. \textbf{Fix.} Carry units through the arithmetic, as \texttt{envelope.py} does: the same number entered as \texttt{q(86\_400\_000, \textquotedbl{}ms\textquotedbl{})} gives 4\,629.63 req/s and 241 cores, and adding a day to a latency per request raises an error. Check every estimate against a second route to the same number, here a known request rate per user per hour.
+\end{failure}
+
+\omcode{code/production-ml/27-ml-system-design/steps/s08_feed_wrong.py}{1}{14}{A new file: the feed's estimate in plain floats with the copied constant, then with units, and an addition of mismatched units.}\label{lst:pml:ml-system-design:wrong}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s08_feed_wrong.txt}{Plain floats: 4.63 req/s at peak, 0.24 cores. With units: 4\,629.63 req/s, 241 cores. Adding a day to 40 ms a request: UnitError, dimensions s against s per req.}
+
+The helper caught one slip while this chapter was being written: the feed listing first asked for the ranker's time per request in milliseconds, and the quantity was milliseconds per request. A units check costs nothing and finds the errors that look most plausible.
+
+\section{Worked: retrieval}\label{sec:pml:ml-system-design:retrieval}
+
+The support assistant retrieves passages from 200\,000 help articles cut into 1.6 million chunks, then writes its answer from them, the two-stage retrieval of Book~16. Its design question is how much of the index each query must read to find what an exact search would find.
+
+\omcode{code/production-ml/27-ml-system-design/steps/s09_retrieval.py}{1}{26}{A new file: the full index's size, and on a small stand-in of 40\,000 clustered vectors an inverted-list index: share of vectors scored and recall at 10 against exact search, by lists probed.}\label{lst:pml:ml-system-design:retrieval}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s09_retrieval.txt}{Full index: 1.6 M chunks, 2.46 GB of float32 vectors. 200 lists. Lists probed, share scored, recall at 10: 1, 0.003, 0.301; 2, 0.007, 0.404; 4, 0.015, 0.527; 8, 0.031, 0.664; 16, 0.067, 0.809; 32, 0.144, 0.912.}
+
+Recall rises slowly with the share scored: 81\,\% of the exact top ten at 6.7\,\% of the work, 91\,\% at 14\,\%. The requirement decides where to stand. If the answer needs the single best passage and the generator can tolerate missing a few of the ten, 16 lists may do; a legal-research assistant that must not miss a relevant passage cannot use this index at all and needs exact search, or a reranker over a wider net. The stand-in's numbers are not the real index's, whose vectors come from a real encoder and cluster differently: the design asks for the same table on a sample of the real chunks before choosing.
+
+\section{Monitoring and cost}\label{sec:pml:ml-system-design:cost}
+
+Chapter~8's monitors complete the design: the inputs' drift, the score distribution, the share of each decision, and the labels' quality once they \omterm{def:pml:labels-and-data-quality:maturity}{mature}, each with an owner and an alert people will keep trusting. The last number is cost.
+
+\omcode{code/production-ml/27-ml-system-design/steps/s10_cost.py}{1}{23}{A new file: dollars per million requests for each design, from CPU time, accelerator time and memory held, at round unit costs assumed for the arithmetic and half the paid capacity busy.}\label{lst:pml:ml-system-design:cost}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s10_cost.txt}{Dollars per million requests, compute, memory, total: fraud check 0.27, 2.00, 2.27; home feed 1.56, 0.04, 1.60; assistant retrieval 2.56, 0.16, 2.72.}
+
+The three designs cost about the same per request for different reasons. The feed's cost is compute, because it ranks thousands of candidates per request; the fraud check's is memory, because it holds every customer's features for a few requests a second; retrieval's is the accelerator that embeds each query. The \$412,500 a day of the fraud check's errors dwarfs its \$2.72 a day of serving, and that comparison, not the serving bill, sets how much model the fraud check can afford. The assumed unit costs are not prices; Book~10's cost per token and capacity plan are where real ones enter.
+
+\section{Reviewing a design}\label{sec:pml:ml-system-design:review}
+
+The method doubles as a review. The last listing applies three of its questions to the first draft of a returns-prediction service, the document as written.
+
+\omcode{code/production-ml/27-ml-system-design/steps/s11_review.py}{1}{30}{A new file: a design document's stated numbers, and three checks from the method's questions 2, 3 and 5, each printing the gap it finds.}\label{lst:pml:ml-system-design:review}
+
+\omoutput{code/production-ml/27-ml-system-design/outputs/s11_review.txt}{Gap, estimates: 120 req/s is the day's mean, 120.4; the busiest hour runs at 318. Gap, serving: the slowest of 32 shards has p99 66 ms, not 6: over half the 80 ms budget for one stage. Gap, data and labels: returns arrive within 30 days; a model trained on the last 7 days sees most returns as kept. 3 gaps found by questions 2, 3 and 5.}
+
+The three gaps are this chapter's three failures, found in a document nobody had built yet. That is the point of the method: the same questions, asked in the same order, catch the same classes of mistake, and the reviewer needs only the arithmetic and the chapter behind each question.
+
+\begin{omsources}
+\item This chapter's numbers are its own: generated workloads, stated assumptions and round unit costs. No external source is quoted.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:ml-system-design:1}
+A ride-hailing app has 5 million daily users who each open the map 6 times a day, and the busiest minute runs at 3 times the mean. Estimate the map's peak requests per second, and the memory for 100 million place embeddings of 128 dimensions in 16-bit floats.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:ml-system-design:2}
+The feed serves 4\,630 requests a second at peak, each taking 120\,ms end to end. By Little's law, how many requests are in flight? If one server holds at most 64 in flight, how many servers does the peak need with 30\,\% headroom?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:ml-system-design:3}
+Chargebacks arrive an exponential time after the order, with a mean of 20 days. Show that the share of frauds labelled among orders of age $a$ is $1 - e^{-a/20}$, and that over a window of orders aged 0 to $W$ days it averages $1 - (20/W)(1 - e^{-W/20})$. Evaluate it at $W = 30$ and compare with \cref{lst:pml:ml-system-design:fraud}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ml-system-design:4}
+\texttt{exercises/hedge.py} sends a second copy of any shard call not answered after a wait, to another replica, and keeps the faster answer. What does each wait do to the p99 of 32 shards and to the extra load? Which wait would you choose, and what must be true of the replicas for hedging to work?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ml-system-design:5}
+\texttt{exercises/peak\_factor.py} generates a day of feed requests with a daily cycle and an evening rush. Read the peak over the mean for a minute, an hour and a second. Which should a capacity estimate use, and what does \cref{lst:pml:ml-system-design:qps}'s factor of 2.5 assume?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ml-system-design:6}
+\texttt{exercises/quantize.py} stores \cref{lst:pml:ml-system-design:retrieval}'s vectors in 8, 6 and 4 bits. What recall at 10 does each keep, for what memory? Combine the 8-bit result with the inverted lists: what would you check before shipping both?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:ml-system-design:7}
+\texttt{exercises/utilisation.py} runs \cref{lst:pml:ml-system-design:fraudsim}'s service with one worker at rising rates. Plot or read p50 and p99 against utilisation. At what utilisation does p99 leave the 50\,ms budget, and why does the tail move so much sooner than the median? What utilisation would you plan for?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:ml-system-design:8}
+\texttt{exercises/stage\_sum.py} sends requests through six stages in sequence. Compare the p99 of the total with the sum of the stages' p99s. Is a budget that gives each stage its share at p99 too strict or too loose, and when would the comparison reverse?
+\end{exercise}
+
+\section{Problem: Does it add up}
+
+\begin{problem}[{Weekend problem --- Does it add up}]\label{pb:pml:ml-system-design:1}
+Do the feed's estimates survive a simulation of its day? \texttt{exercises/does\_it\_add\_up.py} generates users with their own habits, spreads their requests over a day with a cycle and a rush, and measures the peak, the cores and the cost.
+
+\medskip\noindent\textbf{Part I --- The peak.}
+\begin{enumerate}
+\item Derive the feed's peak rate from 20 million users, 8 loads each and a peak factor of 2.5, with units. Compare it with the simulated day's busiest minute, and say which input of the estimate the simulation corrects.
+\item Is the estimate's error in the safe direction? When would it not be?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The cores.}
+\begin{enumerate}[resume]
+\item Derive the cores the ranker needs at the peak, with 30\,\% headroom, and compare with the simulation's.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The cost and the result.}
+\begin{enumerate}[resume]
+\item Derive the ranking cost per million requests at \$0.04 a core-hour with half the capacity busy, and compare with the simulation's. Add storage for the index in both precisions.
+\item State \emph{the feed's design numbers}: its peak rate, its ranking cores, its index storage and its ranking cost per million requests, each as estimated and as simulated, and say which estimate you would change before the design review, and why.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:ml-system-design:1}
+Design the fraud check for an online shop's checkout. Where do you start?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:ml-system-design:2}
+Estimate the queries per second and the storage of a home-feed recommender for 20 million daily users.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ml-system-design:3}
+Your retrieval stage fans out to 32 shards and must answer in 30 ms at p99. Each shard's median is 6 ms. Is that enough?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ml-system-design:4}
+Your fraud labels arrive weeks after the transaction. How does that change the design?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ml-system-design:5}
+A design document gives requests per second, latency and storage. How do you check it in an hour?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, research}]\label{iq:pml:ml-system-design:6}
+Design the retrieval step of a support assistant over a million documents. What do you need to know, and what would you measure before choosing an index?
+\end{interviewq}

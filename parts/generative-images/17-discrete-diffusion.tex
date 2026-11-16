@@ -1,0 +1,277 @@
+\chapter{Discrete Diffusion}\label{ch:gi:discrete-diffusion}
+
+Gaussian noise means nothing for a word, or for a pixel that takes one of 17 grey levels: there is no ``a little more noise'' between two tokens. Replace the noise by a Markov chain over the vocabulary. The simplest one masks tokens one by one, and its reverse model is the mask-predict decoder of Book~5, chapter~23, with a training loss that bounds the likelihood. The bound puts it in the same currency, bits, as an autoregressive model of the same text.
+
+Austin, Johnson, Ho, Tarlow and van den Berg (2021) built \omterm{def:gi:denoising-diffusion:forward}{diffusion models} on discrete states by ``going beyond corruption processes with uniform transition probabilities'', among them ``matrices that introduce absorbing states''; the absorbing ones, they write, ``draw a connection between \omterm{def:gi:denoising-diffusion:forward}{diffusion models} and autoregressive and mask-based \omterm{def:gi:what-generative-modelling-is:generative}{generative models}''. This chapter builds both kinds on the 8 by 8 digits of \cref{ch:gi:autoregressive-image-models}, then a masked model of the book's own corpus, and measures it against an autoregressive model of the same size.
+
+\section{Noise for discrete data}\label{sec:gi:discrete-diffusion:noise}
+
+\begin{definition}[Discrete diffusion]\label{def:gi:discrete-diffusion:dd}
+A \emph{discrete diffusion}\index{discrete diffusion} is a \omterm{def:gi:denoising-diffusion:forward}{diffusion model} whose data take values in a finite set, a vocabulary of $K$ tokens: its \omterm{def:gi:denoising-diffusion:forward}{forward process} is a Markov chain that corrupts each token independently, step by step, until the tokens carry no information, and its \omterm{def:gi:denoising-diffusion:reverse}{reverse process} is a network that predicts the clean tokens from corrupted ones.
+\end{definition}
+
+\begin{definition}[Transition matrix]\label{def:gi:discrete-diffusion:matrix}
+The \emph{transition matrix}\index{transition matrix (of a discrete diffusion)} of step $t$ of a \omterm{def:gi:discrete-diffusion:dd}{discrete diffusion} is the stochastic matrix $Q_t$ with $[Q_t]_{ij} = q(x_t = j \mid x_{t-1} = i)$: row $i$ is the distribution of the next state from state $i$, so every row sums to 1. A distribution over states, as a row vector $p$, moves to $p\, Q_t$.
+\end{definition}
+
+\section{Absorbing and uniform noise}\label{sec:gi:discrete-diffusion:kinds}
+
+\begin{definition}[Uniform-noise diffusion]\label{def:gi:discrete-diffusion:uniform}
+A \emph{uniform-noise diffusion}\index{uniform-noise diffusion} uses $Q_t = (1 - \beta_t) I + \beta_t \mathbf{1}\mathbf{1}^\top / K$: with probability $\beta_t$ a token is replaced by one drawn uniformly from the $K$ values, possibly itself. Its end is the uniform distribution.
+\end{definition}
+
+\begin{definition}[Absorbing-state diffusion]\label{def:gi:discrete-diffusion:absorbing}
+An \emph{absorbing-state diffusion}\index{absorbing-state diffusion} adds a $(K + 1)$-th state, the mask, and uses $Q_t = (1 - \beta_t) I + \beta_t \mathbf{1} e_m^\top$: with probability $\beta_t$ a token becomes the mask $m$, which never changes again. Its end is every token masked.
+\end{definition}
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s01_matrix.py}{1}{33}{The two transition matrices on 17 grey levels, a third with the mask's column forgotten, and the distribution of a pixel of level 8 after 5, 20 and 60 steps of each. A new file.}\label{lst:gi:discrete-diffusion:matrix}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s01_matrix.txt}{Uniform noise spreads level 8 over every level; absorbing noise moves it only to the mask; the leaky matrix loses probability at every step.}
+
+Under uniform noise the pixel \omterm{def:gi:the-sde-view:sde}{drifts} towards every level, level 0 included, and after 60 steps it is level 8 with probability 0.102, close to the $1/17 = 0.059$ of pure noise. Under absorbing noise it is either still level 8 or masked, never another level: 0.046 and 0.954 after 60 steps. The uniform chain's corrupted token may be a plausible wrong value; the absorbing chain's is visibly missing. \Cref{fig:gi:discrete-diffusion:marginals} draws both over time.
+
+\begin{failure}{wrong}{A \omterm{def:gi:discrete-diffusion:matrix}{transition matrix} whose rows do not sum to one}\label{brk:gi:discrete-diffusion:leaky}
+\textbf{Symptom.} The third matrix keeps a token with probability $1 - \beta$ and otherwise sends it nowhere. Nothing crashes: after 60 steps the probabilities sum to 0.046, and a sampler that draws with \texttt{torch.multinomial}, which normalises its input, never notices. \textbf{Cause.} The mask's column was left out, so each row sums to 0.95: the matrix is not stochastic and the chain loses probability instead of moving it to the mask. Every posterior and every term of the bound computed from it is then wrong, silently. \textbf{Fix.} Assert that every row of every \omterm{def:gi:discrete-diffusion:matrix}{transition matrix} sums to one, and that a distribution pushed through $t$ steps still sums to one, before anything is trained on it.
+\end{failure}
+
+The product $Q_1 \cdots Q_t$ is needed at every training step, for a random $t$, and both kinds have it in closed form. A token never hit in $t$ steps has probability $\bar\alpha_t = \prod_{s \le t} (1 - \beta_s)$; once hit, it is uniform, or masked, whatever happens later. So $\bar Q_t = \bar\alpha_t I + (1 - \bar\alpha_t) \mathbf{1}\mathbf{1}^\top / K$ for uniform noise and $\bar\alpha_t I + (1 - \bar\alpha_t) \mathbf{1} e_m^\top$ for the mask.
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s02_closed_form.py}{1}{31}{$\bar\alpha_t$ for a schedule chosen so that $\bar\alpha_t = 1 - t/40$, and the product of $t$ matrices checked against the closed form at every $t$. A new file.}\label{lst:gi:discrete-diffusion:closed}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s02_closed_form.txt}{Both closed forms match the product to rounding error.}
+
+The schedule $\beta_s = 1/(40 - s + 1)$ makes $\bar\alpha_t = 1 - t/40$ exactly: linear, reaching 0 at the last step, so the end is pure noise or all masks. The closed forms agree with the products to $10^{-15}$.
+
+\section{A masked model of digits}\label{sec:gi:discrete-diffusion:digits}
+
+With absorbing noise, $x_t$ shows each token unchanged or masked, and the masked share is $1 - \bar\alpha_t$. Take the continuous-time limit with $\bar\alpha_t = 1 - t$ for $t \in [0, 1]$: at time $t$ each token is masked independently with probability $t$. The reverse model sees the unmasked tokens and predicts the masked ones; the number of masks already tells it the time, so it needs no time input.
+
+\begin{definition}[Masked diffusion model]\label{def:gi:discrete-diffusion:mdm}
+A \emph{masked diffusion model}\index{masked diffusion model} is an \omterm{def:gi:discrete-diffusion:absorbing}{absorbing-state diffusion} whose network maps a partly masked sequence to a distribution over the vocabulary at every masked position, trained on the variational bound, and sampled by starting from all masks and revealing tokens over a chosen number of steps, each revealed token drawn from the network's distribution at its position.
+\end{definition}
+
+The network is Book~5's \texttt{GPT} with its causal mask cleared, so that every position attends to every other: a bidirectional transformer. On the digits it has 2 blocks of width 64 and a vocabulary of 18, the 17 levels and the mask.
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s03_digits.py}{1}{35}{The digits as 64 tokens, a bidirectional GPT, and the masked loss: each row masked with probability $t$, the cross-entropy at the masked positions weighted by $1/t$. A new file.}\label{lst:gi:discrete-diffusion:loss}
+\omcode{code/generative-images/17-discrete-diffusion/steps/s03_digits.py}{38}{63}{A trainer used for every model of the chapter, run once in a child process and cached, and the digits model. Continues \cref{lst:gi:discrete-diffusion:loss}.}\label{lst:gi:discrete-diffusion:fit}
+\omcode{code/generative-images/17-discrete-diffusion/steps/s03_digits.py}{66}{88}{The sampler, and three digits drawn in 64 steps. Continues \cref{lst:gi:discrete-diffusion:fit}.}\label{lst:gi:discrete-diffusion:sample}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s03_digits.txt}{The loss falls from 1.76 to 1.41 nats per pixel; three samples, drawn as characters from blank to full ink.}
+
+\section{The bound on the likelihood}\label{sec:gi:discrete-diffusion:bound}
+
+The loss of \cref{lst:gi:discrete-diffusion:loss} is not a heuristic. For absorbing noise with $\bar\alpha_t = 1 - t$, the variational bound of \cref{ch:gi:denoising-diffusion} becomes, in continuous time,
+\[
+-\log p_\theta(x) \le \int_0^1 \frac{1}{t}\, \mathbb{E}_{z_t} \sum_{i:\, z_t^i = m} -\log p_\theta(x^i \mid z_t)\, \mathrm{d}t ,
+\]
+a weighted sum of masked cross-entropies. Shi and his co-authors (2024) put it as ``a simple weighted integral of cross-entropy losses''; Sahoo and his co-authors (2024) as ``a mixture of classical masked language modeling losses''. The weight $1/t$ comes from the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} at which tokens are masked: at small $t$ few tokens are masked and each counts for more (\cref{exo:gi:discrete-diffusion:3}). Divided by the length, it is a bound in nats per token, and averaged over many draws of $t$ and the mask, its estimate on held-out data compares directly with an autoregressive model's.
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s04_bound.py}{1}{20}{The bound in bits per pixel on the training and the test digits, averaged over 50 draws of the time and the mask per digit. A new file.}\label{lst:gi:discrete-diffusion:bound}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s04_bound.txt}{2.03 bits per pixel on the training digits, 2.05 on the test digits.}
+
+On the test digits the bound is 2.049 bits per pixel, with a standard error of 0.006. The PixelCNN of \cref{ch:gi:autoregressive-image-models} scored 1.857 on the same test digits: the autoregressive model is 0.19 bits per pixel better, about 12 bits a digit. Both numbers bound the same quantity, the code length of a test digit, so the comparison is fair, but the diffusion number is a bound and could overstate the model's true negative log-likelihood; the autoregressive number is exact.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.2cm,xmin=0,xmax=60,ymin=0,ymax=1,
+  xlabel={step $t$},ylabel={probability},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.98,0.5)},anchor=east},legend cell align=left]
+\addplot[omDef,thick] table[x=t,y=u_keep]{figdata/generative-images/17-discrete-diffusion/marginals.csv};
+\addplot[omDef,thick,dashed] table[x=t,y=u_other]{figdata/generative-images/17-discrete-diffusion/marginals.csv};
+\addplot[omThm,thick] table[x=t,y=a_keep]{figdata/generative-images/17-discrete-diffusion/marginals.csv};
+\addplot[omThm,thick,dashed] table[x=t,y=a_mask]{figdata/generative-images/17-discrete-diffusion/marginals.csv};
+\addplot[black,dotted,domain=0:60,samples=2] {1/17};
+\legend{uniform: still level 8,uniform: another level,absorbing: still level 8,absorbing: the mask,$1/17$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The distribution of a pixel of level 8 over 60 steps with $\beta = 0.05$. Uniform noise (blue) moves probability to the other levels and keeps level 8 above $1/17$; absorbing noise (red) moves it only to the mask, and level 8 falls to 0.046. Data: \texttt{fig\_marginals.py}.}\label{fig:gi:discrete-diffusion:marginals}
+\end{omfigure}
+
+Uniform noise needs a different reverse model. A corrupted token may be any level, so the network must be told the time, here as an extra first token, and the bound is the sum over $T$ steps of the divergence between the true reverse step $q(x_{t-1} \mid x_t, x_0)$ and the model's, which averages the true one over the network's guess of $x_0$. Both reverse steps follow from the closed forms of \cref{lst:gi:discrete-diffusion:closed}.
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s05_uniform.py}{1}{37}{Uniform noise in 16 steps on the digits: the true and the model's reverse step from one formula, and the bound as 16 times the divergence at a random step. A new file.}\label{lst:gi:discrete-diffusion:uniform}
+\omcode{code/generative-images/17-discrete-diffusion/steps/s05_uniform.py}{39}{58}{The same network with the time as a first token, its bound on the test digits, and three samples. Continues \cref{lst:gi:discrete-diffusion:uniform}.}\label{lst:gi:discrete-diffusion:uniformrun}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s05_uniform.txt}{The uniform-noise bound is 2.08 bits per pixel, against 2.05 for the mask.}
+
+At the same size and steps, uniform noise bounds the test digits at 2.084 bits per pixel, 0.035 above the mask's 2.049; the two standard errors, 0.009 and 0.006, make the gap real but small. Part of it is the 16 discrete steps: a discrete bound is looser than its continuous-time limit. On these images the bound barely separates the two kinds of noise, and the samples of \cref{fig:gi:discrete-diffusion:digits} look alike. On text the mask has been the stronger choice, and it is the one the rest of the chapter uses.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\node[anchor=north west,inner sep=0] at (0,0) {\includegraphics[width=9cm]{figdata/generative-images/17-discrete-diffusion/digits.png}};
+\foreach \r/\t in {0/mask: 4 steps,1/mask: 16 steps,2/mask: 64 steps,3/uniform: 16 steps}
+  \node[anchor=east,font=\scriptsize] at (-0.1,{-0.4186-0.9070*\r}) {\t};
+\end{tikzpicture}
+
+\omcaption{Ten digits each from the masked model at 4, 16 and 64 unmasking steps, and from the uniform-noise model in its 16 steps. Most are recognisable digits, with stray dark pixels; the 4-step row is the most broken, and the uniform-noise row looks like the masked rows. Data: \texttt{fig\_digits.py}.}\label{fig:gi:discrete-diffusion:digits}
+\end{omfigure}
+
+\section{A masked diffusion model of text}\label{sec:gi:discrete-diffusion:text}
+
+The same loss and sampler run unchanged on the book's corpus, Book~5's chapters cut by its tokeniser of 528 ids, with one more id for the mask. The network is a bidirectional GPT of 3 blocks of width 96, trained on windows of 64 tokens for 3\,000 steps of 32 windows.
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s06_text.py}{1}{29}{A \omterm{def:gi:discrete-diffusion:mdm}{masked diffusion model} of 64-token windows of the corpus, trained on the bound or, for later, on mask-predict's loss. A new file.}\label{lst:gi:discrete-diffusion:text}
+\omcode{code/generative-images/17-discrete-diffusion/steps/s06_text.py}{32}{45}{The training bound and two samples in 64 steps. Continues \cref{lst:gi:discrete-diffusion:text}.}\label{lst:gi:discrete-diffusion:textrun}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s06_text.txt}{The training bound falls from 5.34 to 5.10 nats per token; the samples are fragments of words and of mathematics.}
+
+\section{Against an autoregressive model}\label{sec:gi:discrete-diffusion:ar}
+
+The same data in the same windows can be modelled from left to right: Book~5's GPT, with its causal mask, of the same size, trained for the same 3\,000 steps on the next-token loss. The autoregressive loss on held-out windows is an exact negative log-likelihood; the masked model's is a bound. Both are converted to bits per character with the held-out text's characters per token.
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s07_text_bound.py}{1}{38}{An autoregressive GPT of the same size, trained for the same steps, and both models in bits per character on the same held-out windows. A new file.}\label{lst:gi:discrete-diffusion:ar}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s07_text_bound.txt}{The masked model's bound is 3.66 bits per character; the autoregressive model's loss 2.02.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.2cm,xmin=0,xmax=3000,ymin=1.5,ymax=5,
+  xlabel={training step},ylabel={bits per character},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  scaled x ticks=false,xticklabel style={/pgf/number format/1000 sep={\,}},
+  legend style={font=\scriptsize,at={(0.98,0.97)},anchor=north east},legend cell align=left]
+\addplot[omThm,thick,mark=square*,mark size=1.2pt] table[x=step,y=masked]{figdata/generative-images/17-discrete-diffusion/bpc.csv};
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=step,y=ar]{figdata/generative-images/17-discrete-diffusion/bpc.csv};
+\legend{masked diffusion (bound),autoregressive (loss)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Bits per character on the training batches, averaged over each 250 steps: the masked model's bound and the autoregressive model's loss, of the same size and data. The autoregressive model falls from 3.17 to 2.03; the masked model only from 3.88 to 3.69, and the gap widens from 0.7 to 1.7. Data: \texttt{fig\_bpc.py}.}\label{fig:gi:discrete-diffusion:bpc}
+\end{omfigure}
+
+The autoregressive model is 1.64 bits per character better: 2.019 against 3.660, a code 45\,\% shorter. Each of its 64 predictions has every earlier token of the window as context; the masked model's predictions, averaged over the mask \omterm{def:gi:project-a-vae-on-small-images:rate}{rate}, have on average half the window, and at high mask \omterm{def:gi:project-a-vae-on-small-images:rate}{rates} almost none. \Cref{fig:gi:discrete-diffusion:bpc} shows the gap open from the first steps and stay. At 3\,000 steps of 32 windows it does not come close; the published models were trained far longer.
+
+\begin{dated}{2026-11}{Masked diffusion against autoregressive models of text}\label{dat:gi:discrete-diffusion:text}
+Sahoo and his co-authors (2024) note that ``prior work reports a significant performance gap between diffusion and autoregressive (AR) methods in language modeling'', and report that their \omterm{def:gi:discrete-diffusion:mdm}{masked diffusion model} ``approaches AR perplexity''. Lou, Meng and Ermon (2023) report a \omterm{def:gi:discrete-diffusion:dd}{discrete diffusion} model, trained with a different loss, ``competitive with autoregressive models, in particular outperforming GPT-2'', and similar quality ``with $32\times$ fewer network evaluations''. Book~5, chapter~23 gives later reports, at billions of parameters. None is reproduced here.
+\end{dated}
+
+
+The mask-predict decoder of Book~5 was trained on a different loss: the mean cross-entropy over the masked positions, with no weight. It is the natural loss to write, and the one the masked language models of Book~5, chapter~22 use.
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s08_unweighted.py}{1}{18}{The model trained on the bound and one trained on mask-predict's loss, each scored by both losses on the same held-out windows. A new file.}\label{lst:gi:discrete-diffusion:unweighted}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s08_unweighted.txt}{Trained on mask-predict's loss, the model's bound is 3.08 bits per character, better than the 3.66 of the model trained on the bound; its own loss, 6.55 bits per masked token, is not that bound.}
+
+Two things print. First, the model trained without the weights has the better bound, 3.075 bits per character against 3.660. The weight $1/t$ makes the bound's estimate noisy: a window drawn at $t = 0.01$ that masks one token contributes 1.6 times that token's cross-entropy, as if the token stood for the whole window, and at $t = 0.001$ sixteen times; with 32 windows a step, a few such windows dominate the gradient. Mask-predict's loss averages over the masked tokens of the whole batch, with no weight, so it is far steadier, and it trains a better model at this budget. Second, its own number is not that model's bound.
+
+\begin{failure}{wrong}{Reporting the mask-predict loss as a likelihood}\label{brk:gi:discrete-diffusion:unweighted}
+\textbf{Symptom.} The model trained on mask-predict's loss reports 6.550 bits per masked token. Set beside the autoregressive model's 4.012 bits per token, or converted to 3.30 bits per character, it looks like a likelihood, and a worse one than the true bound of the same model, 6.11 bits per token (3.075 per character). For the other masked model the two numbers differ by 0.07 bits instead of 0.44. \textbf{Cause.} The loss is the mean cross-entropy over the masked positions of a batch, so a window counts in proportion to how many tokens it masks, and heavily masked windows, with little context, dominate. It bounds nothing, it is per masked token rather than per token of text, and its distance from the bound depends on the model. \textbf{Fix.} Train on whatever trains best, but report the bound: the $1/t$-weighted estimate of \cref{lst:gi:discrete-diffusion:bound}, averaged over many draws per window, per token of text and then per character, on the same held-out windows as the model it is compared with.
+\end{failure}
+
+
+\section{Sampling schedules}\label{sec:gi:discrete-diffusion:schedules}
+
+The bound does not depend on how the model is sampled; the samples do. The sampler reveals, on average, $64/n$ tokens per step in $n$ steps, each drawn from the model's distribution at its position given the tokens revealed before that step, and independently of the tokens revealed in the same step. Samples here are judged by a crude check: the share of their 3-grams of tokens that occur anywhere in the training chapters. Held-out text \omterm{def:gi:score-matching:score}{scores} 0.941.
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s09_schedules.py}{1}{28}{The 3-gram check, and the model's samples at 2, 8, 32 and 128 unmasking steps. A new file.}\label{lst:gi:discrete-diffusion:schedules}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s09_schedules.txt}{At 2 steps 18\,\% of the 3-grams are seen in training; from 32 steps, about a third; held-out text \omterm{def:gi:score-matching:score}{scores} 94\,\%.}
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s10_parallel.py}{1}{23}{The exact denoiser of two two-word names, sampled in 1, 2, 4 and 16 steps. A new file.}\label{lst:gi:discrete-diffusion:parallel}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s10_parallel.txt}{In one step half the names are mixed; in 16 steps, 3.5\,\%.}
+
+The model trained without the weights (the better one) is sampled. Two steps, 32 tokens a step, give 0.184; 8 give 0.294; 32 and 128 give 0.321 and 0.326. Past 32 steps, two tokens a step, nothing more is gained. The samples are poor at every schedule, a third of their 3-grams against 94\,\% for real text, because the model is; the autoregressive model of the same size \omterm{def:gi:score-matching:score}{scores} 0.819 with one call per token (\cref{exo:gi:discrete-diffusion:7}). The loss of quality at few steps has a simple cause, which an exact model shows without any training error.
+
+\begin{failure}{wrong}{Too many tokens revealed per step}\label{brk:gi:discrete-diffusion:parallel}
+\textbf{Symptom.} A model that knows the data exactly, two-word names that are either New York or Los Angeles, sampled in one step, writes Los York and New Angeles half the time: each position is plausible, the pair is not. In 2 steps a quarter of the names are mixed, in 16 steps 3.5\,\%. \textbf{Cause.} Tokens revealed in the same step are drawn independently from their marginals given what was revealed before; the model's distribution at each position is right, but the product of two marginals is not the joint. Two positions are revealed in the same step with probability $1/n$ in $n$ steps, and then mixed half the time: $1/(2n)$ (\cref{exo:gi:discrete-diffusion:5}). \textbf{Fix.} Reveal few tokens per step where the tokens depend on each other, measure coherence against the number of steps, and choose the step count from that curve; or reveal first the positions the model is most confident about, as mask-predict does, which reduces but does not remove the problem.
+\end{failure}
+
+
+The lab's \texttt{maskdiff} holds the chapter's \omterm{def:gi:denoising-diffusion:forward}{forward process}, loss and sampler, with the same draws in the same order.
+
+\omcode{code/generative-images/17-discrete-diffusion/steps/s11_lab.py}{1}{13}{\texttt{lab.maskdiff} against this chapter's loss and sampler on the digits model, from the same seeds. A new file.}\label{lst:gi:discrete-diffusion:lab}
+\omoutput{code/generative-images/17-discrete-diffusion/outputs/s11_lab.txt}{The same loss to six decimals and the same samples.}
+
+\begin{paperfile}{Austin, Johnson, Ho, Tarlow and van den Berg 2021, ``Structured Denoising Diffusion Models in Discrete State-Spaces''}\label{pap:gi:discrete-diffusion:d3pm}
+\sfield{The problem} \omterm{def:gi:denoising-diffusion:forward}{Diffusion models} were built on Gaussian noise in continuous space; text and quantised images are discrete, and earlier \omterm{def:gi:discrete-diffusion:dd}{discrete diffusions} used only uniform transitions.
+\sfield{The key idea} Any Markov chain with closed-form products can serve as the noise: ``transition matrices that mimic Gaussian kernels in continuous space'', ``matrices based on nearest neighbors in embedding space'', and ``matrices that introduce absorbing states''.
+\sfield{The derivation} With $\bar Q_t$ in closed form, $q(x_t \mid x_0)$ and the posterior $q(x_{t-1} \mid x_t, x_0)$ are products of rows and columns of the matrices; the network predicts $x_0$ and the reverse step averages the posterior over that prediction; the loss is the variational bound plus ``an auxiliary cross entropy loss''.
+\sfield{What actually mattered} The absorbing chain, which links diffusion to masked language models; its continuous-time bound became a weighted masked cross-entropy, and \omterm{def:gi:discrete-diffusion:mdm}{masked diffusion models} of text are trained on it.
+\sfield{What superseded it} Simpler continuous-time masked objectives without the auxiliary loss, and scaled \omterm{def:gi:discrete-diffusion:mdm}{masked diffusion models} of language.
+\sfield{A small reproduction} \Cref{lst:gi:discrete-diffusion:matrix,lst:gi:discrete-diffusion:closed} for the chains; \cref{lst:gi:discrete-diffusion:uniform} for the uniform bound; \cref{lst:gi:discrete-diffusion:loss,lst:gi:discrete-diffusion:bound} for the mask.
+\end{paperfile}
+
+\begin{omsources}
+\item J.~Austin, D.~D.~Johnson, J.~Ho, D.~Tarlow and R.~van den Berg, ``Structured denoising diffusion models in discrete state-spaces'', arXiv:\allowbreak 2107.03006, 2021: the abstract.
+\item S.~S.~Sahoo and co-authors, ``Simple and effective masked diffusion language models'', arXiv:\allowbreak 2406.07524, 2024: the abstract.
+\item J.~Shi, K.~Han, Z.~Wang, A.~Doucet and M.~K.~Titsias, ``Simplified and generalized masked diffusion for discrete data'', arXiv:\allowbreak 2406.04329, 2024: the abstract.
+\item A.~Lou, C.~Meng and S.~Ermon, ``Discrete diffusion modeling by estimating the ratios of the data distribution'', arXiv:\allowbreak 2310.16834, 2023: the abstract.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gi:discrete-diffusion:1}
+Show by induction that the product of $t$ uniform-noise matrices with \omterm{def:gi:project-a-vae-on-small-images:rate}{rates} $\beta_1, \dots, \beta_t$ is $\bar\alpha_t I + (1 - \bar\alpha_t) \mathbf{1}\mathbf{1}^\top / K$ with $\bar\alpha_t = \prod_s (1 - \beta_s)$. Which schedule $\beta_t$ gives $\bar\alpha_t = 1 - t/T$?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:discrete-diffusion:2}
+In the leaky matrix of \cref{lst:gi:discrete-diffusion:matrix}, what is the total probability after $t$ steps? Check it against the output at $t = 60$. Why does a masked model not need to be told the time, when a uniform-noise model does?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:discrete-diffusion:3}
+For absorbing noise in $T$ steps with $\bar\alpha_t = 1 - t/T$, show that a token masked at step $t$ is revealed at step $t - 1$ with probability $1/t$, and that the divergence term of the bound at step $t$ is $\frac{1}{t} \sum_{i \text{ masked}} -\log p_\theta(x^i \mid x_t)$. Why does this give the weight $1/t$ of \cref{sec:gi:discrete-diffusion:bound}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:discrete-diffusion:4}
+\texttt{exercises/bound\_variance.py} estimates the test bound with one random time per digit, twenty times, with independent times and with times on an even grid, and prints the integrand at four times. \texttt{exercises/stratified.py} trains the text model on the bound with the times of each batch spread evenly. Does spreading the times steady the estimate, or help the training? Where in $t$ does the spread come from?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:discrete-diffusion:5}
+Prove that the sampler of \cref{lst:gi:discrete-diffusion:sample} with $n$ steps, on the exact two-name denoiser of \cref{lst:gi:discrete-diffusion:parallel}, mixes the names with probability $1/(2n)$. \texttt{exercises/incoherence.py} checks it from 1 to 32 steps.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:discrete-diffusion:6}
+\texttt{exercises/digits\_steps.py} draws 200 digits at 1 to 64 steps and prints their share of ink and their distance to the nearest training digit. What changes with the steps, and what does one step produce?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:discrete-diffusion:7}
+\texttt{exercises/ar\_samples.py} samples the autoregressive model, one call per token, and the masked model at 64 and 16 calls, and applies the 3-gram check. Compare at equal calls, and explain why the check favours one model.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:discrete-diffusion:8}
+Starting from the discrete bound of \cref{exo:gi:discrete-diffusion:3}, take $T \to \infty$ with $t/T \to \tau$ and show that $T$ times the expected term at a uniform random step tends to $\int_0^1 \frac{1}{\tau}\, \mathbb{E} \sum_{\text{masked}} -\log p_\theta\, \mathrm{d}\tau$. Show that for data whose tokens are independent with entropy $H$ per token, and the exact model, the bound equals $H$ for every distribution of masks, and that the unweighted loss does too. Why then do the two losses differ on text?
+\end{exercise}
+
+\section{Problem: One currency for two kinds of model}
+
+\begin{problem}[{Weekend problem --- One currency for two kinds of model}]\label{pb:gi:discrete-diffusion:1}
+A team must choose between an autoregressive model and a \omterm{def:gi:discrete-diffusion:mdm}{masked diffusion model} of text, of the same size and training. \texttt{exercises/currency.py} gives both in bits per character on 1\,024 held-out windows, and the masked model's 3-gram check at 4 to 128 unmasking steps on 256 samples of 64 tokens.
+
+\medskip\noindent\textbf{Part I --- The likelihood.}
+\begin{enumerate}
+\item What is the gap in bits per character, and in what share of the autoregressive model's code length? Is it larger than the standard error of the bound?
+\item The masked number is a bound. Which way could the true gap differ, and what would it take to know?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The steps.}
+\begin{enumerate}[resume]
+\item How does the 3-gram check move with the number of steps? At how many tokens per step does it fall clearly below its 128-step value?
+\item The autoregressive model takes 64 calls for 64 tokens. What speed-up per call does the masked model offer at the coarsest schedule that keeps its check?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The result.}
+\begin{enumerate}[resume]
+\item Combine the two: what does the team give up in likelihood, and what does it gain in calls?
+\item State the result in two sentences: the likelihood gap and the speed-up per step at which the masked model's samples stay as coherent as at many steps.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gi:discrete-diffusion:1}
+Why can't you add Gaussian noise to text, and what replaces it in a \omterm{def:gi:discrete-diffusion:dd}{discrete diffusion}?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gi:discrete-diffusion:2}
+Absorbing or uniform noise for a \omterm{def:gi:discrete-diffusion:dd}{discrete diffusion} model: what does each corrupt a token into, and what does the reverse model need to know in each case?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, evals}]\label{iq:gi:discrete-diffusion:3}
+A colleague reports a \omterm{def:gi:discrete-diffusion:mdm}{masked diffusion model}'s loss as its perplexity and finds it beats your autoregressive model. What do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:gi:discrete-diffusion:4}
+Why does the masked diffusion bound weight each time by $1/t$? What happens to training if you drop the weight?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:gi:discrete-diffusion:5}
+A \omterm{def:gi:discrete-diffusion:mdm}{masked diffusion model} decodes 64 tokens in 4 steps and its output has the right words in incoherent pairs. Why, and what are your options?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, inference}]\label{iq:gi:discrete-diffusion:6}
+When would you choose a masked diffusion language model over an autoregressive one of the same quality?
+\end{interviewq}

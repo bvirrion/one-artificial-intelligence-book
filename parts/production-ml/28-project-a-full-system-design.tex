@@ -1,0 +1,271 @@
+\chapter{Project: A Full System Design}\label{ch:pml:project-a-full-system-design}
+
+An item is out of stock, and the shop wants to offer something in its place: three substitutes of the same category, on the item's page, in the cart and at checkout. Today a rule picks them, the three items of the category nearest in price. This chapter designs the replacement with chapter~27's method, builds a small version of it from this book's parts, and tests it in the generated shop. The design is written first, with its numbers, and it is wrong in several places; the build finds where.
+
+Everything here is \textbf{generated}. The shop's catalogue and shoppers are chapter~14's \texttt{lab.recsim} world, 5\,000 shoppers and 2\,000 items over 120 days, and why a shopper takes a substitute is a rule only the simulator knows. The brief, the traffic and the design document are invented for the exercise. The acceptance test is written before the build: every estimate within a factor of 1.5 of what the build measures, the \omterm{def:pml:ml-system-design:budget}{latency budget} met at the measured peak, and a pre-registered \omterm{def:pml:a-b-tests:ab-test}{A/B test} that decides.
+
+\section{Stage 1: the brief and the design document}\label{sec:pml:project-a-full-system-design:brief}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s01_brief.py}{1}{31}{A new file: the brief, the design document's numbers as a dictionary, the acceptance test, and the estimates the document derives from them.}\label{lst:pml:project-a-full-system-design:brief}
+
+\omoutput{code/production-ml/28-project-a-full-system-design/outputs/s01_brief.txt}{Requests 694/s; 2.78 workers busy at 4.0 ms each; 5 workers. Index 0.256 MB of float32 vectors, in every worker's memory. Take rate 0.30 today, 0.39 expected: +30\,\%. The acceptance test: each estimate within a factor of 1.5 of its measurement; p99 under budget at the measured peak; the pre-registered test decides.}
+
+The document answers chapter~27's seven questions in a page. Requirements: three substitutes of the category, within 30\,ms at p99, for 60 million pages a day. Estimates: 694 requests a second, five workers. Data and labels: the shop already logs which offers were taken. Model: candidates from chapter~15's item tower, a ranker over them. Serving: one endpoint. Monitoring: inputs, scores and the take rate. Cost and rollout: a test whose goal is the revenue an out-of-stock order recovers, with a minimum effect of 5\,\%, written down before the test starts, the pre-registration of Book~11. The take rate, the share of out-of-stock events in which the shopper takes a substitute, is expected to rise from 0.30 to 0.39.
+
+\begin{omfigure}
+\begin{tikzpicture}[node distance=5mm and 7mm,
+  st/.style={draw=omMeth,thick,rounded corners=2pt,fill=omMeth!6,align=center,font=\footnotesize,minimum height=10mm,text width=22mm},
+  dat/.style={draw=gray,rounded corners=2pt,fill=gray!8,align=center,font=\footnotesize,minimum height=15mm,text width=24mm},
+  q/.style={draw=omDef,thick,diamond,aspect=2.2,inner sep=1pt,align=center,font=\scriptsize,fill=omDef!5}]
+\node[st] (req) {request\\shopper, item, day};
+\node[q,right=of req] (has) {item has\\a vector?};
+\node[st,right=of has] (cand) {candidates\\item tower, 50\\of the category};
+\node[st,right=of cand] (rank) {ranker\\$P(\text{take})$};
+\node[st,below=8mm of rank] (out) {three substitutes};
+\node[st,at={(has|-out)}] (rule) {today's rule\\nearest in price};
+\node[dat,below=8mm of out] (log) {offers logged:\\looked, taken};
+\node[dat,at={(cand|-log)}] (train) {training data:\\taken and declined,\\the next ranker};
+\node[dat,at={(has|-log)}] (mon) {monitors: inputs,\\scores, take rate};
+\draw[-{Stealth}] (req) -- (has);
+\draw[-{Stealth}] (has) -- node[above,font=\scriptsize]{yes} (cand);
+\draw[-{Stealth}] (cand) -- (rank);
+\draw[-{Stealth}] (rank) -- (out);
+\draw[-{Stealth}] (has) -- node[left,font=\scriptsize]{no} (rule);
+\draw[-{Stealth}] (rule) -- (out);
+\draw[-{Stealth},gray] (out) -- (log);
+\draw[-{Stealth},gray] (log) -- (train);
+\draw[-{Stealth},gray] (log.south) -- ++(0,-4mm) -| (mon.south);
+\end{tikzpicture}\par
+\omcaption{The substitution system as designed. A request whose item the index holds goes to the item tower's candidates and the ranker; an item the index does not hold falls back to today's rule. Every offer is logged, and the log feeds both the next ranker's training data and the monitors.}\label{fig:pml:project-a-full-system-design:system}
+\end{omfigure}
+
+\section{Stage 2: data and labels}\label{sec:pml:project-a-full-system-design:labels}
+
+The build starts from what the shop has: a log of substitutes offered by today's rule and whether they were taken. The simulator behind the log fixes what a shopper does. A shopper looks at slot $k$ of the three with chapter~16's examination $1/(k + 1)$ and takes the first slot they look at and want. Whether they want it depends on their taste for it, how well known it is, its likeness to the wanted item, and its price: a dearer substitute puts a shopper off five times as much as a cheaper one.
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/subshop.py}{12}{37}{The simulator, in \texttt{steps/subshop.py}: the world, the chance a shopper takes a substitute they look at, and the expected take rate of a slate.}\label{lst:pml:project-a-full-system-design:truth}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/subshop.py}{57}{82}{Events and today's rule, in \texttt{steps/subshop.py}: out-of-stock events drawn from the views of the log, the rule's three nearest prices, and what the shop sees of an offer.}\label{lst:pml:project-a-full-system-design:rule}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s02_labels.py}{1}{20}{A new file: the shop's log of 40\,000 offers, take rates by slot for the rule and for the one event in ten that explores, and the training examples they give.}\label{lst:pml:project-a-full-system-design:labels}
+
+\omoutput{code/production-ml/28-project-a-full-system-design/outputs/s02_labels.txt}{40,000 out-of-stock events logged on days 0-89, 4,004 of them exploring; a substitute taken in 0.315. Slot 1 taken in 0.196 of events, slot 2 in 0.076, slot 3 in 0.043. A slot reached is taken: old rule 0.205, 0.099, 0.062; exploring 0.114, 0.055, 0.039, ratios 1.00, 0.48, 0.34. Chapter 16's examination: 1.00, 0.50, 0.33. Training examples: 101,309 slots reached, 12,591 taken.}
+
+The labels arrive at once, unlike chapter~4's chargebacks: a shopper takes a substitute or does not, in the same session. Their bias is position, chapter~16's \omterm{def:pml:ranking:position}{position bias} of clicks. Under today's rule the first slot holds the nearest price, so its take rate of 0.205 mixes a better slot with a better item. On the exploring events, three random items of the category in random order, the slots hold items of the same quality on average, and the take rate falls with the slot as the examination does, 1.00, 0.48 and 0.34 of the first. A slot after the one taken was never reached and is no example, declined or not; the 101\,309 slots reached are the training examples, and 12\,591 of them were taken.
+
+\section{Stage 3: candidates and ranking}\label{sec:pml:project-a-full-system-design:ranking}
+
+The candidates come from chapter~15's two towers, trained here on the views before day 90 with the logQ correction. \texttt{subshop.py} holds a copy of chapter~15's towers; it is not printed again. A substitute must be of the wanted item's category, so the candidate stage searches only that category.
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/subshop.py}{149}{164}{Candidates, in \texttt{steps/subshop.py}: the 50 items of the category most like the wanted one by the item tower, and an error for an item the index does not hold.}\label{lst:pml:project-a-full-system-design:candidates}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s03_candidates.py}{1}{25}{A new file: the index's size, the items it does not hold, and the recall of the simulator's three best substitutes by the number of candidates.}\label{lst:pml:project-a-full-system-design:recall}
+
+\omoutput{code/production-ml/28-project-a-full-system-design/outputs/s03_candidates.txt}{Item tower: 1,941 items indexed, 0.248 MB; 59 have no vector. Test events on days 90-119: 5,000; the wanted item has no vector in 53 (0.011). Recall of the 3 best substitutes at 5, 10, 25, 50 and 75 candidates: 0.131, 0.201, 0.344, 0.509, 0.631. 50 at random from the category: 0.259.}
+
+The design assumed 0.9 of the best substitutes among 50 candidates; the build finds 0.509. The tower places items by who views them, and within a category it orders them about twice as well as chance, 0.509 against 0.259, not well enough to hold most of the best. The best substitutes are well-known and cheaper, things a tower trained on views does not see in the likeness of two items. The ranker can only choose among the 50, so this number caps it, and it is the first estimate the build refutes.
+
+The ranker scores each candidate with five features: the item tower's likeness to the wanted item, the shopper's tower score for it, the log of its price over the wanted item's, the size of that ratio, and the log of its views. It is trained on the slots reached, taken and declined, with chapter~16's examination model: the chance of a take at slot $k$ is the examination $1/(k + 1)$ times $\sigma(f(x))$, so $f$ learns what a shopper wants once they look, and serves at the top slot. Chapter~16 corrected for position with inverse propensity weights; modelling the examination does the same job when the examination is known, as here.
+
+\omcodes{code/production-ml/28-project-a-full-system-design/steps/subshop.py}{167-180,190-214}{The ranker, in \texttt{steps/subshop.py}: the five features, the fit with the examination in the likelihood, and the ranking of candidates.}\label{lst:pml:project-a-full-system-design:ranker}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/subshop.py}{216}{244}{The training data, in \texttt{steps/subshop.py}: the log of offers, a tenth of them exploring, and the slots reached as examples.}\label{lst:pml:project-a-full-system-design:logged}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s04_ranker.py}{1}{31}{A new file: the ranker against one trained on offers taken only, both on test days, with today's rule and the simulator's best three of the 50.}\label{lst:pml:project-a-full-system-design:compare}
+
+\omoutput{code/production-ml/28-project-a-full-system-design/outputs/s04_ranker.txt}{On test days, take rate, share of the wanted item's price recovered, share of substitutes dearer, geometric mean price ratio. Old rule: 0.325, 0.324, 0.449, 1.00. Ranker trained on taken offers only: 0.385, 0.374, 0.510, 0.96. Ranker trained on offers taken and declined: 0.542, 0.415, 0.197, 0.67. The simulator's best 3 of the 50: 0.566, 0.463, 0.237, 0.75.}
+
+\begin{failure}{wrong}{A ranker trained on offers taken only}\label{brk:pml:project-a-full-system-design:taken}
+\textbf{Symptom.} A first ranker, trained on the substitutes shoppers took, with random items of the catalogue as negatives, raises the take rate from 0.325 to 0.385, and its offers look like today's: half of them, 0.510, dearer than the wanted item, at a typical price ratio of 0.96. \textbf{Cause.} A log of takes alone holds only what the old rule offered, and the random negatives differ from it in the obvious ways, other categories and far prices. The model learns to tell the rule's offers from random items, not what makes a shopper take one of the rule's offers rather than decline it; the declines, which carry that lesson, are not in its data. \textbf{Fix.} Train on every slot the shopper reached, taken or declined, with the examination modelled, and keep exploring so that the log holds offers the rule would not make. That ranker reaches 0.542, near the 0.566 of the simulator's best three among the same candidates, by offering cheaper and better-known items: only 0.197 of its offers are dearer.
+\end{failure}
+
+The take rate rose by two thirds, from 0.325 to 0.542, far beyond the design's 0.39. The share of the wanted item's price recovered rose much less, from 0.324 to 0.415, because the ranker learned that shoppers take cheaper substitutes and offers them: its typical substitute costs 0.67 of the wanted item. The design's goal is revenue, and its ranker optimises takes. The last section comes back to it.
+
+\section{Stage 4: serving within budget}\label{sec:pml:project-a-full-system-design:serving}
+
+The endpoint runs on \texttt{lab.shopservice}'s server from chapter~6, with its own handler: a POST with the shopper, the item and the day returns three items and where they came from.
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s05_service.py}{1}{22}{A new file: the service, which falls back to today's rule for an item the index does not hold.}\label{lst:pml:project-a-full-system-design:service}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s05_service.py}{23}{45}{The handler, in \texttt{steps/s05\_service.py}: a JSON request, a 500 answer if the service raises.}\label{lst:pml:project-a-full-system-design:handler}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s05_service.py}{46}{70}{Serving 2\,000 requests over HTTP, in \texttt{steps/s05\_service.py}: without and with the fallback, and the service's own time inside the process.}\label{lst:pml:project-a-full-system-design:measure}
+
+\omoutput{code/production-ml/28-project-a-full-system-design/outputs/s05_service.txt}{MEASURED on this laptop, one connection at a time. Without the fallback, 24 of 2,000 requests are answered 500, one for each of the 24 new items; p50 2.84 ms and p99 4.19 ms over HTTP. With the fallback, none: p50 2.65 ms, p99 3.99 ms. Inside the process the service takes 0.34 ms on average and 0.69 ms at the 99th percentile, against the 4.0 ms the design assumed.}
+
+\begin{failure}{crashes}{An item with no vector}\label{brk:pml:project-a-full-system-design:new}
+\textbf{Symptom.} Without the fallback, 24 of 2\,000 requests are answered 500, about one in a hundred, and the page shows no substitutes at all. \textbf{Cause.} Each was for an item launched after the towers were trained, or never viewed before: the index holds no vector for it, and the candidate stage raises \texttt{KeyError}. The design document said nothing about such items, and a test set of known items would never show one. \textbf{Fix.} A fallback for every request the model cannot serve, here today's rule, with the share of requests it serves watched as a monitor. Exercise~\ref{exo:pml:project-a-full-system-design:5} finds a better fallback than the rule.
+\end{failure}
+
+The p99 of 4\,ms through HTTP is well inside the 30\,ms budget, and the service's own work is 0.34\,ms, a twelfth of the design's 4\,ms. That error is in the safe direction. The traffic estimate is not.
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s06_estimates.py}{1}{37}{A new file: a generated day of 60 million requests with a daily cycle and an evening rush, and the p99 of workers sized from its mean and from its peak, at the design's 4\,ms a request.}\label{lst:pml:project-a-full-system-design:peak}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s06_estimates.py}{38}{57}{The other estimates against the build, in \texttt{steps/s06\_estimates.py}: index size, recall, and the take rate today and with the ranker.}\label{lst:pml:project-a-full-system-design:estimates}
+
+\omoutput{code/production-ml/28-project-a-full-system-design/outputs/s06_estimates.txt}{Requests: the design's 694/s is the day's mean; the busiest minute runs at 1518/s, 2.19 times it. Workers sized from the mean: 5; at the peak they are 1.21 busy, p99 21,288.9 ms against 30. Workers sized from the peak: 11; at the peak they are 0.55 busy, p99 11.4 ms against 30. Estimate and measurement: requests a second at peak 694.444 and 1518.217 (2.19); index 0.256 and 0.248 MB (0.97); recall of the best substitutes at 50, 0.900 and 0.509 (0.57); take rate today 0.300 and 0.325 (1.08); take rate with the ranker 0.390 and 0.542 (1.39).}
+
+\begin{failure}{wrong}{Workers sized from the average}\label{brk:pml:project-a-full-system-design:average}
+\textbf{Symptom.} The document divides 60 million requests by 86\,400 seconds and sizes five workers for 694 requests a second. At the evening peak, 1\,518 requests a second, the five workers would need 1.21 of their capacity: the queue grows for as long as the rush lasts, and the simulated p99 is over 21 seconds against a budget of 30\,ms. \textbf{Cause.} Chapter~27's first lesson, broken in the first draft: a day's mean is not its busiest minute, here 2.19 times lower. \textbf{Fix.} Size from the peak over the interval the system cannot absorb, a minute here: eleven workers, 0.55 busy at the peak, p99 11.4\,ms. This design survives only because a second error hides the first: the service is twelve times faster than assumed, so even five workers would cope. A design that is right by two errors cancelling will not stay right when one of them is fixed.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.6cm,xmode=log,xmin=0.05,xmax=4,ymin=-0.6,ymax=5.6,
+  xbar,bar width=7pt,ytick={0,1,2,3,4,5},
+  yticklabels={requests a second at peak,index size,recall of the best at 50,take rate today,take rate with the ranker,service time a request},
+  xlabel={measured / estimated},tick label style={font=\small},label style={font=\small},
+  xtick={0.1,0.25,0.5,1,2,4},xticklabels={0.1,0.25,0.5,1,2,4},
+  grid=major,grid style={gray!20},y dir=reverse,table/col sep=comma]
+\fill[omMeth!8] (axis cs:0.6667,-0.6) rectangle (axis cs:1.5,5.6);
+\addplot[fill=omMeth!60,draw=omMeth] table[x=ratio,y=row]{figdata/production-ml/28-project-a-full-system-design/estimates.csv};
+\draw[black,thick] (axis cs:1,-0.6) -- (axis cs:1,5.6);
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Each estimate of the design document against what the build measured, as their ratio on a log scale; the shaded band is the acceptance test's factor of 1.5. Bars start at 1, so a bar to the left is an estimate that was too high. The peak and the recall miss the band, and so does the service time, twelve times faster than assumed, its bar MEASURED on this laptop. Data: \cref{lst:pml:project-a-full-system-design:estimates} and \cref{lst:pml:project-a-full-system-design:measure} through \texttt{figures/fig\_ch28.py}, SIMULATED.}\label{fig:pml:project-a-full-system-design:estimates}
+\end{omfigure}
+
+\section{Stage 5: monitoring}\label{sec:pml:project-a-full-system-design:monitoring}
+
+The design asked for three monitors, as chapter~8 recommends: one on the inputs, here the share of requests whose shopper has no history; one on the scores, the \omterm{def:pml:distribution-shift:psi}{population stability index} of the top candidate's score against the first day, from chapter~7; and one on the outcome, the take rate. The week after launch is simulated with a fault planted on its fourth day: a renamed key in the history lookup, so that 60\,\% of requests arrive with no history.
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s07_monitor.py}{1}{30}{A new file: a week of serving, the fault from day 109, and the three monitors with their alert thresholds.}\label{lst:pml:project-a-full-system-design:monitor}
+
+\omoutput{code/production-ml/28-project-a-full-system-design/outputs/s07_monitor.txt}{Days 106 to 108: no history 0.000, 0.003, 0.001; fallback to the rule 0.010 to 0.020; top-score PSI 0.000, 0.009, 0.009; take rate 0.549, 0.528, 0.544; no alerts. Days 109 to 112: no history 0.589, 0.600, 0.617, 0.610; PSI 1.451, 1.521, 1.584, 1.551; take rate 0.526, 0.517, 0.522, 0.516; input and score alerts every day.}
+
+The input monitor and the score monitor fire on the fault's first day. The take rate falls by about two points, from around 0.54 to around 0.52, no larger than its swing from one healthy day to the next, 0.549 to 0.528: the outcome monitor would need days to be sure, and exercise~\ref{exo:pml:project-a-full-system-design:6} counts how many. The ranker degrades gracefully without the shopper's taste, which is good for the shoppers and bad for finding the fault by its effect. That is why the design watches the inputs.
+
+\section{Stage 6: the A/B test}\label{sec:pml:project-a-full-system-design:test}
+
+The test is planned before it runs: shoppers are the unit, assigned by \texttt{lab.expsim}'s hash with a fixed salt; the goal is revenue recovered per out-of-stock order; the minimum effect is 5\,\%; the guardrail is the share of substitutes taken that come back, which may not rise by more than 10\,\%; it runs fourteen days and is looked at daily, so its interval must be valid at every look. Revenue per order is a ratio of two sums per shopper, so each shopper's contribution is linearised by chapter~26's \omterm{def:pml:data-science-on-an-ai-product:delta}{delta method} and handed to \texttt{expsim.difference}. The always-valid interval is the set of differences that chapter~22's normal-mixture test would not reject, its p-value inverted.
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s08_abtest.py}{1}{33}{A new file: the plan, the assignment, and fourteen days of out-of-stock events, the treatment arm served by the ranker.}\label{lst:pml:project-a-full-system-design:plan}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s08_abtest.py}{34}{62}{The daily looks, in \texttt{steps/s08\_abtest.py}: the linearised ratio, the fixed-horizon and always-valid intervals.}\label{lst:pml:project-a-full-system-design:looks}
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s08_abtest.py}{63}{76}{The decision, in \texttt{steps/s08\_abtest.py}: the sample-ratio check, the goal against its minimum, the guardrail.}\label{lst:pml:project-a-full-system-design:decision}
+
+\omoutput{code/production-ml/28-project-a-full-system-design/outputs/s08_abtest.txt}{Day 92, 675 shoppers: revenue per order 8.829 and 9.917, difference +1.087 [-0.335, +2.510], always-valid [-1.337, +3.511]. Day 96, 2,263 shoppers: +1.233 [+0.533, +1.932], always-valid [+0.146, +2.320]. Day 105, 3,688 shoppers: 8.574 and 9.919, +1.345 [+0.902, +1.789], always-valid [+0.647, +2.044]. Sample ratio 1,828 and 1,860, p = 0.60; orders per shopper 7.56 and 7.62. Goal +15.7\,\%, always-valid lower bound +7.5\,\%, minimum +5\,\%; guardrail: returned 0.1051 -> 0.1019, -3.0\,\% [-14.0\,\%, +8.1\,\%]. Decision: ship.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.6cm,xmin=91.5,xmax=105.5,ymin=-1.6,ymax=3.7,
+  xlabel={day of the test},ylabel={\$ per out-of-stock order},grid=major,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,draw=none,at={(0.5,-0.28)},anchor=north,legend columns=2},
+  legend cell align=left,table/col sep=comma]
+\addplot[omMeth,thick,mark=*,mark size=1.2pt] table[x=day,y=diff]{figdata/production-ml/28-project-a-full-system-design/running.csv};
+\addplot[omMeth,dashed] table[x=day,y=low]{figdata/production-ml/28-project-a-full-system-design/running.csv};
+\addplot[omDef,densely dotted,thick] table[x=day,y=avlow]{figdata/production-ml/28-project-a-full-system-design/running.csv};
+\addplot[black,thin] coordinates {(91.5,0.429) (105.5,0.429)};
+\addplot[omMeth,dashed,forget plot] table[x=day,y=high]{figdata/production-ml/28-project-a-full-system-design/running.csv};
+\addplot[omDef,densely dotted,thick,forget plot] table[x=day,y=avhigh]{figdata/production-ml/28-project-a-full-system-design/running.csv};
+\addplot[gray,thin,forget plot] coordinates {(91.5,0) (105.5,0)};
+\legend{difference,fixed-horizon 95\,\% interval,always-valid 95\,\% interval,minimum effect (5\,\% of control)}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{The test's running estimate of the difference in revenue per out-of-stock order, with the fixed-horizon interval, valid only at a look planned in advance, and the always-valid interval, valid at every daily look. The fixed interval leaves zero on day 94, the always-valid one on day 96; the always-valid lower bound first passes the minimum effect on day 99 and stays above it from day 102. Data: \cref{lst:pml:project-a-full-system-design:looks} through \texttt{figures/fig\_ch28.py}, SIMULATED.}\label{fig:pml:project-a-full-system-design:running}
+\end{omfigure}
+
+The arms are balanced, 1\,828 and 1\,860 shoppers with a sample-ratio $p$ of 0.60, and the ranker does not change how often a shopper meets an out-of-stock item, 7.56 and 7.62 orders each. Revenue per out-of-stock order rises from \$8.574 to \$9.919, $+15.7\,\%$, and the always-valid interval puts the rise above $+7.5\,\%$, over the minimum of 5\,\%. The guardrail holds: substitutes taken come back no more often. Under the plan written before the test, the ranker ships.
+
+The returns guardrail is the share of substitutes taken that come back, not returns per order. Returns per order rise whenever more substitutes are taken, and a first version of this listing, which used them, found a large rise and refused to ship a change whose substitutes come back less often. A guardrail must be a rate that the change could make worse, not a count that grows with success.
+
+\section{What the design got wrong}\label{sec:pml:project-a-full-system-design:wrong}
+
+The test passed, and the estimates were off by more than the acceptance test allows in three places: the peak, 2.19 times the document's rate; the recall of the candidates, 0.57 of it; and the service time, a twelfth. One more is visible only by comparing two numbers the build printed. The ranker raised the take rate by 67\,\% offline and the revenue per order by 15.7\,\% in the test; the design assumed the two move together.
+
+\omcode{code/production-ml/28-project-a-full-system-design/steps/s09_wrong.py}{1}{28}{A new file: on the test days, today's rule, the ranker ordered by its chance of a take, and the same ranker ordered by expected revenue, the chance times the price.}\label{lst:pml:project-a-full-system-design:wrong}
+
+\omoutput{code/production-ml/28-project-a-full-system-design/outputs/s09_wrong.txt}{Take rate, share of price recovered, dollars per order, against the old rule. Old rule: 0.325, 0.324, 8.628, +0.0\,\%. Ranker by take: 0.542, 0.415, 9.881, +14.5\,\%. Ranker by revenue: 0.507, 0.527, 13.287, +54.0\,\%.}
+
+Offline, the ranker by take recovers \$9.881 an order against the rule's \$8.628, $+14.5\,\%$, close to the test's $+15.7\,\%$: the simulator and the test agree, and both say the take rate was the wrong thing to rank by. The same model, ordering its candidates by the chance of a take times the price, gives up a little of the take rate, 0.507 against 0.542, and recovers \$13.287 an order, 54\,\% more than the rule. The goal was in the document; the ranker was trained for a proxy of it, the error of chapter~26 made inside the model. Exercise~\ref{exo:pml:project-a-full-system-design:7} runs the test that would ship it, and finds what it does to what shoppers pay.
+
+What the acceptance test proves is that the design, built and measured, does what its test says, on a generated shop. It does not prove the simulator's rule for what shoppers take, which every number here inherits, and the next design review should start from the four corrections: the peak, the candidates, the service time, and the objective.
+
+\begin{omsources}
+\item This chapter's numbers are its own: a generated shop, an invented brief and design document, and latencies measured on this laptop. No external source is quoted.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:project-a-full-system-design:1}
+At the measured peak of 1\,518 requests a second, how many workers does the design's 4\,ms a request need at a target utilisation of 0.6? How many does the measured 0.34\,ms need? Which error would have hurt if the other had been fixed first?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:project-a-full-system-design:2}
+A shopper would take three substitutes with chances 0.4, 0.3 and 0.2 once they look, and looks at slot $k$ with chance $1/(k + 1)$, taking the first one they look at and want. Compute the take rate of the slate in that order and in the reverse order.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:project-a-full-system-design:3}
+In \cref{lst:pml:project-a-full-system-design:looks}, show that the mean of $z$ in an arm is that arm's ratio of sums. Why is revenue per order compared through this linearisation rather than as revenue per shopper, which the test also has?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:project-a-full-system-design:4}
+\texttt{exercises/exploration.py} logs the 40\,000 offers with no exploration and with 2, 10 and 30\,\% of events exploring, and trains the ranker on each. What does exploration cost while the log is made, and what does it buy the ranker? How much would you explore?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:project-a-full-system-design:5}
+\texttt{exercises/fallback.py} compares two fallbacks for wanted items with no vector: today's rule, and the most viewed items of the category within a price factor of 1.65. Which is better, and what does that say about today's rule for the other items too?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:project-a-full-system-design:6}
+\texttt{exercises/outcome\_monitor.py} computes how many events after \cref{lst:pml:project-a-full-system-design:monitor}'s fault a one-sided test at 1\,\% with power 0.8 needs, on the take rate and on the share of requests with no history. Convert both to time at 3\,000 events a day. What does that say about monitoring by outcomes?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:project-a-full-system-design:7}
+\texttt{exercises/revenue\_test.py} runs \cref{lst:pml:project-a-full-system-design:plan}'s test with a new salt and the ranker ordered by expected revenue, and adds a second guardrail, the share of substitutes taken that cost more than the wanted item. Read the goal and both guardrails. Would you ship, and what would you write in the next plan?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:project-a-full-system-design:8}
+\texttt{exercises/peeking.py} runs the test as an A/A test, both arms today's rule, over 200 salts, looking every day. How many are called significant at some look by the fixed-horizon interval, and by the always-valid one? What would the plan have risked with a fixed-horizon interval and daily looks?
+\end{exercise}
+
+\section{Problem: A design that survives contact}
+
+\begin{problem}[{Weekend problem --- A design that survives contact}]\label{pb:pml:project-a-full-system-design:1}
+Does the design survive what the build measured? Use the outputs of \cref{lst:pml:project-a-full-system-design:brief,lst:pml:project-a-full-system-design:measure,lst:pml:project-a-full-system-design:peak,lst:pml:project-a-full-system-design:decision,lst:pml:project-a-full-system-design:wrong}.
+
+\medskip\noindent\textbf{Part I --- The estimates.}
+\begin{enumerate}
+\item For each of the six estimates in \cref{fig:pml:project-a-full-system-design:estimates}, give the ratio of measurement to estimate and say whether it passes the acceptance test's factor of 1.5.
+\item Which failed estimates would have broken the system, and which only cost money? Consider each with the others corrected.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The test.}
+\begin{enumerate}[resume]
+\item State the test's effect on revenue per out-of-stock order as a relative change, with the fixed-horizon interval and the always-valid lower bound, against the minimum effect.
+\item The design expected the take rate to rise by 30\,\%. Offline it rose by 67\,\%; revenue rose by 15.7\,\%. Explain the gap with the share of the price recovered.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The report.}
+\begin{enumerate}[resume]
+\item State \emph{the design's report card}: each estimate's ratio and verdict, the test's effect with its interval against the minimum, and the decision; then the one change you would make before the next test, and the number that would show it worked.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:project-a-full-system-design:1}
+Design a system that offers substitutes when an item is out of stock. Walk me through it.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:project-a-full-system-design:2}
+Your only data is a log of which offered substitutes were taken. How do you get training labels, and what is wrong with them?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:project-a-full-system-design:3}
+Your new ranker raises the take rate by two thirds offline, and revenue by 15\,\% in the \omterm{def:pml:a-b-tests:ab-test}{A/B test}. Which number do you believe, and why do they differ?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:project-a-full-system-design:4}
+A product page for a newly launched item crashes your recommendation endpoint. What happened, and what do you change?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:project-a-full-system-design:5}
+How do you decide how many serving workers to provision for this endpoint?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, research}]\label{iq:pml:project-a-full-system-design:6}
+You want to look at the \omterm{def:pml:a-b-tests:ab-test}{A/B test} every day and stop as soon as it is clear. How do you do that without fooling yourself, and what do you write down before it starts?
+\end{interviewq}

@@ -1,0 +1,337 @@
+\chapter{Text-to-Speech: Tacotron and FastSpeech}\label{ch:gii:text-to-speech-tacotron-and-fastspeech}
+
+Chapters~10 and~11 turned log-mel frames into sound. This chapter makes the frames from text. An encoder-decoder that writes frames one step at a time, attending over the text, is chapter~13's recogniser turned round, and it can fail the way that recogniser did: lose its place in the text, skip a sound or say one twice, never find the end. Without help ours does not even learn where to look. A model told how long each sound lasts cannot lose its place. Both fail in quieter ways as well: past the lengths they were trained on, and in the fine detail of every sound, which regression averages away.
+
+\section{From text to mel}
+
+\begin{definition}[Text-to-speech and acoustic model]\label{def:gii:text-to-speech-tacotron-and-fastspeech:tts}
+\emph{Text-to-speech}\index{text-to-speech} (TTS) is the task of producing the speech of a given text. A neural TTS system usually has two stages: an \emph{acoustic model}\index{acoustic model}, which maps the text, or its phonemes, to an intermediate representation of the speech such as log-mel frames, and a \omterm{def:gii:neural-vocoders:vocoder}{vocoder} (chapter~10), which turns that representation into a \omterm{def:gii:sound-as-data:waveform}{waveform}.
+\end{definition}
+
+Both stages are trained apart, the \omterm{def:gii:neural-vocoders:vocoder}{vocoder} on recordings alone, the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:tts}{acoustic model} on recordings with their transcripts. The frames are the contract between them, and chapter~11 showed what a disagreement on that contract costs. Here the frames are \texttt{lab.audio}'s, 40 bands every 10\,ms, and every model is trained on 1\,500 sentences of one voice, S1, about 45 minutes. The models write the frames normalised band by band; \texttt{lab.tts.denormalise} turns them back into log-mel for the \omterm{def:gii:neural-vocoders:vocoder}{vocoder}, and for chapter~12's CTC recogniser, which this chapter uses as its ear: what the recogniser reads in the frames counts the words a model got right.
+
+\section{Spelling to sounds}
+
+The text must first become sounds. The language of \texttt{lab.speech} is spelled almost as it sounds, with two rules: \emph{k} is written \emph{c} before \emph{a}, \emph{o} and \emph{u}, and \emph{f} is written \emph{ph} at the start of a word.
+
+\begin{definition}[Grapheme-to-phoneme conversion]\label{def:gii:text-to-speech-tacotron-and-fastspeech:g2p}
+\emph{Grapheme-to-phoneme conversion}\index{grapheme-to-phoneme conversion} (G2P) maps written text to the sequence of phonemes it is pronounced as, by rules, a pronunciation dictionary, a learned model, or a dictionary with a model for the words it does not hold.
+\end{definition}
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s01_spelling.py}{1}{17}{A new file: the rules inverted, the token set, and one sentence's tokens with the frames each lasts.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:spelling}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s01_spelling.txt}{The two rules read all 400 words of the lexicon right. The models read 21 tokens: a pad, the 16 phonemes, the word boundary, a start token that holds the leading silence, and a full stop or question mark. In \emph{vomin mi taru taro.}, 165 frames, the vowels last 11 to 13 frames, the boundaries none.}
+
+For English the rules are not two but thousands, with exceptions; dictionaries and learned models share the work. A learned model can be tried here too, a small GRU encoder-decoder from letters to phonemes, trained on the spellings of the 360 training words.
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s02_learned_g2p.py}{1}{37}{A new file: a GRU encoder-decoder from letters to phonemes, and its greedy conversion of one word.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:g2pmodel}
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s02_learned_g2p.py}{38}{58}{Trained for 30 passes over the training words with teacher forcing, and tested on the 40 others.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:g2p}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s02_learned_g2p.txt}{All 360 training words right, and 20 of the 40 new words. \emph{cucatun} becomes \emph{kutunas} for \emph{kukatun}, \emph{phipun} becomes \emph{firunu}.}
+
+The learned model has memorised its 360 words and generalises to half of the new ones, where two lines of rules get every word right. With a regular spelling, rules win; with an irregular one, the dictionary does, and a learned model covers what the dictionary lacks. The rest of the chapter uses the rules.
+
+\section{Attention-based acoustic models}
+
+Tacotron 2 is chapter~13's encoder-decoder with input and output swapped: an encoder reads the phonemes, and a recurrent decoder writes the frames, attending at each step over the encoder's outputs. Ours has its shape at a small size, in \texttt{lab.tts.AttentionTTS}: token embeddings, two convolutions and a bidirectional GRU for the text; for the frames, a small network on the previous frame called the pre-net, a GRU that drives the attention, a second GRU, and two linear outputs. Speech has many more frames than letters, about eight frames a phoneme here, and the decoder writes $R = 3$ frames at each step, the \emph{reduction factor} of the first Tacotron, so it takes a third of the steps; Tacotron~2 writes one frame a step.
+
+\begin{definition}[Location-sensitive attention]\label{def:gii:text-to-speech-tacotron-and-fastspeech:location}
+\emph{Location-sensitive attention}\index{location-sensitive attention} is additive attention whose score for each input position also sees where the attention has already been: with decoder state $s$, keys $k_n$ and the attention weights summed over the previous steps, $c$, it scores
+\[
+e_n = v^\top \tanh\bigl(W s + V k_n + U (F * c)_n\bigr),
+\]
+where $F * c$ is a learned convolution of $c$ along the input. A high score just past the positions already used lets the weights move forward one step at a time. Chorowski and his co-authors introduced it for speech recognition in 2015, and Tacotron 2 uses it.
+\end{definition}
+
+\begin{definition}[Stop flag]\label{def:gii:text-to-speech-tacotron-and-fastspeech:stop}
+The \emph{stop flag}\index{stop flag} of an autoregressive \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:tts}{acoustic model} is a probability, output beside the frames at each decoder step, that the utterance has ended. It is trained with a binary cross-entropy against 0 before the last frame and 1 from it on, and synthesis stops at the first step whose stop probability exceeds a threshold, here 0.5.
+\end{definition}
+
+The loss is the L1 distance between the frames written and the true ones, plus the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:stop}{stop flag}'s cross-entropy. Training uses teacher forcing: the pre-net is given the true previous frame. Its dropout of 0.5 stays on at synthesis as well, as in Tacotron 2, which adds a little variety to the voice.
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s03_tacotron.py}{1}{26}{A new file: the attention model's sizes, the shapes of one teacher-forced pass, and the cached run's loss.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:tacotron}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s03_tacotron.txt}{327\,218 parameters, 265\,970 of them on the decoder side. A sentence of 20 tokens and 165 frames takes 55 decoder steps, and the attention weights form a $55 \times 20$ matrix. The loss falls from 0.978 to 0.156 by step 1\,000; 1\,200 steps took 6.8 minutes of one thread, measured on a shared laptop.}
+
+\section{When attention fails}
+
+An attention model must find for itself which token each step belongs to. Tachibana and his co-authors reported in 2018 that their attention model needed about 50\,000 iterations to look at roughly the right positions, and about 5\,000 with a penalty that pushes the weights towards the diagonal. Our runs have 1\,200 steps, and \texttt{lab.tts} trains the attention model twice, without and with that penalty.
+
+\begin{definition}[Guided-attention loss]\label{def:gii:text-to-speech-tacotron-and-fastspeech:guided}
+The \emph{guided-attention loss}\index{guided-attention loss} adds to the training loss of an attention model the mean of $A_{nt} W_{nt}$ over tokens $n$ and decoder steps $t$, where $A$ holds the attention weights and $W_{nt} = 1 - \exp\bigl(-(n/N - t/T)^2 / 2g^2\bigr)$ for $N$ tokens and $T$ steps. $W$ is 0 on the diagonal and close to 1 far from it, so weight far from the diagonal costs; $g$ sets the width of the band, 0.2 in the paper and here.
+\end{definition}
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s04_alignment.py}{1}{30}{A new file: three measures of a weight matrix, at four steps of both runs.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:align}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s04_alignment.txt}{Without the penalty the mean peak weight stays between 0.10 and 0.15, and the peaks reach about a quarter of the tokens, 25.9\,\%, from step 250 to 1\,000. With it the peak weight rises from 0.15 at step 50 to 0.59 at 250 and 0.86 at 1\,000; from step 250 on the peaks move forward at every step and reach every token.}
+
+With the penalty, the model knows where to look by step 250; without it, it never learns, as \cref{fig:gii:text-to-speech-tacotron-and-fastspeech:alignment} shows. A peak weight of 0.15 over 27 tokens is close to uniform, about 0.04 a token: the weights are a smear that touches a quarter of the sentence, and the decoder writes frames from a blur of the whole text.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\foreach \r/\name/\lab in {0/unguided/without the penalty,1/attention/with the penalty} {
+  \foreach \c/\s in {0/50,1/250,2/1000} {
+    \node[inner sep=0,anchor=north west] (p\r\c) at (4.6*\c,-3.3*\r) {\includegraphics[width=4.3cm,height=2.7cm]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/align_\name_\s.png}};
+    \node[anchor=south,font=\small] at (p\r\c.north) {step \s};
+  }
+  \node[font=\small,rotate=90,anchor=south,align=center] at (p\r0.west) {\lab\\token};
+}
+\node[font=\footnotesize,anchor=north] at (p11.south) {decoder step};
+\end{tikzpicture}
+
+\omcaption{The attention weights on the validation sentence at steps 50, 250 and 1\,000, without the guided penalty (top) and with it (bottom): one column per decoder step (80, of 3 frames each), one row per token (27, the first at the top), each column scaled to its own maximum, dark high. With the penalty a diagonal appears by step 250 and is sharp at 1\,000; without it the weights stay spread over a few tokens near the start and never follow the sentence. Data: \texttt{fig\_alignment.py}; computed on a laptop.}\label{fig:gii:text-to-speech-tacotron-and-fastspeech:alignment}
+\end{omfigure}
+
+\begin{failure}{nolearn}{The decoder that never reads the text}\label{brk:gii:text-to-speech-tacotron-and-fastspeech:unguided}
+Trained without the penalty for the same 1\,200 steps, the attention model never aligns: its peak weight stays at 0.15 and its peaks touch 7 of 27 tokens. Its loss still falls, to 0.205 against the guided run's 0.148, because the decoder, given the true previous frame, can predict the next one well without reading the text at all: frames 10\,ms apart are almost alike. At synthesis there is no true frame, and every sentence comes out with sounds skipped and repeated and a WER above 100\,\% (\cref{lst:gii:text-to-speech-tacotron-and-fastspeech:location}). Tachibana and his co-authors saw the same with a convolutional model, 50\,000 iterations before the attention looked roughly right, and the pre-net and the reduction factor exist partly to make the copying shortcut worse (\cref{exo:gii:text-to-speech-tacotron-and-fastspeech:6}). The guided penalty, 1.0 times the mean of $A_{nt}W_{nt}$, aligned ours in 250 steps. Watch the attention while training, not only the loss: a falling loss with flat weights is a decoder talking to itself.
+\end{failure}
+
+Training aligns the weights with the true previous frame always in hand. Synthesis has no true frames: each step is given the last frame the model wrote, and nothing stops it but the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:stop}{stop flag}. \Cref{lst:gii:text-to-speech-tacotron-and-fastspeech:free} counts what goes wrong, on 20 new sentences of each length from 2 to 16 words; training had 2 to 5. A sound is skipped if it is never the peak of any step's weights, and repeated if the peak comes back to it after moving on; chapter~12's CTC recogniser, trained on all five training voices, says how many words come out right, and reads real S1 speech of the same sentences for comparison.
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s05_free_running.py}{1}{40}{A new file: the test sentences, the recogniser as an ear, and the count of skipped and repeated sounds.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:faults}
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s05_free_running.py}{41}{67}{Free-running synthesis at six lengths, against real S1 speech of the same sentences.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:free}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s05_free_running.txt}{No sentence of any length fails to stop; one sentence of 6 words and one of 16 have a sound skipped or repeated. The recogniser's WER on the model's frames is 5.0, 17.5, 17.5 and 15.6\,\% for 2 to 8 words, and 27.1 and 27.5\,\% for 12 and 16; on real S1 speech of the same sentences, 15.0 to 25.0\,\%.}
+
+With the penalty and the location term, attention does not lose its place on our data, not even at three times the longest training sentence: two faulty sentences in 120, none that runs on. Up to 8 words the recogniser reads the synthetic frames as well as real speech; at 12 and 16 words, beyond every training length, it reads them about 10 points worse, 27\,\% against 17 to 21\,\%. That is where attention-based synthesis starts to degrade here: not in the dramatic failures of the literature, but in frames that blur as the decoder runs past the lengths it learned.
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s06_no_location.py}{1}{17}{A new file: the same counts for the model without the location term and for the run without the penalty.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:location}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s06_no_location.txt}{The attention model's counts are those of \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:free}. Without the location term, every sentence still stops, but 13 of 20 sentences of 6 words and all 20 from 8 words on skip or repeat a sound, and the WER is 99.6 to 115.0\,\% at every length. The run without the penalty skips or repeats in every sentence, 3 of the 16-word sentences never stop, and its WER is 111.2 to 125.0\,\%.}
+
+Content-based attention, trained with the same penalty, does find a rough diagonal: up to 4 words no sound is skipped or repeated. But its frames read as nothing, above 100\,\% WER from 2 words on, and from 6 words its peaks start to jump. A content-only score depends on what a token is, not on where it is, and a sentence with two \emph{a}s gives two equally good places to look; the location term, which sees where the weights have been, breaks the tie in favour of the next one. Chorowski and his co-authors added it to speech recognition in 2015 for exactly this, and found their content-based model could handle only utterances about as long as its training ones. \Cref{fig:gii:text-to-speech-tacotron-and-fastspeech:length} gathers every model's WER against length.
+
+\section{Durations instead of attention}
+
+The alignment that attention must discover is, for speech, a simple thing: each sound lasts some frames, and the sounds come in the order of the text. A model told the durations needs no attention between text and frames.
+
+\begin{definition}[Duration predictor]\label{def:gii:text-to-speech-tacotron-and-fastspeech:durpred}
+A \emph{duration predictor}\index{duration predictor} is a small network that predicts, from the encoder's vector for each token, how many frames the token lasts. It is trained by regression on durations measured in the training speech, usually on their logarithm, and at synthesis its rounded predictions decide the length of the output.
+\end{definition}
+
+\begin{definition}[Length regulator]\label{def:gii:text-to-speech-tacotron-and-fastspeech:regulator}
+A \emph{length regulator}\index{length regulator} turns a sequence of token vectors and their durations into a sequence of frame vectors by repeating each token's vector as many times as its duration. Every token gets its frames, in order, and the output's length is the sum of the durations.
+\end{definition}
+
+The training durations here are exact: \texttt{lab.speech} knows where each sound starts and ends, and \texttt{lab.tts.durations} rounds them to frames. FastSpeech took them from a teacher's attention, FastSpeech~2 from \omterm{def:gii:speech-recognition-with-ctc:forced}{forced alignment}; \cref{exo:gii:text-to-speech-tacotron-and-fastspeech:8} asks what chapter~12's aligner would have given.
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s07_durations.py}{1}{34}{A new file: durations by kind of sound in 200 sentences, and the duration model's predictions on 50 new ones.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:durations}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s07_durations.txt}{In 200 sentences, vowels last 12.1 frames on average, consonants 8.5 and the silences at either end 10.2, each with a standard deviation under 2 frames. On 50 new sentences the duration model's predictions are off by 0.73 frames on average, and its sentences come out 0.982 times as long as the truth.}
+
+\texttt{lab.tts.DurationTTS} is FastSpeech's shape at a small size: two transformer blocks over the tokens, the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:durpred}{duration predictor}, the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:regulator}{length regulator}, two transformer blocks over the frames, and a linear layer to the 40 bands. The loss is the squared error on the frames plus the squared error on $\log(1 + d)$ for the durations, and the true durations drive the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:regulator}{length regulator} in training. Its frame blocks mask the padding of a batch: without the mask, the frames of a short sentence attend in training to padding frames that do not exist at synthesis, and the outputs shift between the two.
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s08_fastspeech.py}{1}{21}{A new file: the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:regulator}{length regulator} on three tokens, the model's sizes and the cached run's loss.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:fastspeech}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s08_fastspeech.txt}{Durations 2, 0 and 3 give five frames: the first token twice, the second not at all, the third three times. 508\,841 parameters, 223\,680 in each pair of transformer blocks and 55\,585 in the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:durpred}{duration predictor}. The loss falls from 0.626 to 0.082 by step 1\,300; 1\,500 steps took 6.9 minutes of one thread on a shared laptop.}
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s09_no_failures.py}{1}{28}{A new file: the recogniser on both models' frames at each length, and the longest sentences synthesised four words at a time.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:nofail}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s09_no_failures.txt}{Up to 6 words the two models' frames read alike, 5.0 to 17.5\,\% WER. Beyond, the duration model's frames fall apart: 42.5\,\% at 8 words, 68.3 at 12 and 79.1 at 16, against attention's 15.6, 27.1 and 27.5. Synthesised four words at a time and joined, the 16-word sentences read at 50.9\,\%.}
+
+The duration model cannot skip a sound or fail to stop, and it does neither; its errors are of another kind. Its frame blocks attend over the whole utterance with absolute positions, and no training utterance was longer than 3.3\,s: at 8 words and more, positions it never saw enter every frame. Cutting the sentence into pieces of training length and joining them recovers part of the loss, from 79.1 to 50.9\,\%, not all of it; the joins add full stops and their silences in the middle of the sentence, which the recogniser was not trained on either. Attention's recurrent decoder, which moves one step at a time, extrapolates better. The cure is the one chapter~13 gave for long inputs: train on the lengths you will meet, or synthesise sentence by sentence.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=5.6cm,xmin=1.5,xmax=16.5,ymin=0,xlabel={words in the sentence},ylabel={recogniser WER (\%)},
+  xtick={2,4,6,8,12,16},tick label style={font=\small},label style={font=\small},
+  ymax=135,legend style={font=\footnotesize,at={(0.5,-0.3)},anchor=north,legend columns=3},legend cell align=left,table/col sep=comma]
+\addplot[black,thick,mark=*,mark size=1.5pt] table[x=words,y=real]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/length.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.5pt] table[x=words,y=attention]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/length.csv};
+\addplot[omProp,thick,dashed,mark=triangle*,mark size=1.8pt] table[x=words,y=duration]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/length.csv};
+\addplot[gray,thick,densely dotted,mark=o,mark size=1.5pt] table[x=words,y=content_only]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/length.csv};
+\addplot[omThm,thick,dashdotted,mark=diamond*,mark size=1.8pt] table[x=words,y=unguided]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/length.csv};
+\draw[gray,densely dotted] (axis cs:5,0) -- (axis cs:5,\pgfkeysvalueof{/pgfplots/ymax});
+\legend{real S1 speech,attention,duration,attention without location,attention without the penalty}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The recogniser's WER on 20 new sentences of each length, for real S1 speech and the frames of four models; the dotted line marks the longest training sentences, 5 words. The guided attention model with location follows real speech up to 8 words and stays within about 10 points beyond; the duration model matches it up to 6 words and falls apart beyond 8; without location attention is near 100\,\% from 8 words and above it before, and without the penalty above 100\,\% at every length. Data: \texttt{fig\_length.py}, from the models of \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:free,lst:gii:text-to-speech-tacotron-and-fastspeech:location,lst:gii:text-to-speech-tacotron-and-fastspeech:nofail}; computed on a laptop.}\label{fig:gii:text-to-speech-tacotron-and-fastspeech:length}
+\end{omfigure}
+
+\section{Why the output is blurred}
+
+A sentence can be said in many ways: faster or slower, higher or lower, each sound a little longer or shorter. The text fixes none of it.
+
+\begin{definition}[One-to-many problem]\label{def:gii:text-to-speech-tacotron-and-fastspeech:onetomany}
+The \emph{one-to-many problem}\index{one-to-many problem} of \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:tts}{text-to-speech} is that one text corresponds to many valid renderings, differing in timing, pitch, energy and voice quality, so that the text alone does not determine the frames a model should output.
+\end{definition}
+
+\begin{definition}[Oversmoothing]\label{def:gii:text-to-speech-tacotron-and-fastspeech:oversmoothing}
+\emph{Oversmoothing}\index{oversmoothing} is the loss of detail in frames predicted by regression: trained with a squared or absolute error against renderings that vary, a model predicts something near their average, which varies less over time and across bands than any one of them. It is measured here by the \emph{fine detail} of the frames, the variance over time of each band once each frame has the mean of its two neighbours subtracted, averaged over the bands, against the same measure on real speech.
+\end{definition}
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s10_blur.py}{1}{36}{A new file: two measures of how much the bands move, for real speech and for the frames of three models, on 30 new sentences.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:blur}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s10_blur.txt}{Over time the bands of every model vary nearly as much as real speech's, 0.95 and 0.96 of it, and 0.76 for the variance model. The fine detail is another matter: the attention model's frames keep 0.48 of real speech's, the duration model's 0.68, the variance model's 0.86.}
+
+The variance over time hardly separates the models: it is dominated by the large swings between sounds and silences, which every model gets right. What regression loses is the small, fast movement inside each sound, and the fine detail shows it: half of it is gone from the attention model's frames, a third from the duration model's. \Cref{fig:gii:text-to-speech-tacotron-and-fastspeech:mels} shows one sentence; \cref{exo:gii:text-to-speech-tacotron-and-fastspeech:5} shows where the loss comes from.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\foreach \c/\name/\lab in {0/real/real speech,1/attention/attention model,2/duration/duration model,3/variance/with pitch and energy} {
+  \node[inner sep=0,anchor=north west] (m\c) at (0,-2.45*\c) {\includegraphics[width=11cm,height=1.9cm]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/mel_\name.png}};
+  \node[anchor=west,font=\small] at (m\c.east) {\lab};
+}
+\end{tikzpicture}
+
+\omcaption{The log-mel frames of \emph{repohu cufe lis phafus?}, real (2.08\,s) and from the three models, on one colour scale from the floor to the loudest cell, low bands at the bottom. The models place every sound where the real speech has it; their sounds are smoother inside, with less of the speckle that the jitter and breath noise of \texttt{lab.speech} put in every frame. Data: \texttt{fig\_spectrograms.py}; computed on a laptop.}\label{fig:gii:text-to-speech-tacotron-and-fastspeech:mels}
+\end{omfigure}
+
+\begin{failure}{wrong}{The average of every way to say it}\label{brk:gii:text-to-speech-tacotron-and-fastspeech:average}
+Trained to minimise a squared or absolute error, a model whose input does not determine its target learns the target's mean or median given the input. \texttt{lab.speech} speaks the same text with a random jitter of pitch and a breath noise that change at every utterance; nothing in the text predicts them, so the duration model writes their average, and an average of random detail has none. \Cref{exo:gii:text-to-speech-tacotron-and-fastspeech:5} makes the point on one sentence: ten renderings with the same timing keep their variance over time when averaged, 13.79 against 13.73, but the average keeps only 0.358 of fine detail against 0.427 for one rendering, and the duration model writes 0.357, the average's value. With the timing varying too, the average blurs everything, 9.72 of variance. Lower loss does not cure this: the mean is the loss's optimum. The cures change what is predicted: give the model the variation as an input (the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:adaptor}{variance adaptor} below), or sample from a distribution of frames instead of predicting one (chapter~15).
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=5.4cm,xmin=1,xmax=40,xlabel={mel band},ylabel={fine detail},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,-0.3)},anchor=north,legend columns=4},legend cell align=left,table/col sep=comma]
+\addplot[black,thick] table[x=band,y=real]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/band_detail.csv};
+\addplot[omDef,thick,dashed] table[x=band,y=attention]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/band_detail.csv};
+\addplot[omProp,thick,densely dotted] table[x=band,y=duration]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/band_detail.csv};
+\addplot[omThm,thick,dashdotted] table[x=band,y=variance]{figdata/generative-media/14-text-to-speech-tacotron-and-fastspeech/band_detail.csv};
+\legend{real speech,attention,duration,with pitch and energy}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The fine detail of each of the 40 bands, the variance over time after a three-frame smoothing is subtracted, averaged over the 30 sentences of \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:blur}. Real speech has more than the attention and duration models in every band, and the duration model more than the attention model. The variance model has more than real speech in the 12 lowest bands, and less than the duration model from band 15 to band 27. Data: \texttt{fig\_spectrograms.py}; computed on a laptop.}\label{fig:gii:text-to-speech-tacotron-and-fastspeech:bands}
+\end{omfigure}
+
+\section{Pitch and energy}
+
+FastSpeech~2 attacked the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:onetomany}{one-to-many problem} by giving the model some of what the text lacks: in training, the true pitch and energy of each sound, taken from the recording, as further inputs; at synthesis, values predicted from the text.
+
+\begin{definition}[Variance adaptor]\label{def:gii:text-to-speech-tacotron-and-fastspeech:adaptor}
+A \emph{variance adaptor}\index{variance adaptor} is the part of a duration-based \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:tts}{acoustic model} that adds information about the speech's variation to the token vectors before the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:regulator}{length regulator}: predictors of duration, pitch and energy for each token, trained on values measured in the training speech, whose values (the measured ones in training, the predicted ones at synthesis) are embedded and added to the vectors.
+\end{definition}
+
+The \texttt{variance} run adds a pitch predictor and an energy predictor to \texttt{DurationTTS}: per token, the mean log-$f_0$ over its voiced frames from \texttt{lab.tts.pitch\_track}, 0 for a token with no voiced frame, and the mean of its normalised log-mel frames, a measure of its loudness. In training the true values are embedded by a linear layer each and added to the token vectors; the predictors read the same vectors, and their squared errors are added to the loss.
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s11_variance.py}{1}{26}{A new file: synthesis from the true durations, with the true pitch and energy or the predicted ones.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:varparts}
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s11_variance.py}{27}{42}{Each term of the training loss, with teacher forcing.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:varloss}
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s11_variance.py}{43}{75}{The loss terms of both models, the recogniser on five ways of making the frames, and one sentence through the \omterm{def:gii:neural-vocoders:vocoder}{vocoder}.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:variance}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s11_variance.txt}{On 64 training sentences with teacher forcing, the duration model's frame error is 0.044 and the variance model's 0.213; the variance model's pitch term is 0.441. The recogniser reads the duration model's frames with a WER of 17.5\,\%, or 16.2\,\% from the true durations; the variance model's with 66.2\,\% when it predicts everything, and 53.8\,\% even when it is given the true durations, pitch and energy.}
+
+The adaptor made the model worse, and not only at synthesis: given the very values it was trained on, its frames are five times further from the truth than the plain duration model's, and the recogniser loses more than half the words.
+
+\begin{failure}{wrong}{The pitch term that ate the model}\label{brk:gii:text-to-speech-tacotron-and-fastspeech:pitch}
+The pitch targets are log-$f_0$, about 4.8 for a voiced token and 0 for an unvoiced one, and the predictor reads the same token vectors the frames are made from. Its squared error stays at 0.441, twice the frame term and ten times the plain model's whole frame error: a token whose voicing it gets wrong costs $4.8^2 \approx 23$ on its own. That term's gradient flows back into the shared text encoder, which spends its capacity on predicting pitch; and the true pitch enters through a linear layer at values five times larger than anything else the blocks see. The frames lose for it: 0.213 against 0.044 with teacher forcing, a WER of 53.8\,\% with every true value given. Nothing crashed and the total loss fell steadily, from a number dominated by the pitch term. FastSpeech~2 normalised pitch and quantised it into bins, each with an embedding, and its predictors' targets were on a common scale; the cheap checks are to log each term of a loss separately and to put every target and input on a scale near 1. This book's later chapters use the plain duration model.
+\end{failure}
+
+\omlisten{s11_variance}{variance.wav}{The variance model's \emph{sa mele lio pu}, 1.31\,s, nothing clipped, through chapter~10's \omterm{def:gii:neural-vocoders:gan}{GAN vocoder}; at a WER of 66.2\,\%, expect some of its sounds to be wrong.}
+
+Explicit durations are also a control: dividing every predicted duration by a factor changes the speaking rate, with nothing retrained.
+
+\omcode{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/steps/s12_speed.py}{1}{28}{A new file: three speeds on 20 sentences of four words, and the time each model takes.}\label{lst:gii:text-to-speech-tacotron-and-fastspeech:speed}
+\omoutput{code/generative-media/14-text-to-speech-tacotron-and-fastspeech/outputs/s12_speed.txt}{Divided by 0.8, every duration grows and the sentences last 2.46\,s instead of 1.97; divided by 1.25 they last 1.59\,s. The recogniser's WER is 17.5\,\% at normal speed and 51.2 and 63.7\,\% at the two others. The attention model takes 0.0137\,s of one thread a second of speech, the duration model 0.0025, measured on a shared laptop.}
+
+The control works on the length, exactly, and costs the words: chapter~12's recogniser was trained at the voices' own rates, and a quarter faster or slower is speech it has not heard. The frames themselves are the same sounds, longer or shorter, but a recogniser trained at one rate is not a fair judge of another. The duration model is 5.5 times faster than the attention model even at this size, and its single pass does not grow step by step with the sentence: FastSpeech reported mel generation 270 times faster than its autoregressive teacher.
+
+\begin{paperfile}{Shen et al., 2018, Natural TTS Synthesis by Conditioning WaveNet on Mel Spectrogram Predictions}\label{pap:gii:text-to-speech-tacotron-and-fastspeech:tacotron2}
+\sfield{The problem} Neural TTS of 2017 either predicted linguistic and acoustic features for a \omterm{def:gii:neural-vocoders:vocoder}{vocoder} by hand-built pipelines, or, like the first Tacotron, predicted \omterm{def:gii:spectrograms-and-the-mel-scale:spectrogram}{spectrograms} and inverted them with the Griffin-Lim algorithm, whose \omterm{def:gii:phase:phase}{phase} estimate leaves audible artefacts.
+\sfield{The key idea} Two networks: ``a recurrent sequence-to-sequence feature prediction network that maps character embeddings to mel-scale \omterm{def:gii:spectrograms-and-the-mel-scale:spectrogram}{spectrograms}, followed by a modified WaveNet model acting as a \omterm{def:gii:neural-vocoders:vocoder}{vocoder}'' trained on those \omterm{def:gii:spectrograms-and-the-mel-scale:spectrogram}{spectrograms}. The mel frames are the only interface between them.
+\sfield{The derivation} An encoder of three convolutions and a bidirectional LSTM over characters; a decoder that writes one frame a step, with a pre-net of two layers, which the authors found ``essential for learning attention'', \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:location}{location-sensitive attention}, two LSTM layers and a stop token whose probability ends synthesis above 0.5; a five-layer convolutional post-net that adds a residual to the frames. The loss is the summed squared error on the frames before and after the post-net, with teacher forcing; the pre-net's dropout of 0.5 stays on at synthesis.
+\sfield{What actually mattered} A mean opinion score of 4.53, against 4.58 for professionally recorded speech, on its single-speaker internal data set: near human for read sentences. The mel interface let the \omterm{def:gii:neural-vocoders:vocoder}{vocoder} be trained apart and changed later.
+\sfield{What superseded it} Parallel \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:tts}{acoustic models} driven by durations (FastSpeech, 2019; FastSpeech~2, 2020), which cannot skip or repeat and are much faster; then models trained end to end with the \omterm{def:gii:neural-vocoders:vocoder}{vocoder} (chapter~15).
+\sfield{A small reproduction} \Cref{lst:gii:text-to-speech-tacotron-and-fastspeech:tacotron,lst:gii:text-to-speech-tacotron-and-fastspeech:free}: the same shape at 327\,218 parameters, GRUs in place of LSTMs, no post-net, three frames a step, trained on 1\,500 generated sentences of one synthetic voice with the guided-attention penalty of Tachibana and his co-authors added. No listener scored it; chapter~12's recogniser reads its words.
+\end{paperfile}
+
+\begin{paperfile}{Ren et al., 2019, FastSpeech: Fast, Robust and Controllable Text to Speech}\label{pap:gii:text-to-speech-tacotron-and-fastspeech:fastspeech}
+\sfield{The problem} Autoregressive \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:tts}{acoustic models} are slow at synthesis, one step after another, and their attention can skip or repeat words; their speed and prosody are hard to control.
+\sfield{The key idea} Write every frame at once. A feed-forward transformer encodes the phonemes; a \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:durpred}{duration predictor} says how many frames each phoneme lasts; a \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:regulator}{length regulator} repeats each phoneme's vector that many times; a second feed-forward transformer turns the result into frames.
+\sfield{The derivation} The durations for training are taken from the attention alignments of an autoregressive teacher model, and the frames are distilled from that teacher's output; the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:durpred}{duration predictor} is trained with a squared error on log-durations. At synthesis, scaling the durations changes the speaking rate.
+\sfield{What actually mattered} Speech close to the autoregressive model's in quality, mel generation 270 times faster and end-to-end synthesis 38 times faster, and word skipping and repeating ``nearly eliminated'' in hard cases.
+\sfield{What superseded it} FastSpeech~2 (2020) dropped the teacher: durations from \omterm{def:gii:speech-recognition-with-ctc:forced}{forced alignment}, real frames as targets, and pitch and energy predicted as further inputs. Later systems learn the alignment inside the model (chapter~15).
+\sfield{A small reproduction} \Cref{lst:gii:text-to-speech-tacotron-and-fastspeech:fastspeech,lst:gii:text-to-speech-tacotron-and-fastspeech:nofail}: two transformer blocks on each side, the exact durations of \texttt{lab.speech} as targets, no teacher, on the same 1\,500 sentences.
+\end{paperfile}
+
+\begin{dated}{2026-11}{What the two papers reported}\label{dat:gii:text-to-speech-tacotron-and-fastspeech:systems}
+Tacotron~2 reported a mean opinion score of 4.53 against 4.58 for recorded speech; FastSpeech, mel generation 270 times faster than its autoregressive teacher and synthesis 38 times faster end to end; FastSpeech~2, ``a 3x training speed-up over FastSpeech'' and voice quality that ``can even surpass autoregressive models''. Each was measured on the authors' own data, listeners and hardware, and none is reproduced here. Scores of this kind do not compare across papers.
+\end{dated}
+
+\begin{omsources}
+\item J. Shen, R. Pang, R.\,J. Weiss et al., ``Natural TTS Synthesis by Conditioning WaveNet on Mel Spectrogram Predictions'', arXiv:1712.05884, 2017: abstract.
+\item Y. Ren, Y. Ruan, X. Tan, T. Qin, S. Zhao, Z. Zhao and T.-Y. Liu, ``FastSpeech: Fast, Robust and Controllable Text to Speech'', arXiv:1905.09263, 2019: abstract.
+\item Y. Ren, C. Hu, X. Tan, T. Qin, S. Zhao, Z. Zhao and T.-Y. Liu, ``FastSpeech 2: Fast and High-Quality End-to-End Text to Speech'', arXiv:2006.04558, 2020: abstract.
+\item J. Chorowski, D. Bahdanau, D. Serdyuk, K. Cho and Y. Bengio, ``Attention-Based Models for Speech Recognition'', arXiv:1506.07503, 2015: abstract.
+\item H. Tachibana, K. Uenoyama and S. Aihara, ``Efficiently Trainable Text-to-Speech System Based on Deep Convolutional Networks with Guided Attention'', ICASSP 2018, arXiv:1710.08969: abstract and section~4.1.
+\item Every sound of this chapter is made by \texttt{lab.speech}, a formant synthesiser of an invented language; no recording is used, and no voice is anybody's.
+\end{omsources}
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gii:text-to-speech-tacotron-and-fastspeech:1}
+From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:spelling}, check that the durations of \emph{vomin mi taru taro} sum to its 165 frames. How many decoder steps does the attention model take for it at 3 frames a step, and how many sequential steps does the duration model take? Write each phoneme's duration in milliseconds.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gii:text-to-speech-tacotron-and-fastspeech:2}
+The \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:regulator}{length regulator} turns durations $(2, 0, 3)$ into five frames. Write the frames for the token vectors $h_1, h_2, h_3$. What happens to a token whose predicted duration rounds to 0, and why does the word boundary of \texttt{lab.tts} always have duration 0? What would a duration of 0 for a vowel sound like?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gii:text-to-speech-tacotron-and-fastspeech:3}
+The guided-attention penalty is $W_{nt} = 1 - \exp(-(n/N - t/T)^2 / 2g^2)$ with $g = 0.2$. Compute $W$ for a weight on the diagonal, for one off by a tenth of the sentence and for one off by half of it. Why does it use the positions as fractions of $N$ and $T$, rather than token and step indices?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:text-to-speech-tacotron-and-fastspeech:4}
+Run \texttt{exercises/reduction.py}: it counts, for each length of \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:free}, the decoder steps the attention model takes and the steps a model writing one frame a step would take. Why did the first Tacotron write several frames a step, and what does a larger reduction factor cost? Tacotron~2 writes one frame a step: what made that affordable?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:text-to-speech-tacotron-and-fastspeech:5}
+Run \texttt{exercises/one\_to\_many.py}: it speaks one sentence in S1's voice ten times, first with the same timing (the seeds change only the jitter and breath of \texttt{lab.speech}), then with the timings varying as \texttt{lab.speech}'s do, and compares the variance over time of one rendering, of the frame-by-frame mean of the ten, and of the duration model's output. Explain the result as the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:onetomany}{one-to-many problem}: what does a squared-error loss make a model predict when one text has many renderings?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:text-to-speech-tacotron-and-fastspeech:6}
+Teacher forcing feeds the attention decoder the true previous frame. Explain why, early in training, the decoder can predict the next frame well from that frame alone, without looking at the text, and why the pre-net's dropout and the reduction factor both make that shortcut worse. How does the guided-attention penalty attack the same problem from the other side?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gii:text-to-speech-tacotron-and-fastspeech:7}
+Let a model predict a frame $\hat y$ for a text whose renderings $y$ are distributed with mean $\mu$ and covariance $\Sigma$. Show that the expected squared error $\mathbb{E}\lVert y - \hat y\rVert^2$ is minimised by $\hat y = \mu$, and that the minimum is $\operatorname{tr}\Sigma$. Show that if the renderings differ by a shift in time of a pattern, the mean is a smoothed pattern with less variance over time than any rendering. Relate this to \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:blur}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gii:text-to-speech-tacotron-and-fastspeech:8}
+A duration model gets its training durations from somewhere. Here they come from \texttt{lab.speech}'s exact alignment; FastSpeech took them from a teacher's attention, FastSpeech~2 from \omterm{def:gii:speech-recognition-with-ctc:forced}{forced alignment}. Using chapter~12's forced-alignment errors (a median of 83\,ms at word starts, first words placed in the leading silence), estimate how wrong the durations of the first phoneme of a sentence and of a typical phoneme would be, and say what the duration model would learn from them.
+\end{exercise}
+
+\begin{problem}[{Weekend problem --- Attention against durations}]\label{pb:gii:text-to-speech-tacotron-and-fastspeech:1}
+A team must pick an \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:tts}{acoustic model} for a product that reads text aloud in one voice. Compare the two of this chapter from its listings and exercises, and end with the named result: the sentence length at which attention-based synthesis starts to fail on our data, against the duration model's \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:oversmoothing}{oversmoothing} at every length.
+\begin{enumerate}
+\item Name the two stages of a neural TTS system and what passes between them here.
+\item How many words do the spelling rules read right, and how many new words does the learned G2P read right? Which would you ship for this language, and for English?
+\item From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:tacotron}, how many parameters does the attention model have, and how many decoder steps does a 165-frame sentence take?
+\item What does the attention model's loss reach at the end of training?
+\item From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:align}, how sharp and how monotonic are the attention weights at steps 50, 250 and 1\,000, without and with the guided penalty?
+\item Why did the run without the penalty not learn to align in 1\,200 steps (\cref{brk:gii:text-to-speech-tacotron-and-fastspeech:unguided})?
+\item From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:free}, how many sentences of each length never stopped, and how many had a skipped or repeated sound?
+\item What WER does the recogniser give on the attention model's frames at each length, and on real S1 speech?
+\item The named result, part one: at which length does attention-based synthesis start to fail? State the measure you use.
+\item What did the location term change (\cref{lst:gii:text-to-speech-tacotron-and-fastspeech:location})?
+\item From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:durations}, how long are vowels, consonants and silences, and how far off are the predicted durations?
+\item From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:fastspeech}, what does the \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:regulator}{length regulator} do with durations 2, 0, 3, and how big is the duration model?
+\item From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:nofail}, compare the recogniser's WER on the two models' frames at each length.
+\item Why can the duration model not skip, repeat or fail to stop?
+\item From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:blur}, what is each model's variance over time as a share of real speech's?
+\item The named result, part two: the duration model's \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:oversmoothing}{oversmoothing}, at every length.
+\item From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:variance}, how much does the pitch move within a sentence for real speech and for the two duration models?
+\item From \cref{lst:gii:text-to-speech-tacotron-and-fastspeech:speed}, what do the speed and pitch controls do to the length, the pitch and the WER?
+\item What does \cref{exo:gii:text-to-speech-tacotron-and-fastspeech:5} say about why the output is blurred, and what would reduce it?
+\item Write the recommendation in four lines: the model, the conditions, the two failures that remain, and what you would try next.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied}]\label{iq:gii:text-to-speech-tacotron-and-fastspeech:1}
+Why does a Tacotron-style model sometimes repeat or skip words, or never stop, on long inputs?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gii:text-to-speech-tacotron-and-fastspeech:2}
+What does FastSpeech need that Tacotron does not, and where does it get it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, post-training}]\label{iq:gii:text-to-speech-tacotron-and-fastspeech:3}
+Why are the outputs of a TTS model trained with a squared-error loss blurred, and what are the ways out?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:gii:text-to-speech-tacotron-and-fastspeech:4}
+You must serve TTS with low latency. Compare an autoregressive and a parallel \omterm{def:gii:text-to-speech-tacotron-and-fastspeech:tts}{acoustic model} for the time to the first sound and for the total time.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals, applied}]\label{iq:gii:text-to-speech-tacotron-and-fastspeech:5}
+How would you measure automatically, without listeners, whether a TTS system says the right words?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{safety, applied}]\label{iq:gii:text-to-speech-tacotron-and-fastspeech:6}
+A TTS model can be given speed, pitch and energy controls. Which uses of them would you allow in a product that reads in a real person's voice, and what would you check?
+\end{interviewq}

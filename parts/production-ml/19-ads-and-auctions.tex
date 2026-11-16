@@ -1,0 +1,324 @@
+\chapter{Ads and Auctions}\label{ch:pml:ads-and-auctions}
+
+A customer searches the shop for a kettle, and above the results sit three sponsored listings, paid for by sellers who want that customer's click. Which three, in which order, and at what price, is settled by an auction that runs in the few milliseconds before the page appears, and the auction runs on a prediction: how likely this customer is to click each listing. This chapter builds both halves on the generated shop. The first half is a click model of the kind that serves billions of predictions a day: sparse features hashed into a fixed table, a logistic regression trained online with an update that keeps most weights at zero, and a check of its calibration that matters more here than anywhere else in the book. The second half is the auctions: second price, where bidding what a click is worth is the best a bidder can do; first price, where it is the worst; the generalised second price that sells sponsored slots, which looks like second price and is not; and the \omterm{def:pml:ads-and-auctions:reserve}{reserve price}. A click model whose calibration drifts for one advertiser then shows who pays for the error.
+
+\section{Sponsored listings}\label{sec:pml:ads-and-auctions:listings}
+
+\begin{definition}[Click-through rate]\label{def:pml:ads-and-auctions:ctr}
+The \emph{click-through rate}\index{click-through rate} of a listing in a context is the probability that a user shown it clicks it; measured on a log, it is the number of clicks divided by the number of impressions. A predicted click-through rate, \emph{pCTR}, is a model's estimate of it for one impression.
+\end{definition}
+
+The chapter's shop has thirty advertisers, three selling in each of \texttt{lab.recsim}'s ten categories, each with fifty listings of which a few are shown often and most rarely. A sponsored impression is a search (a query category, a device, an hour), one advertiser's listing, and the slot it was shown in, one of three. The simulator decides the click with chapter~16's position-based model: the user examines slot $k$ with probability $1/k$, and once there is attracted with a probability that rises with the advertiser's and the listing's appeal, is higher when the advertiser sells in the query's category, and depends a little on the device and the hour. Each advertiser also has a value per click, what a click is worth to it in dollars, which the auctions of the second half use. The helper \texttt{steps/adshop.py} holds the simulator.
+
+\omcode{code/production-ml/19-ads-and-auctions/steps/adshop.py}{40}{49}{A new helper, \texttt{steps/adshop.py}: the chance of a click on the top slot, and the planted change of one advertiser that \cref{sec:pml:ads-and-auctions:calibration} needs.}\label{lst:pml:ads-and-auctions:attraction}
+
+\omcode{code/production-ml/19-ads-and-auctions/steps/s01_impressions.py}{1}{18}{A new file: four days of impressions for training, held-out impressions of the same days, and a look at them.}\label{lst:pml:ads-and-auctions:impressions}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s01_impressions.txt}{400\,000 impressions, 22\,209 clicks, a \omterm{def:pml:ads-and-auctions:ctr}{click-through rate} of 5.55\,\%; by slot 9.02\,\%, 4.62\,\% and 3.04\,\%. The three biggest advertisers have 22.4\,\% of the impressions and the ten smallest 11.0\,\%; 121 of the 1\,500 listings were shown fewer than 20 times.}
+
+The slots' \omterm{def:pml:ads-and-auctions:ctr}{click-through rates} fall as $1 : 0.51 : 0.34$, close to the examination curve's $1 : 1/2 : 1/3$, because the slot was drawn at random here and so is independent of the listing; in a real log the best listings sit higher, and the raw rates by slot mix the slot with the listing, chapter~16's \omterm{def:pml:ranking:position}{position bias}. The advertisers are uneven, as real ones are: the three biggest have 22.4\,\% of the impressions between them, the ten smallest 11.0\,\%.
+
+\section{Predicting clicks at scale}\label{sec:pml:ads-and-auctions:prediction}
+
+A click model for ads sees an advertiser, a listing, a query, a device and an hour, and pairs of them, each a categorical value with up to millions of levels. Written as a vector, an impression is a handful of ones among millions of zeros, and a logistic regression (Book~2, chapter~7) on such vectors is the classic click model. The vocabulary of features grows every day, as listings and queries appear; the model must not need a dictionary of every feature it might meet.
+
+\begin{definition}[Feature hashing]\label{def:pml:ads-and-auctions:hashing}
+\emph{Feature hashing}\index{feature hashing} maps each feature, written as a string such as \texttt{listing=901}, to one of $2^b$ columns by a hash function of the string, and gives the model one weight per column. It needs no dictionary of the features, so new ones need no update, and its memory is fixed in advance; two features that land in the same column share one weight, a collision.
+\end{definition}
+
+\omcodes{code/production-ml/19-ads-and-auctions/steps/s02_hashing.py}{2-7,13-40}{Grows from \cref{lst:pml:ads-and-auctions:impressions}: import the hash, a counter and the categories, add the eight sparse features of an impression, one per field and two crossed, and their buckets among $2^b$, and replace the printing with one impression's features, the distinct features by field, and the buckets used and shared at four sizes.}\label{lst:pml:ads-and-auctions:hashing}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s02_hashing.txt}{One impression as eight strings; 1\,872 distinct features, 1\,500 of them listings and 300 crossed pairs. At $2^6$ and $2^8$ buckets every feature shares one; at $2^{12}$, 889 do; at $2^{18}$, six.}
+
+With 1\,872 features, $2^{18}$ buckets leave six features sharing, three pairs each holding a rarely shown listing; the table is 140 times larger than the vocabulary, which is the price of never having to know the vocabulary. The crossed feature \texttt{adv\_query} lets the model give each advertiser its own rate in each category, and \texttt{same\_category} lets it share across advertisers what selling in the query's category is worth.
+
+\omcodes{code/production-ml/19-ads-and-auctions/steps/s03_logreg.py}{6-6,9-10,34-63}{Grows from \cref{lst:pml:ads-and-auctions:hashing}: import sparse matrices and scikit-learn's logistic regression and metrics, add the one-hot matrix of the buckets, and replace the printing with the log loss and AUC at $2^{18}$ and $2^8$ buckets, each advertiser's predicted over true clicks, and the collisions of the advertiser hurt most.}\label{lst:pml:ads-and-auctions:logreg}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s03_logreg.txt}{Log loss of the mean, 0.2113. At $2^{18}$: log loss 0.1943, AUC 0.7201, predicted over true clicks by advertiser from 0.865 to 1.172. At $2^8$: 0.1955, 0.7129, from 0.907 to 1.456; advertiser 24 is predicted at 1.46 times its true clicks, its feature \texttt{adv\_query=24\_kitchen} sharing a bucket with \texttt{listing=901}.}
+
+The model's log loss is 8\,\% below the mean's, which is typical of click prediction: clicks are rare and mostly noise, and a small relative gain is worth a great deal at scale. The ratios by advertiser compare the model's predicted clicks on the held-out impressions with the simulator's expected clicks, which no real system has; even with no collisions they run from 0.87 to 1.17, the error of estimating a small advertiser's rate from a few hundred clicks.
+
+\begin{failure}{wrong}{A small advertiser shares its weights with a big one}\label{brk:pml:ads-and-auctions:collision}
+\textbf{Symptom.} At $2^8$ buckets the model's log loss rises from 0.1943 to 0.1955 and its AUC falls from 0.7201 to 0.7129, small changes that a dashboard would show as noise. Advertiser 24, with 0.98\,\% of the impressions, is predicted at 1.46 times its true clicks, and every auction it enters overrates it. \textbf{Cause.} Its feature \texttt{adv\_query=24\_kitchen} shares a bucket with \texttt{listing=901}, a popular listing of advertiser 18, one of the biggest (its listings are numbered 900 to 949). The one weight is fitted to both features' impressions at once, and the listing is clicked about three times as often as advertiser 24's listings in the kitchen category; advertiser 24 inherits part of that rate. A collision costs little in total loss, which the many unaffected impressions dominate; it costs the small advertiser a great deal. \textbf{Fix.} Size the table well above the number of features that matter, here $2^{18}$ against 1\,872, and check calibration by advertiser, not only in total; McMahan et~al.\ report that their system could not hash below several billion features without a measurable loss.
+\end{failure}
+
+\begin{definition}[Follow the regularised leader]\label{def:pml:ads-and-auctions:ftrl}
+\emph{Follow the regularised leader}\index{follow the regularised leader} (FTRL) is an \omterm{def:pml:continual-learning:online}{online learning} rule that, after each example, chooses the weights that minimise the sum of all gradients seen so far, as a linear function of the weights, plus regularisation terms. In its FTRL-Proximal form for logistic regression, each coordinate $i$ keeps two sums, $z_i$ of its adjusted gradients and $n_i$ of its squared gradients, and its weight is
+\[
+w_i = \begin{cases} 0 & \text{if } |z_i| \le \lambda_1, \\ -\dfrac{z_i - \operatorname{sgn}(z_i)\,\lambda_1}{(\beta + \sqrt{n_i})/\alpha + \lambda_2} & \text{otherwise,} \end{cases}
+\]
+with an L1 penalty $\lambda_1$, an L2 penalty $\lambda_2$, and a learning rate $\alpha/(\beta + \sqrt{n_i})$ per coordinate.
+\end{definition}
+
+Online gradient descent with an L1 penalty (Book~2, chapter~8) almost never lands a weight exactly on zero; FTRL-Proximal does, because a weight stays at zero until the sum of its gradients exceeds $\lambda_1$. A feature seen a few times, whose gradients never add up, keeps no weight at all. The per-coordinate rate gives a rare feature large steps and a frequent one small steps, since each has seen a different amount of evidence. \omterm{def:pml:continual-learning:online}{Online learning} was chapter~9's; this is the rule built for streams of sparse examples.
+
+\omcodes{code/production-ml/19-ads-and-auctions/steps/s04_ftrl.py}{2-3,40-75}{Grows from \cref{lst:pml:ads-and-auctions:logreg}: drop the counter, add FTRL-Proximal's weights and its pass over the stream, and replace the printing with the batch model and FTRL at four L1 penalties: weights kept, progressive log loss, and test log loss and AUC.}\label{lst:pml:ads-and-auctions:ftrl}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s04_ftrl.txt}{Batch logistic regression: 1\,869 nonzero weights, log loss 0.1943, AUC 0.7201. FTRL-Proximal with $\lambda_1$ of 0, 1, 3 and 10: 1\,869, 1\,304, 638 and 195 nonzero weights; test log loss 0.1941, 0.1942, 0.1943 and 0.1946.}
+
+One pass over the stream matches the batch model, and with $\lambda_1 = 3$ it keeps 638 weights, a third of them, at the same test log loss; most listings are shown too rarely for their weight to pay for itself. The progressive log loss scores each impression before the model learns from it, so it measures a model as it would have served, at no extra cost: with $\lambda_1 = 0$ it is 0.2036 over the first 10\,000 rows and 0.1985 over the whole stream, the cost of starting from nothing. It is higher than the test log loss, which the final model earns.
+
+\begin{paperfile}{McMahan et al., 2013, Ad Click Prediction: a View from the Trenches}\label{pap:pml:ads-and-auctions:trenches}
+\sfield{The problem} Predict ad \omterm{def:pml:ads-and-auctions:ctr}{click-through rates} for sponsored search at the scale of a deployed system: ``a massive-scale learning problem'', with predictions ``on billions of events per day'', features that are ``extremely sparse'', and a model that must stay small enough to replicate to many data centres for serving.
+\sfield{The key idea} Logistic regression trained online by FTRL-Proximal, which ``has excellent sparsity and convergence properties'', with a learning rate per coordinate; the rest of the paper is the engineering around it: memory, evaluation, confidence and calibration.
+\sfield{The derivation} Online gradient descent and FTRL-Proximal produce the same weights without L1; with it, FTRL's lazy representation, storing the sum $z$ rather than the weights, lets ``L1 regularization'' set weights exactly to zero. The per-coordinate rate $\alpha / (\beta + \sqrt{\sum_s g_{s,i}^2})$ follows from treating each coordinate as its own learning problem.
+\sfield{What actually mattered} Per-coordinate rates ``reduced AucLoss by 11.2\,\% compared to the global-learning-rate baseline'', where ``AucLoss reductions of 1\,\% are considered large''. Evaluation by progressive validation, and on slices of the data, ``a per-country basis or a per-topic basis''. Calibration, because ``Accurate and well-calibrated predictions are not only essential to run the auction''; they used an isotonic correction per slice.
+\sfield{What superseded it} The paper also reports what failed: aggressive \omterm{def:pml:ads-and-auctions:hashing}{feature hashing} (``unable to project down lower than several billion features without observable loss''), and dropout. Later click models learn interactions that this one is given as crossed features, with the embeddings of chapters~15 and~16; its lessons on sparsity, progressive validation and calibration still apply.
+\sfield{A small reproduction} \Cref{lst:pml:ads-and-auctions:ftrl} implements Algorithm~1 and measures the sparsity it buys; exercise~\ref{exo:pml:ads-and-auctions:4} compares per-coordinate with global learning rates.
+\end{paperfile}
+
+\section{Calibration matters here}\label{sec:pml:ads-and-auctions:calibration}
+
+A recommender that only ranks items needs only the order of its scores. An ad auction multiplies the pCTR by a bid and charges a price computed from another advertiser's pCTR, so the scale of each prediction is money. A model 20\,\% high for one advertiser ranks it as if it had bid 20\,\% more. Calibration, the reliability diagram and the expected calibration error are Book~2's (chapter~27); here they are taken by advertiser.
+
+On the fifth day, advertiser 18, the fifth biggest with 6.7\,\% of the impressions, changes its listings and its users click them less: by a factor 1.2 at every slot, in the simulator's knob. The model the shop serves was trained on the first four days and does not know.
+
+\omcodes{code/production-ml/19-ads-and-auctions/steps/s05_calibration.py}{5-7,28-29,55-81}{Grows from \cref{lst:pml:ads-and-auctions:ftrl}: drop the batch model and its imports, serve FTRL with $\lambda_1 = 3$ on day~5, and replace the printing with log loss and AUC on the held-out days and day~5, the predicted and actual clicks of the biggest and the flagged advertisers, and a reliability diagram for advertiser 18 and the rest.}\label{lst:pml:ads-and-auctions:calibration}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s05_calibration.txt}{Held-out days: log loss 0.1943, AUC 0.7199. Day~5: 0.1973 and 0.7183. Advertiser 18: 867 predicted clicks against 722, a ratio of 1.201, $z = -4.9$, against 1.073 on the held-out days. Advertiser 13 is also flagged, at 0.892 and $z = 3.1$, and was at 0.864 on the held-out days.}
+
+The flag compares each advertiser's clicks with the clicks the model predicted, in units of a Poisson standard deviation, $\sqrt{\text{predicted}}$; at three units it fires about three times in a thousand by chance. Advertiser 18 moved from 1.07 on the held-out days to 1.20 on day~5, the planted change. Advertiser 13 is also flagged, but it was as low on the held-out days: it is the model's own error from four days of its clicks, which a recalibration fixes as well, and which no AUC shows.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[width=8cm,height=7cm,xmin=0,xmax=0.19,ymin=0,ymax=0.19,grid=major,grid style={gray!20},
+  xlabel={predicted click-through rate},ylabel={observed click-through rate},
+  tick label style={font=\small,/pgf/number format/fixed},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none},legend cell align=left]
+\addplot[gray,dashed,domain=0:0.19] {x};
+\addlegendentry{perfect calibration}
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=pred,y=obs,col sep=comma,restrict expr to domain={\coordindex}{0:5}]{figdata/production-ml/19-ads-and-auctions/reliability.csv};
+\addlegendentry{advertiser 18, day 5}
+\addplot[omMeth,thick,mark=square*,mark size=1.6pt] table[x=pred,y=obs,col sep=comma,restrict expr to domain={\coordindex}{6:11}]{figdata/production-ml/19-ads-and-auctions/reliability.csv};
+\addlegendentry{the other 29 advertisers}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{A reliability diagram of the served model on day~5, by bins of predicted \omterm{def:pml:ads-and-auctions:ctr}{click-through rate}. The other advertisers lie on the diagonal; advertiser 18 lies below it in every bin, its clicks a sixth below what the model predicts. Data: \cref{lst:pml:ads-and-auctions:calibration} through \texttt{figures/fig\_ch19.py}.}\label{fig:pml:ads-and-auctions:reliability}
+\end{omfigure}
+
+\begin{failure}{wrong}{A click model with a good AUC and a bad calibration}\label{brk:pml:ads-and-auctions:auc}
+\textbf{Symptom.} On day~5 the model's AUC is 0.7183 against 0.7199 on the held-out days, and its log loss 0.1973 against 0.1943; the monitoring of chapter~8 on these two numbers stays quiet. Advertiser 18's predicted clicks are 1.20 times its clicks. \textbf{Cause.} AUC depends only on the order of the predictions, and a factor applied to one advertiser's predictions moves them only against other advertisers' impressions, a small share of the pairs AUC counts; the log loss averages the error over every impression. The auction, though, prices with the pCTR itself (\cref{sec:pml:ads-and-auctions:gsp} measures what this one costs). \textbf{Fix.} Monitor the ratio of predicted to actual clicks by advertiser, against its Poisson noise, and recalibrate by advertiser: here a factor $(\text{clicks} + 100)/(\text{predicted} + 100)$ from the morning's clicks, shrunk towards 1 so that a small advertiser's factor is not its noise.
+\end{failure}
+
+\section{Second price and first price}\label{sec:pml:ads-and-auctions:auctions}
+
+Before the shop's auction, the two classical sealed-bid auctions for a single item, the subject of Vickrey's 1961 paper on competitive sealed tenders, in their simplest setting: bidders whose values are private and independent. Each bidder knows what the item is worth to it and nothing of the others' values but their distribution, here uniform on $[0, 1]$.
+
+\begin{definition}[Second-price auction]\label{def:pml:ads-and-auctions:second-price}
+In a sealed-bid \emph{second-price auction}\index{second-price auction}, each bidder submits one bid without seeing the others'; the highest bid wins, and the winner pays the second-highest bid.
+\end{definition}
+
+\begin{definition}[Incentive compatibility]\label{def:pml:ads-and-auctions:ic}
+An auction is \emph{incentive compatible}\index{incentive compatibility} if bidding one's true value is a best response (Book~4, chapter~24) whatever the others bid, so that no bidder gains by misreporting it.
+\end{definition}
+
+In a \omterm{def:pml:ads-and-auctions:second-price}{second-price auction}, the bid decides only whether a bidder wins, never what it pays. Raising the bid above the value adds only auctions won at a price above the value, each a loss; lowering it below loses only auctions that would have been won at a price below the value, each a gain forgone. So bidding the value is best, whatever the others do, and the \omterm{def:pml:ads-and-auctions:second-price}{second-price auction} is \omterm{def:pml:ads-and-auctions:ic}{incentive compatible}.
+
+\omcode{code/production-ml/19-ads-and-auctions/steps/s06_second_price.py}{1}{24}{A new file: our expected surplus in 200\,000 \omterm{def:pml:ads-and-auctions:second-price}{second-price auctions} against two rivals who bid their values, for bids from 0 to 1.2, and the best bid for four values.}\label{lst:pml:ads-and-auctions:second-price}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s06_second_price.txt}{With a value of 0.8, the expected surplus peaks at a bid of 0.80, at 0.1704; the best bid equals the value for 0.2, 0.5 and 0.9 too.}
+
+\begin{definition}[First-price auction]\label{def:pml:ads-and-auctions:first-price}
+In a sealed-bid \emph{first-price auction}\index{first-price auction}, the highest bid wins and the winner pays its own bid.
+\end{definition}
+
+\begin{definition}[Bid shading]\label{def:pml:ads-and-auctions:shading}
+\emph{Bid shading}\index{bid shading} is bidding less than one's value, trading a lower chance of winning for a larger surplus when one wins; in a \omterm{def:pml:ads-and-auctions:first-price}{first-price auction} it is the best response, since bidding the value wins nothing.
+\end{definition}
+
+If the two rivals bid two thirds of their values, which the weekend problem shows is a Nash equilibrium (Book~4, chapter~24) with three bidders, a bidder of value $v$ who bids $b$ wins when both rivals' values are below $1.5\,b$, with probability $(1.5\,b)^2$, and earns $(v - b)(1.5\,b)^2$, which peaks at $b = 2v/3$.
+
+\omcodes{code/production-ml/19-ads-and-auctions/steps/s07_first_price.py}{17-36}{Grows from \cref{lst:pml:ads-and-auctions:second-price}: add the first-price surplus, and replace the printing with the surplus by bid against rivals who shade, both wrong strategies, and the revenue of both auctions with three bidders.}\label{lst:pml:ads-and-auctions:first-price}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s07_first_price.txt}{First price, value 0.8: the surplus peaks at a bid of 0.53, at 0.1706. Bidding the value earns 0. In second price, bidding two thirds of the value earns 0.1260 against 0.1704. Revenue per auction with three bidders: second price 0.4998, first price 0.4996.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[width=10cm,height=6cm,xmin=0,xmax=1.2,ymin=-0.05,ymax=0.2,grid=major,grid style={gray!20},
+  xlabel={bid},ylabel={expected surplus},
+  tick label style={font=\small,/pgf/number format/fixed},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none,legend columns=2,/tikz/every even column/.append style={column sep=8pt}},legend cell align=left]
+\addplot[omMeth,thick] table[x=bid,y=second,col sep=comma]{figdata/production-ml/19-ads-and-auctions/surplus.csv};
+\addlegendentry{second price, rivals truthful}
+\addplot[omDef,thick] table[x=bid,y=first,col sep=comma]{figdata/production-ml/19-ads-and-auctions/surplus.csv};
+\addlegendentry{first price, rivals shade}
+\addplot[omMeth,only marks,mark=square*,mark size=1.6pt] table[x=bid,y=second,col sep=comma]{figdata/production-ml/19-ads-and-auctions/surplus_sim.csv};
+\addplot[omDef,only marks,mark=*,mark size=1.6pt] table[x=bid,y=first,col sep=comma]{figdata/production-ml/19-ads-and-auctions/surplus_sim.csv};
+\draw[gray,dashed] (axis cs:0.8,-0.05) -- (axis cs:0.8,0.2);
+\node[font=\scriptsize,anchor=south west] at (axis cs:0.8,-0.045) {value 0.8};
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{A bidder's expected surplus against its bid, with value 0.8 and two rivals with values uniform on $[0, 1]$: in second price against truthful rivals, it peaks at the value; in first price against rivals who bid two thirds of their values, at 0.53, and is zero at the value. Both peaks are near 0.17. Lines: the formulas; marks: the simulation of \cref{lst:pml:ads-and-auctions:second-price,lst:pml:ads-and-auctions:first-price}. Data: \texttt{figures/fig\_ch19.py}.}\label{fig:pml:ads-and-auctions:surplus}
+\end{omfigure}
+
+\begin{failure}{wrong}{Bidding your value in first price, or shading in second price}\label{brk:pml:ads-and-auctions:bidding}
+\textbf{Symptom.} A bidder who bids its value 0.8 in a \omterm{def:pml:ads-and-auctions:first-price}{first-price auction} wins often and earns nothing; the same bidder who shades to 0.53 in a \omterm{def:pml:ads-and-auctions:second-price}{second-price auction} earns 0.1260 instead of 0.1704. \textbf{Cause.} In first price the bid is the price, so a bid at the value leaves no surplus in any auction it wins. In second price the bid only decides whether one wins; shading loses every auction in which the highest rival bid lies between 0.53 and 0.8, each of which would have paid. \textbf{Fix.} Know the auction before bidding: bid the value where it is \omterm{def:pml:ads-and-auctions:ic}{incentive compatible}, and shade where the bid is the price, by an amount that depends on the competition (exercise~\ref{exo:pml:ads-and-auctions:6}). A platform that changes its auction changes every bidder's best strategy.
+\end{failure}
+
+Both auctions earn the seller 0.50 per auction. In second price the bidders bid high and the winner pays the second bid; in first price they shade and the winner pays its own, lower bid, and the two effects cancel. The weekend problem derives this equality for uniform values.
+
+\begin{dated}{2026-11}{A platform's switch to first price}\label{dat:pml:ads-and-auctions:first-price}
+In a post dated 6 March 2019, Google announced that it would ``start to transition publisher inventory to a unified first price auction for Google Ad Manager'' and expected ``the transition to be complete by the end of this year''. The change ``only impacts display and video inventory sold via Ad Manager'', and the post told publishers they ``will need to rethink how they use price floors''. Quoted as stated in the company's post, read in November 2026; it says nothing about how bidders shaded afterwards.
+\end{dated}
+
+\section{Generalised second price}\label{sec:pml:ads-and-auctions:gsp}
+
+A search page has several sponsored slots of different worth, and advertisers bid per click, not per impression. The shop's auction extends second price to that setting the way search engines did.
+
+\begin{definition}[Generalised second-price auction]\label{def:pml:ads-and-auctions:gsp}
+A \emph{generalised second-price auction}\index{generalised second-price auction} (GSP) sells $K$ ranked slots: each advertiser bids per click, the ads are ranked by bid times pCTR, the top $K$ are shown, and the ad in slot $k$ pays per click the least bid that would keep its rank, the next ad's bid times pCTR divided by its own pCTR.
+\end{definition}
+
+For each of 20\,000 later searches of day~5, the shop takes six candidates, the three advertisers of the query's category and three others, each with the listing it would show and a value per click for this search around its usual value. Every advertiser bids its value. The pCTR is the served model's, recalibrated by advertiser on the morning's clicks; the outcomes, clicks and money, are measured with the simulator's true rates.
+
+\omcodes{code/production-ml/19-ads-and-auctions/steps/s08_gsp.py}{5-6,64-95}{Grows from \cref{lst:pml:ads-and-auctions:calibration}: import the auctions and the examination curve, add the recalibration, the searches with their model, recalibrated and true top-slot rates, the GSP auction and its outcome.}\label{lst:pml:ads-and-auctions:gsp}
+
+\omcode{code/production-ml/19-ads-and-auctions/steps/s08_gsp.py}{96}{133}{The printing of the same step: one search's auction, the totals per 1\,000 searches, and a search for profitable bids other than the value.}\label{lst:pml:ads-and-auctions:gsp-print}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s08_gsp.txt}{Search 0 (toys): advertisers 19, 29 and 9 win, paying \$1.58, \$0.59 and \$0.33 per click. Per 1\,000 searches: 191.9 clicks, revenue \$170.86, advertisers' surplus \$157.71. In 71.4\,\% of searches some advertiser gains by not bidding its value; in search 0, advertiser 29 earns \$0.0152 in slot 3 at a bid of 0.70 of its value, against \$0.0112 in slot 2.}
+
+In search 0, advertiser 19 has the highest value but a low pCTR, and still ranks first on bid times pCTR, 0.1976. It pays $0.1218/0.0769 = \$1.58$ per click, the bid at which its score would fall to advertiser 29's. Advertiser 29, second, pays \$0.59; by bidding 0.49 instead of 0.70 it drops to the third slot, where it gets two thirds of the clicks at \$0.48 instead of \$0.59, and earns more. GSP charges the second bid, as Vickrey's auction does, but with several slots the bid sets the price of the slot below as well as the slot itself: a bidder can buy a cheaper slot by bidding less. Edelman, Ostrovsky and Schwarz showed in 2007 that ``truth-telling is not an equilibrium of GSP''; here 71.4\,\% of searches give some advertiser a reason to lie.
+
+Now the planted change of \cref{sec:pml:ads-and-auctions:calibration}: advertiser 18's pCTR as served is 1.2 times its true rate.
+
+\omcodes{code/production-ml/19-ads-and-auctions/steps/s09_miscalibrated.py}{5-5,96-112}{Grows from \cref{lst:pml:ads-and-auctions:gsp}: import the planted advertiser, and replace the printing with the auction run on the pCTR as served, recalibrated and true: clicks, revenue, surplus of advertiser 18 and of the others, and advertiser 18's slots and price.}\label{lst:pml:ads-and-auctions:miscalibrated}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s09_miscalibrated.txt}{Advertiser 18's pCTR over its true rate: 1.207 as served, 1.040 recalibrated. Per 1\,000 searches, as served: 189.9 clicks, revenue \$173.57, surplus \$20.09 for advertiser 18 and \$134.26 for the others; 387 slots for advertiser 18 at \$1.37 per click. Recalibrated: 191.9, \$170.86, \$17.83, \$139.87; 359 slots at \$1.44. True rates: 197.8, \$170.32, \$16.98, \$144.60; 338 slots at \$1.44.}
+
+The overrated advertiser wins 28 more slots per 1\,000 searches and pays \$1.37 per click instead of \$1.44, because its own inflated pCTR divides the price; it gains \$2.26 of surplus. The other advertisers lose \$5.61: they lose slots, and those ranked just above advertiser 18 pay more, since its inflated score sets their price. Users get 2.0 fewer clicks per 1\,000 searches, because a listing they like less sits higher. The shop collects \$2.71 more, for now. The error is paid by the other advertisers and the users, and the shop's gain lasts only until those advertisers notice their prices and lower their bids. The recalibrated model leaves 4\,\% of the error, the share the shrinkage keeps, and the true rates would add six more clicks: the model's own error, which no auction removes.
+
+\section{Reserve prices}\label{sec:pml:ads-and-auctions:reserve}
+
+\begin{definition}[Reserve price]\label{def:pml:ads-and-auctions:reserve}
+A \emph{reserve price}\index{reserve price} is the least a seller accepts: bids below it are excluded, and a winner pays at least the reserve, even when the next bid is lower. In a per-click auction it is a price per click.
+\end{definition}
+
+A reserve takes money from the last winner in a search, who would otherwise pay little because few bid below it, and loses the slots that no bidder values above it.
+
+\omcode{code/production-ml/19-ads-and-auctions/steps/s10_reserve.py}{96}{106}{Grows from \cref{lst:pml:ads-and-auctions:gsp}, not from the previous listing: replace the printing with revenue, clicks, the share of searches with an ad and the share of slots filled for reserves from \$0 to \$2.50 per click.}\label{lst:pml:ads-and-auctions:reserve}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s10_reserve.txt}{Revenue per 1\,000 searches is \$170.86 without a reserve, peaks at \$172.06 with a reserve of \$0.50, and falls to \$105.85 at \$2.50, where 47.0\,\% of searches show an ad and 18.5\,\% of slots are filled; clicks fall from 191.9 to 186.8 at \$0.50.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[width=10cm,height=6cm,xmin=0,xmax=2.5,ymin=0,ymax=200,grid=major,grid style={gray!20},
+  xlabel={reserve price per click (\$)},ylabel={per 1\,000 searches},axis y line*=left,
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.03,0.03)},anchor=south west,draw=none},legend cell align=left]
+\addplot[omMeth,thick,mark=*,mark size=1.4pt] table[x=reserve,y=revenue,col sep=comma]{figdata/production-ml/19-ads-and-auctions/reserve.csv};
+\addlegendentry{revenue (\$)}
+\addplot[omDef,thick,mark=square*,mark size=1.4pt] table[x=reserve,y=clicks,col sep=comma]{figdata/production-ml/19-ads-and-auctions/reserve.csv};
+\addlegendentry{clicks}
+\addlegendimage{black,dashed,thick}
+\addlegendentry{slots filled (\%, right axis)}
+\end{axis}
+\begin{axis}[width=10cm,height=6cm,xmin=0,xmax=2.5,ymin=0,ymax=105,axis y line*=right,axis x line=none,
+  ylabel={slots filled (\%)},tick label style={font=\small},label style={font=\small}]
+\addplot[black,dashed,thick] table[x=reserve,y=filled,col sep=comma]{figdata/production-ml/19-ads-and-auctions/reserve.csv};
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Revenue, clicks and the share of slots filled against a \omterm{def:pml:ads-and-auctions:reserve}{reserve price} per click, in the shop's GSP with six candidates for three slots. Revenue rises by 0.7\,\% to a peak at \$0.50, while clicks have already started to fall; past \$1 the empty slots cost more than the higher prices bring. Data: \cref{lst:pml:ads-and-auctions:reserve} through \texttt{figures/fig\_ch19.py}.}\label{fig:pml:ads-and-auctions:reserve}
+\end{omfigure}
+
+The best reserve adds \$1.20 per 1\,000 searches, 0.7\,\%, and costs 5.1 clicks, 2.7\,\% of them. With six candidates for three slots, the third slot's price is usually set by a fourth bidder close behind, and a reserve rarely binds. The weekend problem shows why: a reserve adds a great deal when one or two bidders compete, and almost nothing when many do.
+
+The last step sets the designs side by side: what each one does to clicks, to the shop and to the advertisers.
+
+\omcode{code/production-ml/19-ads-and-auctions/steps/s11_ledger.py}{96}{105}{Grows from \cref{lst:pml:ads-and-auctions:reserve}: replace the printing with clicks, revenue, advertisers' surplus and their total for five designs.}\label{lst:pml:ads-and-auctions:ledger}
+
+\omoutput{code/production-ml/19-ads-and-auctions/outputs/s11_ledger.txt}{Per 1\,000 searches. One slot, second price: 121.0 clicks, revenue \$113.10, surplus \$133.39. Three slots, GSP: 191.9, \$170.86, \$157.71. GSP with a reserve of \$0.50: 186.8, \$172.06, \$155.40. GSP on the pCTR as served: 189.9, \$173.57, \$154.36. GSP on the true rates: 197.8, \$170.32, \$161.58.}
+
+Two more slots add 71 clicks, \$58 of revenue and \$24 of surplus. The reserve and the miscalibration both move money from advertisers to the shop and lose clicks; the reserve does it by design and in the open, the miscalibration by accident and against one advertiser's competitors. The total of revenue and surplus, the value created by the clicks, is highest on the true rates, \$331.90: the better the click model, the better the auction allocates, whoever then takes the money.
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:ads-and-auctions:1}
+\texttt{exercises/hash\_bits.py} fits the batch model at $2^6$ to $2^{18}$ buckets and prints, for each, the features that share a bucket, the log loss, the AUC and the worst advertiser's predicted over true clicks. How many buckets does the worst advertiser need before collisions stop dominating its error, and why does the log loss hardly move while it does?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:ads-and-auctions:2}
+\texttt{exercises/auc\_blind.py} multiplies every pCTR by 1.2, then only advertiser 18's, and reports the log loss and AUC on the held-out days and what changes in the GSP auctions. Which miscalibrations does AUC see, which does GSP see, and why does GSP ignore one of them? Name a part of an ad system that the other one would still break.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:ads-and-auctions:3}
+\texttt{exercises/flag\_shift.py} replays day~5 in blocks of 10\,000 impressions and prints advertiser 18's cumulative predicted clicks, clicks and $z$, and the largest $|z|$ among the others. After how many impressions is advertiser 18 flagged at three units? Derive how many predicted clicks a 20\,\% over-prediction needs to reach $z = -3$, and compare.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ads-and-auctions:4}
+\texttt{exercises/ftrl\_rates.py} trains online gradient descent with one global learning rate $\alpha/(\beta + \sqrt{t})$ and FTRL-Proximal with per-coordinate rates and no L1, each with its best $\alpha$ of four, and prints the progressive log loss, the test log loss and one minus the AUC. Compare the gain with McMahan et~al.'s 11.2\,\%, and explain which features here gain most from their own rate.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ads-and-auctions:5}
+\texttt{exercises/online\_catchup.py} keeps FTRL learning through day~5, as McMahan et~al.'s system does, and prints advertiser 18's predicted over actual clicks in each quarter of the day for the frozen and the online model. How fast does \omterm{def:pml:continual-learning:online}{online learning} absorb the change, and what remains for a recalibration layer to do?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ads-and-auctions:6}
+\texttt{exercises/shading\_n.py} finds the best first-price bid of a bidder of value 0.8 against $n - 1$ rivals who bid $(n - 1)/n$ of their values, for $n$ from 2 to 10, and the revenue of both auctions. How does the best shading depend on $n$, and what does that say about bidding in first price when one does not know how many others bid?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:ads-and-auctions:7}
+\texttt{exercises/rank\_by\_bid.py} ranks the ads by bid alone, each winner paying the next bid, and compares clicks, revenue and surplus with ranking by bid times pCTR. Explain each difference. Ranking by bid alone earns more here: why, and what does it cost the shop that this table does not show?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:ads-and-auctions:8}
+\texttt{exercises/gsp\_eta.py} replaces the examination curve $1/k$ by $1/k^{\eta}$ for six values of $\eta$ and reruns the search for profitable deviations. How does the share of searches where an advertiser gains by not bidding its value depend on $\eta$, and what are the two limits? Relate them to the single-slot \omterm{def:pml:ads-and-auctions:second-price}{second-price auction}.
+\end{exercise}
+
+\section{Problem: Truth and revenue}
+
+\begin{problem}[{Weekend problem --- Truth and revenue}]\label{pb:pml:ads-and-auctions:1}
+The chapter found that first and second price earn the same with three bidders, and that the shop's best reserve added 0.7\,\%. This problem derives both from the bidders' value distribution, and finds when a reserve matters. There are $n$ bidders with values independent and uniform on $[0, 1]$. \texttt{exercises/truth\_revenue.py} prints, for $n$ of 1, 2, 3 and 5, the revenue of second price with truthful bids, of first price with bids $(n - 1)/n$ of the value, and of second price with the best of nineteen reserves.
+
+\medskip\noindent\textbf{Part I --- Equal revenue.}
+\begin{enumerate}
+\item Show that the highest of $n$ values has mean $n/(n + 1)$ and the second highest $(n - 1)/(n + 1)$. What does second price earn?
+\item Suppose the $n - 1$ rivals bid $\beta(v) = (n - 1)v/n$. Show that a bidder of value $v$ maximises its expected surplus by bidding $(n - 1)v/n$ too, so that these bids form a Nash equilibrium.
+\item What does first price earn in this equilibrium? Compare with question 1 and with the printed values.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- A reserve.}
+\begin{enumerate}[resume]
+\item In second price with a reserve $r$ and truthful bids, the seller earns $r$ when exactly one value is above $r$, the second-highest value when two or more are, and nothing otherwise. Write the expected revenue $R(r)$ as an integral and show that $R(r) = \frac{n - 1}{n + 1} + r^n - \frac{2n}{n + 1}\,r^{n + 1}$.
+\item Find the reserve that maximises $R$, and show that it does not depend on $n$. What does it add to the revenue, as a function of $n$?
+\item Check your formula against the printed best reserves and gains. Which $n$ is closest to the shop's auction, and is the shop's gain of 0.7\,\% consistent with it?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The result.}
+\begin{enumerate}[resume]
+\item With one bidder, what do the auctions earn without a reserve and with the best one? Why is a reserve the only source of revenue there?
+\item State \emph{the thin-market rule} as a result: how a reserve's gain depends on the number of bidders, where a platform should set reserves, and what a reserve costs that the revenue does not show.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:ads-and-auctions:1}
+Why does calibration matter more for an ad click model than for a recommender, and how would you monitor it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ads-and-auctions:2}
+Explain why bidding your value is optimal in a \omterm{def:pml:ads-and-auctions:second-price}{second-price auction}, and why it is not in a \omterm{def:pml:ads-and-auctions:gsp}{generalised second-price auction} with several slots.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ads-and-auctions:3}
+You train a logistic regression on billions of sparse features. Why use FTRL-Proximal rather than stochastic gradient descent with an L1 penalty, and what do the per-coordinate learning rates buy?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ads-and-auctions:4}
+What does \omterm{def:pml:ads-and-auctions:hashing}{feature hashing} save, what does it cost, and how would you choose the number of buckets?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:pml:ads-and-auctions:5}
+An exchange moves from second-price to \omterm{def:pml:ads-and-auctions:first-price}{first-price auctions}. What happens to bids and to the seller's revenue, and what should a bidder's team build?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:pml:ads-and-auctions:6}
+A new click model has better log loss offline. After launch, revenue rises 2\,\% and advertisers complain. What might have happened, and what would you check?
+\end{interviewq}
+
+\begin{omsources}
+\item H.~B.~McMahan, G.~Holt, D.~Sculley et~al., ``Ad Click Prediction: a View from the Trenches'', KDD '13, Chicago, 2013, pp.~1222--1230; text read at \texttt{research.google.com/\allowbreak pubs/\allowbreak archive/\allowbreak 41159.pdf}, accessed 2026-11-15.
+\item W.~Vickrey, ``Counterspeculation, Auctions, and Competitive Sealed Tenders'', The Journal of Finance 16(1), pp.~8--37, 1961; record read at \texttt{api.crossref.org}, accessed 2026-11-15.
+\item B.~Edelman, M.~Ostrovsky and M.~Schwarz, ``Internet Advertising and the Generalized Second-Price Auction: Selling Billions of Dollars Worth of Keywords'', American Economic Review 97(1), pp.~242--259, 2007; abstract read at \texttt{www.\allowbreak aeaweb.org/\allowbreak articles?id=10.1257/\allowbreak aer.97.1.242}, accessed 2026-11-15.
+\item Google Ad Manager, ``Simplifying programmatic: first price auctions for Google Ad Manager'', 6 March 2019; read at \texttt{blog.google/\allowbreak products/\allowbreak admanager/\allowbreak simplifying-programmatic-first-price-auctions-google-ad-manager}, accessed 2026-11-15.
+\end{omsources}

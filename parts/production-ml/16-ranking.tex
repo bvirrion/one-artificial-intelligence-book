@@ -1,0 +1,341 @@
+\chapter{Ranking}\label{ch:pml:ranking}
+
+A ranker trained on the shop's clicks learns that the item in the first slot is the best item. It is not: customers click the first slot because it is first, and the ranker that learned from those clicks reproduces the order that produced them. A ranker tuned for clicks alone also fills the page with items that come back the next week. This chapter builds the second stage of the recommender, measures it against the simulator's truth instead of the clicks, takes the position out of the clicks, and adds the returns to the objective.
+
+\section{From candidates to a page}\label{sec:pml:ranking:page}
+
+Chapter~15's first stage hands on a few dozen candidates per request. The second stage orders them, with features the first stage could not afford: anything that depends on the pair of a customer and an item, such as how much of the customer's history falls in the item's category. Its output is a page of ten.
+
+\begin{definition}[Learning to rank]\label{def:pml:ranking:ltr}
+\emph{Learning to rank}\index{learning to rank} fits a scoring function from features of a request and an item to a number, so that sorting a request's candidates by the score gives a good order. It is judged on the order of the whole list, not on each score: two models whose scores differ by a constant rank identically.
+\end{definition}
+
+The data is a log of pages the shop already showed. Today's ranker orders the 30 candidates by chapter~14's factorisation and shows the first ten; the simulator returns, for each slot, whether the customer looked at it, clicked, bought and sent the item back. The candidate generator here is the factorisation, not chapter~15's towers, so that every step of this chapter runs in seconds; the second stage does not care where its candidates come from.
+
+\omcode{code/production-ml/16-ranking/steps/s01_page.py}{1}{18}{A new file: the generated shop's first 90 days as history, chapter~14's factorisation of it, and three features of the customer or the item: popularity, activity, and the customer's share of views in each category.}\label{lst:pml:ranking:history}
+\omcode{code/production-ml/16-ranking/steps/s01_page.py}{21}{51}{The same file, continued: add requests on days 90 to 119, each request's 30 best unseen candidates with six features, the pages today's ranker showed, and a test set scored by the simulator's true utility.}\label{lst:pml:ranking:page}
+
+\omoutput{code/production-ml/16-ranking/outputs/s01_page.txt}{20\,000 logged pages of 10 items from 30 candidates, with 6 features. A page gets 1.749 clicks, 0.532 purchases and 0.062 returns. The click rate falls from 0.602 at the first position to 0.300 at the second and 0.059 at the tenth. A candidate's mean true utility is 0.2513.}
+
+The click rate halves from the first slot to the second. Some of that is today's ranker putting better items first, and some is that customers look at the first slot more than at the second; the log alone cannot say how much is which.
+
+\section{Pointwise, pairwise, listwise}\label{sec:pml:ranking:losses}
+
+\begin{definition}[Pointwise, pairwise and listwise losses]\label{def:pml:ranking:losses}
+A ranking model can be trained with three kinds of loss. A \emph{pointwise loss}\index{pointwise, pairwise and listwise losses} scores each item on its own against its label, as a classifier or a regression would. A \emph{pairwise loss} scores pairs of items of the same request and penalises each pair the model orders against its labels. A \emph{listwise loss} scores the order of a request's whole list, through a measure of the list such as the discounted gain below.
+\end{definition}
+
+The pointwise model is the logistic regression of Book~2, chapter~7, trained to predict a click from the six features.
+
+\omcodes{code/production-ml/16-ranking/steps/s02_pointwise.py}{6-7,49-73}{Grows from \cref{lst:pml:ranking:page}: import a logistic regression and the AUC, add a flattening of the pages into rows and the mean true utility of a ranking's first ten, and replace the printing with a click model's AUC and the utility of three orders.}\label{lst:pml:ranking:pointwise}
+
+\omoutput{code/production-ml/16-ranking/outputs/s02_pointwise.txt}{The click model has an AUC of 0.696 on the test requests' logged clicks. The mean true utility of the first ten is 0.2635 in today's order, 0.2603 in the click model's and 0.3686 in the best possible order.}
+
+An AUC of 0.696 says the model separates clicked slots from the others. The page it builds is no better than today's: the AUC was measured on clicks made in today's order, and a model that has learned that order scores well on them. A ranking needs a measure of the order itself, with the truth as its gain.
+
+\section{Discounted gain}\label{sec:pml:ranking:dcg}
+
+\begin{definition}[Discounted cumulative gain]\label{def:pml:ranking:dcg}
+The \emph{discounted cumulative gain}\index{discounted cumulative gain} of a ranked list at depth $k$ is $\mathrm{DCG@}k = \sum_{r=1}^{k} g_r/\log_2(r + 1)$, where $g_r$ is the gain of the item at rank $r$: a relevance grade, a purchase, or here the simulator's true utility. The logarithm discounts lower ranks, which fewer users reach. Information retrieval often uses $2^{l_r} - 1$ as the gain of a grade $l_r$, to weight the best grades more.
+\end{definition}
+
+\begin{definition}[Normalised discounted cumulative gain]\label{def:pml:ranking:ndcg}
+The \emph{normalised discounted cumulative gain}\index{normalised discounted cumulative gain}, $\mathrm{nDCG@}k$, divides a list's DCG at $k$ by the DCG at $k$ of the best possible order of the same items, so that it lies between 0 and 1 and can be averaged across requests with different gains.
+\end{definition}
+
+The simulator's utility is the gain, so nDCG at 10 asks how close each order comes to putting the ten items the customer would most likely buy first, among the 30 candidates. Both are written out, and checked against \texttt{lab.rankmetrics}.
+
+\omcodes{code/production-ml/16-ranking/steps/s03_dcg.py}{4-7,66-87}{Grows from \cref{lst:pml:ranking:pointwise}: import \texttt{lab.rankmetrics}'s nDCG instead of the AUC, add DCG and nDCG at 10 on true utility, checked against it, and replace the printing with the nDCG of four orders.}\label{lst:pml:ranking:dcg}
+
+\omoutput{code/production-ml/16-ranking/outputs/s03_dcg.txt}{nDCG at 10 on true utility: a random order 0.6361, today's ranker 0.6674, the click model 0.6619, the best order 1.}
+
+The scale is compressed: every candidate already passed the first stage, so even a random order of them scores 0.64. Today's ranker is three points above random, and the click model does not beat it.
+
+\section{LambdaRank and boosted trees}\label{sec:pml:ranking:lambdamart}
+
+The pairwise model compares, on each logged page, a clicked item with an unclicked one. RankNet, the network Burges's report starts from, turns the difference of two scores into the probability that the first item should rank above the second, $P_{ij} = 1/(1 + e^{-(s_i - s_j)})$, and penalises it with the cross-entropy; when every pair has the clicked item first, the loss is $\log(1 + e^{-(s_i - s_j)})$.
+
+\omcodes{code/production-ml/16-ranking/steps/s04_pairwise.py}{4-6,86-110}{Grows from \cref{lst:pml:ranking:dcg}: import torch, add a RankNet trained on every pair of a clicked and an unclicked item of the same page, and replace the printing with the number of pairs and three nDCGs.}\label{lst:pml:ranking:pairwise}
+
+\omoutput{code/production-ml/16-ranking/outputs/s04_pairwise.txt}{263\,210 training pairs. nDCG at 10: today's ranker 0.6674, the pointwise model 0.6619, the pairwise model 0.6917.}
+
+On the same clicks, comparing items within a page gains three points that scoring them one by one did not. A pair compares two items shown to the same customer on the same day, so whatever the two share cancels. The pointwise model has to fit those shared parts too: trained on the logged clicks, it gives the customer's activity, which is the same for every item of a page and cannot change its order, a coefficient of $-0.653$ (\cref{lst:pml:ranking:biased} below).
+
+RankNet treats every misordered pair alike, while nDCG cares mostly about the top: swapping ranks 1 and 2 moves it far more than swapping ranks 9 and 10. LambdaRank keeps RankNet's gradients and scales each pair's by the change in nDCG that swapping the two items would cause. Burges's observation is that the cost need never be written down: ``we only need the gradients''.
+
+\begin{definition}[LambdaMART]\label{def:pml:ranking:lambdamart}
+\emph{LambdaMART}\index{LambdaMART} is gradient boosting of regression trees (Book~2, chapter~15) in which the gradient for each item is its LambdaRank \emph{lambda}: the sum, over the pairs of its list that its labels order, of RankNet's gradient for the pair times the change in nDCG that swapping the pair would cause. It optimises nDCG without differentiating it, and is the objective named \texttt{lambdarank} in LightGBM and other boosting libraries.
+\end{definition}
+
+LightGBM (Book~2, chapter~17) takes the pages as groups of ten rows, the clicks as labels, and does the rest.
+
+\omcodes{code/production-ml/16-ranking/steps/s05_lambdamart.py}{2-2,109-122}{Grows from \cref{lst:pml:ranking:pairwise}: import LightGBM, add a lambdarank model with one group per logged page, and print five nDCGs.}\label{lst:pml:ranking:lambdamart}
+
+\omoutput{code/production-ml/16-ranking/outputs/s05_lambdamart.txt}{nDCG at 10: today's ranker 0.6674, the pointwise model 0.6619, the pairwise model 0.6917, \omterm{def:pml:ranking:lambdamart}{LambdaMART} 0.6941, the best order 1.}
+
+\omterm{def:pml:ranking:lambdamart}{LambdaMART} adds a quarter of a point to the pairwise network. All four learned rankers still sit about 30 points below the best order, and the reason is not the model: every one of them learned from clicks that today's ranker placed.
+
+\begin{paperfile}{Burges, 2010, From RankNet to LambdaRank to LambdaMART: An Overview}\label{pap:pml:ranking:burges}
+\sfield{The problem} The measures a ranking is judged by, nDCG among them, depend on the scores only through the order they produce, so they are flat almost everywhere and jump where two scores cross: they have no useful gradient. The report collects three algorithms that get round this, in one notation.
+\sfield{The key idea} Train on pairs. RankNet models the probability that item $i$ should rank above item $j$ as $P_{ij} = 1/(1 + e^{-\sigma(s_i - s_j)})$ and minimises the cross-entropy $C = -\bar P_{ij}\log P_{ij} - (1 - \bar P_{ij})\log(1 - P_{ij})$ against the labels' target $\bar P_{ij}$.
+\sfield{The derivation} The gradient of $C$ with respect to $s_i$, summed over $i$'s pairs, is a single number per item, the \omterm{def:pml:ranking:lambdamart}{lambda}. LambdaRank multiplies each pair's term by the change in nDCG from swapping the pair, $\lambda_{ij} = -\sigma/(1 + e^{\sigma(s_i - s_j)})\,\lvert\Delta\mathrm{NDCG}\rvert$, with the gain $2^{l} - 1$ of a grade $l$; ``we don't need the costs themselves: we only need the gradients''. \omterm{def:pml:ranking:lambdamart}{LambdaMART} ``combines MART and LambdaRank'': each boosting round fits a regression tree to the \omterm{def:pml:ranking:lambdamart}{lambdas}.
+\sfield{What actually mattered} The gradient trick. ``\omterm{def:pml:ranking:lambdamart}{LambdaMART} is the boosted tree version of LambdaRank, which is based on RankNet'', and an ensemble of \omterm{def:pml:ranking:lambdamart}{LambdaMART} rankers won the first track of the 2010 Yahoo! Learning to Rank Challenge.
+\sfield{What superseded it} For tabular features, nothing: the \texttt{lambdarank} objective of LightGBM is \omterm{def:pml:ranking:lambdamart}{LambdaMART}, with the truncation of the \omterm{def:pml:ranking:lambdamart}{lambdas} to the top of the list and the exponential gain as defaults. Nothing in the \omterm{def:pml:ranking:lambdamart}{lambdas} is specific to trees: exercise~\ref{exo:pml:ranking:7} puts them on the RankNet network.
+\sfield{A small reproduction} \Cref{lst:pml:ranking:pairwise,lst:pml:ranking:lambdamart} train RankNet and \omterm{def:pml:ranking:lambdamart}{LambdaMART} on the logged pages; exercise~\ref{exo:pml:ranking:7} adds the $\lvert\Delta\mathrm{NDCG}\rvert$ weights to the network by hand.
+\end{paperfile}
+
+\section{Position bias}\label{sec:pml:ranking:position}
+
+\begin{definition}[Position bias (of clicks)]\label{def:pml:ranking:position}
+The \emph{position bias}\index{position bias (of clicks)} of clicks is the dependence of an item's click rate on the position where it was shown, at equal relevance: users click high slots more because they look at them more. Clicks logged from a ranker carry it, so they measure the ranker's order as well as the items. It is not the position bias of a grader (Book~11, chapter~7), which favours an answer for the place it is presented in.
+\end{definition}
+
+\begin{definition}[Examination propensity]\label{def:pml:ranking:examination}
+Under the position-based click model, a user clicks an item only if they examine its slot and are attracted by it, independently: $P(\text{click at } k) = \theta_k \cdot P(\text{attracted})$. The \emph{examination propensity}\index{examination propensity} $\theta_k$ is the probability that the slot at position $k$ is examined, often reported relative to the first, $\theta_k/\theta_1$.
+\end{definition}
+
+\texttt{lab.recsim} is built on that model, with $\theta_k = 1/k$ and an attraction that rises with the customer's affinity for the item. To see the examination curve in data, show the same pages with their items in a random order: then every item is equally likely at every position, and the click rate by position is the curve times the mean attraction.
+
+\omcodes{code/production-ml/16-ranking/steps/s06_position.py}{5-5,83-95}{Grows from \cref{lst:pml:ranking:dcg}, not from the previous listing: import the simulator's click constants and examination curve, add the logged pages shown again in a random order and the curve the simulator applies, and replace the printing with the click rate by position three ways.}\label{lst:pml:ranking:position}
+
+\omoutput{code/production-ml/16-ranking/outputs/s06_position.txt}{Click rate at positions 1 to 10. Logged: 0.602, 0.300, 0.199 down to 0.059. Randomised: 0.591, 0.295, 0.203 down to 0.061. The simulator's truth: 0.593, 0.296, 0.198 down to 0.059. Relative to position 1, the randomised rates are 1, 0.499, 0.344 down to 0.104.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[width=10cm,height=6cm,xmin=0.5,xmax=10.5,ymin=0,ymax=0.65,grid=major,grid style={gray!20},
+  xlabel={position on the page},ylabel={click rate},xtick={1,2,3,4,5,6,7,8,9,10},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.97,0.97)},anchor=north east,draw=none},legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=position,y=logged,col sep=comma]{figdata/production-ml/16-ranking/position.csv};
+\addplot[omMeth,thick,mark=square*,mark size=1.6pt] table[x=position,y=randomised,col sep=comma]{figdata/production-ml/16-ranking/position.csv};
+\addplot[black,dashed] table[x=position,y=truth,col sep=comma]{figdata/production-ml/16-ranking/position.csv};
+\legend{logged in today's order,the same pages in a random order,examination times the mean attraction}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Click rate by position on the 20\,000 logged pages, in today's order and in a random order, against the simulator's examination curve $1/k$ times the mean attraction. The three nearly coincide: almost all of the fall from the first slot to the tenth is examination, not the items. Data: \cref{lst:pml:ranking:position} through \texttt{figures/fig\_ch16.py}.}\label{fig:pml:ranking:position}
+\end{omfigure}
+
+The randomised curve lies on the truth, and the logged curve barely above it (\cref{fig:pml:ranking:position}): today's order adds about one point to the first slot's click rate. Of the tenfold fall from the first slot to the tenth, nearly all is examination. A model that learns from these clicks learns mostly where the items were.
+
+\begin{failure}{wrong}{A ranker trained on logged clicks learns the old ranking}\label{brk:pml:ranking:biased}
+\textbf{Symptom.} The click model trained on the logged pages ranks worse than today's ranker: an nDCG at 10 of 0.6619 against 0.6674. The same model trained on the same pages shown in a random order reaches 0.7740. \textbf{Cause.} Today's ranker placed the items by their factorisation score, so in the log a high score means a high slot, and a high slot means clicks whatever the item. The model gives the factorisation score a coefficient of 5.667, against 0.264 when the position carries no information: it has learned the old ranking's positions through the feature that set them. \textbf{Fix.} Take the position out of the labels: estimate the examination curve, then weight each click by its inverse (\cref{sec:pml:ranking:ipw}).
+\end{failure}
+
+\omcode{code/production-ml/16-ranking/steps/s07_biased.py}{90}{96}{Grows from \cref{lst:pml:ranking:position}: replace the printing with the coefficients and nDCG of one click model trained on the logged pages and one on the randomised pages.}\label{lst:pml:ranking:biased}
+
+\omoutput{code/production-ml/16-ranking/outputs/s07_biased.txt}{Coefficients trained on logged clicks against randomised clicks: factorisation score 5.667 against 0.264, popularity 0.316 against $-0.119$, category share 0.799 against 0.485, log price 0.002 against $-0.062$, age $-0.121$ against $-0.382$, activity $-0.653$ against $-0.015$. nDCG at 10: 0.6619 trained on logged clicks, 0.7740 on randomised clicks.}
+
+The other coefficients moved too. Trained on randomised pages, the model gives weight to what makes an item attractive at a fixed position: the customer's category share, the item's age and price, all of which the factorisation score had stood in for. The randomised pages are what the shop cannot have every day: showing every customer a shuffled page costs clicks and purchases.
+
+\section{Correcting for it}\label{sec:pml:ranking:ipw}
+
+A small randomised experiment is enough to measure the curve. Joachims, Swaminathan and Schnabel swap the first result with the one at a position $k$ drawn at random; the click rate of the former first result at $k$, over its rate when left first, estimates $\theta_k/\theta_1$, because the item is the same and only its position changed.
+
+\omcodes{code/production-ml/16-ranking/steps/s08_swap.py}{91-109}{Grows from \cref{lst:pml:ranking:biased}: add a swap experiment on 20\,000 more requests, and replace the printing with the estimated examination curve against the simulator's.}\label{lst:pml:ranking:swap}
+
+\omoutput{code/production-ml/16-ranking/outputs/s08_swap.txt}{20\,000 requests, 1\,888 to 2\,072 at each position. Estimated examination relative to position 1: 1, 0.487, 0.343, 0.273, 0.217, 0.166, 0.159, 0.130, 0.109, 0.098. The truth: 1, 0.500, 0.333, 0.250, 0.200, 0.167, 0.143, 0.125, 0.111, 0.100.}
+
+The estimate is within 0.023 of the truth at every position. The experiment's cost is one perturbed slot per request, and only the requests where the swap moves the first item far down cost much; exercise~\ref{exo:pml:ranking:3} asks how few requests would do.
+
+\begin{definition}[Inverse propensity weighting]\label{def:pml:ranking:ipw}
+\emph{Inverse propensity weighting}\index{inverse propensity weighting} (IPW) corrects data collected under a known bias by weighting each observation by one over the probability that it was observed. For clicks, each click at position $k$ gets the weight $1/\theta_k$: an item clicked in a slot seen one time in ten stands for the ten clicks it would have had if always seen. It is an importance weight (Book~1, chapter~20), and its estimate of a sum over clicks is unbiased when every propensity is above zero and known.
+\end{definition}
+
+\omcodes{code/production-ml/16-ranking/steps/s09_ipw.py}{105-121}{Grows from \cref{lst:pml:ranking:swap}: keep the estimated curve, add a click model whose clicks are weighted by one over it, and replace the printing with the nDCG of three click models.}\label{lst:pml:ranking:ipw}
+
+\omoutput{code/production-ml/16-ranking/outputs/s09_ipw.txt}{nDCG at 10 on true utility: 0.6619 trained on logged clicks, 0.7514 on the same clicks weighted by the inverse propensities, 0.7740 on randomised clicks, 1 for the best order.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[width=10cm,height=6.2cm,xbar,bar width=7pt,xmin=0.6,xmax=0.8,ymin=0.4,ymax=7.6,grid=major,grid style={gray!20},
+  xlabel={nDCG at 10 on the simulator's true utility},ytick={1,2,3,4,5,6,7},y dir=reverse,
+  yticklabels={random order,today's ranker,pointwise on logged clicks,pairwise on logged clicks,LambdaMART on logged clicks,pointwise with IPW,pointwise on randomised clicks},
+  tick label style={font=\small},label style={font=\small},
+  nodes near coords={\pgfmathprintnumber[fixed,precision=3]{\pgfplotspointmeta}},point meta=x,
+  every node near coord/.style={font=\scriptsize,anchor=west}]
+\addplot[fill=omMeth,draw=none] table[x=ndcg,y=index,col sep=comma]{figdata/production-ml/16-ranking/ndcg.csv};
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{nDCG at 10 of the chapter's rankers on the 5\,000 test requests, with the simulator's true utility as the gain (the best order scores 1). The three losses trained on logged clicks sit within three points of today's ranker; weighting the clicks by the inverse examination gains nine points, close to a model trained on pages shown in random order. Data: the captured outputs of \cref{lst:pml:ranking:dcg,lst:pml:ranking:lambdamart,lst:pml:ranking:ipw}, through \texttt{figures/fig\_ch16.py}.}\label{fig:pml:ranking:ndcg}
+\end{omfigure}
+
+The bars of \cref{fig:pml:ranking:ndcg} put the chapter so far in one place. The weights recover four fifths of the distance between the biased model and the model trained on randomised pages, from the same logged clicks and 20\,000 perturbed requests. They do not recover all of it: the unclicked slots keep a weight of 1, and an unclicked item in a slot nobody looked at still counts as a negative. The weights are exact for an estimate that sums over clicks, as below; for a logistic regression they are an approximation, and exercise~\ref{exo:pml:ranking:4} finds that a curve steeper than the true one serves this learner better.
+
+The same weights evaluate a new ranker offline: the clicks it would get on the logged pages are the logged clicks, each multiplied by the examination of the position the new ranker would give the item over that of the position it was logged at. The estimate is unbiased; its variance is the price. To see the price, log the pages 30 deep, as an infinite scroll would, where the examination falls as $1/k^{1.5}$ and the 30th slot is seen once in 164 times.
+
+\omcodes{code/production-ml/16-ranking/steps/s10_ipw_variance.py}{116-150}{Grows from \cref{lst:pml:ranking:ipw}: add pages logged 30 deep, the ratio of examinations between the new and the logged position, and replace the printing with the estimate's bias, spread and error on 300 resamples of 200 and 2\,000 pages, for five clips.}\label{lst:pml:ranking:variance}
+
+\omoutput{code/production-ml/16-ranking/outputs/s10_ipw_variance.txt}{The new ranker gets 1.2736 true clicks per page; the largest weight on a logged click is 96.2. On 200 pages: unclipped, bias 0.0103, spread 0.1431, error 0.1435, the largest click 6.3\,\% of the estimate; clipped at 10, bias $-0.0263$, spread 0.1008, error 0.1042; clipped at 1, bias $-0.3289$, error 0.3339. On 2\,000 pages: unclipped error 0.0504; clipped at 30, 0.0416; at 10, 0.0433.}
+
+\begin{failure}{wrong}{Unclipped weights let a few deep clicks decide}\label{brk:pml:ranking:unclipped}
+\textbf{Symptom.} On 200 logged pages, the unbiased estimate of the new ranker's clicks per page is off by 0.14 on average, 11\,\% of the value, and changes by that much from one sample of pages to the next. In each sample a single click carries 6.3\,\% of the estimate. \textbf{Cause.} A click logged at position 21 and moved to the top gets a weight of $21^{1.5} = 96$, the largest in the log: the deep clicks are rare, and each stands for many. The bias is near zero, but the variance is set by the largest weights. \textbf{Fix.} Cap the weights. A clip of 10 cuts the error to 0.104 at 200 pages by accepting a bias of $-0.026$. The best clip grows with the data: at 2\,000 pages it is 30.
+\end{failure}
+
+The clip trades bias for variance, as Joachims et~al.\ say of their own, and no clip is right for every amount of data: with ten times the pages, the spread falls by a factor of about three and the bias stays, so a looser clip wins. The weekend problem derives both terms.
+
+\begin{paperfile}{Joachims, Swaminathan and Schnabel, 2017, Unbiased Learning-to-Rank with Biased Feedback}\label{pap:pml:ranking:joachims}
+\sfield{The problem} ``\omterm{def:pml:ranking:position}{Position bias} in search rankings strongly influences how many clicks a result receives'', so a ranker learned from clicks learns the old ranking as well as the relevance.
+\sfield{The key idea} Treat the ranking as an intervention and the clicks as its observed outcomes, and weight each click by one over the propensity of its position being examined. The weighted sum is an unbiased estimate of the ranking measure on the true relevances, and it can be minimised: the paper's Propensity-Weighted Ranking SVM.
+\sfield{The derivation} Under the position-based model, a relevant item at rank $r$ is clicked with probability $p_r$, its examination. Its click divided by $p_r$ has expectation 1, so the propensity-weighted count of clicked items equals, in expectation, the count of relevant items, whatever ranker logged them. The propensities come from an intervention: ``swap the result at rank $k$ with the result at rank $r$''; the click rates after the swap ``are proportional to the parameters $p_r$''.
+\sfield{What actually mattered} The swap experiment, which made the propensities measurable on a live engine: the top result swapped with one at a rank drawn uniformly from 1 to 21, for 7 days, with the smallest estimated propensity about 0.12. And ``propensity clipping'', which caps small propensities ``to trade bias for variance''. On the live engine the method ``substantially improves retrieval performance'' over a ranker trained on naive clicks.
+\sfield{What superseded it} The estimator stayed; what moved was the propensity model. The position-based model assumes a slot is examined whatever is above it, and estimating the propensities without perturbing any page needs a click model fitted jointly with the relevance; exercise~\ref{exo:pml:ranking:8} tries that on the logged pages and shows what it needs.
+\sfield{A small reproduction} \Cref{lst:pml:ranking:swap,lst:pml:ranking:ipw,lst:pml:ranking:variance}: the swap experiment, the weighted click model, and the clipped estimator on pages 30 deep, with the simulator's curve $1/k^{\eta}$, the family the paper simulates with.
+\end{paperfile}
+
+\section{Several objectives}\label{sec:pml:ranking:objectives}
+
+The shop does not sell clicks. A click that ends in a purchase is worth something, and a purchase that comes back the next week costs postage both ways. The simulator records the returns, with a return rate per item that its features do not reveal.
+
+\begin{definition}[Multi-objective ranking]\label{def:pml:ranking:multi}
+\emph{Multi-objective ranking}\index{multi-objective ranking} orders a list by a combination of several predicted outcomes, one model or head per outcome, such as click, purchase and return. The combination is usually a weighted sum of scores or log-probabilities; each setting of the weights gives a different page, and the settings trace a frontier of outcomes on which one cannot gain on one outcome without losing on another. Choosing a point on it is a business decision, not a modelling one.
+\end{definition}
+
+The purchase head is the click model's twin, trained on the purchases with the same inverse propensity weights: a purchase needs a click, so it carries the click's \omterm{def:pml:ranking:position}{position bias}. The return head is a rate per item, counted from the logged purchases and shrunk towards the shop's mean, so that an item bought twice and returned twice does not get a rate of 1.
+
+\omcodes{code/production-ml/16-ranking/steps/s11_objectives.py}{116-134}{Grows from \cref{lst:pml:ranking:ipw}, not from the previous listing: add a weighted purchase model and a shrunk return rate per item, and replace the printing with the clicks, purchases and returns of six pages, one ranked by clicks and five by purchases less a weight times the return rate.}\label{lst:pml:ranking:objectives}
+
+\omoutput{code/production-ml/16-ranking/outputs/s11_objectives.txt}{The log has 10\,645 purchases, 1\,245 of them returned (11.7\,\%). Per 100 pages: ranked by clicks, 187.2 clicks, 61.5 purchases and 6.4 returns, 10.3\,\% of purchases; by purchases with return weight 0, 191.4, 64.3, 6.9 (10.7\,\%); weight 2, 190.6, 64.3, 4.5 (7.0\,\%); weight 5, 189.0, 63.3, 3.8 (6.0\,\%); weight 10, 184.5, 60.5, 2.9 (4.8\,\%); weight 20, 178.7, 55.6, 2.4 (4.3\,\%).}
+
+\begin{failure}{wrong}{Clicks alone fill the page with returns}\label{brk:pml:ranking:objective}
+\textbf{Symptom.} The page ranked by the click model alone sends back 6.4 items per 100 pages, 10.3\,\% of what it sells. A page ranked by expected purchases less five times the return rate gets more clicks (189.0 against 187.2), more purchases (63.3 against 61.5) and 41\,\% fewer returns. \textbf{Cause.} The click model was never told about returns. Nothing in a click distinguishes an item that will be kept from one that will come back: in this shop an item's return rate is drawn on its own, and only the logged returns reveal it. \textbf{Fix.} Predict each outcome the shop cares about, with its own head and its own labels, and rank by a weighted combination; then choose the weights on the frontier, with the cost of a return in hand.
+\end{failure}
+
+The purchase head beats the click head even on clicks. A purchase needs a click and then a second draw that rises with the same affinity, so it is the sharper label of the customer's taste; exercise~\ref{exo:pml:ranking:2} finds the same with \omterm{def:pml:ranking:lambdamart}{LambdaMART}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[width=10cm,height=6cm,xmin=1.5,xmax=7.5,ymin=48,ymax=67,grid=major,grid style={gray!20},
+  xlabel={returns per 100 pages},ylabel={purchases per 100 pages},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.97,0.03)},anchor=south east,draw=none},legend cell align=left]
+\addplot[omMeth,thick,mark=*,mark size=1.6pt,
+  nodes near coords={\pgfmathprintnumber[fixed,precision=0]{\pgfplotspointmeta}},
+  point meta=explicit,every node near coord/.style={font=\tiny,anchor=south east}]
+  table[x=returns,y=purchases,meta=weight,col sep=comma]{figdata/production-ml/16-ranking/frontier.csv};
+\addplot[omDef,only marks,mark=triangle*,mark size=3pt] table[x=returns,y=purchases,col sep=comma]{figdata/production-ml/16-ranking/clicks_only.csv};
+\legend{purchases less a weight times the return rate,clicks only}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Purchases against returns per 100 test pages, as the weight on the return rate goes from 0 to 50 (the labels), and for the page ranked by clicks alone. The click page lies inside the frontier: every return weight from 1 to 7 beats it on both axes. Past a weight of 5, each return saved costs three purchases or more. Data: \cref{lst:pml:ranking:objectives} through \texttt{figures/fig\_ch16.py}.}\label{fig:pml:ranking:frontier}
+\end{omfigure}
+
+The first points of the frontier are free (\cref{fig:pml:ranking:frontier}): from weight 0 to weight 2, the returns fall by a third and the purchases do not move, because many candidates are nearly tied on purchase probability and the return rate breaks the ties. Further on, the shop pays: from weight 10 to weight 20, half a return saved per 100 pages costs five purchases. Where to stop depends on what a return costs against what a sale earns, which the simulator does not know and the shop must.
+
+\section{Comparing two rankers online}\label{sec:pml:ranking:interleave}
+
+Offline, the simulator's truth said which ranker is better. Online there is no truth, only customers, and chapter~22 builds the A/B test that compares two rankers on separate groups of them. For rankers there is a second design.
+
+\begin{definition}[Interleaving]\label{def:pml:ranking:interleaving}
+\emph{Interleaving}\index{interleaving} compares two rankers on the same request by merging their lists into one page and crediting each click to the ranker that contributed the clicked item. In \emph{team-draft} interleaving, the two rankers take turns, a coin deciding who picks first when they have picked equally often, each adding its best item not yet on the page. The ranker credited with more clicks wins the session; the comparison is the share of sessions each wins.
+\end{definition}
+
+The case for \omterm{def:pml:ranking:interleaving}{interleaving} is its efficiency: each customer judges both rankers at once, so the differences between customers, which an A/B test must average away, cancel. Chapelle et~al.'s large-scale study of interleaved search evaluation set out to estimate that efficiency. Here it is measured on the simulator, between the weighted and the naive click models.
+
+\omcodes{code/production-ml/16-ranking/steps/s12_interleave.py}{116-131}{Grows from \cref{lst:pml:ranking:ipw}, not from the previous listing: add team-draft \omterm{def:pml:ranking:interleaving}{interleaving} and the number of sessions a test needs to detect a mean difference.}\label{lst:pml:ranking:teamdraft}
+\omcodes{code/production-ml/16-ranking/steps/s12_interleave.py}{134-160}{The same file, continued: add 40\,000 fresh requests ranked by the weighted and the naive click models, and replace the printing with an interleaved comparison of the two against two A/B tests.}\label{lst:pml:ranking:interleave}
+
+\omoutput{code/production-ml/16-ranking/outputs/s12_interleave.txt}{40\,000 sessions interleaved: the weighted model wins 35.4\,\%, the naive model 29.3\,\%, and 35.3\,\% are ties; 1\,350 sessions are needed. A/B on clicks per page: 1.857 against 1.728, 1\,206 sessions per arm, 2\,413 in all. A/B on purchases per page: 0.604 against 0.525, 1\,493 per arm, 2\,985 in all.}
+
+\omterm{def:pml:ranking:interleaving}{Interleaving} needs 1\,350 sessions to see the difference, the A/B test on clicks 2\,413: \omterm{def:pml:ranking:interleaving}{interleaving} is 1.8 times as efficient here, though a third of its sessions are ties. Every simulated customer clicks a slot with the chance the affinities give, so the differences between customers are only those of taste; real customers also differ in how much they click at all, and some never do. Exercise~\ref{exo:pml:ranking:6} gives the simulated customers their own click rates, and the advantage grows to 2.7. The number of sessions a test needs is itself an estimate, from the variance and the difference measured on a sample, which is why the step draws 40\,000 fresh requests instead of reusing the test set's 5\,000. \omterm{def:pml:ranking:interleaving}{Interleaving} answers only which ranker is preferred, not by how much purchases or returns would move; an A/B test still has to measure that before the launch.
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:ranking:1}
+\texttt{exercises/gain\_form.py} grades the true utility from 0 to 4 by quintiles and scores five orders with three gains: the utility, the grade, and $2^{\text{grade}} - 1$. Does any gain change which order is better? What does the exponential gain change, and when would a shop want it?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:ranking:2}
+\texttt{exercises/lambdamart\_labels.py} trains \omterm{def:pml:ranking:lambdamart}{LambdaMART} on the logged clicks and on the logged purchases, with the \omterm{def:pml:ranking:lambdamart}{lambdas} truncated to the top 3 or to the whole page. Which label ranks better on true utility, and why, given how the simulator draws a purchase? Why does the truncation change so little here?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:ranking:3}
+\texttt{exercises/swap\_size.py} reruns the swap experiment on 1\,000 to 20\,000 requests. How does the error of the estimated curve shrink, and does the weighted model's nDCG follow it? How many requests would you perturb in a shop that serves a million a day?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ranking:4}
+\texttt{exercises/wrong\_eta.py} weights the clicks with the curve $1/k^{\eta}$ for $\eta$ from 0 to 2, where the simulator's is 1. Which $\eta$ ranks best on true utility? Explain why the true curve is not the best one for a weighted logistic regression, when it is exactly right for the offline estimate of \cref{lst:pml:ranking:variance}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ranking:5}
+\texttt{exercises/position\_feature.py} trains the click model with the logged position as nine extra features, and ranks with every candidate placed at position 1. Compare its nDCG with the naive and the weighted models and its factorisation coefficient with theirs. What does the position feature assume about how position and attraction combine, and what does it need that weighting does not?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ranking:6}
+\texttt{exercises/heavy\_users.py} thins each simulated customer's clicks at a rate of their own, all equal or drawn from Beta distributions of mean 0.5, and recomputes the sessions an interleaved test and an A/B test need. How does the advantage of \omterm{def:pml:ranking:interleaving}{interleaving} move as the customers differ more, and why? Why does thinning every customer's clicks by half cost \omterm{def:pml:ranking:interleaving}{interleaving} more than it costs the A/B test?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:ranking:7}
+\texttt{exercises/lambda\_weights.py} turns the RankNet of \cref{lst:pml:ranking:pairwise} into LambdaRank by weighting each pair's loss by the change in nDCG that swapping it would cause under the current scores. Check the weight's formula for binary gains, compare the nDCG with RankNet's, and explain why the weights gain so little on pages of ten with one or two clicks. On what kind of list would they matter?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:ranking:8}
+\texttt{exercises/pbm\_fit.py} fits the position-based model to the logged clicks alone, $P(\text{click at } k) = \theta_k\,\sigma(w^\top x + b)$, by maximum likelihood, with no randomised request. Compare the fitted $\theta$ with the swap experiment's and the simulator's, and the fitted attraction as a ranker with the weighted model. The fit works here; what about the simulator makes it work, and what would break it in a real shop? What does the swap experiment need that this fit does not, and the other way round?
+\end{exercise}
+
+\section{Problem: Unbiasing the page}
+
+\begin{problem}[{Weekend problem --- Unbiasing the page}]\label{pb:pml:ranking:1}
+Pages logged 30 deep, as an infinite scroll would log them, hold clicks from slots seen once in 164 times. This problem derives the inverse propensity estimator from the examination curve, finds its variance and the effect of a clip on it, and then asks the same question of a ranker trained on the weighted clicks, with a different answer. \texttt{exercises/unbiasing.py} prints the numbers used below; the offline estimates are those of \cref{lst:pml:ranking:variance}.
+
+\medskip\noindent\textbf{Part I --- The estimator.}
+\begin{enumerate}
+\item Under the position-based model, an item of attraction $a$ shown at position $k$ is clicked with probability $\theta_k a$. Show that $c_k/\theta_k$, the click divided by the examination, has expectation $a$ whatever the position.
+\item \texttt{unbiasing.py} prints the click rate and the weighted click rate at positions 1, 5, 10, 20 and 30 of the deep pages. The weighted rate is flat to position 10 and falls after it. Explain both, with what today's ranker puts in the deep slots.
+\item A new ranker moves each candidate from its logged position $k$ to a position $k'$, and only $k' \le 10$ is shown. Show that $\sum_k c_k\,\theta_{k'}/\theta_k$ is an unbiased estimate of the new ranker's clicks on the page, and check it against the bias of the unclipped estimate in \cref{lst:pml:ranking:variance}, given its spread over 300 resamples.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The variance.}
+\begin{enumerate}[resume]
+\item Find the largest ratio $\theta_{k'}/\theta_k$ a click can get on these pages, and the position it was logged at, and match the 96.2 of \cref{lst:pml:ranking:variance}.
+\item Capping each ratio at $M$ lowers the estimate by $\sum_k c_k (r_k - M)^+$. Show that the bias is never positive and that the variance cannot grow. Check that the error squared is the bias squared plus the spread squared for the 200-page row clipped at 10.
+\item The spread falls as one over the square root of the number of pages and the bias does not move. Check both between 200 and 2\,000 pages, and predict the error of the unclipped and the 30-clipped estimates on all 20\,000 pages. Which clip would you choose there?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The training.}
+\begin{enumerate}[resume]
+\item \texttt{unbiasing.py} trains the weighted click model on the deep pages with clips from none to 1. Read the number of clicks each clip caps and the share of the weight held by the largest 1\,\% of clicks. Which positions does a clip of 100 cap?
+\item Read the nDCG at 10 on true utility for each clip, on all 20\,000 pages and on five samples of 1\,000. Which clip trains the best ranker, and does the answer change with the smaller samples?
+\item Explain the difference between Part~II's answer and this one. Consider in which direction the clip's bias pushes a trained ranker, and how many parameters the clicks' variance is spread over.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item The 10-slot pages of \cref{lst:pml:ranking:ipw} trained a weighted model of nDCG 0.7514; the 30-slot pages, unclipped, 0.7654. Where does the gain come from?
+\item A team proposes one clip, tuned once, for both its \omterm{def:pml:what-changes-in-production:offline}{offline evaluation} and its training. What do you tell them?
+\item State \emph{the clipping asymmetry} as a result: what a clip does to the bias and the variance of an inverse propensity estimate, how the best clip moves with the amount of data, and why the clip that helps to evaluate a ranker can hurt the training of one.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:ranking:1}
+Why are logged clicks a biased label for training a ranker, and how would you measure the bias in production?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ranking:2}
+Define nDCG at $k$. Why judge a ranker by it rather than by the AUC of its click predictions?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:pml:ranking:3}
+Explain \omterm{def:pml:ranking:lambdamart}{LambdaMART}: what is a \omterm{def:pml:ranking:lambdamart}{lambda}, and why can it optimise a measure that has no gradient?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ranking:4}
+The recommender was tuned for click-through rate, and returns have risen since. What do you change, and how do you choose the trade-off?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ranking:5}
+When would you compare two rankers by \omterm{def:pml:ranking:interleaving}{interleaving}, and when by an A/B test?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:pml:ranking:6}
+Show that \omterm{def:pml:ranking:ipw}{inverse propensity weighting} of clicks is unbiased under the position-based model. What goes wrong when some propensities are small, and what are the fixes?
+\end{interviewq}
+
+\begin{omsources}
+\item C.~J.~C.~Burges, ``From RankNet to LambdaRank to LambdaMART: An Overview'', Microsoft Research Technical Report MSR-TR-2010-82, June 2010; text read at \texttt{www.microsoft.com/\allowbreak en-us/\allowbreak research/\allowbreak wp-content/\allowbreak uploads/\allowbreak 2016/\allowbreak 02/\allowbreak MSR-TR-\allowbreak 2010-82.pdf}, accessed 2026-11-15.
+\item T.~Joachims, A.~Swaminathan and T.~Schnabel, ``Unbiased Learning-to-Rank with Biased Feedback'', Proceedings of the Tenth ACM International Conference on Web Search and Data Mining (WSDM '17), pp.~781--789; text read at \texttt{arxiv.org/\allowbreak abs/\allowbreak 1608.04468}, metadata at \texttt{api.crossref.org/\allowbreak works/\allowbreak 10.1145/\allowbreak 3018661.3018699}, accessed 2026-11-15.
+\item K.~Järvelin and J.~Kekäläinen, ``Cumulated Gain-Based Evaluation of IR Techniques'', ACM Transactions on Information Systems 20(4), pp.~422--446, 2002, the origin of discounted cumulative gain; metadata at \texttt{api.crossref.org/\allowbreak works/\allowbreak 10.1145/\allowbreak 582415.582418}, accessed 2026-11-15.
+\item O.~Chapelle, T.~Joachims, F.~Radlinski and Y.~Yue, ``Large-Scale Validation and Analysis of Interleaved Search Evaluation'', ACM Transactions on Information Systems 30(1), pp.~1--41, 2012; abstract and metadata at \texttt{api.crossref.org/\allowbreak works/\allowbreak 10.1145/\allowbreak 2094072.2094078}, accessed 2026-11-15.
+\item LightGBM documentation, Parameters: the \texttt{lambdarank} objective, \texttt{lambdarank\_truncation\_level} and \texttt{label\_gain}; read at \texttt{lightgbm.readthedocs.io/\allowbreak en/\allowbreak stable/\allowbreak Parameters.html}, accessed 2026-11-15.
+\end{omsources}

@@ -233,3 +233,46 @@ So **BASE beats back-off by 0.05 nats, and SMALL loses to the 3-gram mixture by 
 - **`load_language` is aligned by paragraph,** not only by chapter, since the editions turned out to agree block for block in most chapters. Chapters that disagree are left out.
 - **`load_corpus("sample")`** and `load_text("sample")`, `load_text("code")` are added. `load_documents` takes `split=`.
 - **The mask is a non-persistent buffer,** unlike frozen `lab/model.py`, so that `state_dict` holds weights only.
+
+## Frozen by Books 11 and 16–18 (2026-11-13/14)
+
+Signatures, data formats and an example call for each module are in its owner's `sources/<slug>/LAB_INTERFACE.md`, under its `FROZEN` heading. Read that file before calling a module.
+
+| Owner | Modules |
+|---|---|
+| Book 11 (`sources/evaluation/LAB_INTERFACE.md`) | `lab/evalstats.py`, `lab/harness.py`, `lab/agentsuite.py` |
+| Book 16 (`sources/agents/LAB_INTERFACE.md`) | `lab/tools.py`, `lab/agent.py`, `lab/sandbox.py`, `lab/toyrepo.py`, `lab/llm.py`, `lab/websim.py`, `lab/agentkit.py`, `lab/context.py`, `lab/rag.py`, `lab/memory.py`, `lab/coder.py`, `lab/desktop.py`, `lab/mcp_lite.py` |
+| Book 17 (`sources/alignment/LAB_INTERFACE.md`) | `lab/interp.py`, `lab/directions.py`, `lab/monitor.py`, `lab/refuser.py`, `lab/backdoor.py`, `lab/sae.py`, `lab/transcoder.py` |
+| Book 18 (`sources/safeguards/LAB_INTERFACE.md`) | `lab/guarded.py`, `lab/safety_classifiers.py`, `lab/attacks.py`, `lab/abuse.py`, `lab/dp.py`, `lab/injection.py`, `lab/poisoning.py`, `lab/privacy_attacks.py`, `lab/redteam.py` |
+
+Known defects in these frozen modules, to be fixed only after the run: `lab/harness.py`'s cache key leaves out the batch size; `lab/sandbox.py` has a time-of-check to time-of-use race; `lab/evalstats.py`'s clustered normal intervals can leave [0, 1]; `lab/memory.py`'s `embed` collides at dimension 512.
+
+## Reserved at the sync of Books 12–15 and 20 (2026-11-14)
+
+These names are reserved now, before their files exist, so that no step or exercise file takes them. Each owner writes the interface into `sources/<slug>/LAB_INTERFACE.md` under `FROZEN <date> <time>: lab/<name>.py`.
+
+| Owner | When | Modules |
+|---|---|---|
+| Book 12 | lab stint, first group, before ch. 1 | `lab/diffusion.py`, `lab/flowmatch.py`, `lab/denoisers.py`, `lab/gentrain.py`, `lab/vae.py` |
+| Book 12 | lab stint, second group | `lab/toy2d.py`, `lab/genmetrics.py`, `lab/scenes.py` (32×32 captioned scenes) |
+| Book 12 | with ch. 6 and 17 | `lab/genzoo.py`, `lab/maskdiff.py` |
+| Book 13 | lab stint, before ch. 1 | `lab/audio.py`, `lab/speech.py`, `lab/clips.py` |
+| Book 13 | with their chapters | `lab/scene_qa.py`, `lab/videogen.py`, `lab/vocoder.py`, `lab/asr.py`, `lab/tts.py`, `lab/codec.py`, `lab/vit.py`, `lab/clip_small.py`, `lab/vlm.py` |
+| Book 14 | with their chapters | `lab/camera.py`, `lab/detscenes.py` (64×64 scenes with boxes, masks, depth and tracked clips; renamed from `scenes.py`), `lab/detection.py`, `lab/arm.py`, `lab/arm_contact.py`, `lab/molgraphs.py` |
+| Book 15 | with their chapters | `lab/shopworld.py`, `lab/featurestore.py`, `lab/shopservice.py`, `lab/driftdetect.py`, `lab/recsim.py`, `lab/rankmetrics.py`, `lab/expsim.py`, `lab/forecasting.py` (not `forecast`, which Book 18 ch. 13 uses for an exercise file) |
+| Book 20 | none | its scripts are `code/interviews-1/NN-*/python/iv_*.py` |
+
+## Frozen by Books 12–15 (2026-11-14/16)
+
+Signatures, data formats and an example call for each module are in its owner's `sources/<slug>/LAB_INTERFACE.md`. Read that file before calling a module.
+
+| Owner | Modules |
+|---|---|
+| Book 12 (`sources/generative-images/LAB_INTERFACE.md`) | `lab/diffusion.py`, `lab/flowmatch.py`, `lab/denoisers.py`, `lab/gentrain.py`, `lab/vae.py`, `lab/toy2d.py`, `lab/genmetrics.py`, `lab/scenes.py`, `lab/genzoo.py`, `lab/maskdiff.py` |
+| Book 13 (`sources/generative-media/LAB_INTERFACE.md`) | `lab/audio.py`, `lab/speech.py`, `lab/clips.py`, `lab/stepruns.py`, `lab/videogen.py`, `lab/spacetime.py`, `lab/longvideo.py`, `lab/videometrics.py`, `lab/vocoder.py`, `lab/codec.py`, `lab/vit.py`, `lab/scene_qa.py`, `lab/clip_small.py`, `lab/vlm.py`, and `lab/asr.py` and `lab/tts.py` (these two have no LAB_INTERFACE entry: their module docstrings are the interface) |
+| Book 14 (`sources/vision-robotics-science/LAB_INTERFACE.md`) | `lab/camera.py`, `lab/detscenes.py`, `lab/detection.py`, `lab/arm.py`, `lab/arm_contact.py`, `lab/molgraphs.py` |
+| Book 15 (`sources/production-ml/LAB_INTERFACE.md`) | `lab/shopworld.py`, `lab/featurestore.py`, `lab/shopservice.py`, `lab/driftdetect.py`, `lab/recsim.py`, `lab/rankmetrics.py`, `lab/expsim.py`, `lab/forecasting.py` |
+
+Known defects, to be fixed only after the run:
+- `lab/stepruns.py` fingerprints only the code from `def train(` down to its mark. A helper defined above `train` can change without a retrain, and one defined below the mark raises a NameError in the worker. Its import regex does not read `from lab import x as y`, so such a module is left out of the cache key (Book 13).
+- `lab/shopworld.py`: 95 good orders have a negative account or card age (down to −0.903 days), because `_genuine` makes a user eligible from the start of their sign-up day. Book 15 ch. 4 teaches it as a finding (Book 15).

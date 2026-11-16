@@ -1,0 +1,262 @@
+\chapter{Project: From Points to Small Images}\label{ch:gi:project-from-points-to-small-images}
+
+One diffusion codebase, written once for points in the plane, trains on $28 \times 28$ clothing images when its network and its data change and nothing else does. Copy \cref{ch:gi:denoising-diffusion}'s schedule into it at 100 steps instead of 1\,000, and the training loss ends lower than with the right schedule, 0.155 against 0.229, while every sample comes out a grey box that a classifier calls a bag. That bug is loud. Its quiet cousin, a schedule whose last step keeps a \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} of 0.01, draws clothes that look like the fixed model's and are 0.032 too bright on average, 11\,\% of the mean pixel, which no one would see by eye. A test that runs before training, the divergence between what the last step keeps of real images and the noise the sampler starts from, catches both in a second.
+
+This project generalises the diffusion code of \cref{ch:gi:denoising-diffusion} to any tensor shape on \texttt{lab.diffusion}, \texttt{lab.denoisers} and \texttt{lab.gentrain}, checks it on the ring, trains a small U-Net on Fashion-MNIST, plants a schedule bug and finds it three ways, then swaps the objective for \omterm{def:gi:flow-matching:fm}{flow matching} with one switch. The acceptance test is written first, and at this size no model passes all of it; the last section says which line fails and why.
+
+\section{The goal and the acceptance test}\label{sec:gi:project-from-points-to-small-images:goal}
+
+The goal is one diffusion codebase that trains on any tensor shape, checked on the ring of \cref{ch:gi:denoising-diffusion} and then run on Fashion-MNIST, with a test written before any training that says whether the result is right. The test has four lines. The schedule's last step must leave almost no signal: its \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} at most $10^{-3}$, a limit the weekend problem comes back to. The same code, run on the ring, must cover all eight modes. And 1\,000 image samples must match held-out test images in two ways a glance cannot judge: the mean pixel value within 0.01, on a scale from 0 to 1, and the share of each of the ten classes, as \cref{ch:gi:project-a-vae-on-small-images}'s classifier \texttt{lab.genzoo.fashion\_classifier} reads them, within a total gap of 0.08, half the sum of the ten absolute differences.
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s01_acceptance.py}{1}{26}{The four limits, the class shares, and the four measures; the \omterm{def:gi:project-from-points-to-small-images:terminal}{terminal signal-to-noise ratio} enters as a number, so a model without a schedule can be judged too. A new file.}\label{lst:gi:project-from-points-to-small-images:limits}
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s01_acceptance.py}{29}{44}{The verdict, and the test run on real data and on a broken candidate. Continues \cref{lst:gi:project-from-points-to-small-images:limits}.}\label{lst:gi:project-from-points-to-small-images:acceptance}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s01_acceptance.txt}{Real data passes every line; a ten-step schedule, a shrunken ring and uniform noise fail every line.}
+
+The limits come from real data. One thousand test images differ from 9\,000 others by 0.0038 in mean pixel and 0.044 in class shares, so the limits, 0.01 and 0.08, sit about twice as far out: a model that passes is as close to the test set as a second sample of it, within a factor of two. The broken candidate fails each line for its own reason. Its schedule, \cref{ch:gi:denoising-diffusion}'s linear betas squeezed into 10 steps, ends with a \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} of 9.4; its ring, shrunk to half its radius, has no point on a cluster; its images are uniform noise, 0.213 too bright and spread over the classes at random.
+
+\section{Stage 1: a codebase for any shape}\label{sec:gi:project-from-points-to-small-images:codebase}
+
+A \omterm{def:gi:denoising-diffusion:forward}{diffusion model} has five parts: data, a schedule, a network, a loss and a sampler. Only two of them know the shape of the data: the data, and the network. The schedule is a list of numbers indexed by the step; the loss of \texttt{lab.diffusion} averages over every axis after the first; the samplers draw noise of whatever shape they are given. So one loop serves points and images, if the network and the data are its arguments (\cref{fig:gi:project-from-points-to-small-images:parts}).
+
+\begin{omfigure}
+\begin{tikzpicture}[box/.style={draw,rounded corners=2pt,minimum height=0.8cm,minimum width=2.2cm,inner sep=4pt,font=\small,align=center},
+  same/.style={box,fill=omDef!8},change/.style={box,fill=omThm!8,draw=omThm},arr/.style={-{Stealth[length=2mm]},thick}]
+\node[change] (data) {data\\[1pt]\scriptsize ring $\to$ images};
+\node[same,right=0.6cm of data] (sched) {schedule\\[1pt]\scriptsize $\beta_1, \dots, \beta_T$};
+\node[change,right=0.6cm of sched] (net) {network\\[1pt]\scriptsize MLP $\to$ U-Net};
+\node[same,right=0.6cm of net] (loss) {loss\\[1pt]\scriptsize noise or velocity};
+\node[same,below=0.9cm of sched] (train) {\texttt{train\_steps}\\[1pt]\scriptsize EMA, cache};
+\node[same,below=0.9cm of net] (sampler) {sampler\\[1pt]\scriptsize DDPM or Euler};
+\node[box,right=0.6cm of sampler,text width=2.6cm] (test) {acceptance test\\[1pt]\scriptsize four lines};
+\draw[arr] (data) -- (train); \draw[arr] (sched) -- (train); \draw[arr] (net) -- (train); \draw[arr] (loss) -- (train);
+\draw[arr] (train) -- (sampler); \draw[arr] (sampler) -- (test);
+\draw[arr,dashed] (sched.south east) -- (sampler.north west);
+\end{tikzpicture}
+
+\omcaption{The codebase's parts. Red boxes change from points to images; blue boxes do not. The schedule feeds both training and sampling (dashed), which is where this chapter's bug lives: a schedule is a list of numbers, and nothing in its type says how many steps it was built for.}\label{fig:gi:project-from-points-to-small-images:parts}
+\end{omfigure}
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s02_shapes.py}{1}{34}{The switch between a \omterm{def:gi:denoising-diffusion:forward}{diffusion model} and a flow, and a sampler that runs either from given noise, 250 samples at a time. A new file.}\label{lst:gi:project-from-points-to-small-images:switch}
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s02_shapes.py}{36}{57}{One cached training run for any shape, and its samples, drawn once from fixed noise and cached beside the weights. Continues \cref{lst:gi:project-from-points-to-small-images:switch}.}\label{lst:gi:project-from-points-to-small-images:run}
+
+The cache key holds everything that changes the weights: the network's description, the kind of model, the target, every beta of the schedule, the shape and the training settings. The samples are drawn from the same noise for every run, so two models can be compared image by image (\cref{fig:gi:project-from-points-to-small-images:samples}). Training uses \texttt{lab.gentrain.train\_steps}: AdamW, gradients clipped at norm 1, and an exponential moving average of the weights with decay 0.999, which is what is sampled from. Two choices are not \cref{ch:gi:denoising-diffusion}'s defaults. The network predicts $v$, not the noise: \cref{exo:gi:project-from-points-to-small-images:4} shows why a noise predictor must be almost exact near the end of a schedule whose last step keeps almost nothing, while a $v$ predictor need not. And the diffusion sampler is DDPM, every step with fresh noise, which \cref{ch:gi:samplers} found the most forgiving of a network's errors.
+
+\section{Stage 2: points again}\label{sec:gi:project-from-points-to-small-images:points}
+
+Before images, the old problem: the ring of eight Gaussians, \cref{ch:gi:denoising-diffusion}'s linear schedule with $T = 1\,000$, and \cref{ch:gi:denoising-diffusion}'s sizes, 4\,000 batches of 512 at a learning \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} of $10^{-3}$. The network is \texttt{lab.denoisers.MLPDenoiser} instead of the chapter's own.
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s03_points.py}{1}{33}{The ring through the general loop: the data as a function of the batch size and a \omterm{def:gi:generative-adversarial-networks:gan}{generator}, a two-dimensional shape, and 4\,000 samples. A new file.}\label{lst:gi:project-from-points-to-small-images:points}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s03_points.txt}{Eight of eight modes; 84\,\% of the points on a cluster.}
+
+All eight modes are covered, in counts from 391 to 455, and 84\,\% of the points sit on a cluster. \Cref{ch:gi:denoising-diffusion}'s own network, trained on $v$, put 94\,\% there: this network and the gradient clipping cost a little sharpness, a gap we did not chase. The loss, about 1.53, is not comparable with \cref{ch:gi:denoising-diffusion}'s noise losses: $v$ mixes the noise with the data, and the ring's points lie at radius 2. The general loop runs on points; the question was whether it runs at all on another shape, and the answer needs no more than this.
+
+\section{Stage 3: small images}\label{sec:gi:project-from-points-to-small-images:images}
+
+Now the images. The data are the 60\,000 training images, scaled to $[-1, 1]$; the network is \texttt{lab.denoisers.UNet} with 16 channels at full resolution and 32 at half, no attention at the first two levels; the schedule has $T = 100$ steps, because 1\,000 calls of this network per sample is too slow on a laptop. Training is 6\,000 batches of 32 images, and the 1\,000 samples take 100 DDPM steps each: about half an hour on a laptop, cached.
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s04_images.py}{1}{26}{The images through the same loop: pixels between $-1$ and 1, a small U-Net, and a schedule of 100 steps. A new file.}\label{lst:gi:project-from-points-to-small-images:images}
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s04_images.py}{28}{43}{Four samples as characters, two by two pixels each, and the loss. Continues \cref{lst:gi:project-from-points-to-small-images:images}.}\label{lst:gi:project-from-points-to-small-images:imagesrun}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s04_images.txt}{The loss falls from 0.271 to 0.155 per 1\,000 steps; the four samples are boxes with stripes.}
+
+The loss falls steadily, from 0.271 in the first 1\,000 steps to 0.155 in the last, and has not finished falling. The samples have not followed it. Each is a box filling most of the frame, mid-grey, with stripes and blots, and the first row of \cref{fig:gi:project-from-points-to-small-images:samples} shows ten more: the same box every time. A falling loss says the network is learning what it is asked; it does not say that what it is asked is what sampling will need.
+
+
+\section{Stage 4: a schedule bug, planted}\label{sec:gi:project-from-points-to-small-images:planted}
+
+The bug was in \cref{lst:gi:project-from-points-to-small-images:images} from the start. \Cref{ch:gi:denoising-diffusion}'s schedule was built for $T = 1\,000$: betas rising linearly from $10^{-4}$ to 0.02. Sampling 1\,000 steps of the U-Net is too slow here, so the image code set $T = 100$ and called \texttt{linear\_schedule(T)}, which kept the default betas. A hundred betas from $10^{-4}$ to 0.02 add up to about 1, not 10, and $\bar\alpha_T$ is not $4 \times 10^{-5}$ but 0.36.
+
+\begin{definition}[Terminal signal-to-noise ratio]\label{def:gi:project-from-points-to-small-images:terminal}
+The \emph{terminal signal-to-noise ratio}\index{terminal signal-to-noise ratio} of a \omterm{def:gi:denoising-diffusion:forward}{noise schedule} is the \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} of its last step, $\mathrm{SNR}(T) = \bar\alpha_T / (1 - \bar\alpha_T)$: how much of the data the \omterm{def:gi:denoising-diffusion:forward}{forward process} still keeps at the step where sampling starts. A sampler that starts from $\mathcal{N}(0, I)$ assumes it is 0.
+\end{definition}
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s05_planted.py}{1}{21}{Two ways to build a schedule for $T$ steps from one built for 1\,000: scale its betas, or stretch $\sqrt{\bar\alpha}$ so that the last step has a chosen \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio}; four schedules side by side. A new file.}\label{lst:gi:project-from-points-to-small-images:planted}
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s05_planted.py}{23}{32}{The last step of each schedule, and what the copied one does to a black pixel. Continues \cref{lst:gi:project-from-points-to-small-images:planted}.}\label{lst:gi:project-from-points-to-small-images:plantedrun}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s05_planted.txt}{The copied schedule keeps 60\,\% of the signal's scale at its last step; the rescaled one keeps 0.5\,\%.}
+
+The copied schedule's last step keeps a signal scale of 0.603: a black pixel, $-1$ on the model's scale, arrives at step 100 as $\mathcal{N}(-0.603, 0.798^2)$, and a white one as $\mathcal{N}(0.603, 0.798^2)$. During training the model saw only such inputs at step 100, and learned to read the image out of them. At sampling it is handed $\mathcal{N}(0, 1)$ for every pixel, an input it has never seen: every pixel is at the midpoint between black and white, with too much noise.
+
+\begin{definition}[Prior mismatch]\label{def:gi:project-from-points-to-small-images:mismatch}
+A \emph{prior mismatch}\index{prior mismatch} is a difference between the distribution a sampler starts from and the distribution the trained model saw at that step, here $\mathcal{N}(0, I)$ against $q(x_T) = \int q(x_T \mid x_0)\, p_{\text{data}}(x_0)\, \mathrm{d}x_0$. Its size on real data is measured by $\mathbb{E}_{x_0}\, \mathrm{KL}(q(x_T \mid x_0) \,\|\, \mathcal{N}(0, I))$, the last term of the diffusion bound.
+\end{definition}
+
+The rescaled schedule multiplies every beta by $1\,000/T$, which keeps their sum, and so roughly keeps $\bar\alpha_T$: $2.0 \times 10^{-5}$, close to the original's $4.0 \times 10^{-5}$. The fourth schedule is the mutant of \cref{sec:gi:project-from-points-to-small-images:acceptancerun}: the rescaled one stretched so that its last step keeps a \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} of exactly 0.01, a scale of 0.100. The stretch is the one Lin et al.\ (2023) use to bring a schedule's terminal ratio to zero: shift and scale $\sqrt{\bar\alpha_t}$ so that step 1 is unchanged and step $T$ lands on the target; \texttt{lab.diffusion.zero\_terminal\_snr} is the case of target 0.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=6cm,xmin=0,xmax=100,ymin=-21,ymax=10,
+  xlabel={step $k$},ylabel={$\log \mathrm{SNR}(k)$},
+  legend style={font=\scriptsize,at={(0.02,0.03)},anchor=south west},legend cell align=left]
+\addplot[omThm,thick] table[x=k,y=copied,col sep=comma] {figdata/generative-images/18-project-from-points-to-small-images/snr.csv};
+\addplot[omDef,thick] table[x=k,y=rescaled,col sep=comma] {figdata/generative-images/18-project-from-points-to-small-images/snr.csv};
+\addplot[omMeth,thick,dashed] table[x=k,y=mutant,col sep=comma] {figdata/generative-images/18-project-from-points-to-small-images/snr.csv};
+\addplot[black,dotted] coordinates {(0,-6.908) (100,-6.908)};
+\addplot[only marks,mark=*,mark size=1.8pt,omThm] coordinates {(100,-0.560)};
+\addplot[only marks,mark=*,mark size=1.8pt,omMeth] coordinates {(100,-4.605)};
+\addplot[only marks,mark=*,mark size=1.8pt,omDef] coordinates {(100,-10.800)};
+\legend{copied: ends at $-0.56$, rescaled: ends at $-10.80$, terminal SNR 0.01: ends at $-4.61$, acceptance limit $10^{-3}$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The log \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} of each step for the three schedules with $T = 100$; dots mark the last step. The copied schedule never goes below $-0.56$, a ratio of 0.57; the rescaled one reaches $-10.80$. The SNR-0.01 schedule matches the rescaled one at step 1 and ends at $\log 0.01 = -4.61$, above the acceptance test's limit (dotted). Data: \texttt{fig\_snr.py}.}\label{fig:gi:project-from-points-to-small-images:snr}
+\end{omfigure}
+
+Measured against held-out images, the symptom is not subtle.
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s06_symptom.py}{1}{33}{The samples back between 0 and 1, a one-line summary against test images, and the acceptance test of \cref{lst:gi:project-from-points-to-small-images:acceptance} on the copied schedule. A new file.}\label{lst:gi:project-from-points-to-small-images:symptom}
+
+\begin{failure}{wrong}{The loss fell, and every sample is a bag}\label{brk:gi:project-from-points-to-small-images:copied}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s06_symptom.txt}{Every sample is brighter than the mean test image, and the reader calls all of them bags.}
+The mean pixel of the samples is 0.460 against 0.287 for test images, and every one of the 1\,000 samples is brighter than the mean test image, where 46\,\% of test images are. The classifier calls 72.4 points more of them bags than of the test images, of which it calls 10.2\,\% bags (\cref{lst:gi:project-from-points-to-small-images:cannot}): 83\,\% of the samples are bags. The acceptance test fails three lines of four: the schedule, the brightness and the classes. The cause is the \omterm{def:gi:project-from-points-to-small-images:mismatch}{prior mismatch}: the network learned to read an image out of step 100, and at sampling it was given mid-grey noise, which it read as a mid-grey image and refined into a mid-grey box. Its loss, lower than the correct model's will be, measured an easier task: denoising inputs that were never pure noise.
+\end{failure}
+
+\section{Stage 5: finding it with a test}\label{sec:gi:project-from-points-to-small-images:find}
+
+The bug can be found before a single training step. Its cause is a number of the schedule alone, and its consequence, the \omterm{def:gi:project-from-points-to-small-images:mismatch}{prior mismatch}, can be measured on real data with \texttt{lab.diffusion.prior\_kl}: for each image, the divergence from what the last step keeps of it to the standard Gaussian the sampler draws from. If the schedule does its job, that divergence is nearly 0.
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s07_find.py}{1}{22}{A test that runs before training: the prior divergence on 1\,000 real training images, with a limit of one nat per image. A new file.}\label{lst:gi:project-from-points-to-small-images:find}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s07_find.txt}{The copied schedule leaves 133 nats per image; the rescaled one 0.006.}
+
+The copied schedule leaves 132.7 nats per image, 0.17 per pixel: the last step still holds the image, near enough to read. The rescaled schedule leaves 0.006 nats, the original 0.011, and the SNR-0.01 schedule 2.7: more than the limit of one nat, so this test catches the mutant too. A per-pixel KL of 0.17 nats would be worth checking in any model; spread over 784 pixels it is a whole image's worth of information that training uses and sampling never provides. The limit is about bits, not about pictures: one nat per image cannot carry an item's identity, but nothing in the test says how much brightness one nat can shift. The mutant answers that for one schedule (\cref{sec:gi:project-from-points-to-small-images:acceptancerun}), and \cref{pb:gi:project-from-points-to-small-images:1} for all of them.
+
+\section{Stage 6: the fix}\label{sec:gi:project-from-points-to-small-images:fix}
+
+The fix is one line: build the image schedule with \texttt{rescaled(T)} instead of \texttt{linear\_schedule(T)}. Lin et al.\ (2023) go further and bring the terminal ratio to exactly 0 with the stretch of \cref{lst:gi:project-from-points-to-small-images:planted}; at that point a model that predicts the noise has nothing to predict at the last step, which is one reason they train on $v$. Nichol and Dhariwal (2021) had found the opposite fault in the linear schedule at 1\,000 steps, an end so noisy that its last steps add little to sample quality, and replaced it by a cosine; a schedule can be wrong at either end.
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s08_fix.py}{1}{19}{The same recipe with the rescaled schedule, and the two models side by side. A new file.}\label{lst:gi:project-from-points-to-small-images:fix}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s08_fix.txt}{The mean pixel comes back to 0.283 against 0.287; the class gap falls from 0.72 to 0.25.}
+
+The rescaled model's mean pixel is 0.2832 against 0.2865, a gap of 0.003, inside the acceptance limit, and its samples are clothes: shirts, boots, sneakers, dresses (\cref{fig:gi:project-from-points-to-small-images:samples}). Its loss is higher than the copied model's, 0.229 against 0.155, because its task is harder: at the end of its schedule there is no image left to read. The class gap falls from 0.724 to 0.245, still three times the limit: the model draws too many shirts, 12 points too many, and \cref{sec:gi:project-from-points-to-small-images:cannot} counts the rest.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\node[anchor=north west,inner sep=0] at (0,0) {\includegraphics[width=10cm]{figdata/generative-images/18-project-from-points-to-small-images/samples.png}};
+\foreach \y/\t in {0.5/copied, 1.55/{terminal SNR 0.01}, 2.6/rescaled, 3.65/flow} \node[anchor=east,font=\scriptsize] at (-0.1,-\y) {\t};
+\end{tikzpicture}
+
+\omcaption{Ten samples from each image model, from the same ten starting noises (dark is a high pixel value). The copied schedule draws the same grey box every time. The model whose last step keeps a ratio of 0.01 draws nearly the same items as the rescaled one from the same noise, a shade darker in places: its 0.032 of extra brightness barely shows. The flow, from the same noise, draws other items. Data: \texttt{fig\_samples.py}.}\label{fig:gi:project-from-points-to-small-images:samples}
+\end{omfigure}
+
+\omterm{def:gi:flow-matching:fm}{Flow matching} needs no schedule at all, and the codebase changes by one argument.
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s09_flow.py}{1}{18}{The flow: the same network, data, loop and samples, with the objective and the sampler switched. A new file.}\label{lst:gi:project-from-points-to-small-images:flow}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s09_flow.txt}{Mean pixel 0.281; the class gap is 0.172, the best of the four models.}
+
+The flow's straight path ends at $t = 1$ on pure noise by construction, so its terminal ratio is exactly 0 and there is no schedule to copy wrongly. With the same network, data and number of steps, it reaches a mean pixel of 0.281, 0.006 below the test images, and a class gap of 0.172, lower than the \omterm{def:gi:denoising-diffusion:forward}{diffusion model}'s 0.245, with 50 sampling calls instead of 100. One run each, at one seed, is not a ranking of the two objectives; it says only that the switch works.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.6cm,xmin=0,xmax=0.8,ymin=0,ymax=0.3,
+  xlabel={mean pixel of an image},ylabel={share of images per bin},
+  legend style={font=\scriptsize,at={(0.02,0.97)},anchor=north west},legend cell align=left]
+\addplot[black,thick] table[x=centre,y=test,col sep=comma] {figdata/generative-images/18-project-from-points-to-small-images/brightness.csv};
+\addplot[omThm,thick] table[x=centre,y=copied,col sep=comma] {figdata/generative-images/18-project-from-points-to-small-images/brightness.csv};
+\addplot[omMeth,thick,dashed] table[x=centre,y=mutant,col sep=comma] {figdata/generative-images/18-project-from-points-to-small-images/brightness.csv};
+\addplot[omDef,thick] table[x=centre,y=rescaled,col sep=comma] {figdata/generative-images/18-project-from-points-to-small-images/brightness.csv};
+\legend{test images: mean 0.287, copied: 0.460, terminal SNR 0.01: 0.319, rescaled: 0.283}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The distribution of each image's mean pixel, in bins of 0.025: 9\,000 test images and 1\,000 samples of three models. The copied schedule's samples sit in a narrow peak far to the right. The SNR-0.01 model's curve has the test images' shape, moved right by about one bin; the rescaled model's lies on the test images'. Data: \texttt{fig\_brightness.py}.}\label{fig:gi:project-from-points-to-small-images:brightness}
+\end{omfigure}
+
+\section{The acceptance run}\label{sec:gi:project-from-points-to-small-images:acceptancerun}
+
+The last model is a mutant, a deliberately broken copy of the recipe that the test must reject: the rescaled recipe with its schedule stretched to keep a terminal ratio of 0.01, a tenth of the signal's scale where the copied schedule kept six tenths. It is the kind of bug a test must catch: a schedule from another resolution or another codebase, close to right.
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s10_acceptance_run.py}{1}{28}{The mutant, and the acceptance test of \cref{lst:gi:project-from-points-to-small-images:acceptance} over the four image models, each with the ring samples of Stage 2. A new file.}\label{lst:gi:project-from-points-to-small-images:acceptancerun}
+
+\begin{failure}{wrong}{A model that looks right and is too bright}\label{brk:gi:project-from-points-to-small-images:mutant}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s10_acceptance_run.txt}{No model passes the class line. Of the rest, the mutant fails the schedule line and the brightness line; the rescaled model and the flow pass both.}
+The mutant's samples look like the rescaled model's (\cref{fig:gi:project-from-points-to-small-images:samples}), its loss fell normally, and its class gap, 0.216, is no worse than the rescaled model's. Judged by its loss and by eye, it passes. Its mean pixel is 0.319, 0.032 above the test images, three times the limit: the whole distribution of brightness has moved right (\cref{fig:gi:project-from-points-to-small-images:brightness}). Two lines catch it, the schedule's terminal ratio before training and the brightness after; the prior test of \cref{lst:gi:project-from-points-to-small-images:find} catches it too, at 2.7 nats per image.
+\end{failure}
+
+No model passes the whole test. Three of the four fail only the class line, at 0.17 to 0.25 against a limit of 0.08, a limit set by real images; so at this size the test separates the bugs from the fixes by its first three lines, and says by its fourth that the fixed model is not yet good enough. That last line is not a bug to be found: it is the size of the model and the length of its training.
+
+\section{What this model cannot do}\label{sec:gi:project-from-points-to-small-images:cannot}
+
+The class line fails, and the counts by class say where.
+
+\omcode{code/generative-images/18-project-from-points-to-small-images/steps/s11_cannot.py}{1}{25}{For each class the reader picks, the share of images and the share it is sure of, test images against the rescaled model's samples. A new file.}\label{lst:gi:project-from-points-to-small-images:cannot}
+\omoutput{code/generative-images/18-project-from-points-to-small-images/outputs/s11_cannot.txt}{The reader is sure of 73\,\% of test images and 27\,\% of samples; shirts are drawn twice as often as they occur, trousers and boots half as often.}
+
+The rescaled model draws shirts 21.7\,\% of the time against 9.7\,\% in the test set, sandals 17.6\,\% against 10.4\,\%, and trousers and boots at about half their share, 3.6 and 4.8\,\% against 9.8. The reader is sure of 26.8\,\% of samples against 73.2\,\% of test images. The classes it is surest of in real data, trousers at 97.7\,\% and bags at 94.9\,\%, keep some of that in samples, 63.9 and 49.6\,\%; T-shirts and coats, already uncertain in real data, become almost unreadable, 6.5 and 1.7\,\%. Thin structures suffer most: the straps of a sandal, the gap between trouser legs. A shirt, a vague torso shape with sleeves, is what an unsure model draws. Larger networks, attention at the coarse levels, and many more steps of training are the usual cures; Chen (2023) adds that the best schedule moves towards more noise as images grow, so the one fixed here would need moving again for larger ones. \Cref{ch:gi:measuring-image-models} measures image models with more than one classifier's opinion.
+
+\begin{omsources}
+\item S.~Lin, B.~Liu, J.~Li and X.~Yang, ``Common diffusion noise schedules and sample steps are flawed'', arXiv:\allowbreak 2305.08891, 2023: the abstract, section 3.1, Algorithm 1 and Table 1.
+\item A.~Nichol and P.~Dhariwal, ``Improved denoising diffusion probabilistic models'', arXiv:\allowbreak 2102.09672, 2021: section 3.2.
+\item T.~Chen, ``On the importance of noise scheduling for diffusion models'', arXiv:\allowbreak 2301.10972, 2023: the abstract.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gi:project-from-points-to-small-images:1}
+Estimate $\bar\alpha_T$ of the copied schedule by hand from the sum of its betas, and the same for \cref{ch:gi:denoising-diffusion}'s schedule at $T = 1\,000$. Why is the printed value a little lower than your estimate?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:project-from-points-to-small-images:2}
+Write the prior divergence of one pixel under the copied schedule as a function of its value $x_0 \in [-1, 1]$. Evaluate it for a black pixel and for a mid-grey one, and explain why the printed mean per pixel, 0.169, lies between them.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:project-from-points-to-small-images:3}
+For which $T$ does \texttt{rescaled(T)} stop being a valid schedule, and what would you do below it? If the schedule is stretched to a terminal ratio of exactly 0, what is wrong with a network that predicts the noise?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:project-from-points-to-small-images:4}
+Show that an error $e$ (mean squared, per pixel) in a predicted noise becomes an error $e (1 - \bar\alpha)/\bar\alpha$ in the implied image. How small must $e$ be at the rescaled schedule's last step for the implied image to beat the mean training image, whose mean squared distance to the images is 0.348 per pixel? What is the corresponding factor for a network that predicts $v$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:project-from-points-to-small-images:5}
+Split the mean pixel by the class the reader gives each image, for test images, the copied model and the rescaled one (\texttt{exercises/per\_class.py}). Is the rescaled model's small brightness gap the same in every class?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:project-from-points-to-small-images:6}
+Without retraining, sample the copied model from the distribution its last step really has on average, $\mathcal{N}(\sqrt{\bar\alpha_T}\, m, (1 - \bar\alpha_T) I)$ with $m$ the mean training image (\texttt{exercises/prior\_fix.py}). How much of the brightness gap does this close, and what can it not fix?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:project-from-points-to-small-images:7}
+Model the images as a Gaussian with their mean $\mu$ and covariance $\Sigma$, and assume an exact denoiser and the \omterm{def:gi:samplers:deterministic}{deterministic sampler}. Show that starting from $\mathcal{N}(0, I)$ instead of $q(x_T)$ moves the samples' mean, along each principal direction of variance $\lambda$, by $-\sqrt{\bar\alpha_T}\, \sqrt{\lambda} / \sqrt{\bar\alpha_T \lambda + 1 - \bar\alpha_T}$ times $\mu$'s component. Evaluate the resulting brightness \omterm{def:gi:the-sde-view:sde}{drift} for the four terminal ratios of this chapter (\texttt{exercises/gaussian\_drift.py}) and compare with the trained models.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:project-from-points-to-small-images:8}
+A flow can have the same bug: start its sampler at $t < 1$ from pure noise. What terminal ratio does starting at $t$ correspond to? Run the flow from $t = 0.99$, 0.95 and 0.9 (\texttt{exercises/flow\_late.py}) and compare the brightness \omterm{def:gi:the-sde-view:sde}{drift} with the diffusion mutant's.
+\end{exercise}
+
+\section{Problem: Auditing a noise schedule}
+
+\begin{problem}[{Weekend problem --- Auditing a noise schedule}]\label{pb:gi:project-from-points-to-small-images:1}
+A colleague hands you a schedule from another codebase and asks whether the acceptance test's limit on the \omterm{def:gi:project-from-points-to-small-images:terminal}{terminal signal-to-noise ratio}, $10^{-3}$, is the right one. You have this chapter's four image models and their outputs.
+\begin{enumerate}
+\item Tabulate, for the copied, the SNR-0.01, the rescaled schedule and the flow, the terminal ratio and the prior divergence per image (\cref{lst:gi:project-from-points-to-small-images:plantedrun,lst:gi:project-from-points-to-small-images:find}; the flow's path ends on pure noise).
+\item Tabulate each model's brightness \omterm{def:gi:the-sde-view:sde}{drift}, its mean pixel minus the test images'. Since the rescaled model and the flow \omterm{def:gi:the-sde-view:sde}{drift} by a few thousandths with no terminal signal at all, take the \omterm{def:gi:the-sde-view:sde}{drift} caused by a schedule as the difference from the rescaled model.
+\item Compare with the Gaussian prediction of \cref{exo:gi:project-from-points-to-small-images:7}, which assumes an exact denoiser and a \omterm{def:gi:samplers:deterministic}{deterministic sampler}. Where does it agree with the trained models, and where not?
+\item The flow, started late (\cref{exo:gi:project-from-points-to-small-images:8}), is deterministic; the \omterm{def:gi:denoising-diffusion:forward}{diffusion models} sample with fresh noise at every step. Use the two to explain the disagreement in part 3.
+\item Name the result: the largest terminal ratio this model tolerates before its samples \omterm{def:gi:the-sde-view:sde}{drift} by 0.01, for each kind of sampler. Is $10^{-3}$ the right limit?
+\item Write the audit in three sentences for the colleague.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, infra}]\label{iq:gi:project-from-points-to-small-images:1}
+You move a \omterm{def:gi:denoising-diffusion:forward}{diffusion model} from 1\,000 sampling steps to 100 by changing $T$. What must change in the schedule, and how do you check that it did?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gi:project-from-points-to-small-images:2}
+What is the \omterm{def:gi:project-from-points-to-small-images:terminal}{terminal signal-to-noise ratio} of a \omterm{def:gi:denoising-diffusion:forward}{noise schedule}, and what goes wrong when it is not close to zero?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, evals}]\label{iq:gi:project-from-points-to-small-images:3}
+How would you test a diffusion training codebase before spending compute on a full run?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals, applied}]\label{iq:gi:project-from-points-to-small-images:4}
+Everyone on the team agrees the samples look right. How could they still be biased, and how would you find out?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:gi:project-from-points-to-small-images:5}
+Why do many image \omterm{def:gi:denoising-diffusion:forward}{diffusion models} predict $v$ rather than the noise, and why does it matter more when the schedule ends at a \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} of zero?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{inference, research}]\label{iq:gi:project-from-points-to-small-images:6}
+A model trained with a schedule whose last step keeps signal is in production, and retraining is months away. What can you do at sampling time, and what can you not fix?
+\end{interviewq}

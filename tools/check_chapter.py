@@ -22,7 +22,10 @@ OUTLINE = {"mathematics": ("foundations.md", 1), "classical-ml": ("foundations.m
            "inference": ("post-training-inference-evals.md", 10),
            "evaluation": ("post-training-inference-evals.md", 11), "agents": ("around-the-models.md", 16),
            "alignment": ("around-the-models.md", 17), "safeguards": ("around-the-models.md", 18),
-           "industry": ("around-the-models.md", 19)}
+           "industry": ("around-the-models.md", 19), "generative-images": ("beyond-text.md", 12),
+           "generative-media": ("beyond-text.md", 13), "vision-robotics-science": ("beyond-text.md", 14),
+           "production-ml": ("beyond-text.md", 15)}
+# The interview books (interviews-1..3) have no lessons and are checked by tools/check_interview_book.py.
 
 
 def outline_papers(slug: str, number: int) -> int | None:

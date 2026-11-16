@@ -1,0 +1,282 @@
+\chapter{Project: A VAE on Small Images}\label{ch:gi:project-a-vae-on-small-images}
+
+Five VAEs trained on clothing images, and the one that rebuilds best draws the worst samples from its prior: a Frechet distance of 521, where a blurrier model reaches 458. Feed the same decoder codes from its own encoder instead of the prior, and the distance falls to 23. The decoder was not the problem; the place the samples came from was. A Gaussian mixture fitted to the codes after training gets half of the way, to 45. No setting passes the acceptance test this chapter writes first, and the chapter ends by saying why.
+
+This project trains the convolutional VAE of \texttt{lab.vae} on Fashion-MNIST and does not stop at the loss. It writes the acceptance test first, sweeps the weight of the KL term, looks inside the latent space, finds where the samples come from, and changes the sampler rather than the model. It ends with a frozen module, \texttt{lab.genzoo}, that later chapters load instead of retraining.
+
+\section{The goal and the acceptance test}\label{sec:gi:project-a-vae-on-small-images:goal}
+
+The goal is a model that rebuilds clothing images and draws new ones, and a test that says, before we look at a single picture, whether it does. Four measures, each with a limit. The rebuild error is the mean squared pixel error on 2\,000 test images. The other three judge 2\,000 samples through a small classifier trained on Fashion-MNIST, \texttt{lab.genzoo.fashion\_classifier}, 89.6\,\% accurate on the test set: the share of samples it labels with probability at least 0.9; the Frechet distance between Gaussians fitted to its 128 last-layer features on the samples and on 2\,000 other test images (\cref{ch:gi:measuring-image-models} studies this distance and its biases; here it is a yardstick); and the \omterm{def:gi:what-generative-modelling-is:copycheck}{copy check} of \cref{ch:gi:what-generative-modelling-is}, the median distance from a sample to its nearest training image, divided by the same median for real test images.
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s01_acceptance.py}{1}{23}{The data, the four limits, and the \omterm{def:gi:what-generative-modelling-is:copycheck}{copy check}'s nearest distances, chunked so that no step holds more than 250 by 60\,000 distances. A new file.}\label{lst:gi:project-a-vae-on-small-images:limits}
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s01_acceptance.py}{26}{49}{The four measures, the verdict, and the test run on real images and on noise. Continues \cref{lst:gi:project-a-vae-on-small-images:limits}.}\label{lst:gi:project-a-vae-on-small-images:acceptance}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s01_acceptance.txt}{Real images pass, noise fails three of four. Real images set the scale: the reader is sure of 73.7\,\% of them, and two halves of the test set are 3.0 apart.}
+
+The limits come from running the test on what we know. Real test images are the best a model could do: the classifier is sure of only 73.7\,\% of them, so a limit of 0.9 would reject the data itself, and two disjoint sets of real images are 3.0 apart in Frechet distance, not 0, because 2\,000 images do not pin down a 128-dimensional covariance. The limits, 0.60 and 20, leave room below real data; noise lands at a distance of 867. \Cref{fig:gi:project-a-vae-on-small-images:schema} puts the pieces together. The copy ratio of noise passes, as it should: noise copies nothing. Each measure catches one failure, and no single one is enough; \cref{sec:gi:project-a-vae-on-small-images:frozen} runs a model that passes the rebuild test by cheating.
+
+\begin{omfigure}
+\begin{tikzpicture}[box/.style={draw,rounded corners=2pt,minimum height=0.8cm,inner sep=4pt,font=\small,align=center},
+  test/.style={box,fill=omThm!8,draw=omThm},arr/.style={-{Stealth[length=2mm]},thick}]
+\node[box] (data) {Fashion-MNIST\\$1 \times 28 \times 28$};
+\node[box,right=0.8cm of data] (enc) {encoder\\$q(z \mid x)$};
+\node[box,right=0.8cm of enc,fill=omDef!10] (z) {code $z$\\$4 \times 7 \times 7$};
+\node[box,right=0.8cm of z] (dec) {decoder\\$p(x \mid z)$};
+\node[box,above=0.7cm of z] (prior) {sampler: $\mathcal{N}(0, I)$\\or fitted mixture};
+\node[test,below=0.9cm of dec,text width=4.4cm] (acc) {acceptance test\\rebuild error $\le 0.020$\\reader sure $\ge 0.60$\\Frechet distance $\le 20$\\copy ratio $\ge 0.90$};
+\node[box,left=1.2cm of acc] (reader) {reader: \texttt{fashion\_classifier}\\128 features, class probabilities};
+\draw[arr] (data) -- (enc); \draw[arr] (enc) -- (z); \draw[arr] (z) -- (dec);
+\draw[arr,dashed] (prior) -- (z);
+\draw[arr] (dec) -- node[right,font=\scriptsize] {rebuilds, samples} (acc);
+\draw[arr] (reader) -- (acc);
+\end{tikzpicture}
+
+\omcaption{The project's parts. The VAE rebuilds images through a $4 \times 7 \times 7$ code and samples by decoding codes from a sampler; the acceptance test judges rebuilds directly and samples through a separately trained classifier, with limits set from real images before training. Stage 5 replaces the sampler.}\label{fig:gi:project-a-vae-on-small-images:schema}
+\end{omfigure}
+
+\section{Stage 1: a convolutional VAE}\label{sec:gi:project-a-vae-on-small-images:model}
+
+\Cref{ch:gi:variational-autoencoders} trained VAEs on flat vectors. Here the encoder is convolutional: two strided convolutions halve $28 \times 28$ twice, to a spatial latent of 4 channels on a $7 \times 7$ grid, and the decoder doubles back with nearest-neighbour upsampling followed by a convolution.
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s02_conv_vae.py}{1}{14}{\texttt{lab.vae.ConvVAE} as it stands, with a Bernoulli likelihood: shapes, parameters, and the ELBO's two terms before training. A new file.}\label{lst:gi:project-a-vae-on-small-images:model}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s02_conv_vae.txt}{196 latent numbers for 784 pixels. Untrained, the reconstruction costs about $784 \ln 2$ nats, a coin flip per pixel.}
+
+The untrained reconstruction term, 547.8 nats, is close to $784 \ln 2 = 543.4$: a decoder whose outputs are near $\tfrac12$ pays about one coin flip per pixel. The Bernoulli likelihood treats each grey value in $[0, 1]$ as the probability of ink, which keeps the reconstruction term in nats and comparable across settings; its floor is not 0, since a grey pixel cannot be predicted with certainty.
+
+\section{Stage 2: rate and distortion}\label{sec:gi:project-a-vae-on-small-images:rd}
+
+The ELBO has two terms, and they answer different questions: how many nats the code spends, and how well the image comes back from it.
+
+\begin{definition}[Rate, distortion]\label{def:gi:project-a-vae-on-small-images:rate}
+For a VAE with encoder $q(z \mid x)$, decoder $p(x \mid z)$ and prior $p(z)$, the \emph{rate}\index{rate (of a VAE)} is $R = \mathbb{E}_x\, \mathrm{KL}\big(q(z \mid x) \,\Vert\, p(z)\big)$ and the \emph{distortion}\index{distortion (of a VAE)} is $D = \mathbb{E}_x\, \mathbb{E}_{q(z \mid x)}\big[-\log p(x \mid z)\big]$, both in nats per example, averaged over the data. The negative ELBO is $R + D$.
+\end{definition}
+
+Training runs once, through \texttt{lab.genzoo.fashion\_vae}, which trains \texttt{ConvVAE} with width 16 (half the default, to fit a laptop thread) for 1\,500 steps of 64 images and caches the weights; every later step loads them.
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s03_train.py}{1}{30}{\omterm{def:gi:project-a-vae-on-small-images:rate}{Rate} and \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion} on test images, and the training curve of the cached model at $\beta = 1$. A new file.}\label{lst:gi:project-a-vae-on-small-images:train}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s03_train.txt}{\omterm{def:gi:project-a-vae-on-small-images:rate}{Distortion} falls from 256 to 241 nats while the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} settles near 37. Trained in about two minutes on one core of a laptop.}
+
+The code spends 37.2 nats per image, 53.7 bits, against 241.9 nats of \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion}. The rebuild error, 0.0160, already passes its limit. Change the weight of the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} in the loss, $D + \beta R$, and the two terms trade against each other.
+
+\begin{definition}[Rate-distortion curve]\label{def:gi:project-a-vae-on-small-images:rdcurve}
+The \emph{rate-distortion curve}\index{rate-distortion curve} of a family of models is the lowest \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion} it reaches at each \omterm{def:gi:project-a-vae-on-small-images:rate}{rate}. Minimising $D + \beta R$ over the family finds the point where the curve's slope is $-\beta$: small $\beta$ buys low \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion} with a high \omterm{def:gi:project-a-vae-on-small-images:rate}{rate}, large $\beta$ the reverse. Points with equal $R + D$ have the same ELBO and can be very different models.
+\end{definition}
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s04_beta_grid.py}{1}{26}{Five cached models, $\beta$ from 0.25 to 4: \omterm{def:gi:project-a-vae-on-small-images:rate}{rate}, \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion}, ELBO, rebuild error and \omterm{def:gi:variational-autoencoders:active}{active} units on test images. A new file.}\label{lst:gi:project-a-vae-on-small-images:betas}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s04_beta_grid.txt}{Each doubling of $\beta$ cuts the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} by 28 to 49\,\% and raises the \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion}; the ELBO is best at $\beta = 1$, the rebuild error at $\beta = 0.25$.}
+
+From $\beta = 0.25$ to 4 the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} falls from 78.7 to 11.4 nats and the \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion} rises from 220.1 to 293.7; the rebuild error is four times worse at the end. The ELBO, $-(R + D)$, peaks at $\beta = 1$, the only setting that maximises it, but $\beta = 0.5$ and $\beta = 2$ are within 6.5 nats of it with \omterm{def:gi:project-a-vae-on-small-images:rate}{rates} of 56.5 and 22.2: Alemi et al.\ (2018) showed exactly this, ``a family of models with identical ELBO, but different quantitative and qualitative characteristics''. The ELBO alone does not choose a model. Only 98 of the 196 latent numbers carry information at $\beta = 0.25$, and 49 from $\beta = 1$ on: one per position of the $7 \times 7$ grid. \Cref{fig:gi:project-a-vae-on-small-images:rd} draws the curve.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=8.5cm,height=5.6cm,xlabel={rate $R$ (nats per image)},ylabel={distortion $D$ (nats per image)},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  xmin=0,xmax=90,ymin=210,ymax=312,nodes near coords style={font=\scriptsize,anchor=south west}]
+\addplot[omDef,thick,mark=*,nodes near coords={$\beta = \pgfplotspointmeta$},point meta=explicit symbolic] table[x=rate,y=distortion,meta=beta]{figdata/generative-images/06-project-a-vae-on-small-images/rate_distortion.csv};
+\addplot[omThm,only marks,mark=o,mark size=4pt] coordinates {(78.73,220.12)};
+\addplot[gray,dashed,domain=0:90] {279.11 - x};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{\omterm{def:gi:project-a-vae-on-small-images:rate}{Rate} against \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion} on the test images for the five $\beta$ (blue), and the model this project keeps, $\beta = 0.25$ (red circle). The dashed line holds every model with the ELBO of $\beta = 1$, $R + D = 279.1$: no other point reaches it, and points near it differ by a factor of 2.5 in \omterm{def:gi:project-a-vae-on-small-images:rate}{rate}. Data: \texttt{fig\_rd.py}.}\label{fig:gi:project-a-vae-on-small-images:rd}
+\end{omfigure}
+
+\section{Stage 3: the latent space, inspected}\label{sec:gi:project-a-vae-on-small-images:latent}
+
+Sampling draws $z$ from the prior $\mathcal{N}(0, I)$ and decodes it. The decoder was trained only on codes the encoder produced. Where do those codes lie, compared with the prior's draws?
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s05_latent_map.py}{1}{32}{The encoder means of 5\,000 test images: their two principal directions, and prior draws measured the same way. A new file.}\label{lst:gi:project-a-vae-on-small-images:map}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s05_latent_map.txt}{The means are short, 5.9 against 14.0 for prior draws, but spread three times wider along their two main directions.}
+
+The two views disagree in both directions. The prior draws are longer, because they fill all 196 numbers while the means use about 49; but along the two directions where the means vary most, the means spread 3.0 and 2.5 against the prior's 1.0, because the 49 \omterm{def:gi:variational-autoencoders:active}{active} numbers are correlated and the prior's draws are not. \Cref{fig:gi:project-a-vae-on-small-images:latent} shows the classes as lobes, with the prior's draws in a small round cloud near their centre. A principal-component view is linear and loses much, but two directions holding half the variance are enough to see the mismatch; a nonlinear map such as UMAP would show the lobes more cleanly and the distances less faithfully.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=7.4cm,axis equal image,xlabel={first direction},ylabel={second direction},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,colormap/viridis,
+  xmin=-7,xmax=7,ymin=-6,ymax=6.5]
+\addplot[scatter,only marks,mark=*,mark size=0.6pt,opacity=0.5,point meta=\thisrow{label}] table[x=x,y=y]{figdata/generative-images/06-project-a-vae-on-small-images/latent_means.csv};
+\addplot[only marks,mark=+,mark size=1.6pt,red!80!black] table[x=x,y=y]{figdata/generative-images/06-project-a-vae-on-small-images/latent_prior.csv};
+\addplot[only marks,mark=none,nodes near coords,point meta=explicit symbolic,nodes near coords style={font=\scriptsize\bfseries,fill=white,fill opacity=0.7,text opacity=1,inner sep=1pt,anchor=center}] table[x=x,y=y,meta=name]{figdata/generative-images/06-project-a-vae-on-small-images/latent_centres.csv};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The encoder means of 2\,000 test images at $\beta = 1$ on their two principal directions, coloured by class, with each class's median labelled; red crosses are 500 prior draws seen the same way. Data: \texttt{fig\_latent.py}.}\label{fig:gi:project-a-vae-on-small-images:latent}
+\end{omfigure}
+
+\section{Stage 4: holes in the prior}\label{sec:gi:project-a-vae-on-small-images:holes}
+
+The codes the decoder was trained on form a distribution of their own.
+
+\begin{definition}[Aggregate posterior, prior hole]\label{def:gi:project-a-vae-on-small-images:aggregate}
+The \emph{aggregate posterior}\index{aggregate posterior} of a VAE is the mixture of its encoder's distributions over the data, $q(z) = \mathbb{E}_{x}\, q(z \mid x)$: one draw is a code for a random data point. A \emph{prior hole}\index{prior hole} is a region the prior gives substantial mass and the aggregate posterior almost none: the decoder never saw a code there, and samples drawn there are whatever it extrapolates.
+\end{definition}
+
+A classifier that tells draws of $q(z)$ from draws of $p(z)$ measures how far apart they are: if the two were equal it could do no better than chance, and its logit estimates $\log q(z)/p(z)$.
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s06_aggregate.py}{1}{36}{Draws from the \omterm{def:gi:project-a-vae-on-small-images:aggregate}{aggregate posterior}, their moments, and a logistic regression on $(z, z^2)$ against prior draws, for three $\beta$. A new file.}\label{lst:gi:project-a-vae-on-small-images:aggregate}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s06_aggregate.txt}{Each latent number on its own looks roughly standard; together they are easy to tell from the prior, 96.3\,\% of the time at $\beta = 0.25$, 75.7\,\% at $\beta = 4$.}
+
+Number by number the \omterm{def:gi:project-a-vae-on-small-images:aggregate}{aggregate posterior} is not far from $\mathcal{N}(0, 1)$: means within 0.8 of 0, variances between 0.34 and 1.38. That is what the KL term pushes towards, and why a check of per-coordinate moments passes. Jointly the two distributions are far apart, and farther the less the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} is penalised: a linear classifier on $z$ and $z^2$ separates them with 96.3\,\% accuracy at $\beta = 0.25$, 90.6\,\% at $\beta = 1$ and 75.7\,\% at $\beta = 4$. Rosca, Lakshminarayanan and Mohamed (2018) found the same in general: VAEs ``consistently fail to learn marginal distributions in both latent and visible spaces''. What the gap costs shows when the decoder is fed each kind of draw.
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s07_holes.py}{1}{29}{Decode 2\,000 prior draws and 2\,000 aggregate-posterior draws (codes of training images, one draw each), and judge both with the reader. A new file.}\label{lst:gi:project-a-vae-on-small-images:holes}
+
+\begin{failure}{wrong}{The best rebuilder draws the worst samples}\label{brk:gi:project-a-vae-on-small-images:holes}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s07_holes.txt}{From the prior, $\beta = 0.25$ is farther from real images than $\beta = 1$; from its own \omterm{def:gi:project-a-vae-on-small-images:aggregate}{aggregate posterior} it is the closest of all, 23.3.}
+
+Pick the model by its rebuilds and $\beta = 0.25$ wins, with an error of 0.0096 against 0.0160. Sample it from $\mathcal{N}(0, I)$ and its Frechet distance is 521.4, worse than $\beta = 1$'s 457.5; its samples are the blobs of the third row of \cref{fig:gi:project-a-vae-on-small-images:grid}. Decode codes from the \omterm{def:gi:project-a-vae-on-small-images:aggregate}{aggregate posterior} instead and the same decoder reaches 23.3, with the reader sure of 60.6\,\% of them, nearly the test's limits. The decoder can draw clothes; the prior sends it to codes it never saw. The gap is largest where the classifier of \cref{lst:gi:project-a-vae-on-small-images:aggregate} found the two distributions most different: a factor of 22 at $\beta = 0.25$, 4.5 at $\beta = 1$, 1.3 at $\beta = 4$. Nothing in the loss reports this: the ELBO and its \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} term are averages over the encoder's codes, and the prior's holes are exactly where those averages never look.
+\end{failure}
+
+A larger $\beta$ closes the holes by pulling the codes towards the prior, at the cost of blurrier rebuilds and samples: at $\beta = 4$ the \omterm{def:gi:project-a-vae-on-small-images:aggregate}{aggregate posterior} is harder to tell from the prior, and both kinds of samples are poor, 600.5 and 452.7. The other way is to keep the sharp model and change where its samples come from.
+
+\section{Stage 5: trading rebuilds for samples}\label{sec:gi:project-a-vae-on-small-images:expost}
+
+Sampling from the \omterm{def:gi:project-a-vae-on-small-images:aggregate}{aggregate posterior} needs the training set at sampling time. A density fitted to the codes does not: Ghosh et al.\ (2019) proposed ``an ex-post \omterm{def:gi:what-generative-modelling-is:generative}{density estimation} step that can be readily applied also to existing VAEs'', reporting that it improves their samples. Here, a Gaussian mixture with 10 full-covariance components, fitted to the encoder means of 10\,000 training images.
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s08_ex_post.py}{1}{30}{The fitted mixture as a new prior, against $\mathcal{N}(0, I)$, for the model at $\beta = 1$. A new file.}\label{lst:gi:project-a-vae-on-small-images:expost}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s08_ex_post.txt}{The same decoder, a different sampler: the reader's sure share more than doubles and the Frechet distance falls by a factor of 4.}
+
+Nothing about the model changed; the mixture costs a few seconds to fit. The table for all five $\beta$ shows the trade the project has to make.
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s09_tradeoff.py}{1}{26}{Every $\beta$ with both samplers through the measures of \cref{lst:gi:project-a-vae-on-small-images:acceptance}. A new file.}\label{lst:gi:project-a-vae-on-small-images:tradeoff}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s09_tradeoff.txt}{With the prior, the distance is lowest at $\beta = 1$; with the fitted mixture it falls steadily as $\beta$ falls, to 44.65 at $\beta = 0.25$.}
+
+With the prior, rebuilds and samples pull against each other, and the best compromise by distance is $\beta = 1$. With the fitted mixture they no longer do: the model with the best rebuilds also draws the best samples, 44.65, under a tenth of its prior's distance, and the reader is sure of 52.9\,\% of them. The trade has moved from the model to the sampler. \Cref{fig:gi:project-a-vae-on-small-images:grid} shows rebuilds and both kinds of samples at the two ends.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\node[anchor=north west,inner sep=0] at (0,0) {\includegraphics[width=12cm]{figdata/generative-images/06-project-a-vae-on-small-images/grid.png}};
+\foreach \r/\lab in {0/test images,1/{rebuilds, $\beta = 0.25$},2/{prior, $\beta = 0.25$},3/{mixture, $\beta = 0.25$},4/{rebuilds, $\beta = 4$},5/{prior, $\beta = 4$},6/{mixture, $\beta = 4$}} {
+  \node[anchor=east,font=\scriptsize,align=right] at (-0.1,-0.5813-1.2042*\r) {\lab};
+}
+\end{tikzpicture}
+
+\omcaption{Ten test images (top), then, for $\beta = 0.25$ and $\beta = 4$, their rebuilds, ten samples from $\mathcal{N}(0, I)$ and ten from the fitted mixture. Ink is dark. At $\beta = 0.25$ the prior's samples are blobs and the mixture's are garments; at $\beta = 4$ everything is blurred. Data: \texttt{fig\_grid.py}.}\label{fig:gi:project-a-vae-on-small-images:grid}
+\end{omfigure}
+
+\section{Stage 6: the frozen module and the acceptance run}\label{sec:gi:project-a-vae-on-small-images:frozen}
+
+Every model above came from \texttt{lab.genzoo}, written with this chapter. It trains each model once in a pinned subprocess, keyed by its own source and its settings, and later chapters load the same weights: \cref{ch:gi:latent-diffusion} uses this VAE as a first stage, and \cref{ch:gi:measuring-image-models} the classifier as a feature reader.
+
+\omcode{code/lab/genzoo.py}{100}{108}{The cache key and the cached run in \texttt{lab.genzoo}: any change to the file or to a setting trains a new model.}\label{lst:gi:project-a-vae-on-small-images:zookey}
+\omcode{code/lab/genzoo.py}{143}{155}{Loading: the weights, the training report, and frozen parameters.}\label{lst:gi:project-a-vae-on-small-images:zooload}
+
+Now the acceptance test on the best candidate, $\beta = 0.25$ with the fitted mixture, and on a mutant that rebuilds by copying its input and samples by copying training images.
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s10_acceptance_run.py}{1}{29}{The acceptance run, and the copying mutant judged on rebuilds alone and on all four measures. A new file.}\label{lst:gi:project-a-vae-on-small-images:run}
+
+\begin{failure}{wrong}{A rebuild test passes a model that only copies}\label{brk:gi:project-a-vae-on-small-images:mutant}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s10_acceptance_run.txt}{The VAE fails on samples. The mutant passes the rebuild test, the reader and the Frechet distance, and only the \omterm{def:gi:what-generative-modelling-is:copycheck}{copy check} stops it.}
+
+The copying mutant has a rebuild error of 0, the reader is as sure of its samples as of real images, and its Frechet distance, 4.0, beats every model in this chapter by a factor of 11. A test of rebuilds alone accepts it, and so would a test of rebuilds and sample quality. It has learned nothing; the \omterm{def:gi:what-generative-modelling-is:copycheck}{copy check}, a median distance to the nearest training image of 0, is the only measure that sees it. The VAE's ratio of 0.967 shows its samples are new.
+\end{failure}
+
+The VAE is rejected: the reader is sure of 52.9\,\% of its samples against a limit of 60\,\%, and its Frechet distance is 44.65 against 20. The limits were set from real images before any model was trained, and the project does not move them to fit the model. It reports the failure, with the closest setting and by how much it misses, and \cref{exo:gi:project-a-vae-on-small-images:6} and the weekend problem look at what would close the gap.
+
+\section{What this model cannot do}\label{sec:gi:project-a-vae-on-small-images:cannot}
+
+Three limits, counted on the chosen model's samples: sharp edges, fine texture, and the classes that need them.
+
+\omcode{code/generative-images/06-project-a-vae-on-small-images/steps/s11_cannot.py}{1}{38}{Edge strength, energy above 7 cycles per image, and the classes the reader assigns, for test images, rebuilds and mixture samples. A new file.}\label{lst:gi:project-a-vae-on-small-images:cannot}
+\omoutput{code/generative-images/06-project-a-vae-on-small-images/outputs/s11_cannot.txt}{Rebuilds and samples have 63\,\% of the real edge strength and 35 to 38\,\% of the fine detail. Shirts and sandals are drawn least often.}
+
+Rebuilds and samples have the same edge strength, 0.056 against 0.089 for real images, and keep 0.036 to 0.039 of their energy above 7 cycles per image, against 0.103. The blur is in the decoder: a Bernoulli or Gaussian likelihood of independent pixels is best served by the average of the plausible images, and the average of many sharp edges is a soft one. The classes follow: the reader assigns 6.5\,\% of samples to shirts, against 11.2\,\% of test images, and 7.9\,\% to sandals, against 10.1\,\%; a shirt differs from a T-shirt by buttons and a collar, and a sandal from a sneaker by thin straps, and both are details the blur removes. A stronger decoder (an autoregressive one, as in \cref{ch:gi:autoregressive-image-models}), a learned prior (as in \cref{ch:gi:vq-vae}) or a different family altogether (\cref{ch:gi:generative-adversarial-networks,ch:gi:denoising-diffusion}) are the ways out; this model has reached what an independent-pixel likelihood allows.
+
+\begin{omsources}
+\item A.~A.~Alemi, B.~Poole, I.~Fischer, J.~V.~Dillon, R.~A.~Saurous and K.~Murphy, ``Fixing a broken ELBO'', arXiv:\allowbreak 1711.00464, 2017: the abstract.
+\item M.~Rosca, B.~Lakshminarayanan and S.~Mohamed, ``Distribution matching in variational inference'', arXiv:\allowbreak 1802.06847, 2018: the abstract.
+\item P.~Ghosh, M.~S.~M.~Sajjadi, A.~Vergari, M.~Black and B.~Schölkopf, ``From variational to deterministic autoencoders'', arXiv:\allowbreak 1903.12436, 2019: the abstract.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gi:project-a-vae-on-small-images:1}
+At $\beta = 1$ the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} is 37.2 nats per image and 49 latent numbers are \omterm{def:gi:variational-autoencoders:active}{active}. Convert the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} to bits, per image and per \omterm{def:gi:variational-autoencoders:active}{active} number, and compare it with the 6\,272 bits of an image stored at 8 bits per pixel. What does the \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion}, 241.9 nats, say that the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} does not?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:project-a-vae-on-small-images:2}
+Only $\beta = 1$ trains on the ELBO itself. Use \cref{lst:gi:project-a-vae-on-small-images:betas} to check that it has the best test ELBO of the five, and give the difference to each neighbour. Two models with nearly equal ELBOs, $\beta = 0.5$ and $\beta = 2$: how do they differ in \omterm{def:gi:project-a-vae-on-small-images:rate}{rate}, rebuild error and \omterm{def:gi:variational-autoencoders:active}{active} units?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:project-a-vae-on-small-images:3}
+The acceptance test of \cref{lst:gi:project-a-vae-on-small-images:acceptance} finds a Frechet distance of 3.0 between two disjoint sets of 2\,000 real test images, and the reader sure of only 73.7\,\% of real images. Why is the first not 0, and why is the second not near 1? What would each limit mean if it had been set at the real value?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:project-a-vae-on-small-images:4}
+\texttt{exercises/inactive.py} decodes prior draws at $\beta = 1$ twice, once as drawn and once with the 147 inactive latent numbers set to 0. Why does the decoder react at all to numbers that carry no information about the image? Does this explain the prior's poor samples?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:project-a-vae-on-small-images:5}
+\texttt{exercises/interpolate.py} walks in a straight line from the codes of 200 trousers to those of 200 ankle boots and asks the reader about the decoded images. What happens halfway, and what does that say about the space between classes?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:project-a-vae-on-small-images:6}
+\texttt{exercises/components.py} fits the ex-post mixture with 1, 10 and 50 components at $\beta = 1$. How much of the gain over $\mathcal{N}(0, I)$ comes from a single full-covariance Gaussian, and what does the rest buy? What limits the number of components worth fitting?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:project-a-vae-on-small-images:7}
+\texttt{exercises/iw\_gap.py} compares the ELBO with the \omterm{def:gi:variational-autoencoders:iw}{importance-weighted estimate} of \cref{ch:gi:variational-autoencoders}, $k = 64$, for each $\beta$. Which model has the best log-likelihood? Explain why the gap grows with $\beta$, and why a ranking by ELBO is unfair to the large-$\beta$ models.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:project-a-vae-on-small-images:8}
+Show that the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} splits as $R = I(x; z) + \mathrm{KL}\big(q(z) \,\Vert\, p(z)\big)$, where $I(x; z)$ is the mutual information between a data point and its code under $q$. \texttt{exercises/surgery.py} estimates the second term with the ratio classifier of \cref{lst:gi:project-a-vae-on-small-images:aggregate}. At $\beta = 0.25$ it is 7.4 nats; why can a divergence this small coexist with the \omterm{def:gi:project-a-vae-on-small-images:aggregate}{prior holes} of \cref{brk:gi:project-a-vae-on-small-images:holes}?
+\end{exercise}
+
+\section{Problem: The VAE's operating point}
+
+\begin{problem}[{Weekend problem --- The VAE's operating point}]\label{pb:gi:project-a-vae-on-small-images:1}
+One model family, five settings of $\beta$, two samplers, and two uses: compression, where a rebuild is all that is needed, and generation, where only samples are. \texttt{exercises/operating\_point.py} runs every $\beta$ with both samplers through the full acceptance test and prints the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} in bits.
+
+\medskip\noindent\textbf{Part I --- The curve.}
+\begin{enumerate}
+\item Run the script. Which settings pass the rebuild limit, and what is the cheapest in bits?
+\item From \cref{fig:gi:project-a-vae-on-small-images:rd}, estimate the slope of the curve between neighbouring points and compare it with $-\beta$. What does the comparison say about how well each training run reached its optimum?
+\item For compression, which $\beta$ would you ship with a rebuild limit of 0.020, and with a limit of 0.012? What does the tighter limit cost in bits per image?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The samples.}
+\begin{enumerate}[resume]
+\item With the prior, which $\beta$ has the lowest Frechet distance, and which the highest share of sure samples? Why can the two measures disagree?
+\item With the fitted mixture, how do both measures move with $\beta$? By what factor does the mixture improve the distance at each $\beta$?
+\item Relate the factors of question 5 to the classifier accuracies of \cref{lst:gi:project-a-vae-on-small-images:aggregate}. What predicts how much a better sampler helps?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The \omterm{def:gi:what-generative-modelling-is:copycheck}{copy check} and the limits.}
+\begin{enumerate}[resume]
+\item The copy ratio of the prior's samples is above 1.4 for every $\beta$, and the mixture's between 0.90 and 0.97. Why are the prior's samples farther from the training set than real images are? Should the mixture's 0.903 at $\beta = 1$ worry you?
+\item How far is the best setting from passing? Which limit would have to move, and by how much, for it to pass?
+\item The \omterm{def:gi:project-a-vae-on-small-images:aggregate}{aggregate posterior} itself reached a distance of 23.3 at $\beta = 0.25$ in \cref{lst:gi:project-a-vae-on-small-images:holes}. What does that say about the best a better sampler could do for this decoder, and what about the decoder could close the rest?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The operating point.}
+\begin{enumerate}[resume]
+\item State the result: the $\beta$ and sampler a compression use and a generation use should pick, with the cost of each in rebuild error and in bits.
+\item A colleague proposes $\beta = 1$ for both uses, because it has the best ELBO. What does each use lose?
+\item The test failed. Write the two sentences you would put in the model's report about why, and what would be tried next.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gi:project-a-vae-on-small-images:1}
+What are the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} and the \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion} of a VAE, and what does the $\beta$ of a $\beta$-VAE do to them?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied}]\label{iq:gi:project-a-vae-on-small-images:2}
+Your VAE's reconstructions look good and its samples look bad. Name the likely cause and a cheap fix that does not retrain the model.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gi:project-a-vae-on-small-images:3}
+What is the \omterm{def:gi:project-a-vae-on-small-images:aggregate}{aggregate posterior}, and how would you measure how far it is from the prior?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{evals, applied}]\label{iq:gi:project-a-vae-on-small-images:4}
+How would you test an image generator before shipping it? Give the measures, how you would set their limits, and a model each one alone would wrongly accept.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gi:project-a-vae-on-small-images:5}
+Two VAEs have the same ELBO. Can they be different models? How would you tell them apart?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:gi:project-a-vae-on-small-images:6}
+Why are VAE samples blurry, and which changes to the model address it? Say what each costs.
+\end{interviewq}

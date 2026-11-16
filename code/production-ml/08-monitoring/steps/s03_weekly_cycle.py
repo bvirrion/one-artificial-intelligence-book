@@ -1,0 +1,63 @@
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+from lab.shopworld import features, make_world, weekday
+
+params = dict(n_estimators=300, learning_rate=0.05, num_leaves=31, n_jobs=1,
+              deterministic=True, force_col_wise=True, verbose=-1, random_state=0)
+GRID = np.round(np.arange(0.02, 0.91, 0.02), 2)
+INCIDENT = 270  # from this day fraud imitates good orders (chapter 7's concept shift)
+REVIEW = 0.05   # passed orders scoring at least this go to the review team
+REVIEW_DAYS = 2  # the team's verdict is known two days after the order
+
+
+def cost(block, labels, amounts):
+    """Chapter 1's cost: $25 a good order blocked, amount + $15 a fraud passed."""
+    return (25 * (block & (labels == 0)).sum()
+            + ((amounts + 15) * (~block & (labels == 1))).sum())
+
+
+def shop(seed=0, incident=True):
+    """The shop without its slow drift, with fraud changing tactics on day 270 or
+    not; the model trained on days 0-149, its threshold chosen on days 150-209."""
+    knobs = {"drift": 0, **({"concept": (INCIDENT, 1.0)} if incident else {})}
+    w = make_world(seed=seed, knobs=knobs)
+    o = w.orders
+    X, y, amount = features(o), o.is_fraud.to_numpy(), o.amount.to_numpy()
+    train, ref = (o.day < 150).to_numpy(), o.day.between(150, 209).to_numpy()
+    model = lgb.LGBMClassifier(**params).fit(X[train], y[train])
+    score = model.predict_proba(X)[:, 1]
+    t = min(GRID, key=lambda t: cost(score[ref] >= t, y[ref], amount[ref]))
+    return w, X, score, t
+
+
+def daily(w, score, t, first=150, last=329):
+    """One row per day: orders, blocked orders, block rate, mean score, weekday."""
+    o = w.orders
+    keep = o.day.between(first, last).to_numpy()
+    df = pd.DataFrame({"day": o.day[keep], "block": score[keep] >= t,
+                       "score": score[keep]})
+    g = df.groupby("day")
+    out = pd.DataFrame({"orders": g.size(), "blocked": g.block.sum(),
+                        "mean_score": g.score.mean()})
+    out["block_rate"] = out.blocked / out.orders
+    out["weekday"] = weekday(out.index.to_numpy())
+    return out
+
+
+def fixed_band(d, col, z=2.0):
+    """True on the days more than z standard deviations from the mean of the
+    reference days 150-209."""
+    ref = d.loc[150:209, col]
+    return (d[col] - ref.mean()).abs() > z * ref.std()
+
+
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+w, X, score, t = shop()
+d = daily(w, score, t).loc[:269]
+normal = d.loc[210:269]
+print(f"days 210-269, no incident yet: {(normal.weekday == 0).sum()} Mondays")
+for col in ("orders", "blocked", "block_rate"):
+    fired = normal[fixed_band(d, col).loc[210:269]]
+    names = [f"{day} {DAYS[wd]}" for day, wd in fired.weekday.items()]
+    print(f"{col:10s} fires on {len(fired):2d} days: {', '.join(names)}")

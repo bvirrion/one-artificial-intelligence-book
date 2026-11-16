@@ -1,0 +1,311 @@
+\chapter{ML Platforms}\label{ch:pml:ml-platforms}
+
+The shop now has eleven models. Each has its own scripts, its own schedule and its own dashboards, and keeping all eleven running takes 217 hours a month, a person and a half, before anyone improves one of them. Three of them have no monitoring. Two teams compute the number of a card's recent orders two ways, and the two numbers differ on 2.5\,\% of orders. A platform, one set of tools that every model uses, would remove much of that work, and it would cost a team of its own. This chapter builds the core of one, an orchestrator with a cache, to see what it does and how it fails, and then asks the question that decides whether to build it: from how many models is it worth it? Everything is \textbf{measured here}, on chapter~1's generated shop; the fleet's hours are invented for the chapter, and every conclusion is given as a function of them.
+
+\section{What eleven models cost}\label{sec:pml:ml-platforms:cost}
+
+\omcode{code/production-ml/11-ml-platforms/steps/s01_inventory.py}{1}{35}{A new file: the shop's eleven models as their teams describe them, the hours a month that keep each one running, and the total.}\label{lst:pml:ml-platforms:inventory}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s01_inventory.txt}{Eleven models, 217 hours a month, 19.8 a model: 1.55 people at 140 hours a month. Search ranking and recommendations cost 34.0 hours each. Three models, new\_account, promo\_abuse and returns, are not monitored.}
+
+Toil is the work that keeps a model running without making it better: retraining it by hand, keeping its scripts and dashboards alive, and the incidents. The numbers are a team's estimates and the chapter keeps them simple: a retrain by hand takes a few hours each time, a model's own scripts and dashboards 6 hours a month, an incident 16 hours of people from the first alert to the \omterm{def:pml:debugging-production-failures:postmortem}{postmortem} of chapter~10. What they show does not depend on the details. Every model pays the same kinds of cost, each in its own way: eleven retraining scripts, eleven schedules, eleven ways of computing a card's recent activity, eleven sets of dashboards, three of them missing. The cost grows with the number of models, and the work is the same work eleven times.
+
+\begin{definition}[ML platform]\label{def:pml:ml-platforms:platform}
+An \emph{ML platform}\index{ML platform} is the shared set of tools and services through which an organisation's models are built, trained, deployed, served and monitored: a \omterm{def:pml:data-and-features:featurestore}{feature store}, a \omterm{def:pml:ml-platforms:orchestrator}{pipeline orchestrator}, a \omterm{def:pml:deploying-models:registry}{model registry}, a serving layer and monitors, run by one team, so that the work every model needs is done once and each model team brings only what is particular to its model.
+\end{definition}
+
+Book~8, chapter~26 built the training-side sibling, a research platform for launching, recording and comparing training runs. A production platform adds what happens after a model is chosen: the features it is served, the pipeline that retrains it, the registry that holds its versions, the service that scores with it, and the monitors that watch it. Each piece is one of this book's chapters so far; the platform is what makes them the default instead of an effort.
+
+\begin{dated}{2026-11}{Michelangelo, as Uber described it in 2017}\label{dat:pml:ml-platforms:michelangelo}
+Uber's engineering blog introduced its machine learning platform, Michelangelo, in September 2017 (Mike Del Balso and Jeremy Hermann). Before it, the post says, ``there was no established path to deploying a model into production'', and ``in most cases, the relevant engineering team had to create a custom serving container specific to the project at hand''. The platform was ``designed to cover the end-to-end ML workflow'': manage data, train, evaluate and deploy models, make predictions, and monitor predictions. The post reports ``approximately 10\,000 features in Feature Store'', shared between projects, and ``dozens of teams building and deploying models''. As the company described it at the time; not reproduced here.
+\end{dated}
+
+\section{Pipelines as code}\label{sec:pml:ml-platforms:pipelines}
+
+The order-risk model's training is the same sequence each time: make the orders and the event log, compute the features, the labels and the split, train, choose the threshold, evaluate, register. Written as one script, the sequence is implicit in the order of the lines. Written as steps that declare what they read and what they write, it becomes data that a program can check, order, rerun in part, and share between models.
+
+\omcode{code/production-ml/11-ml-platforms/steps/s02_dag.py}{1}{34}{A new file: the shop, the feature catalogue the teams share, a step with its declared inputs and outputs, and the first step, which makes the orders and the event log.}\label{lst:pml:ml-platforms:step}
+\omcode{code/production-ml/11-ml-platforms/steps/s02_dag.py}{36}{73}{The same file, continued: the other steps of the order-risk model, each a plain function of its inputs: the features from chapter~2's store, the labels, the split by day, training, chapter~1's cost, the threshold and the evaluation.}\label{lst:pml:ml-platforms:steps}
+\omcode{code/production-ml/11-ml-platforms/steps/s02_dag.py}{75}{95}{The same file, continued: registration, and the pipeline as a list of steps, each naming the artefacts it reads and writes.}\label{lst:pml:ml-platforms:pipeline}
+\omcode{code/production-ml/11-ml-platforms/steps/s02_dag.py}{98}{121}{The same file, continued: an order in which every step runs after the steps that write its inputs, from the standard library's topological sort, and a pipeline in which the features read the threshold.}\label{lst:pml:ml-platforms:order}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s02_dag.txt}{Eight steps in an order that respects their inputs, from the world to the registration. A features step that reads the threshold is refused: the cycle features, train, threshold, features.}
+
+The steps and their artefacts form a directed graph, and the program sorts it so that every step comes after the steps it depends on. That is possible exactly when the graph has no cycle: a directed acyclic graph, or DAG. The order is not the only one, and nothing else in the pipeline cares which one is used.
+
+\begin{definition}[Pipeline orchestrator]\label{def:pml:ml-platforms:orchestrator}
+A \emph{pipeline orchestrator}\index{pipeline orchestrator} is the program that runs a pipeline declared as a directed acyclic graph of steps, each with its inputs and outputs: it checks the graph, runs each step after those it depends on, records what each produced, and reruns, retries or skips steps on a schedule or on demand.
+\end{definition}
+
+\begin{failure}{crashes}{A cycle in the pipeline}\label{brk:pml:ml-platforms:cycle}
+\textbf{Symptom.} A team adds an input to its features: whether the last model's threshold would have blocked the order. The orchestrator refuses the pipeline before running anything: \texttt{cycle: features -> train -> threshold -> features}. \textbf{Cause.} The features are an input of the model, the model of its threshold, and now the threshold of the features: no order runs each step after its inputs. In a script the same mistake runs silently, reading whichever threshold the last run left on disk. \textbf{Fix.} Name the artefact for what it is, the threshold of the previous model version, read from the registry, a different artefact from the one this run will write; the cycle is gone and the dependency on the past is explicit.
+\end{failure}
+
+The orchestrator itself is short. It runs the steps in order, keeps their outputs, and records a fingerprint of each: a short hash of its content, so that two runs that produced the same artefact can be told apart from two that did not.
+
+\omcodes{code/production-ml/11-ml-platforms/steps/s03_run.py}{1-2,115-142}{Grows from \cref{lst:pml:ml-platforms:order}: import json, and replace the last lines: a fingerprint of any artefact, the run that keeps every step's outputs, and a run of the order-risk pipeline.}\label{lst:pml:ml-platforms:run}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s03_run.txt}{Each step's outputs with their fingerprints. The model registered has the weights eff0a1075440, a threshold of 0.2, a test AUC of 0.929 and a cost of \$728 per 1\,000 orders.}
+
+\begin{dated}{2026-11}{Orchestrators, from their documentation}\label{dat:pml:ml-platforms:airflow}
+Open-source orchestrators describe pipelines in the same terms. Apache Airflow's documentation, version 3.4.0, says ``A Dag is a model that encapsulates everything needed to execute a workflow'': a schedule, ``tasks are discrete units of work that are run on workers'', and task dependencies, ``the order and conditions under which tasks execute''; a task ``has dependencies on other tasks (those upstream of it), and other tasks depend on it (those downstream of it)''. Named as an example, as its documentation stated it in November 2026; the chapter's orchestrator is its own.
+\end{dated}
+
+\section{Caching and reruns}\label{sec:pml:ml-platforms:caching}
+
+Most reruns change one thing: a parameter, a step's code, a day of data. A pipeline that knows what each step read can rerun only the steps whose inputs changed and read the rest back. The key of a step's cached output must hold everything that determines it: the step's code, its parameters, and the fingerprints of its inputs.
+
+\omcodes{code/production-ml/11-ml-platforms/steps/s04_cache.py}{1-8,133-149}{Grows from \cref{lst:pml:ml-platforms:run}: import inspect, pickle, tempfile and Path, and replace the run with a cache on disk, keyed by the step's name, code and parameters and its inputs' fingerprints.}\label{lst:pml:ml-platforms:cache}
+\omcode{code/production-ml/11-ml-platforms/steps/s04_cache.py}{152}{181}{The same file, continued: the run that reads a step back when its key is in the cache, and four runs: the first, the same again, a blocked good order priced at \$40, and 200 trees.}\label{lst:pml:ml-platforms:reruns}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s04_cache.txt}{The first run runs all eight steps; the same again runs none. Pricing a blocked good order at \$40 reruns the threshold, the evaluation and the registration: the threshold stays at 0.2 and the cost is \$823. With 200 trees the training reruns too: AUC 0.927, threshold 0.12, cost \$787.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,>=stealth,
+  st/.style={draw,rounded corners=2pt,minimum width=1.9cm,minimum height=0.6cm,align=center},
+  cached/.style={st,fill=gray!12},rerun/.style={st,fill=omMeth!25,draw=omMeth,thick}]
+\node[cached] (world) at (0,0) {world};
+\node[cached] (features) at (-3,-1.2) {features};
+\node[cached] (labels) at (0,-1.2) {labels};
+\node[cached] (split) at (3,-1.2) {split};
+\node[rerun] (train) at (0,-2.4) {train};
+\node[rerun] (threshold) at (0,-3.6) {threshold};
+\node[rerun] (evaluate) at (0,-4.8) {evaluate};
+\node[rerun] (register) at (0,-6.0) {register};
+\foreach \a/\b in {world/features,world/labels,world/split,features/train,labels/train,split/train,train/threshold,threshold/evaluate,evaluate/register}
+  \draw[->] (\a) -- (\b);
+\draw[->] (features.south) to[out=-90,in=180] (threshold.west);
+\draw[->] (features.south) to[out=-90,in=180] (evaluate.west);
+\draw[->] (labels.south west) to[out=-120,in=160] (threshold.north west);
+\draw[->] (labels.south west) to[out=-120,in=160] (evaluate.north west);
+\draw[->] (split.south) to[out=-90,in=0] (threshold.east);
+\draw[->] (split.south) to[out=-90,in=0] (evaluate.east);
+\draw[->] (train.east) to[out=-30,in=30] (evaluate.east);
+\draw[->] (train.east) to[out=-20,in=20] (register.east);
+\draw[->] (threshold.west) to[out=-160,in=160] (register.west);
+\node[cached,anchor=west] (k1) at (4.2,-3.8) {};
+\node[anchor=west,align=left] at (k1.east) {read back\\from the cache};
+\node[rerun,anchor=west] (k2) at (4.2,-4.9) {};
+\node[anchor=west,align=left] at (k2.east) {run again};
+\end{tikzpicture}\par
+\omcaption{The order-risk pipeline as a graph, after its training changes from 100 to 200 trees. The four steps above the training are read back from the cache; the training and everything downstream of it run again. The edges from the world's orders to the threshold and the evaluation are left out for clarity. Data: \cref{lst:pml:ml-platforms:reruns}.}\label{fig:pml:ml-platforms:dag}
+\end{omfigure}
+
+A changed price for a blocked good order reruns three steps of eight, and the expensive ones, the features over 700\,000 events and the training, are read back. A change of trees reruns four. The saving is the reason platforms cache, and it is largest where the team spends its time: in the experiments that change one parameter at a time. The cache also makes the key a correctness question, since a key that misses something the step reads returns an output that no longer matches its inputs.
+
+\omcode{code/production-ml/11-ml-platforms/steps/s05_stale_cache.py}{174}{197}{Grows from \cref{lst:pml:ml-platforms:reruns}: add the cost of the registered model on inputs computed now, as the service would, and replace the last lines: a run, version 2 of a feature in the catalogue, a cached rerun, and a run without a cache.}\label{lst:pml:ml-platforms:stale}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s05_stale_cache.txt}{With version 2 of \texttt{card\_orders\_24h} in the catalogue, the cached rerun runs nothing and registers the old model with its old report, a cost of \$728; served version 2's inputs it blocks 1.53\,\% and costs \$798. A run without a cache retrains on version 2: AUC 0.939, \$715, and \$715 served.}
+
+\begin{failure}{wrong}{A cache key without the feature version}\label{brk:pml:ml-platforms:stale}
+\textbf{Symptom.} The feature team publishes version 2 of a card's recent activity, which counts logins and declined payments as well as orders, and the risk team reruns its pipeline to adopt it. Every step comes back from the cache in seconds; the registered model and its report are those of the week before, a cost of \$728 per 1\,000 orders. In production, the service computes version 2 and the model costs \$798. A model trained on version 2 would cost \$715. \textbf{Cause.} The features step reads the catalogue, which is not one of its declared inputs, so its key does not change when the catalogue does. The cache returns the matrix of version 1, the model trained on it, and its report: everything is consistent with itself and wrong about the world. It is chapter~5's mismatch between training and serving versions, reached this time through a cache. \textbf{Fix.} Every input that determines an output enters the key: the features step takes the versions it uses as a parameter, and checks that the catalogue holds them.
+\end{failure}
+
+A platform turns that fix into the template. A model team does not write a pipeline; it writes a configuration: the label, the features by name, the training parameters, the cost of an error, the owner. The platform's template turns it into the steps, with every version in the keys, and refuses a configuration that lacks what the platform needs.
+
+\omcodes{code/production-ml/11-ml-platforms/steps/s06_config.py}{41-50,86-97}{Grows from \cref{lst:pml:ml-platforms:stale}: the features step takes the views and their versions as a parameter, and checks them against the catalogue; three models as configurations.}\label{lst:pml:ml-platforms:configs}
+\omcode{code/production-ml/11-ml-platforms/steps/s06_config.py}{100}{119}{The same file, continued, replacing the pipeline: the template, which refuses a configuration without an owner and puts each feature's version in its step's parameters.}\label{lst:pml:ml-platforms:template}
+\omcode{code/production-ml/11-ml-platforms/steps/s06_config.py}{193}{208}{The same file, continued, removing the cost on served inputs and replacing the last lines: the three models through one cache, version 2 of the feature, and a configuration without an owner.}\label{lst:pml:ml-platforms:fleet}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s06_config.txt}{The first model runs every step; the second and third run five, reading the world, the features and the split back. The fraud on new accounts gets an AUC of 0.994, the takeovers 0.899. After version 2 of the feature, the order-risk model's rerun recomputes the features and retrains: the same weights, c17c93d4a28b, and cost, \$715, as the run without a cache. A configuration without an owner is refused.}
+
+The three models share the shop, its features and its split, and the cache computes them once. Each model's cost counts only its own kind of fraud, so the costs are not comparable across models. What matters is the shape of the work: a new model of the same kind is a configuration of three lines, and the features it shares with the others are computed and checked once.
+
+\section{What a platform team builds}\label{sec:pml:ml-platforms:builds}
+
+The pipeline is one layer of the platform. \Cref{fig:pml:ml-platforms:layers} shows them all, with the work each one takes off the model teams and the work it leaves them.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  layer/.style={draw,fill=omMeth!12,minimum width=2.6cm,minimum height=0.85cm,align=center},
+  side/.style={draw=gray!50,minimum height=0.85cm,align=left,text width=4.3cm,font=\scriptsize}]
+\foreach \y/\name/\plat/\team in {
+  0/{monitoring\\(chapter~8)}/{default monitors for every model, alert budget}/{which metric pages whom, the runbook},
+  1/{serving\\(chapter~6)}/{the service, deadlines, feature logging}/{latency budget, default values},
+  2/{registry\\(chapter~5)}/{versions, aliases, promotion checks, shadow}/{when to promote},
+  3/{pipelines\\(this chapter)}/{orchestrator, cache, templates, schedules}/{the configuration, the label},
+  4/{features\\(chapter~2)}/{store, catalogue, point-in-time joins}/{the definitions it owns},
+  5/{data\\(chapter~4)}/{schemas, the event log, label joins}/{what its labels mean}} {
+  \node[layer] (L\y) at (0,\y*1.0) {\name};
+  \node[side,anchor=west] at (1.55,\y*1.0) {\plat};
+  \node[side,anchor=west] at (6.05,\y*1.0) {\team};
+}
+\node[font=\footnotesize\bfseries,anchor=south] at (3.7,5.55) {the platform team builds};
+\node[font=\footnotesize\bfseries,anchor=south] at (8.2,5.55) {each model team brings};
+\end{tikzpicture}\par
+\omcaption{A platform's layers, with what the platform team builds in each and what each model team still brings. Each layer is one of the book's chapters; the platform makes it shared and the default.}\label{fig:pml:ml-platforms:layers}
+\end{omfigure}
+
+The features are the layer where sharing pays first and fails most quietly. Each team's code computes the features its model needs, and nothing stops two teams from computing the same idea two ways, or one name meaning two things. A catalogue of declared definitions makes both visible.
+
+\omcode{code/production-ml/11-ml-platforms/steps/s07_shared_features.py}{1}{38}{A new file: the features that each model's own code computes, as declarations, grouped by name and by what they count.}\label{lst:pml:ml-platforms:declared}
+\omcode{code/production-ml/11-ml-platforms/steps/s07_shared_features.py}{40}{54}{The same file, continued: the risk team's card count from chapter~2's store and the promotion team's from the calendar day, on every order of the shop.}\label{lst:pml:ml-platforms:twoways}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s07_shared_features.txt}{Fourteen declarations under eleven names. \texttt{user\_spend\_7d} has two definitions, windows of 168 and 720 hours. Two pairs of names count the same thing: the card's orders, and the user's logins. The two card counts differ on 2.5\,\% of all orders and 4.8\,\% of frauds; the 24-hour count averages 0.051 on good orders against 0.025.}
+
+The catalogue finds three candidates and a person decides. \texttt{user\_spend\_7d} with a 30-day window is a homonym, a bug waiting for whoever reuses it. The logins over one hour and over 30 days are two different features, rightly. The card's orders over the last 24 hours and over the calendar day so far are one idea computed two ways, and they disagree on one order in forty: at midnight the calendar count starts again while the rolling count remembers the evening. Neither is wrong; two models that each think they use ``the card's recent orders'' do not use the same thing, and a model trained on one and served the other has the skew of chapter~3. Exercise~\ref{exo:pml:ml-platforms:5} prices it.
+
+The monitors are the layer where the default matters most. Chapter~8's monitors cost a team days to build for one model; a platform builds them from what it already knows about every registered model: its inputs, its outputs, and whether its outcomes come back.
+
+\omcodes{code/production-ml/11-ml-platforms/steps/s08_monitoring_by_default.py}{1-1,22-50}{Grows from \cref{lst:pml:ml-platforms:inventory}, not from the previous listing: import the normal quantiles, and replace the last lines: each model's inputs, the models whose outcomes come back, chapter~8's monitors built for every model, and the false pages they would send.}\label{lst:pml:ml-platforms:monitors}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s08_monitoring_by_default.txt}{From 12 to 28 monitors a model, 183 for the fleet. With a band of 2 standard deviations they would send 58.3 false pages a week, with 3, 3.5. One false page a week for the fleet needs a band of 3.36.}
+
+The three unmonitored models are now monitored, and the fleet has 183 monitors. A default that each team would have set for its own model, a band of 2 or 3 standard deviations, pages the fleet's on-call several times a week for nothing. Chapter~8's alert budget is a fleet-level decision: with independent days and normal metrics, the approximation chapter~8 started from, one false page a week across 183 monitors is a band of 3.36 standard deviations. That is a decision only a platform is placed to make, and it is a trade: a wider band sees smaller changes later.
+
+The platform cannot make every decision for every model, and the good ones do not try. They make one way easy and leave the others possible.
+
+\begin{definition}[Paved path]\label{def:pml:ml-platforms:paved}
+A \emph{paved path}\index{paved path} is the supported default way to build, ship and run a model on a platform: the templates, tools and checks that the platform team maintains and that a model team gets for free by following them. Leaving it is allowed, at the cost of building and supporting what the path would have provided.
+\end{definition}
+
+\begin{dated}{2026-11}{The golden path, as Spotify described it in 2020}\label{dat:pml:ml-platforms:golden}
+Spotify's engineering blog (Gary Niemen, August 2020) describes the problem as ``a fragmented ecosystem of developer tooling where the only way to find out how to do something was to ask your colleague'', which the company called ```Rumour-driven development'''. Its answer is the Golden Path, ``the `opinionated and supported' path to `build something'\,''; ``you can of course leave the Golden Path and do your own thing'', ``but then you will not have the same support''. As the company described it at the time, for software in general rather than for models.
+\end{dated}
+
+\section{When you need one}\label{sec:pml:ml-platforms:when}
+
+A platform replaces work that grows with the number of models by work that does not: a team that builds and runs it. Its cost is roughly fixed, its saving is a few hours a month per model, and the question is the number of models at which they cross.
+
+\omcode{code/production-ml/11-ml-platforms/steps/s09_cost_model.py}{24}{45}{Grows from \cref{lst:pml:ml-platforms:inventory}, not from the previous listing: replace the last lines: a platform built by two engineers in six months and run by them, 20 hours to move a model onto it, 4 hours a month a model still needs, and the hours a month for fleets of 5 to 40 models.}\label{lst:pml:ml-platforms:costmodel}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s09_cost_model.txt}{19.8 hours a month a model without the platform, 4 with. For 11 models, 217 hours a month without against 377 with; for 20, 395 against 418; for 25, 494 against 441; for 40, 790 against 509.}
+
+The platform team is the fixed cost: two engineers, 280 hours a month, plus the build spread over three years, about 47 more. Each model then saves about 15 hours a month. The shop's eleven models are far below the crossing: the platform would cost 160 hours a month more than the toil it removes. At 25 models it saves 53 hours a month, at 40, 281.
+
+\omcode{code/production-ml/11-ml-platforms/steps/s10_break_even.py}{38}{65}{Grows from \cref{lst:pml:ml-platforms:costmodel}: add an incident's business loss and an off-path model's cost to the platform, the break-even fleet size, and replace the last lines: its value and how it moves with the toil per model, the incidents removed and the models off the path.}\label{lst:pml:ml-platforms:breakeven}
+
+\omoutput{code/production-ml/11-ml-platforms/outputs/s10_break_even.txt}{2.27 incidents a year a model. The break-even fleet is 21.5 models; 60.0 if a model's toil were 10 hours a month, 12.8 if it were 30. Removing a quarter or half of the incidents, at 50 hours of loss each, brings it to 18.6 and 16.4 models. With 10, 30 and 50\,\% of models off the \omterm{def:pml:ml-platforms:paved}{paved path} it rises to 24.2, 32.5 and 49.5.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize]
+\begin{axis}[width=11.5cm,height=6cm,xmin=0,xmax=41,ymin=0,ymax=820,grid=major,grid style={gray!20},
+  xlabel={models in the fleet},ylabel={hours a month},tick label style={font=\small},label style={font=\small},
+  legend style={font=\scriptsize,at={(0.5,-0.22)},anchor=north,draw=none,/tikz/every even column/.append style={column sep=1.2em}},
+  legend cell align=left,legend columns=2]
+\addplot[black,thick] table[x=n,y=without,col sep=comma]{figdata/production-ml/11-ml-platforms/cost.csv};
+\addplot[omMeth,thick] table[x=n,y=with,col sep=comma]{figdata/production-ml/11-ml-platforms/cost.csv};
+\addplot[omThm,thick,dashed] table[x=n,y=incidents,col sep=comma]{figdata/production-ml/11-ml-platforms/cost.csv};
+\addplot[omDef,thick,dotted] table[x=n,y=off_path,col sep=comma]{figdata/production-ml/11-ml-platforms/cost.csv};
+\addplot[only marks,mark=*,mark size=1.8pt,black] table[x=n,y=hours,col sep=comma]{figdata/production-ml/11-ml-platforms/breaks.csv};
+\legend{no platform,platform,platform removing half the incidents,platform with 30\,\% of models off its path}
+\draw[gray,dashed] (axis cs:11,0) -- (axis cs:11,820);
+\node[font=\scriptsize,anchor=north west,gray] at (axis cs:11.3,810) {the shop today};
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Hours a month for a fleet of $n$ models, with no platform (19.8 hours a model) and with one, as built, removing half of the incidents (their business loss counted as hours saved), and with 30\,\% of the models off its \omterm{def:pml:ml-platforms:paved}{paved path}. The dots are the break-even fleet sizes, 21.5, 16.4 and 32.5 models. Data: \cref{lst:pml:ml-platforms:breakeven} through \texttt{figures/fig\_ch11.py}.}\label{fig:pml:ml-platforms:breakeven}
+\end{omfigure}
+
+The break-even fleet is the platform's fixed hours a month divided by what each model saves, and \cref{fig:pml:ml-platforms:breakeven} shows how sensitive it is. The toil per model moves it most: a fleet of simple models that cost 10 hours a month each needs 60 of them, a fleet of heavy ones 13. The second lever is the incidents. Hours of people are the visible cost of an incident; its loss is often larger, the \$1\,514 of chapter~10's join bug, the fraud passed while a feature was skewed. A platform that removes a class of incidents, the \omterm{def:pml:training-serving-skew:skew}{training-serving skew} by its parity checks, the stale model by its schedules, the unseen failure by its default monitors, pays off sooner: half of the incidents removed lowers the break-even from 21.5 to 16.4 models. The cost model is crude; its use is to say which estimate the decision hangs on, and that one is worth measuring before the team is hired.
+
+There is a middle way below the break-even, which most teams take: build the cheap layers first. A shared feature catalogue, a pipeline template with versions in its keys, and the monitors from chapter~8 attached by a script at registration cost weeks, not a team, and they remove the incidents that cost most.
+
+\section{What platforms get wrong}\label{sec:pml:ml-platforms:wrong}
+
+A platform is a product whose customers are the model teams, and it fails as products fail: by serving the common case so well that it forbids the others.
+
+\begin{failure}{wrong}{A \omterm{def:pml:ml-platforms:paved}{paved path} that forbids the model that needs something else}\label{brk:pml:ml-platforms:paved}
+\textbf{Symptom.} The platform supports one kind of model: tabular, a gradient-boosted classifier, scored one request at a time. The demand forecast, a time series per store, and the search ranking, which scores a list of items at once, cannot use it. Their teams keep their own scripts and also pay the platform's onboarding and exception reviews; the platform team spends its time refusing requests. \textbf{Cause.} The path was designed from the first model, and the platform counts its users rather than the work it removes. In the cost model, every model off the path keeps its full toil and adds 2 hours a month of exceptions: with 30\,\% of the fleet off the path the break-even rises from 21.5 to 32.5 models, and with half of it, to 49.5. \textbf{Fix.} Measure the path by the share of the fleet that can use it, and make it extensible at its seams: a step the template does not provide can be added as a step, a model type as a template, at a cost the cost model can weigh (exercise~\ref{exo:pml:ml-platforms:8}).
+\end{failure}
+
+The other common failures are the ones this chapter met in small. A cache that keys on less than what a step reads, as above, returns outputs that are consistent and stale. A platform that hides its defaults, a monitor's band or a deadline's default value, makes decisions the model teams do not know were made: chapter~10's deadline returned a brand-new card for every slow read. A platform without an owner for each model, the field the template refused to miss, pages nobody. And a platform built before the fleet needs it is a team maintaining tools for models that do not exist yet, a cost the break-even says how to avoid.
+
+\begin{omsources}\sloppy
+\item M.~Del~Balso and J.~Hermann, ``Meet Michelangelo: Uber's Machine Learning Platform'', Uber engineering blog, 5 September 2017; \texttt{www.uber.com/\allowbreak blog/\allowbreak michelangelo-\allowbreak machine-\allowbreak learning-\allowbreak platform/}, accessed 2026-11-15.
+\item G.~Niemen, ``How We Use Golden Paths to Solve Fragmentation in Our Software Ecosystem'', Spotify engineering blog, 17 August 2020; \texttt{engineering.\allowbreak atspotify.com/\allowbreak 2020/\allowbreak 08/\allowbreak how-we-use-\allowbreak golden-paths-\allowbreak to-solve-\allowbreak fragmentation-\allowbreak in-our-\allowbreak software-\allowbreak ecosystem}, accessed 2026-11-15.
+\item Apache Airflow documentation, version 3.4.0, ``Dags''; \texttt{airflow.\allowbreak apache.org/\allowbreak docs/\allowbreak apache-\allowbreak airflow/\allowbreak stable/\allowbreak core-\allowbreak concepts/\allowbreak dags.html}, accessed 2026-11-15.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:ml-platforms:1}
+From \cref{lst:pml:ml-platforms:inventory}: which share of the fleet's 217 hours a month is retraining by hand, which is upkeep, and which is incidents? Which of the three does a pipeline template remove, which does a platform reduce, and which does it not touch?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:ml-platforms:2}
+\texttt{exercises/what\_reruns.py} runs a cheap copy of the pipeline through the cache after one change at a time. Before running it, say which steps rerun when the training ends 50 days earlier, when the features step's code is rewritten with the same output, and when the label changes. Then check. Why does a rewrite of the features rerun only the features?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:ml-platforms:3}
+A company has three engineers for a platform, 420 hours a month, and nothing to build: it adopts an open-source stack. Its models cost 25 hours a month each without a platform and 5 with, and moving one costs 20 hours, spread over 36 months. What is its break-even fleet? What if the stack's upkeep needs only two of the three engineers?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ml-platforms:4}
+\texttt{exercises/cache\_keys.py} plants three inputs that a step reads without declaring them: the catalogue's version of a feature, the training library's version, and today's date, which sets the \omterm{def:pml:continual-learning:window}{training window}. For each, does a cached run return a stale result when the key leaves it out, and what reruns when it is declared? Name two more inputs of the shop's pipeline that a key could miss.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ml-platforms:5}
+\texttt{exercises/duplicate\_feature.py} trains the order-risk model on each of the two card counts of \cref{lst:pml:ml-platforms:twoways} and serves it each. Read the four costs. What does serving a model the other team's count cost or save, and why is the sign of the effect not the point? Which of the two counts would you keep in the catalogue?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:ml-platforms:6}
+\texttt{exercises/fleet\_pages.py} grows the fleet to 20, 40 and 80 models with the default monitors of \cref{lst:pml:ml-platforms:monitors}. How do the false pages at a band of 3 standard deviations grow, and the band that keeps one a week? What shift of a daily metric does that band catch half the time, on a day and on a trailing week's mean? What would you change in the default monitors as the fleet grows?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:ml-platforms:7}
+\texttt{exercises/rerun\_savings.py} runs a year of the three risk models of \cref{lst:pml:ml-platforms:fleet} through the cache, with the cost of each step set by hand: a weekly retraining on new data, and 60 experiments. How many worker-hours does the cache save, on the retraining and on the experiments? Why does it save so little on the retraining, and what would save more there?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:ml-platforms:8}
+\texttt{exercises/paved\_path.py} compares the rigid platform of \cref{lst:pml:ml-platforms:breakeven} with an extensible one that costs half an engineer more and gives a model off its path 60\,\% of the saving. From which share of off-path models is the extensible one cheaper for 30 models? Derive the crossing, and say how it moves with the fleet size.
+\end{exercise}
+
+\section{Problem: Build or wait}
+
+\begin{problem}[{Weekend problem --- Build or wait}]\label{pb:pml:ml-platforms:1}
+The shop has 11 models and expects more. A platform takes its two engineers six months to build. \texttt{exercises/build\_or\_wait.py} counts, month by month over four years, the hours of never building, building now and building in a year, for fleets growing by 0, 4, 8 and 12 models a year, with incident losses counted at 50 hours each and the platform removing none or half of them.
+
+\medskip\noindent\textbf{Part I --- The break-even fleet.}
+\begin{enumerate}
+\item Write the hours a month without and with the platform for $n$ models, with a fixed cost $F$ a month and a saving $s$ per model, and derive the break-even fleet size. Check it against \cref{lst:pml:ml-platforms:breakeven}.
+\item Express $s$ from the toil per model, the toil left on the platform, the onboarding and the incidents removed. Which of these is the hardest to estimate before the platform exists?
+\item Add a share $f$ of models off the path at full toil plus $e$ hours a month. Show that the break-even grows without bound as $f$ approaches a limit, and give that limit with the chapter's numbers.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Growth.}
+\begin{enumerate}[resume]
+\item Read the totals for each growth rate without incidents removed. When is building now best, when is waiting a year better, and when is never building best?
+\item When does each growing fleet reach the break-even? Relate it to the best choice: why is building now worth it for a fleet that reaches the break-even only in month 11, and not in month 33?
+\item The build takes six months during which the fleet keeps its full toil. How does that delay enter the choice, and what would a three-month build change?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Incidents.}
+\begin{enumerate}[resume]
+\item Read the totals with half of the incidents removed. How do the break-even and the best choice move for a fleet growing by 4 models a year?
+\item Which incidents of this book's chapters would a platform remove, and which would it not? Use chapters 3, 5, 8 and 10.
+\item An incident's loss of 50 hours is a guess. How large must it be for building now to beat never for a fleet growing by 4 a year? Answer with the script, by changing the loss.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The result.}
+\begin{enumerate}[resume]
+\item What would you measure in the first month, before deciding?
+\item Name the parts of a platform worth building at any fleet size, and say why their cost escapes the break-even.
+\item State \emph{the break-even fleet size} as a result: the formula, the quantities it depends on, how the incidents removed and the models off the path move it, and the rule for building when the fleet is growing.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:pml:ml-platforms:1}
+What should an \omterm{def:pml:ml-platforms:platform}{ML platform} own, and what should it leave to the model teams?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, applied}]\label{iq:pml:ml-platforms:2}
+Your company has four models. Should it build an \omterm{def:pml:ml-platforms:platform}{ML platform}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:pml:ml-platforms:3}
+How do you design the cache keys of a training pipeline so that a rerun never returns a stale result?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:ml-platforms:4}
+Two teams compute ``the user's recent spend'' differently. What do you do?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:pml:ml-platforms:5}
+A team says the platform cannot run its model and wants to build its own pipeline. How do you decide?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, applied}]\label{iq:pml:ml-platforms:6}
+How would you measure whether your \omterm{def:pml:ml-platforms:platform}{ML platform} is worth what it costs?
+\end{interviewq}

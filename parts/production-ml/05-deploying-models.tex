@@ -1,0 +1,304 @@
+\chapter{Deploying Models}\label{ch:pml:deploying-models}
+
+A retrained risk model passes every offline check: on the validation month its AUC is 0.946 against 0.905 for the model in production, and it costs \$758 per 1\,000 orders instead of \$1\,057. It is promoted. From the next order on it blocks 42.98\,\% of all orders and costs \$10\,416 per 1\,000. Nothing failed. The registry pointed at the right weights; the \omterm{def:pml:data-and-features:featurestore}{feature store}, meanwhile, had published a new definition of the model's one behavioural feature under the same name, and the model read it.
+
+This chapter builds the machinery that sits between a trained model and the traffic it serves: a record of what a model version is, a registry that stores versions and moves aliases between them, a \omterm{def:pml:deploying-models:shadow}{shadow deployment} that scores live traffic without acting, a canary that acts on a slice of it, a rollback, and a gate that a version must pass before it is promoted. Everything is \textbf{measured here}, on chapter~1's generated shop, except the registry documentation quoted in the dated box.
+
+\section{What a model version is}\label{sec:pml:deploying-models:version}
+
+A model file is not a model version. The same trees give different decisions with a different threshold, and the same columns mean different things when the features behind them change. Book~10, chapter~17 packaged a model as a release artefact; here we write down what a fraud model needs beside its weights. We train the checkout columns plus one feature view of chapter~2, \texttt{card\_orders\_24h}, on days 0 to 239, choose the threshold on days 240 to 269 with chapter~1's costs, and describe the result.
+
+\omcode{code/production-ml/05-deploying-models/steps/s01_version.py}{1}{23}{A new file: the generated shop, chapter~1's model parameters and splits, and chapter~2's \omterm{def:pml:data-and-features:featurestore}{feature store} with four views over the event log.}\label{lst:pml:deploying-models:setup}
+\omcode{code/production-ml/05-deploying-models/steps/s01_version.py}{26}{54}{Add: the feature matrix, the cost per 1\,000 orders, and a training function that returns the model and its manifest; train a version and print the manifest.}\label{lst:pml:deploying-models:version}
+\omoutput{code/production-ml/05-deploying-models/outputs/s01_version.txt}{The manifest: the weights' fingerprint, the feature view and its version, the 12 columns in order, the training days, the threshold 0.14, and the validation AUC and cost.}
+
+The manifest holds what a reader would need to reproduce the model's decisions and to check that a service is set up to serve it. The weights' fingerprint (Book~6, chapter~13) names the trees. The feature versions name the definitions the trees were fitted on: a column called \texttt{card\_orders\_24h} is only a name. The threshold is part of the version: changing it changes every decision, so it is changed by a new version, not by hand in production. Book~8, chapter~22's experiment tracker records how a run was made; the manifest records what a deployment needs to know.
+
+\section{A registry}\label{sec:pml:deploying-models:registry}
+
+\begin{definition}[Model registry]\label{def:pml:deploying-models:registry}
+A \emph{model registry}\index{model registry} stores the versions of each named model with their manifests, numbers them in the order they were registered, and never changes a stored version. It is the one place from which a service loads a model, so that what runs in production can always be traced to a stored version and its record.
+\end{definition}
+
+Ours is a directory: \texttt{order-risk/v1/}, \texttt{order-risk/v2/}, each holding the model file and its manifest. We register the checkout-columns model of chapter~1 as version~1 and the model with the feature view as version~2, then load version~2 back from disk.
+
+\omcodes{code/production-ml/05-deploying-models/steps/s02_registry.py}{2-3,54-82}{Grows from \cref{lst:pml:deploying-models:version}: import \texttt{json} and \texttt{Path}, and add a registry class that stores, lists and loads versions, and returns the existing number for weights it already holds.}\label{lst:pml:deploying-models:registry}
+\omcode{code/production-ml/05-deploying-models/steps/s02_registry.py}{85}{94}{Replace the last lines: register the checkout-columns model and the model with the feature view, list the versions, and score version~2 loaded from disk.}\label{lst:pml:deploying-models:register}
+\omoutput{code/production-ml/05-deploying-models/outputs/s02_registry.txt}{Version~1 has a validation AUC of 0.905 and costs \$1\,057 per 1\,000 orders; version~2, 0.946 and \$758. Loaded from disk, version~2 scores exactly as trained.}
+
+Registering the same weights twice returns the same number: a registry that numbered every call would hold copies that differ only in their number, and two copies are two things to keep in step. Exercise~\ref{exo:pml:deploying-models:4} finds what does make a new version, and one thing that should not.
+
+\section{Aliases}\label{sec:pml:deploying-models:aliases}
+
+A service should not ask for ``version~2''. It asks for whatever production is, and someone decides what production is.
+
+\begin{definition}[Model alias]\label{def:pml:deploying-models:alias}
+A \emph{model alias}\index{model alias} is a named, movable pointer from a role (production, shadow, canary) to one version of a registered model. Services load models by alias; promoting a version is moving the alias to it, and rolling back is moving it back.
+\end{definition}
+
+\omcodes{code/production-ml/05-deploying-models/steps/s03_alias.py}{84-97,102-107}{Grows from \cref{lst:pml:deploying-models:register}: add aliases stored in a small file, each remembering its previous target, and replace the last lines: point production at version~1 and shadow at version~2, then promote version~2.}\label{lst:pml:deploying-models:alias}
+\omoutput{code/production-ml/05-deploying-models/outputs/s03_alias.txt}{Before the promotion production points at version~1; after it, at version~2, with version~1 kept as the previous target.}
+
+The promotion wrote one line of one file, and every service that loads by alias now serves version~2. That is the point of aliases, and their danger: the move is cheap and complete, and nothing in it checks that the services can serve what the alias now points at.
+
+\section{What goes wrong at the seams}\label{sec:pml:deploying-models:seams}
+
+While version~2 was being trained and validated, the team that owns the \omterm{def:pml:data-and-features:featurestore}{feature store} published a new definition of \texttt{card\_orders\_24h}: all card activity in the last 24 hours, logins and declined attempts included, not only orders. It is a better feature, and the team did what chapter~2 asked: a changed definition gets a new version, 2. The serving store now holds version~2 under the same name. The model was trained on version~1.
+
+\omcode{code/production-ml/05-deploying-models/steps/s04_mismatch.py}{103}{116}{Grows from \cref{lst:pml:deploying-models:alias}: replace the last lines: promote version~2, build the serving store with the new definition of the view, and score the test days from the offline store and from the serving store.}\label{lst:pml:deploying-models:mismatch}
+\omoutput{code/production-ml/05-deploying-models/outputs/s04_mismatch.txt}{With the features it was trained on, the model blocks 1.97\,\% of orders and costs \$810 per 1\,000. With the serving store's version~2 of the view, it blocks 42.98\,\% and costs \$10\,416.}
+
+\begin{failure}{wrong}{Weights and feature versions out of step}\label{brk:pml:deploying-models:mismatch}
+\textbf{Symptom.} After a promotion the model blocks 42.98\,\% of orders instead of 1.97\,\%. It loads, it scores, no request fails. \textbf{Cause.} The model's manifest says \texttt{card\_orders\_24h} version~1, a count of orders; the serving store holds version~2, a count of every card event, which is several times larger for every card. The trees learned that a card with many recent orders is a burst of fraud, and every card now looks like one. \textbf{Fix.} Make the promotion check the manifest's feature versions against what the serving store holds (\cref{lst:pml:deploying-models:refuse}), and serve both versions while models move from one to the other.
+\end{failure}
+
+The failure is the \omterm{def:pml:training-serving-skew:skew}{training-serving skew} of chapter~3, arriving through a different door: the code is the same in both paths, the definitions are not. The manifest already held what was needed to see it. The promotion only had to read it.
+
+\omcodes{code/production-ml/05-deploying-models/steps/s05_refuse.py}{98-106,112-112,119-120}{Grows from \cref{lst:pml:deploying-models:mismatch}: add a promotion that compares the manifest's feature versions with the serving store's, keep production on version~1, and promote version~2 through it.}\label{lst:pml:deploying-models:refuse}
+\omoutput{code/production-ml/05-deploying-models/outputs/s05_refuse.txt}{The promotion stops: version~2 was trained on \texttt{card\_orders\_24h} version~1 and the store serves version~2.}
+
+\begin{failure}{crashes}{The registry refuses the promotion}\label{brk:pml:deploying-models:refuse}
+\textbf{Symptom.} \texttt{ValueError: v2 not promoted: (trained, served) \{'card\_orders\_24h': (1, 2)\}}, and production stays on version~1. \textbf{Cause.} The model needs a feature version the serving store does not hold. \textbf{Fix.} Not to the check. Either serve version~1 of the view beside version~2 under its own name, or retrain on version~2 and register the result as a new model version: Exercise~\ref{exo:pml:deploying-models:5} finds the retrained model cheaper than either.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  box/.style={draw=omDef,fill=omDef!6,rounded corners=2pt,minimum width=2.2cm,minimum height=0.8cm,align=center},
+  ver/.style={draw=gray!70,fill=gray!8,rounded corners=2pt,minimum width=1.9cm,minimum height=0.7cm,align=center},
+  tag/.style={draw=omMeth,fill=omMeth!8,rounded corners=6pt,inner sep=3pt},
+  arr/.style={-{Stealth[length=2mm]},thick,gray!70}]
+\node[draw=gray!50,rounded corners=3pt,minimum width=4.6cm,minimum height=3.5cm,label={[font=\footnotesize]above:registry: \texttt{order-risk}}] (reg) at (0,0) {};
+\node[ver] (v1) at (-1.15,0.75) {v1\\manifest};
+\node[ver] (v2) at (1.15,0.75) {v2\\manifest};
+\node[tag] (prod) at (-1.15,-0.95) {production};
+\node[tag] (shad) at (1.15,-0.95) {shadow};
+\draw[arr,omMeth] (prod) -- (v1); \draw[arr,omMeth] (shad) -- (v2);
+\node[box] (req) at (5.4,3.0) {checkout\\request};
+\node[box] (svc) at (5.4,1.1) {service:\\production model};
+\node[box,draw=omProp,fill=omProp!6] (sh) at (5.4,-1.1) {shadow model\\(no action)};
+\node[box] (dec) at (8.6,1.1) {decision};
+\node[box,draw=omProp,fill=omProp!6] (log) at (8.6,-1.1) {log of both\\scores};
+\draw[arr] (req) -- (svc);
+\draw[arr] ($(reg.east)+(0,0.6)$) -- node[above,font=\scriptsize,text=black]{loads} (svc.west);
+\draw[arr,dashed,omProp] ($(reg.east)+(0,-0.6)$) -- node[below,font=\scriptsize,text=black]{loads} (sh.west);
+\draw[arr,dashed,omProp] (svc) -- node[right,font=\scriptsize,text=black]{a copy} (sh);
+\draw[arr] (svc) -- (dec); \draw[arr,dashed,omProp] (sh) -- (log);
+\draw[arr,dashed,omProp] (svc.south east) -- (log.north west);
+\end{tikzpicture}\par
+\omcaption{A registry of versions and the aliases that point into it. The service loads whatever version \emph{production} points at, and acts on its score; in a \omterm{def:pml:deploying-models:shadow}{shadow deployment} a copy of each request goes to the version \emph{shadow} points at, whose score is logged beside production's and never acted on. Promoting moves the production pointer.}\label{fig:pml:deploying-models:registry}
+\end{omfigure}
+
+\section{Shadow deployment}\label{sec:pml:deploying-models:shadow}
+
+The \omterm{def:pml:data-and-features:featurestore}{feature store} now serves version~1 again, beside version~2 under its own name, and version~2 of the model can be tried on live traffic. The cheapest way is to let it score without acting.
+
+\begin{definition}[Shadow deployment]\label{def:pml:deploying-models:shadow}
+In a \emph{shadow deployment}\index{shadow deployment} a candidate model receives a copy of live requests and its outputs are logged beside the production model's, but only production's outputs are used. It measures, on real traffic and with no effect on users, how often and where the candidate would decide differently, and what it costs to run; it cannot measure the consequences of the candidate's decisions, because none is ever taken.
+\end{definition}
+
+We replay a week of checkout traffic, days 300 to 306, through both aliases.
+
+\omcode{code/production-ml/05-deploying-models/steps/s06_shadow.py}{113}{123}{Grows from \cref{lst:pml:deploying-models:refuse}: replace the last lines: point production at version~1 and shadow at version~2, score a replayed week with both, and log both scores and decisions.}\label{lst:pml:deploying-models:shadow}
+\omoutput{code/production-ml/05-deploying-models/outputs/s06_shadow.txt}{The log holds both scores for each of 5\,266 orders. Production blocks 65 of them; the shadow model would have blocked 99.}
+
+\omcodes{code/production-ml/05-deploying-models/steps/s07_shadow_diff.py}{3-3,122-134}{Grows from \cref{lst:pml:deploying-models:shadow}: import \texttt{time}, and replace the last lines: count the orders on which the decisions differ, and time each model on 500 single requests.}\label{lst:pml:deploying-models:diff}
+\omoutput{code/production-ml/05-deploying-models/outputs/s07_shadow_diff.txt}{The decisions differ on 42 orders, 0.80\,\%, and the block rate would rise from 1.23\,\% to 1.88\,\%. Each path takes a few milliseconds per request on this laptop; the shadow path is a little slower, since it reads a feature view.}
+
+These are the two numbers a \omterm{def:pml:deploying-models:shadow}{shadow deployment} is usually judged by, and both look like warnings: the candidate would block half as many orders again, and it disagrees with production on 42 orders a week. The latency, measured on this laptop and in a single process, tells the other thing a shadow is good for: the candidate's path, feature read included, fits in the time the service has. Whether the 42 disagreements are the candidate's mistakes or production's is what we need, and a shadow log cannot say. The generator can.
+
+\omcode{code/production-ml/05-deploying-models/steps/s08_shadow_limits.py}{121}{130}{Grows from \cref{lst:pml:deploying-models:shadow}, not from the previous listing: replace the last lines: split the disagreements by which model blocks, and count the frauds in each with the generator's truth.}\label{lst:pml:deploying-models:limits}
+\omoutput{code/production-ml/05-deploying-models/outputs/s08_shadow_limits.txt}{The models agree on 99.20\,\% of orders. Of the 38 orders only the shadow model blocks, 23 are fraud; of the 4 only production blocks, none is.}
+
+The candidate disagrees where it is better. It blocks 23 frauds that production lets through, at the price of 15 good orders, and it passes the 4 good orders production blocks. And the two kinds of disagreement are not equally visible. The orders only production blocks are never shipped, so no chargeback will ever say whether they were fraud: a shadow cannot learn whether the candidate was right to pass them. The orders only the candidate blocks are shipped by production, and their chargebacks will arrive, weeks later (chapter~4).
+
+\begin{failure}{wrong}{Judging a challenger from shadow agreement alone}\label{brk:pml:deploying-models:agreement}
+\textbf{Symptom.} A candidate that would cut the cost per 1\,000 orders by a quarter is rejected because it agrees with production on only 99.20\,\% of orders and would raise the block rate from 1.23\,\% to 1.88\,\%. \textbf{Cause.} Agreement measures difference, not quality. A better model differs from a worse one exactly where the worse one is wrong. And a raised block rate is bad only if the extra blocks are good orders: here 23 of the 38 are fraud. \textbf{Fix.} Read the disagreements, weighted by what each kind of error costs, once their labels have matured (Exercise~\ref{exo:pml:deploying-models:6}); and measure the candidate's decisions on traffic it acts on, in a canary.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=9cm,height=8cm,xmin=1e-4,xmax=1,ymin=1e-4,ymax=1,
+  xlabel={production score (version 1)},ylabel={shadow score (version 2)},grid=major,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(1.04,0.5)},anchor=west,fill=white},
+  table/col sep=comma]
+\addplot[only marks,mark=*,mark size=0.9pt,gray!45] table[x=production,y=shadow,restrict expr to domain={\thisrow{code}}{0:0}]{figdata/production-ml/05-deploying-models/shadow.csv};
+\addplot[only marks,mark=*,mark size=1.3pt,omDef] table[x=production,y=shadow,restrict expr to domain={\thisrow{code}}{1:1}]{figdata/production-ml/05-deploying-models/shadow.csv};
+\addplot[only marks,mark=triangle*,mark size=2pt,omThm] table[x=production,y=shadow,restrict expr to domain={\thisrow{code}}{2:2}]{figdata/production-ml/05-deploying-models/shadow.csv};
+\addplot[only marks,mark=square*,mark size=1.6pt,omMeth] table[x=production,y=shadow,restrict expr to domain={\thisrow{code}}{3:3}]{figdata/production-ml/05-deploying-models/shadow.csv};
+\draw[gray,dashed] (axis cs:0.36,1e-4) -- (axis cs:0.36,1);
+\draw[gray,dashed] (axis cs:1e-4,0.14) -- (axis cs:1,0.14);
+\legend{both pass (a sample),both block,only shadow blocks,only production blocks}
+\end{loglogaxis}
+\end{tikzpicture}\par
+\omcaption{Production and shadow scores on the replayed week, with each model's threshold dashed (0.36 and 0.14). Every disagreement is drawn, and an eighth of the orders both pass. The disagreements sit in two corners: the upper left, which only the shadow model blocks, and the lower right, which only production blocks. Data: \texttt{fig\_ch05.py}.}\label{fig:pml:deploying-models:scatter}
+\end{omfigure}
+
+\section{Champion and challenger}\label{sec:pml:deploying-models:champion}
+
+\begin{definition}[Champion-challenger]\label{def:pml:deploying-models:champion}
+\emph{Champion-challenger}\index{champion-challenger} is the practice of keeping the production model (the champion) under continuous comparison with candidates (challengers) that act on a small, randomly assigned share of live traffic, and replacing the champion only when a challenger's measured outcomes are better. It differs from a canary rollout (Book~10, chapter~17), whose question is whether a release is safe, in asking which model is better, which needs outcomes and so takes as long as the labels do.
+\end{definition}
+
+We give the challenger 5\,\% of orders, chosen by a hash of the order id so that the assignment is random and reproducible, for the 95 days of the test period. Its decisions are acted on. The cost of each arm is read once the labels have matured, here from the generator's truth, which a real shop would have two months after the last canary order.
+
+\omcode{code/production-ml/05-deploying-models/steps/s09_canary.py}{121}{143}{Grows from \cref{lst:pml:deploying-models:shadow}, not from the previous listing: replace the last lines: route 5\,\% of the test orders to the challenger by a hash of the order id, and compare the cost per 1\,000 orders of the two arms with a 95\,\% interval.}\label{lst:pml:deploying-models:canary}
+\omoutput{code/production-ml/05-deploying-models/outputs/s09_canary.txt}{On 4\,139 canary orders the challenger costs \$703 per 1\,000, against \$1\,068 on the control arm: a difference of $-365$, with a 95\,\% interval from $-598$ to $-132$. On all test orders, the generator's view, the difference is \$810 against \$1\,066.}
+
+The canary finds the challenger cheaper, and its interval excludes zero, but it overstates the gain: \$365 per 1\,000 orders where the whole test period says \$256. The interval is wide because the cost of an order is mostly zero and occasionally several hundred dollars, a passed fraud; the canary arm has 4\,139 orders and fewer than a hundred frauds. Ninety-five days of 5\,\% were enough here because the gain is large. A smaller gain, or a loss to rule out, needs longer, and the weekend problem computes how much.
+
+\section{Promotion and rollback}\label{sec:pml:deploying-models:rollback}
+
+A promotion that goes wrong is undone by moving the alias back. Each alias remembers its previous target, so the rollback needs no one to remember which version was there before.
+
+\omcodes{code/production-ml/05-deploying-models/steps/s10_rollback.py}{3-3,99-102,109-115}{Grows from \cref{lst:pml:deploying-models:alias}, not from the previous listing: import \texttt{time}, add a rollback that moves an alias to its previous target, and replace the last lines: promote version~2, roll back, reload, and time it.}\label{lst:pml:deploying-models:rollback}
+\omoutput{code/production-ml/05-deploying-models/outputs/s10_rollback.txt}{Production points at version~1 again, a few milliseconds after the rollback started on this laptop, reload included.}
+
+Moving the pointer and reloading take milliseconds on this laptop. The time that matters is the time to decide: the failure of \cref{lst:pml:deploying-models:mismatch} shows within minutes in the block rate, while a challenger that loses money shows in its chargebacks weeks later. Book~10, chapter~17's version rollback assumed that a bad version is seen; for a fraud model, much of the bad news is delayed by the labels. Exercise~\ref{exo:pml:deploying-models:2} finds the limit of a one-step memory.
+
+A promotion is then a list of checks, each of which must pass. Ours has four: the offline cost on the validation month, the feature versions against the serving store, the shadow block rate within a point of production's, and the canary not worse than control beyond its interval. Book~9, chapter~28's release gate did the same for a language model.
+
+\omcode{code/production-ml/05-deploying-models/steps/s11_gate.py}{141}{161}{Grows from \cref{lst:pml:deploying-models:canary}: add a promotion gate that runs four checks and prints what each saw, and promote version~2 only if all pass.}\label{lst:pml:deploying-models:gate}
+\omoutput{code/production-ml/05-deploying-models/outputs/s11_gate.txt}{All four checks pass and production moves to version~2, with version~1 kept as its previous target.}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  chk/.style={draw=omDef,fill=omDef!6,rounded corners=2pt,minimum width=2.75cm,minimum height=1.25cm,align=center,text width=2.55cm},
+  arr/.style={-{Stealth[length=2mm]},thick,gray!70}]
+\node[chk] (a) at (0,0) {\textbf{offline}\\validation cost\\below production};
+\node[chk] (b) at (3.2,0) {\textbf{features}\\every trained\\version served};
+\node[chk] (c) at (6.4,0) {\textbf{shadow}\\block rate within\\a point};
+\node[chk] (d) at (9.6,0) {\textbf{canary}\\not worse beyond\\its interval};
+\node[draw=omMeth,fill=omMeth!10,rounded corners=6pt,align=center] (p) at (12.4,0) {move the\\alias};
+\draw[arr] (a) -- (b); \draw[arr] (b) -- (c); \draw[arr] (c) -- (d); \draw[arr] (d) -- (p);
+\node[font=\scriptsize,gray,align=center] at (0,-1.05) {minutes};
+\node[font=\scriptsize,gray,align=center] at (3.2,-1.05) {seconds};
+\node[font=\scriptsize,gray,align=center] at (6.4,-1.05) {days};
+\node[font=\scriptsize,gray,align=center] at (9.6,-1.05) {weeks, plus the\\label delay};
+\end{tikzpicture}\par
+\omcaption{The promotion gate of \cref{lst:pml:deploying-models:gate}, in the order the checks can run, with the time each needs. The cheap checks come first, so that a version that cannot be served never reaches traffic; the canary, the only check of outcomes, waits for the labels.}\label{fig:pml:deploying-models:gate}
+\end{omfigure}
+
+The order of the checks follows their cost. The feature check would have stopped the promotion of \cref{lst:pml:deploying-models:mismatch} in a second; the shadow catches a path that is too slow or a block rate gone wild in days; only the canary sees whether the new decisions are better, and it needs both traffic and matured labels. What the gate does not check is as important. It has no test of a slice: the shadow block rate is an average over all orders, and a model that blocked every order of one region would pass it if the region were small. Chapter~12 adds slices to the gate.
+
+\begin{dated}{2026-11}{Versions and aliases in an open-source registry}\label{dat:pml:deploying-models:mlflow}
+The MLflow documentation describes its Model Registry as a ``centralized model store, set of APIs and a UI designed to collaboratively manage the full lifecycle'' of a model. ``Each new model registered to the same model name increments the version number.'' An alias is ``a mutable, named reference to a particular version of a registered model'', with the example of an alias named \texttt{champion} that points to version~1 of a model and is loaded through a URI such as \texttt{models:/MyModel@champion}. The page also describes moving models ``between stages such as Staging and Production''. Quoted as stated on the documentation page read in November 2026, which refers to MLflow~3; not reproduced here.
+\end{dated}
+
+\begin{omsources}
+\item MLflow documentation, ``ML Model Registry'', \texttt{mlflow.org/\allowbreak docs/\allowbreak latest/\allowbreak ml/\allowbreak model-registry/}, accessed 2026-11-15.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:deploying-models:1}
+From \cref{lst:pml:deploying-models:register}, what does version~2 save over version~1 on the validation month, per 1\,000 orders and per day at 885.5 orders a day? Which field of the manifest would have let a service refuse the model of \cref{lst:pml:deploying-models:mismatch}, and which field, if missing, would make a version impossible to reproduce from its manifest?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:deploying-models:2}
+Start from the state printed after the promotion in \cref{lst:pml:deploying-models:alias}. Trace the aliases file through one rollback, then a second rollback. Where does production point after each? What does that say about a rollback that remembers one step, and what would you store instead?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:deploying-models:3}
+From \cref{lst:pml:deploying-models:limits}, count the disagreements on which the shadow model was right. With chapter~1's costs, the 15 good orders it alone blocks cost \$25 each; the 23 frauds it alone blocks would have cost their amount plus \$15. If the mean amount of a fraud is about \$100, which side of the week's disagreements costs more, and by how much?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:deploying-models:4}
+\texttt{exercises/registry\_twice.py} trains version~2 twice, then with \texttt{random\_state=1}, and registers each. Which calls create a new version? Are the trees of the third model different? Explain why from what the fingerprint covers, and say how you would fingerprint so that the registry versions decisions, not files.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:deploying-models:5}
+\texttt{exercises/retrain\_v2.py} retrains version~2 on the serving store's new definition of \texttt{card\_orders\_24h} and compares it with the model trained on the old one. Which is cheaper on the test days? What does that say about the feature team's change, and about a registry check that only refuses?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:deploying-models:6}
+\texttt{exercises/shadow\_weeks.py} repeats \cref{lst:pml:deploying-models:limits} for every week of the test period. On what share of all disagreements is the shadow model right, counting orders? What do the disagreements cost each model? Reconcile the two answers, and say what a shadow report should print.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:deploying-models:7}
+\texttt{exercises/canary\_hash.py} routes the canary by order and by card, each under 20 different hash salts, and prints the mean and the spread of the canary's estimate. Compare the spread with the true difference. Is routing by card noisier here? Give two reasons to route by card or by customer anyway, and one reason not to.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:deploying-models:8}
+A blocked order never ships, so its label never arrives, and every model trained later learns only from the orders its predecessors let through. \texttt{exercises/selective\_labels.py} passes a random 2\,\% of the orders version~2 would block. What does that cost per 1\,000 orders, and how many labels does it buy in the test period? Is that enough to estimate the fraud rate among blocked orders, and how would you use those labels in training?
+\end{exercise}
+
+\section{Problem: A promotion decision}
+
+\begin{problem}[{Weekend problem --- A promotion decision}]\label{pb:pml:deploying-models:1}
+A canary measures the challenger's cost on the orders it acts on, and the cost of one order is mostly zero and sometimes hundreds of dollars. How long must it run to see a loss that matters? \texttt{exercises/canary\_length.py} measures the standard deviation of the cost per order for each model on the test days and the daily volume, and prints the days a canary must run, and the days until the decision once the labels have matured, for three losses and four canary shares. \Cref{fig:pml:deploying-models:canary} draws the running time against the share.
+
+\medskip\noindent\textbf{Part I --- The noise.}
+\begin{enumerate}
+\item Read the standard deviation of the cost per order for each model. The mean cost is about a dollar per order: why is the standard deviation more than ten times the mean?
+\item The canary of \cref{lst:pml:deploying-models:canary} had 4\,139 orders. From the challenger's standard deviation, compute the standard error of its mean cost per 1\,000 orders, and compare it with the one printed. Why might the two differ?
+\item Why does the control arm's error matter little at a share of 5\,\%?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The duration.}
+\begin{enumerate}[resume]
+\item With $n$ orders in all, a share $s$ in the canary, and standard deviations $\sigma_c$ (challenger) and $\sigma_k$ (champion), show that the difference of the arms' means has variance $(\sigma_c^2/s + \sigma_k^2/(1 - s))/n$.
+\item For a two-sided test at 5\,\% with 80\,\% power, show that a difference $\Delta$ per order is detected when $n = (z_{0.975} + z_{0.8})^2(\sigma_c^2/s + \sigma_k^2/(1 - s))/\Delta^2$, with $z_{0.975} + z_{0.8} \approx 2.8$.
+\item Compute the running time for a loss of \$500 per 1\,000 orders at a 5\,\% share, and check the script.
+\item Which share minimises $n$? Show that it is $s^* = \sigma_c/(\sigma_c + \sigma_k)$, compute it, and compare with the script's best share.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The labels.}
+\begin{enumerate}[resume]
+\item The decision waits until the canary's last labels have matured. The script adds 60 days. Using chapter~4, say what a shorter wait would cost and what a longer one would buy.
+\item At a 5\,\% share, how long until a decision about a loss of \$250 per 1\,000? At 50\,\%?
+\item A 50\,\% share is no longer a canary. What does it put at risk, and for how long?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The canary duration.}
+\begin{enumerate}[resume]
+\item The shop decides that a challenger may not lose more than \$500 per 1\,000 orders unseen, and that no more than 20\,\% of traffic goes to it. How long does the decision take?
+\item Name two ways to shorten it without more traffic: one that lowers the variance of the cost, one that shortens the wait for labels.
+\item State \emph{the canary duration} as a result: the days a canary must run, and the days until its decision, to detect a loss $\Delta$ per order at stated error rates, as a function of the cost's standard deviations, the share, the daily volume and the \omterm{def:pml:labels-and-data-quality:delay}{label delay}. Give its value for the shop's rule of the first question, and say which term dominates.
+\end{enumerate}
+\end{problem}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogyaxis}[width=11cm,height=5.4cm,xmin=0,xmax=0.92,ymin=3,ymax=2000,
+  xtick={0,0.1,0.2,0.3,0.5,0.7,0.9},xticklabels={0,10,20,30,50,70,90},
+  ytick={10,100,1000},yticklabels={10,100,1\,000},
+  xlabel={share of orders in the canary (\%)},ylabel={days the canary runs},grid=major,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,-0.36)},anchor=north,fill=white,legend columns=3,
+    /tikz/every even column/.append style={column sep=0.4cm}},
+  table/col sep=comma]
+\addplot[omThm,thick,mark=*,mark size=1.3pt] table[x=share,y=loss250]{figdata/production-ml/05-deploying-models/canary_days.csv};
+\addplot[omDef,thick,mark=square*,mark size=1.3pt] table[x=share,y=loss500]{figdata/production-ml/05-deploying-models/canary_days.csv};
+\addplot[omMeth,thick,mark=triangle*,mark size=1.6pt] table[x=share,y=loss1000]{figdata/production-ml/05-deploying-models/canary_days.csv};
+\legend{a loss of \$250 per 1\,000,\$500,\$1\,000}
+\end{semilogyaxis}
+\end{tikzpicture}\par
+\omcaption{The days a canary must run at 885.5 orders a day to detect a given loss per 1\,000 orders (two-sided 5\,\%, 80\,\% power), against the share of orders it receives, from the cost's measured standard deviations. The decision comes 60 days later, when the labels have matured. Data: \texttt{fig\_ch05.py}.}\label{fig:pml:deploying-models:canary}
+\end{omfigure}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied, infra}]\label{iq:pml:deploying-models:1}
+What does a \omterm{def:pml:deploying-models:registry}{model registry} store for each version, beyond the weights?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:deploying-models:2}
+What is the difference between a \omterm{def:pml:deploying-models:shadow}{shadow deployment} and a canary? What can each tell you that the other cannot?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, infra}]\label{iq:pml:deploying-models:3}
+A model was promoted an hour ago and the block rate has jumped. How fast can you roll back, and what decides that time?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:deploying-models:4}
+A candidate model agrees with production on 99.2\,\% of requests and would raise the block rate by half. Do you promote it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, evals}]\label{iq:pml:deploying-models:5}
+Your fraud labels arrive after weeks. How do you evaluate a challenger online, and how long does it take?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, infra}]\label{iq:pml:deploying-models:6}
+Design the checks a model must pass before promotion, in the order you would run them, and say what each cannot catch.
+\end{interviewq}

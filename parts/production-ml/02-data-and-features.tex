@@ -1,0 +1,329 @@
+\chapter{Data and Features}\label{ch:pml:data-and-features}
+
+Chapter~1's model saw each order alone. A fraudster with a stolen card does not place one order: he places several within the hour, and the card's bank declines a few attempts on the way. A feature that counts the card's recent orders should help, and it does. Built from a daily table of orders per card, joined to each order by card and day, it lifts the offline AUC from 0.870 to 0.955. At checkout the same feature, read from the only table that exists at that moment, yesterday's, gives 0.867: less than no feature at all. The training join counted the order being scored and the orders placed after it the same day.
+
+This chapter builds features from an event log and joins them to orders in time. It ends with a small \omterm{def:pml:data-and-features:featurestore}{feature store}, \texttt{lab.featurestore}, that answers the two questions a model asks of its features: what the value was at the moment of a past order, for training, and what it is now, for a request. Everything is \textbf{measured here} on the generated shop of chapter~1, except the documentation quoted in the dated box.
+
+\section{From events to features}\label{sec:pml:data-and-features:events}
+
+An orders table is a summary. Underneath it is a log of events, each with a time and the identifiers it touched: a user logged in, a card was declined, an order was placed. \texttt{lab.shopworld.events} returns the log the generated orders came from. Every order has one or more logins before it, and some fraud orders have declined attempts in the minutes before them.
+
+\omcode{code/production-ml/02-data-and-features/steps/s01_events.py}{1}{11}{A new file: the shop's event log, by kind, and the first twelve events of the stolen card with the most orders.}\label{lst:pml:data-and-features:events}
+\omoutput{code/production-ml/02-data-and-features/outputs/s01_events.txt}{702\,747 events. The stolen card logs in, is declined, logs in again, is declined, and orders, within twenty minutes.}
+
+The card's first twelve events cover about two hours. Its device identifier is negative, which is how the generator marks a device the fraudster brought, and the orders come between declined attempts. No column of chapter~1 can see that pattern, because each column describes one order. A feature that sees it must aggregate events over a window of time, per card.
+
+\section{Window aggregates}\label{sec:pml:data-and-features:windows}
+
+The simplest such feature counts the card's orders in the last 24 hours. Pandas computes a time-based rolling window per group directly, once the rows are in time order within each card.
+
+\omcode{code/production-ml/02-data-and-features/steps/s02_window.py}{1}{12}{A new file: the number of orders on each order's card in the 24 hours up to it, with a pandas rolling window per card.}\label{lst:pml:data-and-features:window}
+\omoutput{code/production-ml/02-data-and-features/outputs/s02_window.txt}{The count averages 2.29 on frauds and 1.05 on good orders; 5.82\,\% of orders have two or more.}
+
+The count is 1 for most orders, and a fraud's card has more than twice as many orders in its 24 hours as a good order's card. Read the comment on the assignment line: the window runs \emph{up to and including} the order. That is pandas' default for a time-based window, and it is what a feature means in a table of finished orders. It is not what checkout can see, which is the subject of the next section.
+
+\section{Joining features to labels in time}\label{sec:pml:data-and-features:join}
+
+A feature pipeline usually computes aggregates in a separate job and stores them, and a training pipeline joins them to the labelled orders. The quickest job is a daily one: one row per card and day, with the number of orders. The quickest join is on the card and the day.
+
+\omcode{code/production-ml/02-data-and-features/steps/s03_daily_join.py}{1}{19}{A new file: a daily table of orders per card, joined to each order by card and day, and the time-split model of chapter~1 trained with and without it.}\label{lst:pml:data-and-features:daily}
+\omoutput{code/production-ml/02-data-and-features/outputs/s03_daily_join.txt}{Without the feature AUC 0.870, as in chapter~1. With the daily table, 0.955.}
+
+Eight and a half points of AUC from one column would be the best week of a fraud team's year. Before believing it, we ask what the table holds at the moment an order is scored. The day's row is written when the day is over. At checkout, the newest row for the card is yesterday's. We feed the trained model those values on the test months.
+
+\omcode{code/production-ml/02-data-and-features/steps/s04_served.py}{20}{25}{Add to \cref{lst:pml:data-and-features:daily}: shift the daily table by one day, as checkout reads it, and score the same model on those values.}\label{lst:pml:data-and-features:served}
+\omoutput{code/production-ml/02-data-and-features/outputs/s04_served.txt}{Fed what checkout reads, the model scores 0.867, below the model without the feature.}
+
+\begin{failure}{wrong}{A daily table joined on the same day}\label{brk:pml:data-and-features:daily}
+\textbf{Symptom.} A new count feature lifts the offline AUC from 0.870 to 0.955 (\cref{lst:pml:data-and-features:daily}). Deployed, the model does no better than before, and a little worse. \textbf{Cause.} The training join gave each order the count of its card's orders over the whole day, including the order itself and every order placed after it that day. A burst of fraud fills one day, so the count said ``this card is in a burst'' with information from the future. Checkout reads yesterday's row, which a burst that started today has not reached (\cref{lst:pml:data-and-features:served}: 0.867). \textbf{Fix.} Join each label to the feature value as it was at the order's own time, computed from events strictly before it. The rest of this section builds that join.
+\end{failure}
+
+Labelled data with a time on each row needs a join that respects the time, not only the key.
+
+\begin{definition}[Point-in-time correctness]\label{def:pml:data-and-features:pit}
+A training set is \emph{point-in-time correct}\index{point-in-time correctness} when every feature value on a row is the value that could have been computed at that row's prediction time, from data that had arrived by then. A row that carries a later value has temporal leakage, in the sense of Book~2, chapter~10.
+\end{definition}
+
+The daily table broke this by a day. A window that includes the current order breaks it by one event, which sounds harmless. \Cref{lst:pml:data-and-features:window}'s count includes the order being scored, but at checkout that order is not yet in the log: the service computes the feature before it writes the order.
+
+\omcode{code/production-ml/02-data-and-features/steps/s05_inclusive.py}{1}{26}{A new file: \cref{lst:pml:data-and-features:window}'s inclusive window as a feature, trained on its values and served with the order not yet counted.}\label{lst:pml:data-and-features:inclusive}
+\omoutput{code/production-ml/02-data-and-features/outputs/s05_inclusive.txt}{The feature is never below 1 in training, and can be 0 at checkout. Offline AUC 0.925, served 0.901.}
+
+The offline AUC is the same 0.925 that the honest window gives (\cref{lst:pml:data-and-features:store}). That is not luck. For trees, a feature shifted by one is the same feature: every split moves by one and every leaf is unchanged. The model learned the right pattern on the wrong scale, and at checkout it receives a value one lower than every value it was trained on. A count of 2 at checkout, a card with one earlier order, lands where training put a count of 2, a card with no earlier order.
+
+\begin{failure}{wrong}{A window that counts the order being scored}\label{brk:pml:data-and-features:inclusive}
+\textbf{Symptom.} The model scores 0.925 offline and 0.901 in service, although the feature's definition is the same in both. In service its value is 0 on 93.46\,\% of requests (\cref{lst:pml:data-and-features:ttl}, first line), a value it never takes in training. \textbf{Cause.} The training window ran up to and including each order's own time, pandas' default for a time-based rolling window; the service computes the feature before the order is logged. \textbf{Fix.} Define the window as half-open, $[t - w, t)$, for the prediction time $t$, in both paths. A test that checks the smallest training value against the smallest served value would have caught it (\cref{lst:pml:data-and-features:inclusive}, first line).
+\end{failure}
+
+The standard tool for a join in time is an \omterm{def:pml:data-and-features:asof}{as-of join}.
+
+\begin{definition}[As-of join]\label{def:pml:data-and-features:asof}
+An \emph{as-of join}\index{as-of join} matches each row of a left table to the row of a right table with the same key and the latest time not after the left row's time (or strictly before it, when exact matches are excluded). It is a nearest-earlier lookup: it never reads a right row from the left row's future.
+\end{definition}
+
+Pandas has one, \texttt{merge\_asof}. We materialise the 24-hour count as a batch job would, one row per order with the value just after it, and \omterm{def:pml:data-and-features:asof}{as-of join} the orders to it, strictly before. That should be the honest feature. The store's \texttt{get\_historical}, introduced in the next section, computes the honest window directly, so we can compare.
+
+\omcode{code/production-ml/02-data-and-features/steps/s06_asof.py}{1}{21}{A new file: the 24-hour count materialised as a table of values after each order, as-of joined to the orders, and compared with the window computed at each order's own time.}\label{lst:pml:data-and-features:asof}
+\omoutput{code/production-ml/02-data-and-features/outputs/s06_asof.txt}{The \omterm{def:pml:data-and-features:asof}{as-of join} and the point-in-time window agree on 18.88\,\% of orders. Everywhere else the as-of value is higher.}
+
+The \omterm{def:pml:data-and-features:asof}{as-of join} reads no future, and it is still wrong on 81.12\,\% of orders. The table holds the count just after the card's previous order. If that order was a fortnight ago, the value it carries was true for the 24 hours after it and has been false since: the window moved on and the row did not. Exercise~\ref{exo:pml:data-and-features:4} measures how old those values are (the median is 384 hours). An \omterm{def:pml:data-and-features:asof}{as-of join} is correct for a value that stays true until the next event, such as an account's current country. For a window aggregate, the value depends on the time it is read, and the join must compute it at that time, or subtract the events that left the window (Exercise~\ref{exo:pml:data-and-features:8} does it with two \omterm{def:pml:data-and-features:asof}{as-of joins}).
+
+\Cref{fig:pml:data-and-features:timeline} puts the four joins on one card's timeline.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,x=0.62cm,
+  ev/.style={circle,fill=gray!60,inner sep=1.4pt},
+  win/.style={line width=3.2pt,opacity=0.55}]
+\draw[-{Stealth[length=2mm]},gray] (0,0) -- (12.6,0) node[right,text=black]{time};
+\foreach \x in {0.6,5.3,6.1,7.0,8.7,9.4} \node[ev] at (\x,0) {};
+\node[circle,fill=omStrat,inner sep=2.2pt] at (7.9,0) {};
+\node[text=omStrat,above] at (7.9,0.45) {order at $t$};
+\draw[gray,dashed] (11.5,-0.25) -- (11.5,0.3) node[above]{midnight};
+\draw[gray,dashed] (1.2,-0.25) -- (1.2,0.3) node[above]{midnight};
+\draw[gray] (3.9,-0.15) -- (3.9,0.15) node[above]{$t - 24$\,h};
+\draw[win,omDef] (3.9,-0.6) -- (7.86,-0.6);
+\node[anchor=west] at (12.9,-0.6) {point in time, $[t - 24\,\text{h}, t)$: 3};
+\draw[win,omThm] (3.9,-1.1) -- (7.94,-1.1);
+\node[anchor=west] at (12.9,-1.1) {inclusive, $[t - 24\,\text{h}, t]$: 4};
+\draw[win,omThm] (1.2,-1.6) -- (11.5,-1.6);
+\node[anchor=west] at (12.9,-1.6) {same-day table: 6};
+\draw[win,omThm] (3.0,-2.1) -- (7.0,-2.1);
+\draw[omThm,thick] (7.0,-1.95) -- (7.0,-2.25);
+\node[anchor=west] at (12.9,-2.1) {as of the stored count: 3};
+\end{tikzpicture}\par
+\omcaption{One card's orders (dots) and the order scored at $t$. Each bar is what one join reads for that order, with the count it gives. The point-in-time window is the only one checkout can reproduce. The same-day table also counts the order after $t$; the inclusive window counts the order itself; the \omterm{def:pml:data-and-features:asof}{as-of join} reads the count stored just after the previous order, for the 24 hours ending at that order. Here it happens to agree with the point-in-time count; a day later it would still read 3.}\label{fig:pml:data-and-features:timeline}
+\end{omfigure}
+
+\section{A feature store}\label{sec:pml:data-and-features:store}
+
+Three wrong joins in three listings, each written by someone who knew what a leak is, suggest that the join should not be written again for each model. A \omterm{def:pml:data-and-features:featurestore}{feature store} writes it once.
+
+\begin{definition}[Feature store]\label{def:pml:data-and-features:featurestore}
+A \emph{feature store}\index{feature store} is a shared system that holds feature definitions, computes their values from source data, and serves them two ways: as \omterm{def:pml:data-and-features:pit}{point-in-time correct} values for past rows, to build training sets, and as current values for live requests, with low latency. Its purpose is that training and serving read one definition of each feature.
+\end{definition}
+
+\begin{definition}[Entity (of a feature store)]\label{def:pml:data-and-features:entity}
+An \emph{entity}\index{entity (of a feature store)} of a \omterm{def:pml:data-and-features:featurestore}{feature store} is the kind of object a feature describes and is keyed by: a card, a user, a device, a product. A feature's value is looked up by an entity's identifier and a time.
+\end{definition}
+
+\texttt{lab.featurestore} is about 130 lines of numpy. A \texttt{FeatureView} names a window aggregate: an \omterm{def:pml:data-and-features:entity}{entity} column, a window length in seconds, the kind of event it counts, an owner and a version. The store ingests the event log, sorts each view's events by \omterm{def:pml:data-and-features:entity}{entity} and time, and keeps a running sum. A window $[t - w, t)$ for an \omterm{def:pml:data-and-features:entity}{entity} is then two binary searches and a subtraction, for every row of a training set at once. That is the whole trick, and the reason the store computes a window at the time it is read rather than storing it.
+
+\omcode{code/production-ml/02-data-and-features/steps/s07_store.py}{1}{27}{A new file: four feature views (the card's orders in 24 hours, the device's orders in 24 hours, the card's declined attempts in the last hour and the user's logins in the last hour) registered in \texttt{lab.featurestore}, read point in time for every order, and the time-split model trained with the first and with all four.}\label{lst:pml:data-and-features:store}
+\omoutput{code/production-ml/02-data-and-features/outputs/s07_store.txt}{The honest 24-hour count gives AUC 0.925 and average precision 0.672. All four views give 0.968 and 0.838.}
+
+These numbers survive deployment, as the next section shows. The honest count is worth 5.5 points of AUC, less than the daily table's promised 8.5, and real. The declines in the hour before the order add most of the rest: a stolen card is often tried several times before an order goes through. \Cref{fig:pml:data-and-features:variants} sets the offline and served AUC of each join side by side.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=5.4cm,ybar,bar width=0.55cm,ymin=0.84,ymax=0.97,
+  xtick={0,1,2,3},xticklabels={no count,same-day\\table,inclusive\\window,point\\in time},
+  xticklabel style={align=center},
+  ylabel={AUC, test months},grid=major,grid style={gray!20},enlarge x limits=0.18,
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,-0.32)},anchor=north,fill=white,legend columns=2,
+    /tikz/every even column/.append style={column sep=0.5cm}},
+  table/col sep=comma]
+\addplot[fill=omDef!70,draw=omDef] table[x=x,y=offline]{figdata/production-ml/02-data-and-features/auc_variants.csv};
+\addplot[fill=omStrat!70,draw=omStrat] table[x=x,y=served]{figdata/production-ml/02-data-and-features/auc_variants.csv};
+\legend{offline (the training pipeline's values),served (what checkout reads)}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{One feature, the card's recent orders, joined four ways. Each model is trained on its join's values and scored on the test months twice. Only the point-in-time join scores the same in both. The same-day table promises the most and serves below the model without the feature. Data: \texttt{fig\_ch02.py}.}\label{fig:pml:data-and-features:variants}
+\end{omfigure}
+
+\section{Online and offline}\label{sec:pml:data-and-features:online}
+
+A store that builds training sets is half a store. The other half answers a request: card 60804 is checking out now, what is its count? \texttt{get\_online(entity, name, now)} answers from the same index, with the same half-open window. We replay 2\,000 test orders as checkout requests and compare.
+
+\omcode{code/production-ml/02-data-and-features/steps/s08_online.py}{1}{27}{A new file: 2\,000 test orders replayed as checkout requests, each reading the four views online, compared with the values the training set used, and timed on this laptop.}\label{lst:pml:data-and-features:online}
+\omoutput{code/production-ml/02-data-and-features/outputs/s08_online.txt}{The online and offline values agree on all 8\,000 reads. Four reads take 0.08\,ms per request on this laptop.}
+
+Agreement on every value is what the definition of a \omterm{def:pml:data-and-features:featurestore}{feature store} promises, and it is cheap here because the two paths share one index in one process. A production store has two: an offline store, large and slow, holding the history (files in object storage, a warehouse), and an online store, small and fast, holding current values (a key--value database), filled by a job that copies or computes values from the offline side. \Cref{fig:pml:data-and-features:stores} shows the two paths. Each copy is a chance for the two to differ, and the next section measures one: time.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  box/.style={draw=omDef,fill=omDef!6,rounded corners=2pt,minimum width=2.6cm,minimum height=0.9cm,align=center},
+  use/.style={draw=omStrat,fill=omStrat!6,rounded corners=2pt,minimum width=2.4cm,minimum height=0.9cm,align=center},
+  arr/.style={-{Stealth[length=2mm]},thick,gray!70}]
+\node[box] (log) at (0,0) {event log\\(\texttt{ingest})};
+\node[box] (reg) at (4.2,1.75) {feature views\\names, versions,\\owners (\texttt{register})};
+\node[box] (off) at (4.2,0) {offline store\\full history\\(\texttt{materialise})};
+\node[box] (on) at (4.2,-1.8) {online store\\current values};
+\node[use] (train) at (8.6,0) {training set\\\texttt{get\_historical}\\(rows, times)};
+\node[use] (serve) at (8.6,-1.8) {checkout\\\texttt{get\_online}\\(entity, now)};
+\draw[arr] (log) -- (off);
+\draw[arr] (log) |- (on);
+\node[align=center,below] at (1.3,-1.85) {refresh every\\\texttt{refresh\_s}};
+\draw[arr] (off) -- (train); \draw[arr] (on) -- (serve);
+\draw[arr,dashed] (reg) -- (off);
+\draw[arr,dashed] (reg.east) -| (6.4,-1.0) -| (4.9,-1.35);
+\end{tikzpicture}\par
+\omcaption{The two read paths of a \omterm{def:pml:data-and-features:featurestore}{feature store}. Training asks for the value at each past row's time; checkout asks for the value now. Both read one registered definition. The online path sees only what the last refresh delivered, which is where its values can fall behind.}\label{fig:pml:data-and-features:stores}
+\end{omfigure}
+
+\section{Freshness and backfills}\label{sec:pml:data-and-features:freshness}
+
+The replay assumed that every event reaches the online store at once. A real pipeline delivers in batches: a streaming job every few seconds, a micro-batch every few minutes, a batch job every night.
+
+\begin{definition}[Feature freshness]\label{def:pml:data-and-features:freshness}
+The \emph{feature freshness}\index{feature freshness} of a served value is the time between the request and the newest event the value includes; equivalently, how far behind the source the store is when it answers. A store refreshed every $r$ seconds serves values up to $r$ seconds old.
+\end{definition}
+
+\texttt{FeatureStore(refresh\_s=600)} makes visible only the events before the last multiple of ten minutes. We train once on point-in-time values and serve the test months from stores refreshed every 0, 600 and 3\,600 seconds.
+
+\omcode{code/production-ml/02-data-and-features/steps/s09_freshness.py}{1}{33}{A new file: the four-view model of \cref{lst:pml:data-and-features:store} served from online stores refreshed at once, every ten minutes and every hour, with the share of recent declines checkout can see.}\label{lst:pml:data-and-features:freshness}
+\omoutput{code/production-ml/02-data-and-features/outputs/s09_freshness.txt}{A ten-minute refresh costs 3.2 points of AUC, an hourly one 5.9. With a ten-minute refresh, checkout sees a recent decline on 37\,\% of the orders that had one.}
+
+A fraudster's declines come seconds to minutes before the order: the generator puts them 5 to 300 seconds earlier. A store refreshed every ten minutes has usually not received them when the order arrives. The feature is not wrong; it is late, and for this feature late is nearly the same as absent. \Cref{fig:pml:data-and-features:refresh} gives the cost at six intervals: one minute is almost free, five minutes already costs more than two points. Exercise~\ref{exo:pml:data-and-features:7} trains on the values a ten-minute store serves, so that training and serving agree, and recovers 0.2 points of the 3.2: agreement removes the skew, not the delay.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=11cm,height=5cm,xmin=0.7,xmax=80,ymin=0.90,ymax=0.975,
+  xtick={1,5,10,30,60},xticklabels={1,5,10,30,60},
+  xlabel={refresh interval of the online store (minutes)},ylabel={served AUC},grid=major,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small},table/col sep=comma,unbounded coords=discard,filter discard warning=false]
+\addplot[omDef,thick,mark=*,mark size=1.6pt] table[x=refresh_min,y=served]{figdata/production-ml/02-data-and-features/refresh.csv};
+\draw[gray,dashed] (axis cs:0.7,0.968) -- (axis cs:80,0.968) node[pos=0.97,below left,font=\footnotesize,text=black]{every event visible at once: 0.968};
+\end{semilogxaxis}
+\end{tikzpicture}\par
+\omcaption{Served AUC of the four-view model against the refresh interval of its online store, on the test months. The model is the same at every point; only the delay of its inputs changes. The interval at zero is the dashed line. Data: \texttt{fig\_ch02.py}.}\label{fig:pml:data-and-features:refresh}
+\end{omfigure}
+
+A new feature has a second timing problem. To train on it, the store needs its values for every past order, months before anyone defined it.
+
+\begin{definition}[Backfill]\label{def:pml:data-and-features:backfill}
+A \emph{backfill}\index{backfill} computes a newly defined feature, or a corrected one, for past times, so that a training set can use it. A correct backfill computes each value as of its row's time, from the events before it; it is a point-in-time join run over history.
+\end{definition}
+
+The obvious way to \omterm{def:pml:data-and-features:backfill}{backfill} is to run today's job over the history: compute each card's count of declines in the last 30 days, as of the job's run, and write it on every past row. The job is quick, and the column is full of numbers. We compare it with a \omterm{def:pml:data-and-features:backfill}{backfill} in event time, each row as of its own order.
+
+\omcode{code/production-ml/02-data-and-features/steps/s10_backfill.py}{1}{28}{A new file: a new view, the card's declines in the last 30 days, backfilled over the year in event time and in processing time (the job's run time stamped on every row), each used to train a model that checkout then serves honestly.}\label{lst:pml:data-and-features:backfill}
+\omoutput{code/production-ml/02-data-and-features/outputs/s10_backfill.txt}{Backfilled in event time, the feature lifts AUC to 0.954 offline and served. Backfilled in processing time it is worse than nothing: 0.861 offline, 0.846 served.}
+
+One might expect the processing-time \omterm{def:pml:data-and-features:backfill}{backfill} to leak, and to promise more than it delivers, like the same-day table. It does something worse. Today's 30-day count is nonzero for cards active in the last month, which says nothing about whether a card's orders in March were fraud: the stolen cards of March had their declines in March, and today they count zero. So the training set teaches the model that recent declines do not matter, and a team that judged the feature by this \omterm{def:pml:data-and-features:backfill}{backfill} would drop one worth 8.4 points.
+
+\begin{failure}{wrong}{A \omterm{def:pml:data-and-features:backfill}{backfill} in processing time}\label{brk:pml:data-and-features:backfill}
+\textbf{Symptom.} A new feature, backfilled for the past year, does not help the model offline (0.861 against 0.870 without it), and the team drops it. \textbf{Cause.} The \omterm{def:pml:data-and-features:backfill}{backfill} job computed each card's 30-day count as of the job's own run time and wrote that value on every past row. Every historical row carries today's aggregate, unrelated to what was true when its order was placed. \textbf{Fix.} \omterm{def:pml:data-and-features:backfill}{Backfill} in event time: compute each row's value as of its own timestamp, with the store's point-in-time read (\cref{lst:pml:data-and-features:backfill}, first line: 0.954).
+\end{failure}
+
+A stale value that looks like a fresh one is the worst kind. Suppose the job that feeds the store dies on the morning of day 300 and nobody notices. Every count the store returns after that covers only events that never arrive, and is 0. A store with a time to live refuses instead: when its data are older than the limit at the time of a request, it returns a missing value, and the service, which can see missing values where the model cannot, falls back to the model without the store's features.
+
+\omcode{code/production-ml/02-data-and-features/steps/s11_ttl.py}{1}{40}{A new file: the online store healthy, with its feed stopped on day~300 and no limit on age, and with the feed stopped and a two-hour time to live; the service falls back to chapter~1's model when a value is missing. Scored on days 300 onwards.}\label{lst:pml:data-and-features:ttl}
+\omoutput{code/production-ml/02-data-and-features/outputs/s11_ttl.txt}{Healthy, 0.968. Stalled and silent, 0.862, with 99.97\,\% of the counts at 0. Stalled with a time to live, 99.98\,\% of requests see a missing value, and the fallback serves 0.870.}
+
+The stalled store without a limit is worse than no store: the model trusts zeros that say every card is quiet. The time to live gains 0.8 points of AUC, which is small, and the alarm, which is not. A dashboard that counts missing values goes from 0 to nearly every request two hours after the feed stops. One that watches the model's output sees a slow change in its score distribution that chapter~7 has to work to detect.
+
+Last, the store keeps a catalogue. A view's definition is part of the model that uses it: a model trained on a 24-hour count and served a 12-hour count under the same name is a skew no log reveals. So the store refuses a changed definition that keeps its version.
+
+\omcode{code/production-ml/02-data-and-features/steps/s12_catalogue.py}{1}{23}{A new file: three views with owners and descriptions, a refused attempt to change one in place, a new view and a new version, and the catalogue.}\label{lst:pml:data-and-features:catalogue}
+\omoutput{code/production-ml/02-data-and-features/outputs/s12_catalogue.txt}{The change in place is refused. The catalogue lists four views, one at version 2, and the new version is written to its own file.}
+
+Our store treats any change as a new definition, even of the owner, which is stricter than a real store needs (Exercise~\ref{exo:pml:data-and-features:3}). Chapter~5 versions the models that read these views, chapter~3 the code that computes them on the request path. Book~8, chapter~23's data versions do the same job for a training run's inputs.
+
+\begin{dated}{2026-11}{What an open-source \omterm{def:pml:data-and-features:featurestore}{feature store} documents}\label{dat:pml:data-and-features:feast}
+Feast, an open-source \omterm{def:pml:data-and-features:featurestore}{feature store}, describes its training-set join in the terms of this chapter. Its documentation page on point-in-time joins states that Feast joins features ``onto an \omterm{def:pml:data-and-features:entity}{entity} dataframe in a \omterm{def:pml:data-and-features:pit}{point-in-time correct} way'', and that it ``will scan backward in time from the \omterm{def:pml:data-and-features:entity}{entity} dataframe timestamp up to a maximum of the TTL time specified''. It adds that this time to live ``is not relative to the current point in time (when you run the query)''. Its page on feature retrieval names the two read paths: a historical one, \texttt{get\_historical\_features}, and online retrieval ``for online inference (with smaller batch sizes)''. Uber's 2017 description of its machine-learning platform, Michelangelo, says the company built ``a centralized Feature Store'' for features teams share, and that ``At the moment, we have approximately 10,000 features in Feature Store''. Both are quoted as stated, from pages read in November 2026; neither is reproduced here, and our store is not modelled on either.
+\end{dated}
+
+Feast's time to live differs from ours. Feast's bounds how far back the training join looks for a value from each row's time; ours bounds how old the online store's data may be at a request. Both say the same thing: an old enough value is missing, not stale.
+
+\begin{omsources}
+\item Feast documentation, ``Point-in-time joins'', \texttt{docs.feast.dev/\allowbreak getting-started/\allowbreak concepts/\allowbreak point-in-time-joins}, accessed 2026-11-14.
+\item Feast documentation, ``Feature retrieval'', \texttt{docs.feast.dev/\allowbreak getting-started/\allowbreak concepts/\allowbreak feature-retrieval}, accessed 2026-11-14.
+\item M.~Del~Balso and J.~Hermann, ``Meet Michelangelo: Uber's machine learning platform'', Uber engineering blog, 5 September 2017, \texttt{www.uber.com/\allowbreak blog/\allowbreak michelangelo-machine-learning-platform}, accessed 2026-11-14.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:data-and-features:1}
+\Cref{lst:pml:data-and-features:window}'s count includes the order itself. What are the mean counts of frauds and of good orders without it? By what factor do they differ, compared with the factor with it?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:data-and-features:2}
+A decline happens $L$ seconds before its order, with $L$ uniform between 5 and 300, and the order's time is uniform within a ten-minute refresh slot. Show that the decline is visible at checkout with probability $L/600$, and compute the average over $L$. \Cref{lst:pml:data-and-features:freshness} measures 37\,\%. Give two reasons the measured share is higher.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:data-and-features:3}
+\Cref{lst:pml:data-and-features:catalogue} refused a change of window and required a new version for a change of owner. Which fields of a \texttt{FeatureView} change the values a model reads, and which do not? Propose a rule for when a new version is needed.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:data-and-features:4}
+\texttt{exercises/asof\_age.py} measures, for the orders on which \cref{lst:pml:data-and-features:asof}'s \omterm{def:pml:data-and-features:asof}{as-of join} and the point-in-time window disagree, how long ago the card's previous order was. Read the median and the share older than 24 hours. Show that the two methods agree exactly when the card has no order in $[p - 24\,\text{h}, t - 24\,\text{h})$, where $p$ is the previous order's time, and explain why a few disagreeing orders still have a previous order within 24 hours.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:data-and-features:5}
+\texttt{exercises/window\_sweep.py} trains the time-split model with one point-in-time count of the card's orders, over windows from 10 minutes to 7 days. Which window is best by AUC and by average precision? Why does a window that is too short lose, and why does one that is too long?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:data-and-features:6}
+\texttt{exercises/refresh\_sweep.py} prints the served AUC of the four-view model for six refresh intervals. What is the longest interval that keeps the served AUC within half a point of 0.968? A streaming pipeline costs more to run than a five-minute batch: what would you need to know to decide between them?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:data-and-features:7}
+\texttt{exercises/train\_stale.py} builds a training set from the values a ten-minute store would have served at each past order, trains on it, and serves from the same store. Compare its served AUC with the model trained on point-in-time values. Explain why matching training to serving helps so little here, and describe a case where it would help a lot.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:data-and-features:8}
+Fix \cref{lst:pml:data-and-features:asof} without the store. Materialise a running count of orders per card instead of a window, and compute the 24-hour count with two \omterm{def:pml:data-and-features:asof}{as-of joins} (\texttt{exercises/asof\_fix.py}). Prove that the difference is the count in $[t - 24\,\text{h}, t)$, check the script's agreement, and say which aggregates this trick works for and which it does not (try the maximum amount in the window).
+\end{exercise}
+
+\section{Problem: The cost of a leak}
+
+\begin{problem}[{Weekend problem --- The cost of a leak}]\label{pb:pml:data-and-features:1}
+A leaky feature raises the offline AUC, and a team picks a threshold on that model. What does the leak promise, and what does it cost? \texttt{exercises/leak\_cost.py} trains the time-split model with one card-count feature joined four ways: none, point in time, the inclusive window and the same-day table. For each it picks the cost-minimising threshold on the validation month, using the training pipeline's values. It then measures the cost per 1\,000 test orders twice, with chapter~1's costs (\$25 for a blocked good order, the amount plus \$15 for a passed fraud). The first measurement uses the training pipeline's values, which is the promise. The second uses the values checkout reads, which is the delivery.
+
+\medskip\noindent\textbf{Part I --- The promise.}
+\begin{enumerate}
+\item Read the promised and delivered costs for the four variants. Which variants deliver what they promise, and why exactly those?
+\item The same-day table promises a saving over the model without the feature. Compute it, in dollars per 1\,000 orders and as a share of the cost of blocking nothing.
+\item Compute what it delivers over the model without the feature.
+\item Call the difference between promised and delivered cost \emph{the bill of a leak}. Compute it for the same-day table and the inclusive window, per 1\,000 orders and per year at the test months' volume of 84\,124 orders in 95 days.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Where the bill comes from.}
+\begin{enumerate}[resume]
+\item The same-day model blocks fewer orders when served than its threshold was chosen for. Explain why from \cref{fig:pml:data-and-features:timeline}: which value does a fraud's first order of a burst receive in training, and which at checkout?
+\item Let the model block a share $b$ of good orders and catch a share $r$ of frauds. Write the change in cost per order when $r$ falls by $\Delta r$ and $b$ by $\Delta b$, with base rate $\pi$, cost $c_g$ of a blocked good order and mean cost $c_f$ of a passed fraud.
+\item Using chapter~1's $c_f = \$104.0$ and $\pi = 1.84\,\%$, how large a fall in recall explains the same-day table's bill, if $\Delta b$ is negligible?
+\item The inclusive window's served AUC is 0.901, 2.4 points below its offline AUC, yet its bill is less than a tenth of the same-day table's. Explain why the cost of a leak is not a function of the AUC lost.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Detecting the leak before deployment.}
+\begin{enumerate}[resume]
+\item Propose a test, run on the training set alone, that flags the same-day table. (Compare the feature's value on an order with what the log held strictly before the order.)
+\item Propose a test that flags the inclusive window: what is true of its smallest value in training?
+\item Neither test flags the \omterm{def:pml:data-and-features:asof}{as-of join} on a materialised window of \cref{lst:pml:data-and-features:asof}. Why not, and what test would?
+\item The point-in-time variant promises \$810 and delivers \$810. What would make a \omterm{def:pml:data-and-features:pit}{point-in-time correct} feature still deliver less than it promises? (Look at \cref{lst:pml:data-and-features:freshness}.)
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The bill as a result.}
+\begin{enumerate}[resume]
+\item The threshold of the same-day model was chosen on leaky values. Would choosing it on served values recover the cost of the model without the feature? Argue from the served AUC.
+\item State \emph{the bill of a leak} as a result: the cost difference between a model's promised and delivered decisions. Say what it depends on (the threshold, the cost of each error, the base rate, and how the served value differs from the trained one), give its value for this shop, and say why it can be large even when the served AUC equals that of a model without the feature.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:data-and-features:1}
+What is a point-in-time join, and why does a training set need one?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied, infra}]\label{iq:pml:data-and-features:2}
+What is a \omterm{def:pml:data-and-features:featurestore}{feature store} for? Name two situations in which a team should not build one.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, evals}]\label{iq:pml:data-and-features:3}
+You add a feature and the offline AUC rises by eight points. What do you check before you ship it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, infra}]\label{iq:pml:data-and-features:4}
+Your online features are refreshed every ten minutes. How would you find out what that delay costs, and what would you change?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:data-and-features:5}
+A colleague backfilled a new feature for the last year, and it does not help the model. What could have gone wrong in the \omterm{def:pml:data-and-features:backfill}{backfill}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, infra}]\label{iq:pml:data-and-features:6}
+The job that feeds your online \omterm{def:pml:data-and-features:featurestore}{feature store} stops at night and nobody notices until morning. What does your model do in the meantime, and how would you design the store and the service so that the failure is safe and visible?
+\end{interviewq}

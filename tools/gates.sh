@@ -8,7 +8,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 # slug -> book number; the entry file is found from the number.
-declare -A BOOKNO=([mathematics]=1 [classical-ml]=2 [deep-learning]=3 [reinforcement-learning]=4 [language-models]=5 [pretraining]=6 [distributed]=8 [post-training]=9 [inference]=10 [evaluation]=11 [agents]=16 [alignment]=17 [safeguards]=18 [industry]=19)
+declare -A BOOKNO=([mathematics]=1 [classical-ml]=2 [deep-learning]=3 [reinforcement-learning]=4 [language-models]=5 [pretraining]=6 [distributed]=8 [post-training]=9 [inference]=10 [evaluation]=11 [agents]=16 [alignment]=17 [safeguards]=18 [industry]=19 [generative-images]=12 [generative-media]=13 [vision-robotics-science]=14 [production-ml]=15 [interviews-1]=20)
 entry(){ local f; for f in one_ai_book_"$(printf %02d "${BOOKNO[$1]}")"_*.tex; do echo "${f%.tex}"; return; done; }
 fail=0
 bad(){ echo "  FAIL: $*"; fail=1; }
@@ -81,7 +81,13 @@ case "${1:-}" in
   firms) firms "$2";;
   log) log "${2:-}";;
   book)
-    for f in parts/"$2"/[0-9]*.tex; do chapter "$2/$(basename "${f%.tex}")"; done
+    # The interview books (20-22) have no lessons: their chapters are checked by tools/check_interview_book.py.
+    case "$2" in
+      interviews-*) echo "== interview book"
+        if [ -f tools/check_interview_book.py ]; then .venv/bin/python tools/check_interview_book.py "$2" || fail=1
+        else bad "tools/check_interview_book.py is not ported yet"; fi;;
+      *) for f in parts/"$2"/[0-9]*.tex; do chapter "$2/$(basename "${f%.tex}")"; done;;
+    esac
     echo "== duplicate labels"; grep -rho 'label{[^}]*}' parts/"$2"/ | sort | uniq -d | sed 's/^/  DUP /' | tee /tmp/.d$$; [ -s /tmp/.d$$ ] && fail=1; rm -f /tmp/.d$$
     echo "== terms defined twice (whole series)"
     # perl -0777: a \emph{…}\index{…} pair may span a line break (46 of Book 1-2's

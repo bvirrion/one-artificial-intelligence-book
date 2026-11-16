@@ -20,7 +20,7 @@ The skeleton builds 0 errors / 0 undefined / 0 overfull with TeX Live 2026 (45 p
 - No step reads a download. A test too slow for the fast set is `reference`, with a small unmarked test beside it.
 - `ch. 6` uses a generated rental-count table (trend, season, weather), and says so.
 - `ch. 18`'s MLP and `ch. 27`'s MLP are used as black boxes with a two-sentence recall and a pointer to Book 3 ch. 7, since the reader's path is 1, 2, 3.
-- `ch. 25` gets variational gradients from Gauss-Hermite quadrature, so that it does not need reparameterisation, which Book 12 ch. 3 owns.
+- `ch. 25` gets variational gradients from Gauss-Hermite quadrature, so that it does not need reparameterisation, which Book 4 ch. 12 owns (corrected 2026-11-16).
 - `ch. 23` uses a tagged corpus generated from a small hand-written grammar (user ruling 2026-11-05: UD English EWT removed, it holds real web text including e-mails and forum posts; cached files deleted by name). Its scores describe that grammar, never English.
 - `ch. 27`: split conformal prediction appears only in the weekend problem, where it can carry its proof.
 - `Yandex` is appended to `tools/firm_names.txt` when ch. 17 is written (rule 4). `Microsoft` is already there.

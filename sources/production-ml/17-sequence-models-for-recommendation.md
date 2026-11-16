@@ -1,0 +1,41 @@
+# 17. Sequence Models for Recommendation --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson, 15 pp
+- **Hook.** A user who has just bought a camera is shown more cameras. The matrix factorisation of chapter 14 knows what this user likes; it does not know what they did a minute ago. A small transformer over the user's history, the same model as Book 5's language model with items for tokens, recommends the memory card.
+- **Sections.** Order matters; Counting what follows what; A history as a sentence; A transformer over items; The mask, again; Long histories and new items.
+- **Defines.** next-item prediction; session-based recommendation; item transition baseline.
+- **Uses (defined elsewhere).** GPT, transformer block (B5 ch. 8, 13); causal mask, causal self-attention, leak (B5 ch. 7); position embeddings (B5 ch. 9); attention (B3 ch. 19); Markov chain (B1); recall at k (B5 ch. 5); normalised discounted cumulative gain (ch. 16); matrix factorisation, leave-last-out split (ch. 14); lab.gpt.GPT, GPTConfig (frozen, Book 5).
+- **Listing arc.** s01_sessions: lab.recsim sessions with planted sequential structure (complements, series, repeats); s02_mf_baseline: ch. 14's ALS on the same split: good at taste, blind to order; s03_transitions: first-order item transitions: strong for 'what follows'; s04_tokens: histories as id sequences; the item vocabulary; padding on the left; s05_model: lab.gpt.GPT with items as tokens (d=64, h=2, N=2, T=32): parameter count; s06_train: next-item training (cached run), validation recall at 10 and nDCG; s07_no_mask: the mask removed: training loss falls, held-out next-item recall falls (B5 ch. 7's leak, here); s08_attention: where the model looks for a planted complement pair; s09_length: recall against history length kept; s10_new_items: an item unseen in training: no token; the fallback through its category; s11_compare: MF, transitions, transformer, and a blend, on recall at 10 by user history length
+- **Staged failures.** wrong: no causal mask: the model reads the item it must predict (B5's leak, in recommendation); wrong: right padding with a position-sensitive model: short histories score badly for no real reason; crashes: an item id beyond the vocabulary at serving (a new item)
+- **Paper files.** Kang and McAuley 2018, SASRec
+- **Figures.** schematic: a history as a token sequence feeding lab.gpt, with the causal mask; chart: recall at 10 against history length for MF, transitions and the transformer; chart: attention weights for a planted complement pair
+- **Lab components.** none new: lab.gpt (frozen) with items as tokens; lab.recsim and lab.rankmetrics from ch. 14
+- **Data.** the generated catalogue and users of lab.recsim (seeded; ground-truth utilities known only to the simulator)
+- **Weekend problem.** What order is worth: from the planted transition strength, to the named result, the recall gain of a sequence model over MF as a function of how much of the next item is explained by the last one, measured at three strengths. Interview angles: when sequence models help; serving them.
+- **Facts to verify.** paper: Kang and McAuley 2018, 'Self-attentive sequential recommendation', ICDM (arXiv 1808.09781); Hidasi et al. 2016, 'Session-based recommendations with recurrent neural networks', ICLR: the setting, as stated
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | Kang and McAuley, "Self-Attentive Sequential Recommendation", arXiv 1808.09781, submitted 20 Aug 2018, "Accepted by ICDM'18 as a long paper" | arXiv abstract page | https://arxiv.org/abs/1808.09781 | 2026-11-15 | title, authors, comments line | pap:pml:seq:sasrec, omsources |
+| F2 | abstract: "Sequential dynamics are a key feature of many modern recommender systems"; Markov chains suit sparse data, RNNs denser data; SASRec balances the two; outperforms state-of-the-art sequential models; an order of magnitude more efficient than CNN/RNN models | arXiv abstract page | https://arxiv.org/abs/1808.09781 | 2026-11-15 | abstract, quoted and paraphrased | paperfile problem |
+| F3 | method: "repeatedly add a 'padding' item to the left until the length is n", zero vector for padding; "a learnable position embedding"; fixed (sinusoidal) position embedding "led to worse performance in our case"; causality: "forbidding all links between Q_i and K_j (j > i)"; shared item embedding "significantly improves the performance"; binary cross-entropy with "one negative item j for each time step in each sequence" | arXiv PDF, sec. III.A-E | https://arxiv.org/pdf/1808.09781 | 2026-11-15 | quoted | paperfile key idea, derivation; sec. the mask; padding |
+| F4 | setup: two self-attention blocks (b = 2), learned positional embedding, shared embeddings, Adam lr 0.001, batch 128, dropout 0.2 (MovieLens-1m) or 0.5, n = 200 for MovieLens-1m and 50 otherwise; datasets Amazon Beauty, Amazon Games, Steam, MovieLens-1M; evaluation ranks the true next item among 100 sampled negatives, Hit@10 and NDCG@10 | arXiv PDF, sec. IV.A-D | https://arxiv.org/pdf/1808.09781 | 2026-11-15 | quoted | paperfile what mattered; sec. comparing |
+| F5 | "gains 6.9% Hit Rate and 9.6% NDCG improvements (on average) against the strongest baseline"; ablation: removing the positional embedding "performs better then the default model on the sparsest dataset (Beauty), but worse on other denser datasets" | arXiv PDF, sec. IV.E-F | https://arxiv.org/pdf/1808.09781 | 2026-11-15 | quoted | paperfile what mattered |
+| F6 | Hidasi, Karatzoglou, Baltrunas, Tikk, "Session-based Recommendations with Recurrent Neural Networks", arXiv 1511.06939 (camera-ready 17 Feb 2016, ICLR 2016); "Real-life recommender systems often face the problem of having to base recommendations only on short session-based data"; "by modeling the whole session, more accurate recommendations can be provided" | arXiv abstract page | https://arxiv.org/abs/1511.06939 | 2026-11-15 | abstract, quoted | def session-based recommendation (setting), omsources |
+| F7 | Rendle, "Evaluation Metrics for Item Recommendation under Sampling", arXiv 1912.02263, 4 Dec 2019; sampled metrics "are inconsistent with their exact version"; they "do not persist relative statements, e.g., 'algorithm A is better than B', not even in expectation"; for very small samples "all metrics collapse to the AUC metric" | arXiv abstract page | https://arxiv.org/abs/1912.02263 | 2026-11-15 | abstract, quoted | paperfile what superseded it; exercise 1; omsources |
+
+EXCLUDED: none. No firm is named; the shop and every number are lab.recsim's.
+
+## Changed from the brief
+
+- **Length.** Sessions of 12 items, so the model has 11 positions, not T = 32: lab.recsim's sessions are generated at a fixed length and 12 keeps every training run under 75 s on one thread.
+- **Data size.** 40,000 generated sessions (29,911 before day 90) and six epochs: at 18,000 sessions the transformer only tied the transition counts.
+- **Padding failure reversed.** The brief staged right padding as the failure. Measured on a causal model trained on full sessions without pads, right padding read at the last real item is exact (a test checks it) and left padding is what hurts (0.3585 against 0.4055 with one item). The chapter stages left padding, says that right padding read at the final position is the opposite mistake, and notes that SASRec pads left in training and serving alike (F3).
+- **Attention.** The brief expected the attention to land on a planted complement pair. Block 2 gives the last item the least attention (0.01 to 0.03) and the first position the most (0.19 to 0.23), for every kind of next item; the knockout exercise shows the prediction depends on the last item almost alone. The chapter reports it as measured and explains the residual path; the figure is attention by lag for three kinds of next item.
+- **s10/s11 split.** The brief's s10 (new item, fallback) is two steps: s10 crashes, s11 is the category fallback. s11_compare became s12_compare, by cause of the next item rather than by history length; recall by history length is s09.
+- **A validated blend** of the two baselines was added to s12: the cheap alternative a transformer must beat.
+- **Test-set size.** 1,852 known test sessions: a recall has a standard error of about 1.1 points, said in the text.

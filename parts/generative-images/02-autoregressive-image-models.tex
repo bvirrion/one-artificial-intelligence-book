@@ -1,0 +1,347 @@
+\chapter{Autoregressive Image Models}\label{ch:gi:autoregressive-image-models}
+
+A small convolutional network models $8 \times 8$ digits one pixel at a time. After a few seconds of training it reports a loss of 0.003 bits per pixel on the training digits and 0.005 on digits it has never seen. A model that good would compress a digit into a third of a bit. Then we ask it for samples, and every one of the hundred is blank. One mask, centred one pixel too far, lets each pixel read its own value, and the loss measured nothing but that. The fixed model costs about 1.8 bits a pixel, trains in seconds, and needs 64 calls of the network to draw one digit, where training needed one.
+
+This chapter builds that model and its fixes. Autoregressive models of text were the subject of Book~5; here the sequence is an image, the order is ours to choose, and the network that respects the order is a convolution with some of its weights held at zero.
+
+\section{An image as a sequence}\label{sec:gi:autoregressive-image-models:sequence}
+
+The digits that ship with scikit-learn are $8 \times 8$ grey images whose pixels take the integer values 0 to 16. That makes each image a sequence of 64 symbols from an alphabet of 17. We keep the integers as they are, instead of rescaling them to $[0, 1]$, because the model will predict a categorical distribution over the 17 levels, like a language model over its vocabulary.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s01_sequence.py}{1}{20}{The digits as integer images, and one of them read in \omterm{def:gi:autoregressive-image-models:raster}{raster order}. A new file.}\label{lst:gi:autoregressive-image-models:sequence}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s01_sequence.txt}{1\,400 training digits and 397 test digits. A 6, row by row, and the first two rows of it as one sequence.}
+
+\begin{definition}[Raster order]\label{def:gi:autoregressive-image-models:raster}
+The \emph{raster order}\index{raster order} of an $H \times W$ image lists its pixels row by row from the top, each row from left to right: pixel $(r, c)$ is number $i = rW + c$. An autoregressive image model in raster order factorises the joint distribution as
+\[
+p(x) = \prod_{i=0}^{HW - 1} p(x_i \mid x_0, \ldots, x_{i-1}),
+\]
+so that each pixel is predicted from every pixel above it and every pixel to its left in its own row.
+\end{definition}
+
+The chain rule holds for any order, so this factorisation loses nothing: a model that got every conditional right would have the exact joint. What a finite network can learn does depend on the order, and \cref{exo:gi:autoregressive-image-models:4} measures how much. \omterm{def:gi:autoregressive-image-models:raster}{Raster order} is the usual choice because it is simple to mask, as the next section shows.
+
+Before the network, a baseline. The simplest model that assigns every digit a probability treats the 64 pixels as independent, each with its own categorical distribution counted from the training set. It knows where ink usually falls and nothing about strokes.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s02_count.py}{1}{32}{The best fully factorised model: one categorical per pixel, with a pseudo-count of 1. A new file.}\label{lst:gi:autoregressive-image-models:count}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s02_count.txt}{2.43 bits per pixel on test digits, against 4.09 for a uniform guess. The sample has ink in the right places and no stroke.}
+
+The score is printed in bits per pixel, a unit worth defining once, since every likelihood-based chapter of this book reports it.
+
+\begin{definition}[Bits per dimension]\label{def:gi:autoregressive-image-models:bpd}
+The \emph{bits per dimension}\index{bits per dimension} of a model on a data set of discrete $D$-dimensional examples is its average negative log-likelihood per example in bits, divided by $D$:
+\[
+\mathrm{bpd} = \frac{1}{D}\,\mathbb{E}_x\!\left[-\log_2 p(x)\right] = \frac{\mathbb{E}_x[-\ln p(x)]}{D \ln 2}.
+\]
+For images, $D$ counts every stored number: $H \times W$ for grey images, $3HW$ for colour ones.
+\end{definition}
+
+\omterm{def:gi:autoregressive-image-models:bpd}{Bits per dimension} is a cross-entropy, so it has a meaning beyond ranking models: an arithmetic coder driven by the model would store each test digit in about $64 \times \mathrm{bpd}$ bits. The uniform model costs $\log_2 17 = 4.087$ bits per pixel. The counting model's 2.43 is the price of ignoring every dependence between pixels. A network that predicts each pixel from the ones before it should do better, and the question is how to let it see the ones before and nothing else.
+
+\section{Masked convolutions}\label{sec:gi:autoregressive-image-models:masks}
+
+A language model sees only earlier tokens through a causal mask on its attention scores (Book~5, chapter~7). A convolution has no scores to mask, but it has a kernel, and we can zero the weights that would read pixels at or after the centre.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s03_mask.py}{1}{28}{A \omterm{def:gi:autoregressive-image-models:masked}{masked convolution}: the kernel is multiplied by a fixed 0--1 mask at every call. A new file.}\label{lst:gi:autoregressive-image-models:mask}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s03_mask.txt}{Mask A keeps the row above and the pixel to the left; mask B also keeps the centre.}
+
+\begin{definition}[Masked convolution, mask types A and B]\label{def:gi:autoregressive-image-models:masked}
+A \emph{masked convolution}\index{masked convolution} multiplies its $k \times k$ kernel, at every call, by a fixed mask that is 1 on the positions before the centre in \omterm{def:gi:autoregressive-image-models:raster}{raster order} and 0 on the positions after it. \emph{Mask A} is also 0 at the centre, so an output at pixel $i$ depends on input pixels $j < i$ only. \emph{Mask B} is 1 at the centre, so the output at $i$ also reads the input at $i$. The first layer of the network, which reads the image, takes mask A; every later layer takes mask B.
+\end{definition}
+
+Mask B in the later layers is not a leak. After a mask-A layer, the feature stored at pixel $i$ was computed from pixels $j < i$ only; reading it at the centre reads nothing about $x_i$. Only the layer that touches the image itself must hide the centre. Multiplying the weight by its mask inside \texttt{forward} keeps the masked weights at zero through training, because their gradient is multiplied by zero too. \Cref{fig:gi:autoregressive-image-models:masks} draws both masks and the order they protect.
+
+\begin{omfigure}
+\begin{tikzpicture}[cell/.style={draw=gray,minimum size=0.55cm,inner sep=0pt,font=\scriptsize}]
+\foreach \name/\xo/\centre in {A/0/0,B/2.6/1} {
+  \foreach \r in {0,1,2} { \foreach \c in {0,1,2} {
+    \pgfmathtruncatemacro{\keep}{(\r==0) || (\r==1 && \c==0) || (\r==1 && \c==1 && \centre==1)}
+    \ifnum\keep=1 \node[cell,fill=omDef!35] at (\xo+0.55*\c,-0.55*\r) {1};
+    \else \node[cell] at (\xo+0.55*\c,-0.55*\r) {0}; \fi } }
+  \node[font=\small] at (\xo+0.55,0.6) {mask \name}; }
+\begin{scope}[xshift=6.2cm,yshift=0.6cm]
+\foreach \r in {0,1,2,3,4,5,6,7} { \foreach \c in {0,1,2,3,4,5,6,7} {
+  \pgfmathtruncatemacro{\i}{8*\r+\c}
+  \pgfmathtruncatemacro{\before}{\i<28}
+  \ifnum\i=28 \node[cell,minimum size=0.42cm,fill=omProp!60,font=\tiny] at (0.42*\c,-0.42*\r) {\i};
+  \else\ifnum\before=1 \node[cell,minimum size=0.42cm,fill=omDef!20,font=\tiny] at (0.42*\c,-0.42*\r) {\i};
+  \else \node[cell,minimum size=0.42cm,font=\tiny,text=gray] at (0.42*\c,-0.42*\r) {\i}; \fi\fi } }
+\node[font=\small,anchor=south] at (1.47,0.3) {raster order, $8 \times 8$};
+\end{scope}
+\end{tikzpicture}
+
+\omcaption{Left: the two $3 \times 3$ masks, 1 where the kernel keeps its weight. Right: \omterm{def:gi:autoregressive-image-models:raster}{raster order} on an $8 \times 8$ image. To predict pixel 28 (orange), the model may use pixels 0 to 27 (shaded) and nothing after.}\label{fig:gi:autoregressive-image-models:masks}
+\end{omfigure}
+
+A network is then one mask-A layer, a few residual mask-B layers, and a $1 \times 1$ layer that turns the features at each pixel into 17 logits. The $1 \times 1$ kernel is $1 \times 1$, so its mask B is a mask of one 1: we use the class only for uniformity.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s04_network.py}{1}{29}{A PixelCNN: a mask-A layer, five residual mask-B layers of width 32, and 17 logits per pixel. A new file.}\label{lst:gi:autoregressive-image-models:network}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s04_network.txt}{One forward pass gives the 64 conditional distributions of a digit at once.}
+
+That last point is why these models train fast. During training every pixel's true predecessors are in the input, so one pass computes all 64 conditionals, and the loss is the cross-entropy of all of them together, as a language model is trained on every position of a sequence in one pass with teacher forcing (Book~3, chapter~19).
+
+\section{Training, and what the loss measures}\label{sec:gi:autoregressive-image-models:training}
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s05_train.py}{1}{33}{Training with Adam on batches of 64 for 1\,000 steps; the loss is the cross-entropy over 17 levels at every pixel. A new file.}\label{lst:gi:autoregressive-image-models:train}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s05_train.txt}{1.86 bits per pixel on test digits, 0.58 below the counting model.}
+
+The network saves 0.58 bits on each of 64 pixels, so 37 bits a digit, by using what it has seen. The gap between its training score of 1.79 and its test score of 1.86 is small: 47\,121 parameters and 1\,400 digits leave little room to memorise in 1\,000 steps. Our first version of this network had a single mistake, and its numbers looked better still.
+
+\begin{failure}{wrong}{Mask B in the first layer: a perfect loss and blank samples}\label{brk:gi:autoregressive-image-models:leak}
+Give the first layer mask B instead of A, and train the same network the same way.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s06_centre.py}{1}{30}{The same network with mask B in its first layer, and a sampler that draws one pixel at a time. A new file.}\label{lst:gi:autoregressive-image-models:centre}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s06_centre.txt}{A test loss of 0.005 bits per pixel, and samples that are all zero.}
+
+The loss is near zero on test digits as well as training ones, so this is not overfitting: the network reads the answer. Every output pixel sees its own input pixel through the centre of the first kernel, and learns to copy it. The sampler shows what that is worth. It starts from a blank canvas and fills pixel $i$ by sampling from the model's prediction at $i$, given the canvas so far, where pixel $i$ itself is still 0. A model that copies its input predicts 0, the canvas stays blank, and all 100 samples are empty. On a canvas of random levels, the model's most likely value is the canvas pixel itself three times in four: whatever the canvas holds, the model hands it back.
+
+A held-out loss cannot catch this, because the leak is in the test inputs too. The next listing catches it before any training.
+\end{failure}
+
+The test asks, for every output pixel $i$, which input pixels its logits depend on. Gradients answer it: if the logits at $i$ change with input pixel $j$, then $\partial\,\mathrm{logits}_i / \partial x_j$ is nonzero for some input. A model that respects \omterm{def:gi:autoregressive-image-models:raster}{raster order} has no dependence of $i$ on any $j \ge i$. This is Book~5's causality test for text, moved to two dimensions.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s07_test.py}{1}{30}{A gradient test of raster causality, run on untrained networks. A new file.}\label{lst:gi:autoregressive-image-models:test}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s07_test.txt}{Mask A passes. Mask B fails on all 64 pixels, and each failure is a pixel reading itself.}
+
+Four random inputs are used, because a single input could leave a dependence hidden behind a ReLU that happens to be off. Each violation names its pixel: $(0, 0)$ is output 0 depending on input 0. The test costs 64 backward passes on a batch of four and runs before the first training step, which is when a leak should be found. \Cref{fig:gi:autoregressive-image-models:curves} shows what the training curves alone would have told us.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.2cm,xlabel={training step},ylabel={test bits per pixel},
+  tick label style={font=\small},label style={font=\small},xmin=0,xmax=1000,ymin=0,ymax=4.3,grid=major,grid style={gray!25},
+  legend cell align=left,legend style={font=\footnotesize,at={(0.98,0.97)},anchor=north east,draw=none,fill=white},table/col sep=comma]
+\addplot[omDef,thick] table[x=step,y=fair]{figdata/generative-images/02-autoregressive-image-models/curves.csv};
+\addplot[omProp,thick,dashed] table[x=step,y=leaky]{figdata/generative-images/02-autoregressive-image-models/curves.csv};
+\draw[gray,dotted,thick] (axis cs:0,2.433) -- (axis cs:1000,2.433);
+\node[font=\scriptsize,gray,anchor=south west] at (axis cs:520,2.45) {independent pixels, 2.43};
+\legend{mask A first,mask B first (leaky)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Test bits per pixel during training, every 50 steps. The leaky network falls below the fair one within the first 50 steps and keeps falling towards zero; nothing in the curve looks wrong. Data: \texttt{fig\_curves.py}.}\label{fig:gi:autoregressive-image-models:curves}
+\end{omfigure}
+
+\section{The blind spot}\label{sec:gi:autoregressive-image-models:blind}
+
+The causality test checks that no output reads a later pixel. The same dependence matrix also says which earlier pixels each output can read, and the answer for our fair network is: not all of them.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s08_blind_spot.py}{1}{25}{Which earlier pixels the output at row 4, column 4 can see, for stacks of 6 and 12 masked layers. A new file.}\label{lst:gi:autoregressive-image-models:blind}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s08_blind_spot.txt}{Three earlier pixels, up and to the right, stay unseen however deep the stack.}
+
+Doubling the depth fills in the rest of the image, but the three pixels marked \texttt{x} stay unseen. The reason is in the shape of mask B. A $3 \times 3$ mask-B layer at pixel $(r, c)$ reads $(r - 1, c - 1)$, $(r - 1, c)$, $(r - 1, c + 1)$, $(r, c - 1)$ and $(r, c)$. So, layer by layer, information moves down a row while shifting at most one column to the left, or moves right along a row; it never moves left along a row, since the pixels to the right in the current row are later. A pixel $d$ rows above the output and $e$ columns to its right can therefore reach the output only if $e \le d$. At row 4, column 4, that rules out columns 6 and 7 of row 3 and column 7 of row 2: the three pixels marked. The region it cannot reach is a wedge, and it grows with the image.
+
+\begin{definition}[Blind spot]\label{def:gi:autoregressive-image-models:blindspot}
+The \emph{blind spot}\index{blind spot} of a stack of \omterm{def:gi:autoregressive-image-models:masked}{masked convolutions} is the set of earlier pixels, in \omterm{def:gi:autoregressive-image-models:raster}{raster order}, that an output cannot see at any depth because of the shape of the masks: for $3 \times 3$ masks, a wedge above and to the right of the output.
+\end{definition}
+
+\Cref{exo:gi:autoregressive-image-models:5} shows that the wedge at row 4, column 4 has three pixels at four layers and keeps them at eleven: depth widens the field of view everywhere except there. The fix of van den Oord et al.\ (2016) is to split the network into two stacks with different shapes. A \emph{vertical} stack sees every pixel in the rows above, with no mask inside its rows; it is kept strictly above by shifting its output down one row before use. A \emph{horizontal} stack sees the pixels to the left in the current row, and at each layer adds in the vertical stack's features. Information never flows from the horizontal stack into the vertical one, which would let the vertical stack read the current row's right-hand side. The paper also replaces the ReLU with a gate: half the channels pass through $\tanh$, the other half through a sigmoid, and the two are multiplied.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s09_gated.py}{1}{40}{One gated layer: the vertical stack, its shift, the horizontal stack, and the gate. A new file.}\label{lst:gi:autoregressive-image-models:gated}
+
+The vertical kernel is $(k/2 + 1) \times k$, padded on top, so its output at row $r$ covers rows $r - k/2$ to $r$; the shift by one row makes that $r - k/2 - 1$ to $r - 1$ for the horizontal stack. The horizontal kernel is $1 \times (k/2 + 1)$, padded on the left, and in the first layer its last column, the current pixel, is masked: that is mask A in this shape.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s09_gated.py}{43}{70}{The gated network: five layers with $5 \times 5$ kernels, tested for causality and the \omterm{def:gi:autoregressive-image-models:blindspot}{blind spot} before training. Continues \cref{lst:gi:autoregressive-image-models:gated}.}\label{lst:gi:autoregressive-image-models:gatednet}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s09_gated.txt}{No violations, no unseen pixel, and 1.80 bits per pixel on test digits, against 1.86 for the plain stack.}
+
+The gated network sees every earlier pixel and gains 0.06 bits per pixel. It also has twice as many parameters, so this listing alone does not say which change did it. \Cref{exo:gi:autoregressive-image-models:4} trains a plain stack as wide as the gated one has parameters: it scores 1.85, so most of the gain is not the extra size. We did not separate the gate from the two stacks; the paper credits both.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.0cm},width=5.4cm,height=5.4cm,
+  enlargelimits=false,y dir=reverse,axis on top,
+  colormap={status}{color=(white) color=(omDef!55) color=(omProp!85) color=(black)},
+  colormap access=direct,
+  xtick={0,1,2,3,4,5,6,7},ytick={0,1,2,3,4,5,6,7},tick label style={font=\scriptsize},label style={font=\small},title style={font=\small},
+  xlabel={column},table/col sep=comma]
+\nextgroupplot[title={plain masked stack},ylabel={row}]
+\addplot[matrix plot*,mesh/cols=8,point meta=explicit] table[x=x,y=y,meta=plain]{figdata/generative-images/02-autoregressive-image-models/receptive.csv};
+\nextgroupplot[title={gated, two stacks}]
+\addplot[matrix plot*,mesh/cols=8,point meta=explicit] table[x=x,y=y,meta=gated]{figdata/generative-images/02-autoregressive-image-models/receptive.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Which earlier pixels the output at row 4, column 4 (black) depends on, measured by gradients before training: blue seen, orange earlier but unseen, white later. The plain stack of six $3 \times 3$ masked layers has a \omterm{def:gi:autoregressive-image-models:blindspot}{blind spot} of three pixels up and to the right; the gated stacks have none. Data: \texttt{fig\_receptive.py}.}\label{fig:gi:autoregressive-image-models:receptive}
+\end{omfigure}
+
+\section{Sampling cost}\label{sec:gi:autoregressive-image-models:sampling}
+
+Training computes all 64 conditionals in one pass because the true pixels are all there. Sampling has no true pixels: pixel $i$ cannot be drawn until pixels $0$ to $i - 1$ have been, so a digit takes 64 passes, one after the other, and a $28 \times 28$ image 784. The sampler of \cref{lst:gi:autoregressive-image-models:centre} does exactly this, and also recomputes every pixel's features at every pass, including the ones it already knows.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s10_sample.py}{1}{35}{The cost of one training step, one forward pass, and one batch of 64 samples, timed. A new file.}\label{lst:gi:autoregressive-image-models:sample}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s10_sample.txt}{Timed on one core of a laptop: drawing 64 digits costs as much as about two dozen training steps on 64 digits.}
+
+A forward pass is cheaper than a training step, since it has no backward pass, but sampling makes 64 of them. The ratio grows with the image: the number of passes is the number of pixels, and on a CPU each pass also costs in proportion to the pixels, so the time to draw one image grows as the square of its pixel count. The weekend problem measures it. Caching the features of pixels already drawn, as a language model caches its keys and values, removes the recomputation but not the 784 steps, which are sequential by construction.
+
+The order of sampling has a second cost, which concerns quality rather than time.
+
+\begin{definition}[Exposure bias]\label{def:gi:autoregressive-image-models:exposure}
+\emph{Exposure bias}\index{exposure bias} is the mismatch between training an autoregressive model on true histories (teacher forcing) and sampling it on its own: at sampling time each conditional is evaluated after the model's own earlier draws, which come from its imperfect distribution, a kind of history it never saw in training. Errors made early are inputs to every later prediction.
+\end{definition}
+
+For likelihood this does not matter: the likelihood is computed on true histories, exactly as in training. It matters for samples. \Cref{exo:gi:autoregressive-image-models:7} gives the model the top half of each test digit with every pixel moved by at most two levels, a mistake a sampler could make, and measures how the bottom half suffers.
+
+\section{Conditioning on a class}\label{sec:gi:autoregressive-image-models:class}
+
+To draw a 3 rather than a digit, give every layer the class. The gated layer already has the place: a learned vector per class, added to the pre-activations of both stacks before the gate. This is the conditional PixelCNN of the same paper, which conditions on any vector this way.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s11_class.py}{1}{36}{A class-conditional model: train with labels, then ask for ten of each digit, and score the samples with a classifier. A new file.}\label{lst:gi:autoregressive-image-models:class}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s11_class.txt}{The first call fails on a shape. With one label per sample, the classifier agrees with the requested class for 94 of 100.}
+
+\begin{failure}{crashes}{One label per class, and a batch of a hundred}\label{brk:gi:autoregressive-image-models:labels}
+We wanted ten samples of each digit and passed the ten labels $0, \ldots, 9$ with a batch of 100. The embedding produced 10 vectors, the batch had 100 images, and the addition inside the gated layer could not broadcast them: \texttt{The size of tensor a (100) must match the size of tensor b (10)}. The crash is the good outcome. Had we asked for 10 samples per class with a batch of 10, the shapes would match and we would have drawn one of each, a silent change of meaning. The fix repeats each label ten times, so the label tensor has one entry per sample. A conditional model's sampler should check that its labels and its batch have the same length, and the error should say which is which.
+\end{failure}
+
+The judge is a logistic regression on the 64 pixel values, which scores 0.972 on real test digits, so it is a rough but honest reader of small digits. It agrees with 94 of the 100 requested classes, which says the conditioning works and the samples are digits a classifier reads. \Cref{exo:gi:autoregressive-image-models:8} asks which classes fail. \Cref{fig:gi:autoregressive-image-models:samples} shows samples of the three unconditional models side by side.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=3 by 1,horizontal sep=0.35cm},width=4.6cm,height=4.6cm,
+  enlargelimits=false,y dir=reverse,axis on top,hide axis,
+  colormap={ink}{color(0)=(white) color(1)=(white) color(17)=(black)},point meta min=-1,point meta max=16,
+  title style={font=\small},table/col sep=comma]
+\nextgroupplot[title={independent pixels}]
+\addplot[matrix plot*,mesh/cols=35,point meta=explicit] table[x=x,y=y,meta=indep]{figdata/generative-images/02-autoregressive-image-models/samples.csv};
+\nextgroupplot[title={mask B first (leaky)}]
+\addplot[matrix plot*,mesh/cols=35,point meta=explicit] table[x=x,y=y,meta=leaky]{figdata/generative-images/02-autoregressive-image-models/samples.csv};
+\draw[gray] (axis cs:-0.5,-0.5) rectangle (axis cs:34.5,34.5);
+\nextgroupplot[title={gated PixelCNN}]
+\addplot[matrix plot*,mesh/cols=35,point meta=explicit] table[x=x,y=y,meta=gated]{figdata/generative-images/02-autoregressive-image-models/samples.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Sixteen samples from each model. Independent pixels put ink where digits usually have it, with no strokes; the leaky network draws blank images; the gated network draws strokes, most of them recognisable digits. Data: \texttt{fig\_samples.py}.}\label{fig:gi:autoregressive-image-models:samples}
+\end{omfigure}
+
+The same model scales to larger images unchanged, at the price this chapter has measured. On Fashion-MNIST at $28 \times 28$, with the grey levels cut to 8 so that a pixel costs at most 3 bits, training takes minutes on one core, and the result is cached so that later runs only measure.
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s12_fashion.py}{1}{30}{Fashion-MNIST quantised to 8 levels, and a training run that writes its result to the run cache. A new file.}\label{lst:gi:autoregressive-image-models:fashion}
+
+\omcode{code/generative-images/02-autoregressive-image-models/steps/s12_fashion.py}{31}{46}{Load the cached model, score 2\,000 test images, and time four samples. Continues \cref{lst:gi:autoregressive-image-models:fashion}.}\label{lst:gi:autoregressive-image-models:fashionrun}
+\omoutput{code/generative-images/02-autoregressive-image-models/outputs/s12_fashion.txt}{0.73 bits per pixel against 3 for a uniform guess. Timed on one core of a laptop, four samples need 784 passes, one after the other.}
+
+The score is low because 55\,\% of the quantised pixels are background at level 0, which the model predicts almost for free; the weekend problem compares it with independent pixels at three resolutions. The other number is the cost. Training took about ten minutes on one shared core, and drawing four images took 784 forward passes, 16 seconds, where the digits needed 64. Twelve times the pixels means twelve times the sequential passes, and each pass also has twelve times as many pixels to compute.
+
+The published models were larger and their numbers are on another data set, so they compare with each other and not with ours. On CIFAR-10, $32 \times 32$ colour images with 256 levels per channel, the original PixelCNN scored 3.14 \omterm{def:gi:autoregressive-image-models:bpd}{bits per dimension} and the gated PixelCNN 3.03, against 3.00 for the much slower recurrent PixelRNN (van den Oord et al.\ 2016a, 2016b). Salimans et al.\ (2017) replaced the 256-way softmax with a mixture of discretised logistic distributions, which knows that level 200 is close to level 201, and reached 2.92. The order of magnitude is the lesson: three bits for every one of 3\,072 numbers.
+
+\begin{paperfile}{van den Oord, Kalchbrenner and Kavukcuoglu 2016, ``Pixel Recurrent Neural Networks''}\label{pap:gi:autoregressive-image-models:pixelrnn}
+\sfield{The problem} A model of natural images that is expressive, has a tractable likelihood, and scales. Models with latent variables gave bounds on the likelihood, not the likelihood itself.
+\sfield{The key idea} Predict the pixels one at a time, along the rows and down the image, each as a discrete distribution over its 256 values, with a network that sees only the pixels already predicted.
+\sfield{The derivation} The chain rule in \omterm{def:gi:autoregressive-image-models:raster}{raster order}, with the colour channels of a pixel ordered too, and a softmax per sub-pixel trained by cross-entropy. Masks enforce the order: mask A on the first layer, which also hides the colours of the current pixel not yet predicted, and mask B after, which allows ``the connection from a colour to itself''.
+\sfield{What actually mattered} Two recurrent architectures, the Row LSTM and the Diagonal BiLSTM, scored best (3.00 \omterm{def:gi:autoregressive-image-models:bpd}{bits per dimension} on CIFAR-10 for the latter); the paper's fully convolutional variant, the PixelCNN, scored 3.14 but was, in the paper's words, its fastest architecture, since in training all its conditionals come from one pass. The masks, and the discrete softmax output, outlived the recurrent layers.
+\sfield{What superseded it} The gated PixelCNN, below, closed most of the gap with convolutions alone; PixelCNN++ changed the output distribution; later, transformers over discrete image tokens took the same factorisation to large images (\cref{ch:gi:vq-vae}).
+\sfield{A small reproduction} \Cref{lst:gi:autoregressive-image-models:mask,lst:gi:autoregressive-image-models:network,lst:gi:autoregressive-image-models:train}: masks A and B, a residual PixelCNN, and its \omterm{def:gi:autoregressive-image-models:bpd}{bits per dimension} on 17-level digits.
+\end{paperfile}
+
+\begin{paperfile}{van den Oord et al.\ 2016, ``Conditional Image Generation with PixelCNN Decoders''}\label{pap:gi:autoregressive-image-models:gated}
+\sfield{The problem} The PixelCNN trained fast but scored worse than the PixelRNN, and its stack of \omterm{def:gi:autoregressive-image-models:masked}{masked convolutions} ignored part of the image above each pixel.
+\sfield{The key idea} Remove that \omterm{def:gi:autoregressive-image-models:blindspot}{blind spot} with two stacks, one conditioning on the rows above and one on the current row so far, and replace the ReLU with a multiplicative gate, $\tanh(W_f * x) \odot \sigma(W_g * x)$.
+\sfield{The derivation} The vertical stack is unmasked within its rows and kept strictly above by a shift; the horizontal stack takes the vertical stack's output at each layer, never the reverse, and has a residual connection. A conditioning vector enters every gate through a learned projection.
+\sfield{What actually mattered} The paper reports that the \omterm{def:gi:autoregressive-image-models:blindspot}{blind spot} ``can cover as much as a quarter of the potential receptive field'' with $3 \times 3$ filters; with the two stacks and the gates, the model matched the PixelRNN on ImageNet and scored 3.03 \omterm{def:gi:autoregressive-image-models:bpd}{bits per dimension} on CIFAR-10, at the cost of a convolutional network. Conditioning on a label or on another network's embedding made it a decoder for other models.
+\sfield{What superseded it} For likelihood, PixelCNN++ and later transformer models; for sample quality and speed, the families of the later chapters, which need far fewer than one network call per pixel.
+\sfield{A small reproduction} \Cref{lst:gi:autoregressive-image-models:blind,lst:gi:autoregressive-image-models:gated,lst:gi:autoregressive-image-models:gatednet,lst:gi:autoregressive-image-models:class}: the \omterm{def:gi:autoregressive-image-models:blindspot}{blind spot} measured by gradients, the two stacks that remove it, and a class-conditional sampler.
+\end{paperfile}
+
+\begin{omsources}
+\item A.~van den Oord, N.~Kalchbrenner and K.~Kavukcuoglu, ``Pixel recurrent neural networks'', ICML 2016, arXiv:\allowbreak 1601.06759: section 3.4 on the masks, Table~1 for the $7 \times 7$ first layer, and Table~5 for CIFAR-10.
+\item A.~van den Oord, N.~Kalchbrenner, O.~Vinyals, L.~Espeholt, A.~Graves and K.~Kavukcuoglu, ``Conditional image generation with PixelCNN decoders'', NeurIPS 2016, arXiv:1606.05328: sections 2.1 and 2.2 and Table~1.
+\item T.~Salimans, A.~Karpathy, X.~Chen and D.~P.~Kingma, ``PixelCNN++: improving the PixelCNN with discretized logistic mixture likelihood and other modifications'', ICLR 2017, arXiv:1701.05517: the abstract and the CIFAR-10 table.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gi:autoregressive-image-models:1}
+How many weights does mask A keep in a $k \times k$ kernel, and mask B? Check your formula against the $3 \times 3$ and $5 \times 5$ masks printed by \cref{lst:gi:autoregressive-image-models:mask}, and give the counts for the $7 \times 7$ first layer of the original PixelCNN.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:autoregressive-image-models:2}
+Turn the test scores of \cref{lst:gi:autoregressive-image-models:count,lst:gi:autoregressive-image-models:gatednet} into bits per digit and into nats per digit. How many bits does the gated model save on a digit, compared with independent pixels? A digit stored as 64 values of 0 to 16 in a file of whole bits takes how many bits?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:autoregressive-image-models:3}
+How many sequential network calls does raster-order sampling need for a $28 \times 28$ grey image? For a $64 \times 64$ colour image, with the three channels of a pixel predicted one after another as in the PixelRNN? What does the count become if the three channels of a pixel are predicted together, as in PixelCNN++?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:autoregressive-image-models:4}
+\texttt{exercises/controls.py} trains three networks for 1\,000 steps: the plain stack in \omterm{def:gi:autoregressive-image-models:raster}{raster order}, the same stack on transposed digits (which is column order on the originals), and a plain stack of width 48. Does the order matter? Does a plain stack with as many parameters as the gated one match it? What do the two controls together say about the gain of \cref{lst:gi:autoregressive-image-models:gatednet}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:autoregressive-image-models:5}
+\texttt{exercises/blind.py} counts the earlier pixels that the output at row 4, column 4 cannot see, for plain stacks and for gated stacks with $3 \times 3$ kernels of 1 to 11 layers. Which part of each count is the receptive field still growing, and which part is the \omterm{def:gi:autoregressive-image-models:blindspot}{blind spot}? Predict the plain count at 20 layers.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:autoregressive-image-models:6}
+\texttt{exercises/leak\_below.py} plants a different bug: the first layer's mask forgets to hide the row below. Before running it, predict how many raster violations the test of \cref{lst:gi:autoregressive-image-models:test} reports, and whether the trained loss will be near zero. Run it and explain both numbers.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:autoregressive-image-models:7}
+\texttt{exercises/exposure.py} trains the gated model and gives it the top four rows of each test digit, once as they are and once with each pixel moved by a random $-2$ to $+2$ levels. It prints the bits per pixel of the true bottom half after each top, and how often a classifier reads the right digit in completions sampled from each. Explain both changes in terms of \cref{def:gi:autoregressive-image-models:exposure}. Why is a jitter of two levels a fair model of a sampler's mistakes, and why might real mistakes hurt more?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:autoregressive-image-models:8}
+\texttt{exercises/per\_class.py} draws 50 samples of each class from the conditional model and prints, per class, how often the judge reads the requested digit and its most common other answer. Which classes fail, and are the confusions those a reader of small digits would make? How would you tell a weakness of the generator from a weakness of the judge, using only the data you have?
+\end{exercise}
+
+\section{Problem: The price of exactness}
+
+\begin{problem}[{Weekend problem --- The price of exactness}]\label{pb:gi:autoregressive-image-models:1}
+An autoregressive model gives an exact likelihood, and pays for it at sampling time. We measure the price on one model at three resolutions and derive how it scales. \texttt{exercises/price.py} trains the gated network of \cref{lst:gi:autoregressive-image-models:fashionrun} on Fashion-MNIST average-pooled to $7 \times 7$ and $14 \times 14$ and reuses the cached $28 \times 28$ run, all with 8 levels. For each size it prints the test bits per pixel of independent pixels and of the gated model, the gated model's bits per image, the time of one call at batch 1, and that time multiplied by the number of pixels, which is the number of sequential calls: the time to draw one image. The timings are measured, so your digits will differ from ours; the bits will not.
+
+\medskip\noindent\textbf{Part I --- What the likelihood says.}
+\begin{enumerate}
+\item Run the script. How do the bits per pixel change with the resolution? How do the bits per image change?
+\item Pooling averages $4 \times 4$ or $2 \times 2$ blocks before quantising. Explain why a pooled pixel is harder to predict than a full-resolution one, using what its neighbours share.
+\item The three rows are three different data sets. Why can their bits per pixel not be compared as a measure of the model, and what, in the printed table, can be?
+\item Give each size's bits per image as a share of the cost of storing the quantised image raw, at 3 bits a pixel.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- What sampling costs.}
+\begin{enumerate}[resume]
+\item From the printed times, how does the time of one call grow with the number of pixels $N$? Fit a power $N^a$ through the three points.
+\item Deduce the power $b$ in the time to draw one image, $N^b$. Predict the time for a $56 \times 56$ image.
+\item With the features of drawn pixels cached, each call would compute only one new pixel's features, at a cost roughly independent of $N$ for a fixed network. What would $b$ become? Which part of the cost can no caching remove?
+\item Training on one image costs about three forward passes. Compare the cost of drawing one $28 \times 28$ image with the cost of one training example.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- What the network sees.}
+\begin{enumerate}[resume]
+\item Each gated layer with $5 \times 5$ kernels widens the view by two rows upwards and two columns to the left. With six layers, which earlier pixels of a $28 \times 28$ image can the output at row 27, column 27 see? Use \cref{lst:gi:autoregressive-image-models:test}'s \texttt{dependencies} at size 28 to check.
+\item Without a \omterm{def:gi:autoregressive-image-models:blindspot}{blind spot}, what still limits the model's view at $28 \times 28$, and how many layers would remove that limit?
+\item The \omterm{def:gi:autoregressive-image-models:blindspot}{blind spot} of a plain $3 \times 3$ stack is a wedge. Express the number of unseen pixels for the output at row $r$, column $c$, of a $W$-wide image, for a stack deep enough that the receptive field is not the limit, and check it at row 4, column 4 of an $8 \times 8$ image.
+\item What share of the earlier pixels does the wedge hide for the output at the centre of a large image? Compare with the paper's ``as much as a quarter''.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The price.}
+\begin{enumerate}[resume]
+\item Write the sampling time of a $\sqrt{N} \times \sqrt{N}$ image, with and without caching, and the bits per image, as functions of $N$, from your fits.
+\item State the result: \emph{the price of exactness}. An exact raster-order likelihood needs $N$ sequential calls for $N$ numbers, however the network is built, and without caching the time grows as $N^b$.
+\item A $256 \times 256$ colour image has 196\,608 numbers, and suppose each needs one call. How long would one sample take without caching, at the per-call time your fit predicts for that size? And at the per-call time of the $28 \times 28$ model, a generous stand-in for caching?
+\item Which of the following avoid the $N$ sequential calls, and what does each give up: predicting many pixels at once in a fixed pattern; modelling a $16 \times 16$ grid of discrete codes instead of pixels; a model that turns noise into an image in a fixed number of steps?
+\item The likelihood stays exact whatever the order. Why does no change of order reduce the number of sequential calls?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gi:autoregressive-image-models:1}
+A PixelCNN has mask A in its first layer and mask B in the others. What is the difference, and why is mask B in the later layers not a leak?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, evals}]\label{iq:gi:autoregressive-image-models:2}
+Why do likelihood-based image models report \omterm{def:gi:autoregressive-image-models:bpd}{bits per dimension} rather than the log-likelihood of an image? What does 3 \omterm{def:gi:autoregressive-image-models:bpd}{bits per dimension} on 8-bit images mean in terms of compression?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, inference}]\label{iq:gi:autoregressive-image-models:3}
+An autoregressive image model trains in one forward pass per batch but samples in one pass per pixel. Explain why, and name two ways to cut the sampling time and what each costs.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, applied}]\label{iq:gi:autoregressive-image-models:4}
+A colleague's new PixelCNN reaches 0.01 \omterm{def:gi:autoregressive-image-models:bpd}{bits per dimension} on held-out images, and its samples are blank. What happened, and what test would you have run before training to catch it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gi:autoregressive-image-models:5}
+What is the \omterm{def:gi:autoregressive-image-models:blindspot}{blind spot} of a stack of \omterm{def:gi:autoregressive-image-models:masked}{masked convolutions}, and how do the vertical and horizontal stacks of the gated PixelCNN remove it without breaking the order?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:gi:autoregressive-image-models:6}
+An autoregressive model has an exact likelihood and a training loss that is easy to optimise. Why, then, are the large image generators of recent years mostly not autoregressive over pixels? Give the argument in numbers for a $512 \times 512$ image.
+\end{interviewq}

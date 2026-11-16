@@ -56,7 +56,9 @@ def main():
             if int(slug.split("-", 1)[0]) != n:
                 sys.exit(f"{slug} is chapter {n} of the book: its number must match")
             part_lines.append(f"\\ominput{{{SLUG}}}{{{slug}}}")
-            sol_lines.append(f"\\ominputsol{{{SLUG}}}{{{slug}}}")
+            no_answers = ch.get("kind", "").startswith("text")  # a text chapter (Book 20 ch. 1) asks no questions
+            if not no_answers:
+                sol_lines.append(f"\\ominputsol{{{SLUG}}}{{{slug}}}")
             for d in ch.get("defines", []):
                 defs[d].append(slug)
             led = f"sources/{SLUG}/{slug}.md"
@@ -78,7 +80,7 @@ def main():
                 with open(cfile, "w", encoding="utf8") as f:
                     f.write(f"\\chapter{{{ch['title']}}}\\label{{ch:{PFX}:{label}}}\n\n% TODO\n")
             sfile = f"parts/{SLUG}/solutions/{slug}.tex"
-            if not os.path.exists(sfile):
+            if not no_answers and not os.path.exists(sfile):
                 with open(sfile, "w", encoding="utf8") as f:
                     f.write(f"\\section*{{Chapter \\ref{{ch:{PFX}:{label}}} --- {ch['title']}}}\n")
                     f.write("\\mbox{}\n\n% TODO\n")

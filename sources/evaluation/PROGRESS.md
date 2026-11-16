@@ -145,7 +145,7 @@ None.
 - **Book 12 (images):** ch. 14 points to its chapter on measuring image models (FID and the like, outline ch. 24).
 - **Book 13 (video, multimodal):** ch. 14 points to measuring video models (ch. 5), multimodal post-training and evals
   (ch. 24) and vision-language models (ch. 28).
-- **Book 14 (interpretability tools):** ch. 21 points to sanity checks for saliency (ch. 5).
+- **Book 14 (interpretability tools):** ch. 21 points to sanity checks for saliency (ch. 5). (2026-11-16: no printed pointer to Book 14 ch. 5 exists in this book; the item is a request, which Book 14 ch. 5 honours.)
 - **Book 15 (ML systems in production):** must own the A/B test, peeking and sample-ratio mismatch (ch. 22), monitoring
   and label delay (ch. 8), covariate/label/concept shift (ch. 7), training-serving skew (ch. 3) and general causal
   inference (ch. 23). Book 11 owns the hypothesis test, p-value, power, multiple comparisons (ch. 2) and confounder

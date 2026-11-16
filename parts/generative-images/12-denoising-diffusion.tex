@@ -1,0 +1,321 @@
+\chapter{Denoising Diffusion}\label{ch:gi:denoising-diffusion}
+
+Add a little noise to points on a ring of eight clusters, a thousand times, and they become a Gaussian blob. Train a small network to guess the noise that was added, and run the thousand steps backwards from a fresh blob: all eight clusters come back, with 363 to 502 points each where the data have 475 to 518. Forget to tell the network which step it is at, and it learns an average over steps and draws a smear, with 4\,\% of its points on a cluster.
+
+\omterm{def:gi:score-matching:sm}{Score matching} (\cref{ch:gi:score-matching}) learned the gradient of a blurred density at a ladder of noise levels and walked down the ladder with \omterm{def:gi:energy-based-models:langevin}{Langevin dynamics}. \omterm{def:gi:denoising-diffusion:forward}{Diffusion models} make the ladder part of the model: a fixed process that destroys the data in many small steps, and a learned process that undoes one step at a time. Sohl-Dickstein and his co-authors (2015) put the idea in one sentence: ``systematically and slowly destroy structure in a data distribution through an iterative forward diffusion process'', then ``learn a reverse diffusion process that restores structure in data''. Ho, Jain and Abbeel (2020) made it work on images. This chapter builds it on the ring, where every step can be seen.
+
+\section{Destroying data slowly}\label{sec:gi:denoising-diffusion:forward}
+
+\begin{definition}[Diffusion model, forward process, noise schedule]\label{def:gi:denoising-diffusion:forward}
+The \emph{forward process}\index{forward process} of a diffusion model is a Markov chain (Book~1, chapter~9) that starts from a data point $x_0$ and adds Gaussian noise at each of $T$ steps:
+\[
+x_k = \sqrt{1 - \beta_k}\, x_{k-1} + \sqrt{\beta_k}\, z_k, \qquad z_k \sim \mathcal{N}(0, I), \quad k = 1, \dots, T .
+\]
+The variances $\beta_1, \dots, \beta_T$ in $(0, 1)$ are the \emph{noise schedule}\index{noise schedule}. A \emph{diffusion model}\index{diffusion model} is a \omterm{def:gi:what-generative-modelling-is:generative}{generative model} that learns to run this chain backwards, from $x_T \sim \mathcal{N}(0, I)$ to a sample of the data.
+\end{definition}
+
+The factor $\sqrt{1 - \beta_k}$ shrinks the point as the noise is added, so that a variance of 1 stays 1: if $x_{k-1}$ has variance $v$ per axis, $x_k$ has $(1 - \beta_k) v + \beta_k$, which moves $v$ towards 1. The schedule here is the one Ho and his co-authors used, $T = 1\,000$ steps with $\beta_k$ ``increasing linearly from $\beta_1 = 10^{-4}$ to $\beta_T = 0.02$''.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s01_forward.py}{1}{24}{The forward chain on 20\,000 points of the ring, one step at a time, with the statistics at seven steps. A new file.}\label{lst:gi:denoising-diffusion:forward}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s01_forward.txt}{The variance per axis falls from 2.01 to 1.01 and the mean radius from 2.00 to 1.26, a standard Gaussian's $\sqrt{\pi/2} = 1.25$.}
+
+Nothing much happens in the first 50 steps: the variance moves from 2.011 to 1.986. By step 500 the variance is 1.08, and by step 1\,000 the points are a standard Gaussian blob. \Cref{fig:gi:denoising-diffusion:points} shows the ring dissolving.
+
+\section{The forward process in closed form}\label{sec:gi:denoising-diffusion:closed}
+
+Running $k$ steps to reach $x_k$ is wasteful: a chain of Gaussian steps is one Gaussian step. Write $\alpha_k = 1 - \beta_k$ and $\bar\alpha_k = \prod_{j \le k} \alpha_j$. Two steps give $x_2 = \sqrt{\alpha_2 \alpha_1}\, x_0 + \sqrt{\alpha_2 \beta_1}\, z_1 + \sqrt{\beta_2}\, z_2$, and the two noises add to one of variance $\alpha_2 (1 - \alpha_1) + 1 - \alpha_2 = 1 - \alpha_1 \alpha_2$. By induction (Book~1, chapter~18, for sums of independent Gaussians)
+\[
+q(x_k \mid x_0) = \mathcal{N}\big(\sqrt{\bar\alpha_k}\, x_0,\ (1 - \bar\alpha_k) I\big), \qquad x_k = \sqrt{\bar\alpha_k}\, x_0 + \sqrt{1 - \bar\alpha_k}\, \epsilon .
+\]
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s02_closed_form.py}{1}{31}{$\bar\alpha_k$ as a cumulative product, $x_k$ in one draw, and a version with a slip: $\bar\alpha_k$ where its square root belongs. Each is compared with the chain of \cref{lst:gi:denoising-diffusion:forward} and with the variance the formula predicts. A new file.}\label{lst:gi:denoising-diffusion:closed}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s02_closed_form.txt}{The chain, the one-draw formula and the theory agree to the third digit; the slip does not.}
+
+\begin{failure}{wrong}{A square root lost in the closed form}\label{brk:gi:denoising-diffusion:slip}
+\textbf{Symptom.} With $\bar\alpha_k x_0$ in place of $\sqrt{\bar\alpha_k}\, x_0$, the code runs, the start and the end look right, and at step 250 the variance is 1.036 where the chain gives 1.533. \textbf{Cause.} The slip shrinks the signal faster than the noise grows, so the variance per axis is $\bar\alpha_k^2 v_0 + 1 - \bar\alpha_k$ instead of $\bar\alpha_k v_0 + 1 - \bar\alpha_k$; at both ends, $\bar\alpha_k \approx 1$ and $\bar\alpha_k \approx 0$, the two agree, which is why a check of the first and last steps misses it. A network trained on these draws learns a \omterm{def:gi:denoising-diffusion:forward}{forward process} that is not the one the sampler undoes. \textbf{Fix.} Compare the one-draw formula with the step-by-step chain in the middle of the schedule, as \cref{lst:gi:denoising-diffusion:closed} does.
+\end{failure}
+
+\section{Where the information goes}\label{sec:gi:denoising-diffusion:snr}
+
+\begin{definition}[Signal-to-noise ratio of a diffusion step]\label{def:gi:denoising-diffusion:snr}
+The \emph{signal-to-noise ratio}\index{signal-to-noise ratio (of a diffusion step)} of step $k$ is $\mathrm{SNR}(k) = \bar\alpha_k / (1 - \bar\alpha_k)$, the ratio of the variance $x_k$ inherits from $x_0$ (for data of unit variance) to the variance of its noise.
+\end{definition}
+
+Kingma and his co-authors (2021) showed that the variational bound of \cref{sec:gi:denoising-diffusion:bound} ``simplifies to a remarkably short expression in terms of the \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio}'', so the SNR is the natural clock of a \omterm{def:gi:denoising-diffusion:forward}{diffusion model}, more than the step index. The cosine schedule of Nichol and Dhariwal (2021) sets $\bar\alpha_k$ directly and is in \texttt{lab.diffusion}.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s03_snr.py}{1}{21}{The log SNR along the linear and cosine schedules, the step where the SNR falls below 1, and the share of steps where it is below 0.01. A new file.}\label{lst:gi:denoising-diffusion:snr}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s03_snr.txt}{The linear schedule crosses SNR 1 at step 260 and spends a third of its steps below 0.01; the cosine schedule crosses at step 497 and spends 6\,\% there.}
+
+A step with an SNR below 0.01 carries almost nothing of the data: the point is 99\,\% noise by variance. The linear schedule spends 326 of its 1\,000 steps there, the cosine one 64. Those steps still cost a network call each when sampling, which is part of why later schedules and samplers (\cref{ch:gi:samplers}) skip steps.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.6cm,xmin=0,xmax=1000,ymin=-21,ymax=11,xlabel={step $k$},ylabel={$\ln \mathrm{SNR}(k)$},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(0.03,0.04)},anchor=south west}]
+\addplot[omDef,thick] table[x=step,y=linear]{figdata/generative-images/12-denoising-diffusion/snr.csv};
+\addplot[omThm,thick,dashed] table[x=step,y=cosine]{figdata/generative-images/12-denoising-diffusion/snr.csv};
+\addplot[black,densely dotted,domain=0:1000,samples=2] {-4.605};
+\addplot[gray,domain=0:1000,samples=2] {0};
+\legend{linear,cosine}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The log \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} along the two schedules of \cref{lst:gi:denoising-diffusion:snr}. The solid grey line is an SNR of 1, the dotted one 0.01. The linear schedule passes below 0.01 at step 675 and stays there for a third of its steps; the cosine schedule falls slowly through the middle and plunges only in its last steps. Data: \texttt{fig\_snr.py}.}\label{fig:gi:denoising-diffusion:snr}
+\end{omfigure}
+
+\section{Reversing one step}\label{sec:gi:denoising-diffusion:posterior}
+
+\begin{definition}[Reverse process]\label{def:gi:denoising-diffusion:reverse}
+The \emph{reverse process}\index{reverse process} is a Markov chain $p_\theta(x_{k-1} \mid x_k) = \mathcal{N}(\mu_\theta(x_k, k), \sigma_k^2 I)$ from $x_T \sim \mathcal{N}(0, I)$ down to $x_0$, whose means are learned and whose variances are fixed.
+\end{definition}
+
+The step the \omterm{def:gi:denoising-diffusion:reverse}{reverse process} must imitate is $q(x_{k-1} \mid x_k)$, which depends on the unknown data distribution. Given $x_0$ as well it is Gaussian and known. By Bayes' rule on two Gaussians (Book~1, chapter~18),
+\[
+q(x_{k-1} \mid x_k, x_0) = \mathcal{N}\Big(\frac{\sqrt{\bar\alpha_{k-1}}\, \beta_k}{1 - \bar\alpha_k} x_0 + \frac{\sqrt{\alpha_k}\, (1 - \bar\alpha_{k-1})}{1 - \bar\alpha_k} x_k,\ \ \tilde\beta_k I\Big), \qquad \tilde\beta_k = \frac{1 - \bar\alpha_{k-1}}{1 - \bar\alpha_k} \beta_k .
+\]
+For Gaussians, the conditional mean is the linear regression of $x_{k-1}$ on $x_k$, so a simulation can check the formula without binning.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s04_posterior.py}{1}{25}{The posterior's two coefficients and variance, against a regression on 200\,000 simulated pairs with $x_0 = 2$. A new file.}\label{lst:gi:denoising-diffusion:posterior}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s04_posterior.txt}{Formula and simulation agree to two or three digits at steps 10, 100 and 500.}
+
+At step 10 the posterior mean is 0.29 times $x_0$ plus 0.85 times $x_k$: near the data, knowing $x_0$ matters. At step 500 it is 0.006 times $x_0$ plus 0.994 times $x_k$, and the variance, 0.010, is close to $\beta_{500}$. A model that knew $x_0$ could take each step exactly; it has to guess $x_0$ from $x_k$ instead.
+
+\section{Predicting the noise}\label{sec:gi:denoising-diffusion:network}
+
+Guessing $x_0$ and guessing the noise $\epsilon$ in $x_k = \sqrt{\bar\alpha_k}\, x_0 + \sqrt{1 - \bar\alpha_k}\, \epsilon$ are the same task: either gives the other. Ho and his co-authors chose the noise.
+
+\begin{definition}[Noise prediction]\label{def:gi:denoising-diffusion:noise}
+In \emph{noise prediction}\index{noise prediction} the network $\epsilon_\theta(x_k, k)$ outputs a guess of the noise in $x_k$, and the reverse mean is the posterior mean with $x_0$ replaced by $(x_k - \sqrt{1 - \bar\alpha_k}\, \epsilon_\theta) / \sqrt{\bar\alpha_k}$, which simplifies to
+\[
+\mu_\theta(x_k, k) = \frac{1}{\sqrt{\alpha_k}} \Big(x_k - \frac{\beta_k}{\sqrt{1 - \bar\alpha_k}}\, \epsilon_\theta(x_k, k)\Big) .
+\]
+\end{definition}
+
+The network needs to know $k$: the same point is mostly signal at step 10 and mostly noise at step 900. It gets $t = k/T$ through the sinusoidal embedding that transformers use for positions (Book~5, chapter~9), here from \texttt{lab.denoisers.time\_embedding}, concatenated with $x_k$.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s05_network.py}{1}{30}{An MLP of three hidden layers of 128 units on $x_k$ and a 32-number embedding of $t$; a flag drops the step for \cref{sec:gi:denoising-diffusion:training}'s failure. A new file.}\label{lst:gi:denoising-diffusion:network}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s05_network.txt}{37\,762 parameters; nearby times get different embeddings.}
+
+\section{Training}\label{sec:gi:denoising-diffusion:training}
+
+The loss draws a step $k$ uniformly from 1 to $T$, a point and a noise, forms $x_k$ in one draw, and asks for the noise back:
+\[
+L_{\text{simple}} = \mathbb{E}_{k, x_0, \epsilon} \big\lVert \epsilon - \epsilon_\theta\big(\sqrt{\bar\alpha_k}\, x_0 + \sqrt{1 - \bar\alpha_k}\, \epsilon,\ k\big) \big\rVert^2 .
+\]
+This is \omterm{def:gi:score-matching:dsm}{denoising score matching} (\cref{ch:gi:score-matching}) at a thousand noise levels at once: the best noise guess is $-\sqrt{1 - \bar\alpha_k}$ times the \omterm{def:gi:score-matching:score}{score} of the blurred density at $x_k$.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s06_train.py}{1}{27}{The target for each of three parametrisations and the simple loss. A new file.}\label{lst:gi:denoising-diffusion:loss}
+\omcode{code/generative-images/12-denoising-diffusion/steps/s06_train.py}{29}{54}{Training once with Adam, 4\,000 batches of 512 points, cached with the loss history. Continues \cref{lst:gi:denoising-diffusion:loss}.}\label{lst:gi:denoising-diffusion:train}
+\omcode{code/generative-images/12-denoising-diffusion/steps/s06_train.py}{56}{77}{The loss by band of steps, on fresh points. Continues \cref{lst:gi:denoising-diffusion:train}.}\label{lst:gi:denoising-diffusion:bands}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s06_train.txt}{The loss falls from 0.72 to 0.46; it is 1.92 on the first ten steps and 0.06 on the last five hundred.}
+
+The loss by step reads like the SNR. On steps 1 to 10 the noise has a standard deviation of 0.01 to 0.04, smaller than the clusters' 0.1, and no network can find it: the loss is 1.92, close to 2, what predicting zero \omterm{def:gi:score-matching:score}{scores} on two axes. On steps 501 to 1\,000 the point is nearly all noise and the noise is nearly the point: 0.06. The learning happens in between, and \cref{fig:gi:denoising-diffusion:loss} shows it at finer resolution.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,xmin=0,xmax=1000,ymin=0,ymax=3.6,xlabel={step $k$, bands of 20},ylabel={loss on the noise},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,grid=major,grid style={gray!25},
+  legend style={font=\scriptsize,at={(0.97,0.96)},anchor=north east}]
+\addplot[omDef,thick,mark=*,mark size=0.8pt] table[x=step,y=told]{figdata/generative-images/12-denoising-diffusion/loss.csv};
+\addplot[omThm,thick,mark=square*,mark size=0.8pt] table[x=step,y=blind]{figdata/generative-images/12-denoising-diffusion/loss.csv};
+\addplot[gray,dashed,domain=0:1000,samples=2] {2};
+\legend{told the step,not told}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The loss on the noise by band of 20 steps for the network of \cref{lst:gi:denoising-diffusion:train} and the one not told the step (\cref{lst:gi:denoising-diffusion:no-t}). The dashed line is 2, what predicting zero \omterm{def:gi:score-matching:score}{scores}. With the step, the loss starts at 1.73, dips to 0.58 near step 70, rises to 1.12 between steps 200 and 280, where the ring takes shape, and is below 0.01 past step 840, where the noise is nearly all of $x_k$. Without it, the loss is worse than predicting zero up to step 160 and never falls below 0.33. Data: \texttt{fig\_loss.py}.}\label{fig:gi:denoising-diffusion:loss}
+\end{omfigure}
+
+\section{Sampling, step by step}\label{sec:gi:denoising-diffusion:sampling}
+
+\begin{definition}[Ancestral sampling]\label{def:gi:denoising-diffusion:ancestral}
+\emph{Ancestral sampling}\index{ancestral sampling} draws from a \omterm{def:gi:denoising-diffusion:forward}{diffusion model} by running the \omterm{def:gi:denoising-diffusion:reverse}{reverse process}: $x_T \sim \mathcal{N}(0, I)$, then for $k = T, \dots, 1$, $x_{k-1} = \mu_\theta(x_k, k) + \sigma_k z$ with fresh noise $z$, except at $k = 1$, where only the mean is taken.
+\end{definition}
+
+Ho and his co-authors used $\sigma_k^2 = \beta_k$ and reported similar results with $\tilde\beta_k$; \cref{exo:gi:denoising-diffusion:4} compares them.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s07_sample.py}{1}{34}{\omterm{def:gi:denoising-diffusion:ancestral}{Ancestral sampling} with the noise guess, a thousand network calls per sample, and the audit of \cref{ch:gi:project-cause-and-cure-mode-collapse}. A new file.}\label{lst:gi:denoising-diffusion:sample}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s07_sample.txt}{Eight modes of eight, 90\,\% of the points on a cluster against 99\,\% for true samples, and 363 to 502 points per cluster.}
+
+The ring is back. Its clusters are wider than the data's, 90\,\% of the points within three standard deviations where the data have 99\,\%, and their weights are uneven: the counts give $\chi^2 = 25.7$ with seven degrees of freedom against 3.9 for true samples, where 14.1 is the 5\,\% limit. On this seed cluster 5 is short by a fifth; the weekend problem samples four more seeds, and the defect that persists is another one. On two clusters of unequal weight, which one level of \omterm{def:gi:score-matching:sm}{score matching} could not balance, \cref{exo:gi:denoising-diffusion:6} finds the heavy share right to within its sampling error; on the ring, this network does not recover the weights exactly.
+
+\begin{failure}{wrong}{A denoiser that is not told the step}\label{brk:gi:denoising-diffusion:no-t}
+\textbf{Symptom.} The network without the step trains without complaint, its loss falls to 0.958, and its samples are a smear: 4\,\% of the points on a cluster, a mean radius of 1.13 where the ring has 2. \textbf{Cause.} The same $x_k$ needs a different noise guess at each step: near the data the noise is tiny, far from it the noise is nearly $x_k$. Without $k$ the network learns one answer for all steps, an average weighted by how often each $x_k$ occurs at each step. On the first ten steps it does worse than guessing zero, 3.20 against 2. \textbf{Fix.} Feed the step, embedded so that nearby steps are close and far ones distinguishable, and check the loss by band of steps, not only its mean.
+\end{failure}
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s08_no_t.py}{1}{12}{The same training and sampling with and without the step. A new file.}\label{lst:gi:denoising-diffusion:no-t}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s08_no_t.txt}{Without the step: twice the loss, worse in every band, and no cluster.}
+
+The reverse chain can be watched. \Cref{lst:gi:denoising-diffusion:seen} keeps the points at nine steps on the way down.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s09_steps_seen.py}{1}{15}{The reverse chain's statistics as it passes nine steps. A new file.}\label{lst:gi:denoising-diffusion:seen}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s09_steps_seen.txt}{Nothing changes for the first 500 steps; the ring forms between step 300 and step 0.}
+
+From step 1\,000 to step 500 the points stay a blob, radius 1.26 to 1.31. Between 300 and 50 the radius grows to 1.98 and the share on a cluster from 0.09 to 0.60, and the last 50 steps tighten the clusters to 0.90. Half of the network calls of sampling change almost nothing, the steps that \cref{lst:gi:denoising-diffusion:snr} found below an SNR of 0.08.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=6 by 2,horizontal sep=0.2cm,vertical sep=0.8cm},width=2.5cm,height=2.5cm,
+  xmin=-3.3,xmax=3.3,ymin=-3.3,ymax=3.3,scale only axis,xtick=\empty,ytick=\empty,title style={font=\scriptsize,yshift=-1mm},table/col sep=comma]
+\nextgroupplot[title={forward, step 0}]
+\addplot[omDef,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{0:0}]{figdata/generative-images/12-denoising-diffusion/forward.csv};
+\nextgroupplot[title={forward, step 50}]
+\addplot[omDef,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{50:50}]{figdata/generative-images/12-denoising-diffusion/forward.csv};
+\nextgroupplot[title={forward, step 100}]
+\addplot[omDef,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{100:100}]{figdata/generative-images/12-denoising-diffusion/forward.csv};
+\nextgroupplot[title={forward, step 250}]
+\addplot[omDef,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{250:250}]{figdata/generative-images/12-denoising-diffusion/forward.csv};
+\nextgroupplot[title={forward, step 500}]
+\addplot[omDef,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{500:500}]{figdata/generative-images/12-denoising-diffusion/forward.csv};
+\nextgroupplot[title={forward, step 1\,000}]
+\addplot[omDef,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{1000:1000}]{figdata/generative-images/12-denoising-diffusion/forward.csv};
+\nextgroupplot[title={reverse, step 700}]
+\addplot[omThm,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{700:700}]{figdata/generative-images/12-denoising-diffusion/reverse.csv};
+\nextgroupplot[title={reverse, step 300}]
+\addplot[omThm,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{300:300}]{figdata/generative-images/12-denoising-diffusion/reverse.csv};
+\nextgroupplot[title={reverse, step 200}]
+\addplot[omThm,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{200:200}]{figdata/generative-images/12-denoising-diffusion/reverse.csv};
+\nextgroupplot[title={reverse, step 100}]
+\addplot[omThm,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{100:100}]{figdata/generative-images/12-denoising-diffusion/reverse.csv};
+\nextgroupplot[title={reverse, step 50}]
+\addplot[omThm,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{50:50}]{figdata/generative-images/12-denoising-diffusion/reverse.csv};
+\nextgroupplot[title={reverse, step 0}]
+\addplot[omThm,only marks,mark=*,mark size=0.3pt] table[x=x,y=y,restrict expr to domain={\thisrow{step}}{0:0}]{figdata/generative-images/12-denoising-diffusion/reverse.csv};
+\end{groupplot}
+\end{tikzpicture}
+
+\omcaption{Six hundred points on the way out and on the way back, on the square from $-3.3$ to 3.3. Top: the forward chain of \cref{lst:gi:denoising-diffusion:forward} at steps 0 to 1\,000; the ring is intact at step 100 and gone by step 500. Bottom: the reverse chain of the trained model, \cref{lst:gi:denoising-diffusion:sample}, at steps 700 to 0; a blob at 700, a thick ring at 200, clusters from step 50. Data: \texttt{fig\_points.py}.}\label{fig:gi:denoising-diffusion:points}
+\end{omfigure}
+
+\section{The loss as a bound}\label{sec:gi:denoising-diffusion:bound}
+
+The simple loss is not where the theory starts. A \omterm{def:gi:denoising-diffusion:forward}{diffusion model} is a latent variable model with latents $x_1, \dots, x_T$, and like the VAE of \cref{ch:gi:variational-autoencoders} it has an evidence lower bound (Book~2, chapter~21). Its negative splits into one KL divergence (Book~1, chapter~24) per step,
+\begin{multline*}
+-\log p_\theta(x_0) \le \mathbb{E}_q\Big[ \sum_{k=2}^{T} \mathrm{KL}\big(q(x_{k-1} \mid x_k, x_0)\ \Vert\ p_\theta(x_{k-1} \mid x_k)\big) - \log p_\theta(x_0 \mid x_1) \Big] \\
++ \mathrm{KL}\big(q(x_T \mid x_0) \Vert \mathcal{N}(0, I)\big),
+\end{multline*}
+and each KL is between two Gaussians. With \omterm{def:gi:denoising-diffusion:noise}{noise prediction} and $\sigma_k^2 = \beta_k$, the KL of step $k$ is
+\[
+\lambda_k\, \mathbb{E} \lVert \epsilon - \epsilon_\theta \rVert^2 + \tfrac{d}{2} \big(r_k - 1 - \ln r_k\big), \qquad \lambda_k = \frac{\beta_k}{2 \alpha_k (1 - \bar\alpha_k)}, \quad r_k = \tilde\beta_k / \beta_k .
+\]
+The simple loss sets every $\lambda_k$ to the same value. Ho and his co-authors found this ``beneficial to sample quality (and simpler to implement)'': it is ``an unweighted version'' of the bound that ``down-weight[s] loss terms corresponding to small $t$'' so that ``the network can focus on more difficult denoising tasks at larger $t$''.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s10_bound.py}{1}{35}{The bound's weights and variance terms, and its terms for steps 2 to 1\,000 estimated on 200\,000 draws for the trained network. The decoder term at step 1 is left out. A new file.}\label{lst:gi:denoising-diffusion:bound}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s10_bound.txt}{The bound weighs step 2 27 times as much as step 1\,000, and its first nine steps hold 41\,\% of its 7.26 nats.}
+
+The bound and the simple loss disagree about where the effort goes. The bound puts 2.96 of its 7.26 nats on steps 2 to 10, where the network is helpless (\cref{lst:gi:denoising-diffusion:bands}): those terms measure noise that cannot be predicted, and a model trained on the bound spends its capacity there. The simple loss gives those steps a thousandth of its weight, the same as every other step, and the network spends its capacity on steps 100 to 500, where the ring takes shape. \Cref{exo:gi:denoising-diffusion:7} trains with the bound's weights.
+
+\section{What to predict}\label{sec:gi:denoising-diffusion:targets}
+
+The noise is one choice of three. The network can predict $x_0$ directly, or $v = \sqrt{\bar\alpha_k}\, \epsilon - \sqrt{1 - \bar\alpha_k}\, x_0$, which Salimans and Ho (2022) introduced and called ``the most stable option'', noting that ``predicting $x$ gives slightly better empirical'' results in their experiments. All three are trained with the same squared error, and they differ in how they weight the steps. From $x_k = \sqrt{\bar\alpha_k}\, x_0 + \sqrt{1 - \bar\alpha_k}\, \epsilon$, an error $\delta$ in the noise is an error of $\delta / \sqrt{\mathrm{SNR}(k)}$ in $x_0$ and of $\delta / \sqrt{\bar\alpha_k}$ in $v$. So the $x_0$ loss is the noise loss divided by the SNR, and the $v$ loss is the noise loss times $1 + 1/\mathrm{SNR}$. Against the noise loss, the $x_0$ loss weighs the noisy steps up and the clean steps down to almost nothing, $10^{-4}$ at step 1; the $v$ loss keeps the noise loss's weight near the data and adds the $x_0$ loss's weight where the noise dominates.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s11_targets.py}{1}{30}{Each model's output turned into a noise guess for the sampler of \cref{lst:gi:denoising-diffusion:sample}, with an optional clamp on the implied $x_0$. A new file.}\label{lst:gi:denoising-diffusion:targets}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s11_targets.txt}{Noise and $v$ recover eight modes; $x_0$ recovers seven, with one cluster at 50 points; the clamp changes nothing.}
+
+The $v$ model does best in this run: eight modes and 94\,\% of its points on a cluster. The $x_0$ model recovers seven, with 75\,\% on a cluster and one cluster at 50 points where the others have 144 to 655. Its loss gives the last, clean steps, which tighten the clusters, almost no weight, which fits its wider clusters; why one cluster lost its share, these runs do not show. Without a clamp, an $x_0$ model can overshoot at high noise, where its guess turned into a noise guess is divided by a small number; here its largest coordinate was 2.08, inside the clamp of 2.5, and clamping changed nothing. One seed per target is a demonstration, not a ranking.
+
+The library version of everything above is \texttt{lab.diffusion}, which later chapters call. It must agree with this chapter's code on the same inputs.
+
+\omcode{code/generative-images/12-denoising-diffusion/steps/s12_lab.py}{1}{21}{The schedule, the one-draw \omterm{def:gi:denoising-diffusion:forward}{forward process}, the loss and the sampler of \texttt{lab.diffusion} against this chapter's. A new file.}\label{lst:gi:denoising-diffusion:lab}
+\omoutput{code/generative-images/12-denoising-diffusion/outputs/s12_lab.txt}{Agreement to $10^{-8}$; the library's loss averages over the two axes where ours sums; its sampler draws its own noise and gives the same picture.}
+
+\begin{paperfile}{Ho, Jain and Abbeel 2020, ``Denoising Diffusion Probabilistic Models''}\label{pap:gi:denoising-diffusion:ddpm}
+\sfield{The problem} Diffusion probabilistic models, which Sohl-Dickstein and his co-authors had proposed in 2015 to ``slowly destroy structure'' and then learn to restore it, were easy to define and train but had not been shown to produce high-quality samples.
+\sfield{The key idea} Fix the \omterm{def:gi:denoising-diffusion:forward}{forward process} to a Gaussian chain with a schedule rising linearly from $10^{-4}$ to 0.02 over $T = 1000$ steps, parametrise the reverse mean by a prediction of the noise, and train on ``an unweighted version'' of the bound: the squared error on the noise at a step drawn uniformly.
+\sfield{The derivation} Every term of the bound is a KL divergence between Gaussians, because the forward posterior given $x_0$ is Gaussian in closed form; with the noise parametrisation each term is a weighted squared error on the noise, with the largest weights on the first steps. Dropping them is the simple loss. The noise guess is a scaled \omterm{def:gi:score-matching:score}{score} of the blurred data, so the sampler is a form of \omterm{def:gi:score-matching:annealed}{annealed Langevin dynamics}.
+\sfield{What actually mattered} The simple loss and the noise target: samples with an FID of 3.17 and an inception \omterm{def:gi:score-matching:score}{score} of 9.46 on unconditional CIFAR-10, from a training objective with no adversary and no sampling.
+\sfield{What superseded it} A thousand network calls per sample: samplers that take a few dozen steps (\cref{ch:gi:samplers}), learned variances, other schedules such as the cosine one, the $v$ target, and the continuous-time view in which the schedule matters only through the SNR at its ends.
+\sfield{A small reproduction} \Cref{lst:gi:denoising-diffusion:forward,lst:gi:denoising-diffusion:closed}: the forward chain and its closed form on the ring; \cref{lst:gi:denoising-diffusion:loss,lst:gi:denoising-diffusion:train,lst:gi:denoising-diffusion:sample}: the simple loss and \omterm{def:gi:denoising-diffusion:ancestral}{ancestral sampling}; \cref{lst:gi:denoising-diffusion:bound}: the bound it simplifies.
+\end{paperfile}
+
+\begin{omsources}
+\item J.~Ho, A.~Jain and P.~Abbeel, ``Denoising diffusion probabilistic models'', arXiv:\allowbreak 2006.11239, 2020: the abstract, sections 3 and 4.
+\item J.~Sohl-Dickstein, E.~Weiss, N.~Maheswaranathan and S.~Ganguli, ``Deep unsupervised learning using nonequilibrium thermodynamics'', arXiv:\allowbreak 1503.03585, 2015: section 1.
+\item D.~P.~Kingma, T.~Salimans, B.~Poole and J.~Ho, ``Variational diffusion models'', arXiv:\allowbreak 2107.00630, 2021: the abstract.
+\item T.~Salimans and J.~Ho, ``Progressive distillation for fast sampling of diffusion models'', arXiv:\allowbreak 2202.00512, 2022: section 4.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gi:denoising-diffusion:1}
+Show that $\ln \bar\alpha_k = -\sum_{j \le k} \beta_j - \tfrac12 \sum_{j \le k} \beta_j^2 - \cdots$, and compute $\bar\alpha_{500}$ for the linear schedule from the first term alone and from the first two. Compare with \cref{lst:gi:denoising-diffusion:closed}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:denoising-diffusion:2}
+The slip of \cref{brk:gi:denoising-diffusion:slip} draws $x_k = \bar\alpha_k x_0 + \sqrt{1 - \bar\alpha_k}\, \epsilon$. Show that it lowers the variance per axis by $v_0\, \bar\alpha_k (1 - \bar\alpha_k)$, where $v_0$ is the data's variance per axis, find the step where the gap is largest, and check its size against \cref{lst:gi:denoising-diffusion:closed}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:denoising-diffusion:3}
+Show that the posterior variance over $\beta_k$ is $r_k = (1 - \bar\alpha_{k-1}) / (1 - \bar\alpha_k)$, and that in two dimensions the KL divergence between two Gaussians with the same mean and variances $\tilde\beta_k$ and $\beta_k$ is $r_k - 1 - \ln r_k$. \texttt{exercises/ratio.py} prints both at five steps. Why is the term infinite at step 1, and what does the bound do there instead?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:denoising-diffusion:4}
+\texttt{exercises/posterior\_var.py} samples the trained model with $\sigma_k^2 = \beta_k$ and with $\sigma_k^2 = \tilde\beta_k$ on the same seed. Compare the two audits, and use \cref{exo:gi:denoising-diffusion:3} to say over how many steps the choice can matter.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:denoising-diffusion:5}
+\texttt{exercises/late\_start.py} starts the reverse chain from $\mathcal{N}(0, I)$ at step 500 or 300 instead of 1\,000. What is the true distribution of $x_{300}$ on the ring, and how far is it from the start? How many network calls does each start save, and what does it cost?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:denoising-diffusion:6}
+\texttt{exercises/two\_modes.py} trains the same network on the two clusters of \cref{ch:gi:score-matching}, of weights 0.8 and 0.2, and samples it. Compare the recovered share with the truth, with plain Langevin and with annealed Langevin in that chapter, and explain the difference.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:denoising-diffusion:7}
+\texttt{exercises/bound\_weights.py} trains with the bound's weights $\lambda_k$ of \cref{lst:gi:denoising-diffusion:bound}, rescaled to average 1, instead of equal weights. Compare its samples with those of \cref{lst:gi:denoising-diffusion:sample}, and explain the result from where each loss puts its weight and from the loss by band of \cref{lst:gi:denoising-diffusion:bands}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:denoising-diffusion:8}
+\texttt{exercises/hundred\_steps.py} trains with $T = 100$ and a schedule from $10^{-3}$ to 0.2, through \texttt{lab.diffusion}, and samples in 100 steps. Compare $\bar\alpha_T$ with that of the 1\,000-step schedule and the audit with \cref{lst:gi:denoising-diffusion:lab}. Why not take $T = 10$ the same way?
+\end{exercise}
+
+\section{Problem: Reading a diffusion run}
+
+\begin{problem}[{Weekend problem --- Reading a diffusion run}]\label{pb:gi:denoising-diffusion:1}
+A diffusion run prints three kinds of numbers: the schedule's \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio}, the loss by step, and the reverse chain's statistics. Read them for this chapter's model, from \cref{lst:gi:denoising-diffusion:snr,lst:gi:denoising-diffusion:bands,lst:gi:denoising-diffusion:seen,lst:gi:denoising-diffusion:sample} and \cref{fig:gi:denoising-diffusion:snr,fig:gi:denoising-diffusion:loss}.
+
+\medskip\noindent\textbf{Part I --- The schedule.}
+\begin{enumerate}
+\item From which step is the SNR of the linear schedule below 1, and below 0.01? What share of the steps lies below each?
+\item Over which steps does the reverse chain change its samples? Relate them to the answer of question 1.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The loss.}
+\begin{enumerate}[resume]
+\item The loss by band of steps of \cref{lst:gi:denoising-diffusion:bands} averages to the final loss. Check this, and give each band's share of the total.
+\item Steps are drawn uniformly. What share of the training draws goes to steps 501 to 1\,000, and what share of the loss do they hold? Which steps carry the learning?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The result.}
+\begin{enumerate}[resume]
+\item \texttt{exercises/weights\_seeds.py} samples the model and the true distribution on five seeds each and prints the eight cluster counts with their $\chi^2$ against equal weights. Are the weights recovered? Is the defect the same on every seed?
+\item State the run's result in two sentences: what it recovers, against what truth, and which steps did the work.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gi:denoising-diffusion:1}
+Derive $q(x_k \mid x_0)$ for a \omterm{def:gi:denoising-diffusion:forward}{forward process} that adds Gaussian noise of variance $\beta_k$ at each step while scaling by $\sqrt{1 - \beta_k}$.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research}]\label{iq:gi:denoising-diffusion:2}
+Why do \omterm{def:gi:denoising-diffusion:forward}{diffusion models} predict the noise rather than the clean data? Is it the only choice?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gi:denoising-diffusion:3}
+What does the step embedding of a diffusion network do? What happens if you leave it out?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gi:denoising-diffusion:4}
+How is a denoising \omterm{def:gi:denoising-diffusion:forward}{diffusion model} related to \omterm{def:gi:score-matching:sm}{score matching}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:gi:denoising-diffusion:5}
+\omterm{def:gi:denoising-diffusion:ancestral}{Ancestral sampling} takes 1\,000 network calls per sample. Where would you look for calls to save, and how would you check that the samples did not get worse?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, evals}]\label{iq:gi:denoising-diffusion:6}
+Why is the simple loss not the variational bound, and why does training on the bound give worse samples?
+\end{interviewq}

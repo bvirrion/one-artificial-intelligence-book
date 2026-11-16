@@ -1,0 +1,307 @@
+\chapter{Visuomotor and Diffusion Policies}\label{ch:vrs:visuomotor-and-diffusion-policies}
+
+A simulated arm must push a block to a green mark, past a round obstacle that hangs in its way. It sees a $64 \times 64$ picture and learns from 200 demonstrations, in 44\,\% of which the hand goes over the obstacle and in 56\,\% under it. A network trained to predict the demonstrated action, by mean squared error, reaches a training loss of 0.0077 and then drives the hand straight into the obstacle in 84\,\% of its tries: over and under, averaged, is through. A network that produces its action the way an image model produces a picture, by removing noise step by step, picks a side; made to plan eight actions at a time, it gets round and onto the mark in about three starts in four, whatever its training seed. This chapter builds both, lets the second plan in chunks, and measures what its samples cost and what a small bug in the data loader does to it.
+
+\section{From pixels to actions}\label{sec:vrs:visuomotor-and-diffusion-policies:pixels}
+
+\begin{definition}[Visuomotor policy]\label{def:vrs:visuomotor-and-diffusion-policies:visuomotor-policy}
+A \emph{visuomotor policy}\index{visuomotor policy} is a policy whose input includes camera images and whose output is a motor command, here the hand's velocity; it is trained end to end, so that the image features it uses are learnt for the task rather than designed.
+\end{definition}
+
+The arm and the block are those of \cref{ch:vrs:simulators}: two links in a vertical plane, a hand that touches the block through a penalty spring, a block that slides on the table with \omterm{def:vrs:simulators:coulomb-friction}{Coulomb friction}. The task adds a grey disc in the air, 6\,cm in radius, which the hand, 4\,cm in radius, must not touch: their centres must stay 10\,cm apart. It also adds a green mark at 1.25\,m on the table, where the block must end within 3\,cm. The policy decides every 0.1\,s, 50 times in an episode; its command is a hand velocity, which the task turns into joint torques with the task-space controller of \texttt{lab/arm\_contact.py}.
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/pushtask.py}{25}{49}{From \texttt{pushtask.py}, the chapter's task: a start, an obstacle and a block drawn from the seed; a decision that tracks a hand velocity for 0.1\,s and records any approach to the obstacle; the test of success; the observation, a picture and the hand's position and velocity.}\label{lst:vrs:visuomotor-and-diffusion-policies:task}
+
+The demonstrations come from a scripted demonstrator that knows the obstacle's position and drives the hand through waypoints: over the obstacle and down behind it, or down to the pushing height and along under it. It then pushes the block until the hand is 7\,cm short of the mark, which brings the block onto it.
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/pushtask.py}{76}{99}{From \texttt{pushtask.py}: the two routes, and the demonstrator, which heads for the next waypoint at four times its distance per second, capped at 0.5\,m/s.}\label{lst:vrs:visuomotor-and-diffusion-policies:demonstrator}
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s01_demos.py}{1}{15}{A new file: 200 demonstrations, each over or under at random, with the share of each route and the first action of each; and the demonstrator itself on the 50 starts every policy is tested on.}\label{lst:vrs:visuomotor-and-diffusion-policies:demos}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s01_demos.txt}{200 demonstrations, 10\,000 decisions; 44\,\% go over and 56\,\% under. The first action going over is $(+0.35, +0.36)$\,m/s, going under $(+0.34, -0.36)$. The demonstrator succeeds on all 50 test starts.}
+
+At the first decision the two routes agree on the horizontal speed and disagree completely on the vertical one: up at 0.36\,m/s or down at 0.36. Both are right. Which one a demonstration took was a coin toss, so no picture can say which one to take; a policy can only learn that both are possible. That is the whole difficulty of this chapter.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}[font=\scriptsize,box/.style={draw,rounded corners=2pt,align=center,minimum height=0.9cm,fill=gray!8},>=stealth]
+\node[box,minimum width=1.3cm] (img) at (0,0) {picture\\$64 \times 64$};
+\node[box,minimum width=1.3cm] (st) at (0,-1.4) {hand\\position, velocity};
+\node[box,minimum width=1.7cm] (cnn) at (2.7,0) {3 convolutions\\spatial softmax};
+\node[box,minimum width=1.3cm] (feat) at (5.9,0) {features\\128};
+\node[box,minimum width=2.1cm,fill=omDef!12] (head) at (8.5,0) {head: regress,\\mixture or denoiser};
+\node[box,minimum width=2.0cm,fill=omThm!10] (chunk) at (11.4,0) {chunk of $H_p$\\hand velocities};
+\draw[->] (img) -- (cnn);
+\draw[->] (cnn) -- node[below,align=center,font=\tiny] {32\\keypoints} (feat);
+\draw[->] (st) -| (feat);
+\draw[->] (feat) -- (head);
+\draw[->] (head) -- (chunk);
+\draw[->] (chunk.south) |- node[pos=0.75,below] {execute the first $H_a$, observe again} (0,-2.4) -- (st.south);
+\end{tikzpicture}\par
+\omcaption{The \omterm{def:vrs:visuomotor-and-diffusion-policies:visuomotor-policy}{visuomotor policy} of this chapter. A small CNN turns the picture into 32 keypoints by a spatial softmax; the hand's state joins them; one of three heads turns the 128 features into a chunk of $H_p$ hand velocities, of which the arm executes the first $H_a$ before the policy looks again. Until \cref{sec:vrs:visuomotor-and-diffusion-policies:chunks}, $H_p = H_a = 1$. Schematic.}\label{fig:vrs:visuomotor-and-diffusion-policies:pipeline}
+\end{omfigure}
+
+The picture goes through a small convolutional network of the kind of Book~3's chapter~16, but its last layer is not pooled into a vector by averaging. Each of its 32 channels is turned into a probability over the $16 \times 16$ positions of its map by a softmax, and the expected position under that probability, an $(x, y)$ pair, is the channel's output: a \emph{spatial softmax}, which makes each channel a learnt keypoint, a point on the picture that the network can track. Levine, Finn, Darrell and Abbeel introduced it for end-to-end visuomotor policies in 2016; the paper calls it ``a kind of soft-argmax''.
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/policies.py}{71}{89}{From \texttt{policies.py}, the chapter's policies: the encoder, three convolutions to 32 maps of $16 \times 16$, the spatial softmax to 32 keypoints, and the hand's state appended.}\label{lst:vrs:visuomotor-and-diffusion-policies:encoder}
+
+\section{Learning from demonstrations, recalled}\label{sec:vrs:visuomotor-and-diffusion-policies:cloning}
+
+Behavioural cloning, as Book~4's chapter~14 defines it, treats the demonstrations as a supervised dataset of (observation, action) pairs and fits a policy to them. The first head is the plainest: two layers on the encoder's 128 features, trained to the mean squared error of the demonstrated velocity, as a fraction of the top speed. Its test is 50 fresh starts, seeds the demonstrations never used.
+
+\begin{failure}{wrong}{Two good routes averaged into a collision}
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s02_regress.py}{1}{9}{A new file: the regressor trained for 3\,000 steps (cached), and its success on the 50 test starts.}\label{lst:vrs:visuomotor-and-diffusion-policies:regress}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s02_regress.txt}{Training loss 0.0077; the regressor succeeds in 16\,\% of the starts and hits the obstacle in 84\,\%.}
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s03_average.py}{1}{17}{A new file: the regressor's first action on the 50 test starts, against the demonstrator's first action over and under, for three training seeds of the regressor.}\label{lst:vrs:visuomotor-and-diffusion-policies:average}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s03_average.txt}{The demonstrator starts at $(+0.36, +0.34)$\,m/s going over and $(+0.36, -0.34)$ going under. The regressor of seed 0 starts at $(+0.35, -0.00)$ on average, its vertical speed between $-0.07$ and $+0.07$; that of seed 1 at $(+0.35, -0.09)$, between $-0.21$ and $+0.04$; that of seed 2 at $(+0.37, +0.09)$, between $+0.03$ and $+0.14$.}
+The mean squared error is minimised by the conditional mean of the action, and where half the demonstrations go up and half go down, the mean goes neither: the regressor heads right at 0.35\,m/s, level, into the obstacle. Its loss is low because almost every decision of an episode has one right answer, the push along the table above all, and the regressor learns those well; the few decisions where the routes split weigh little in the loss and decide the episode. A low training loss says nothing here about the policy. Where the regressor goes after the split is decided by how its average happens to tilt: seed 0's is level, and hits in 84\,\% of the starts; seed 2's tilts up at every start, the states that follow look like the upward route's, and it succeeds in 86\,\% (\cref{fig:vrs:visuomotor-and-diffusion-policies:success}). A policy whose success depends on which way a tie broke in training is not a policy one can ship.
+\end{failure}
+
+\begin{definition}[Multimodal action distribution]\label{def:vrs:visuomotor-and-diffusion-policies:multimodal-action-distribution}
+A \emph{multimodal action distribution}\index{multimodal action distribution} is a distribution of the demonstrated actions, given one observation, with several separated peaks, each a good way to act; its mean may lie between the peaks, where no demonstration acts.
+\end{definition}
+
+The usual fix, from Book~4's chapter~14, is to give the head the shape of the answer: a mixture of two Gaussians (Book~2's chapter~21), each with its own mean and weight, trained by the negative log-likelihood of the demonstrated action. At test time it draws one of the two modes by its weight and executes that mode's mean.
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/policies.py}{109}{123}{From \texttt{policies.py}: the losses of the three heads. The mixture's is the negative log-likelihood of two isotropic Gaussians, up to a constant; the denoiser's is \texttt{lab/diffusion.py}'s.}\label{lst:vrs:visuomotor-and-diffusion-policies:losses}
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s04_mixture.py}{1}{26}{A new file: the mixture head trained for 3\,000 steps, its success and how it fails, and the weight it gives the upward mode at the first decision against the share of demonstrations going over.}\label{lst:vrs:visuomotor-and-diffusion-policies:mixture}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s04_mixture.txt}{The mixture succeeds in 16\,\% of the starts and hits the obstacle in 26\,\%; 36\,\% stop short of the mark and 22\,\% push past it. At the first decision it gives the upward mode a weight of 0.42 on average, from 0.39 to 0.46; 0.44 of the demonstrations go over.}
+
+The mixture has learnt the right thing at the split: two modes, weighted almost as the demonstrations are, and its hits fall from 84 to 26\,\%. It still succeeds no more often than the regressor, because it fails in a new way, with most of its failures far from the obstacle, short of the mark or past it. It draws a mode afresh at every decision, and nothing ties one draw to the next; Chi and co-authors observed the same of policies that sample one action at a time, where ``consecutive actions could be drawn from different modes, resulting in jittery actions''. \Cref{exo:vrs:visuomotor-and-diffusion-policies:4} counts how often the mixture's vertical speed changes sign in an episode.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=4 by 1,horizontal sep=0.35cm,y descriptions at=edge left},
+  width=4.3cm,height=4.3cm,xmin=0.1,xmax=0.55,ymin=-0.55,ymax=0.55,xlabel={$v_x$ (m/s)},
+  tick label style={font=\tiny},label style={font=\scriptsize},title style={font=\scriptsize},table/col sep=comma]
+\nextgroupplot[ylabel={$v_y$ (m/s)},title={demonstrations}]
+\addplot[only marks,mark=*,mark size=0.8pt,black,fill opacity=0.4,draw opacity=0.4] table[x=vx,y=vy,restrict expr to domain={\thisrow{group}}{0:0}]{figdata/vision-robotics-science/17-visuomotor-and-diffusion-policies/first_actions.csv};
+\nextgroupplot[title={regression}]
+\addplot[only marks,mark=*,mark size=0.8pt,omThm,fill opacity=0.4,draw opacity=0.4] table[x=vx,y=vy,restrict expr to domain={\thisrow{group}}{1:1}]{figdata/vision-robotics-science/17-visuomotor-and-diffusion-policies/first_actions.csv};
+\nextgroupplot[title={mixture}]
+\addplot[only marks,mark=*,mark size=0.8pt,omDef,fill opacity=0.4,draw opacity=0.4] table[x=vx,y=vy,restrict expr to domain={\thisrow{group}}{2:2}]{figdata/vision-robotics-science/17-visuomotor-and-diffusion-policies/first_actions.csv};
+\nextgroupplot[title={diffusion}]
+\addplot[only marks,mark=*,mark size=0.8pt,omMeth,fill opacity=0.4,draw opacity=0.4] table[x=vx,y=vy,restrict expr to domain={\thisrow{group}}{3:3}]{figdata/vision-robotics-science/17-visuomotor-and-diffusion-policies/first_actions.csv};
+\end{groupplot}
+\end{tikzpicture}\par
+\omcaption{The first action at the split. Left: the 200 demonstrations' first actions, 44\,\% of them going up and none with a vertical speed below 0.1\,m/s in size. Then four answers of each policy (seed 0) at each of the 50 test starts: all 200 of the regressor's sit between the two routes, within 0.07\,m/s of level; the mixture's go up in 43\,\% and the denoiser's in 52\,\%, with none and 1\,\% of them below 0.1\,m/s in size. Data: \texttt{fig\_policies.py} (\texttt{first\_actions.csv}).}\label{fig:vrs:visuomotor-and-diffusion-policies:first}
+\end{omfigure}
+
+\section{Actions by denoising}\label{sec:vrs:visuomotor-and-diffusion-policies:denoising}
+
+\begin{definition}[Diffusion policy]\label{def:vrs:visuomotor-and-diffusion-policies:diffusion-policy}
+A \emph{diffusion policy}\index{diffusion policy} represents the distribution of actions given an observation by a conditional diffusion model: a network trained to predict the noise added to demonstrated actions, given the noisy actions, the noise level and the observation's features, and sampled by denoising from pure noise.
+\end{definition}
+
+The diffusion model is Book~12's chapter~12's, with its noise schedule, its noise-prediction loss and its ancestral sampler, applied to a vector of two numbers instead of a picture. The lab has it: \texttt{lab/diffusion.py} gives a cosine schedule, the loss and the samplers, and \texttt{lab/denoisers.py} an MLP denoiser that takes a condition, here the encoder's 128 features. Nothing in the denoiser knows about modes. It learns, at every noise level, which way to move a noisy action towards the demonstrations near it, and a sample that starts nearer the upward route is carried up.
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/policies.py}{125}{141}{From \texttt{policies.py}: one chunk of actions from each head. The mixture draws a mode by its weight; the denoiser samples by 50 ancestral steps, or by \texttt{steps} steps of DDIM.}\label{lst:vrs:visuomotor-and-diffusion-policies:chunk}
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s05_diffusion.py}{1}{10}{A new file: the denoising head trained for 6\,000 steps, and its success.}\label{lst:vrs:visuomotor-and-diffusion-policies:diffusion}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s05_diffusion.txt}{Training loss 0.0212; the \omterm{def:vrs:visuomotor-and-diffusion-policies:diffusion-policy}{diffusion policy} succeeds in 56\,\% of the starts and hits the obstacle in 12\,\%.}
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s06_samples.py}{1}{16}{A new file: 200 samples of the first action at one start, grouped by the sign of their vertical speed.}\label{lst:vrs:visuomotor-and-diffusion-policies:samples}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s06_samples.txt}{48\,\% of the samples go up, with a mean of $(+0.30, +0.36)$\,m/s and a spread of $(0.07, 0.07)$; 52\,\% go down, at $(+0.37, -0.39)$ with a spread of $(0.04, 0.08)$. None has a vertical speed below 0.1\,m/s in size.}
+
+The denoiser's samples fall in two clusters, each centred near one route's demonstrated action, and none between them: the distribution of \cref{def:vrs:visuomotor-and-diffusion-policies:multimodal-action-distribution}, reproduced. The \omterm{def:vrs:visuomotor-and-diffusion-policies:diffusion-policy}{diffusion policy} hits the obstacle in 12\,\% of the starts and succeeds in 56\,\%, more than three times as often as either earlier head of the same seed. Its failures, like the mixture's, are mostly away from the obstacle: 32\,\% of the starts end with the block off the mark without a hit. And seed 0 was its lucky one: trained with seeds 1 and 2 it succeeds in 16 and 4\,\% (\cref{fig:vrs:visuomotor-and-diffusion-policies:success}). One action at a time, it can change its mind between decisions, and the next section shows that this, not the shape of its distribution, is what fails.
+
+\section{Chunks of actions}\label{sec:vrs:visuomotor-and-diffusion-policies:chunks}
+
+\begin{definition}[Action chunking]\label{def:vrs:visuomotor-and-diffusion-policies:action-chunking}
+\emph{Action chunking}\index{action chunking} trains a policy to predict a sequence of its next $H_p$ actions, the prediction horizon, from one observation, and executes several of them before observing again, so that one decision commits the robot to a stretch of consistent motion.
+\end{definition}
+
+\begin{definition}[Observation horizon]\label{def:vrs:visuomotor-and-diffusion-policies:observation-horizon}
+The \emph{observation horizon}\index{observation horizon} $T_o$ of a policy is the number of most recent observations it is given at each decision; here $T_o = 1$, one picture and one hand state.
+\end{definition}
+
+\begin{definition}[Action horizon]\label{def:vrs:visuomotor-and-diffusion-policies:action-horizon}
+The \emph{action horizon}\index{action horizon} $H_a$ of a chunked policy is the number of actions of each predicted chunk that are executed before the policy observes and predicts again, $1 \le H_a \le H_p$.
+\end{definition}
+
+A chunk is a sample from the joint distribution of eight actions, so the denoiser draws a whole route at once, and the eight actions agree with one another. Chi and co-authors use $T_o = 2$, $H_p = 16$ and $H_a = 8$ for most of their tasks, and write that they found ``the action horizon of 8 steps to be optimal for most tasks that we tested''. Here $H_p = 8$, 0.8\,s of motion, and the targets are the next eight demonstrated actions of the same episode.
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/policies.py}{61}{68}{From \texttt{policies.py}: the training targets of a chunked policy, each decision's next \texttt{horizon} actions, the episode's last one repeated past its end.}\label{lst:vrs:visuomotor-and-diffusion-policies:chunks}
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s07_chunks.py}{1}{11}{A new file: the denoiser of chunks of 8, executing 4 before it looks again, against one action at a time; success, hits, and the sign changes of the vertical speed per episode.}\label{lst:vrs:visuomotor-and-diffusion-policies:chunked}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s07_chunks.txt}{One action at a time: success 56\,\%, hits 12\,\%, 0.92 sign changes per episode. Chunks of 8, executing 4: success 76\,\%, hits 22\,\%, 0.40 sign changes.}
+
+The chunks change the failures. The vertical speed changes sign less than half as often, and the episodes that end off the mark without a hit fall from 32\,\% to 2\,\%: once a chunk has started a push, it finishes it. But the hits rise from 12 to 22\,\%, for a reason the run does not isolate; one candidate is the four actions executed blind, 0.4\,s in which the policy cannot correct a route that started too close. \Cref{exo:vrs:visuomotor-and-diffusion-policies:6} varies $H_a$ from 1 to 8. The chunks also make the policy dependable: over three training seeds it succeeds in 76, 68 and 74\,\% of the starts, where every head that acts one decision at a time ranges over a factor of three or more (\cref{fig:vrs:visuomotor-and-diffusion-policies:success}).
+
+\begin{definition}[Temporal ensembling]\label{def:vrs:visuomotor-and-diffusion-policies:temporal-ensembling}
+\emph{Temporal ensembling}\index{temporal ensembling} queries a chunked policy at every decision and executes, at each decision, a weighted average of the actions that all the chunks still covering it predict for it, so that each action benefits from several predictions and the motion stays smooth.
+\end{definition}
+
+Zhao, Kumar, Levine and Finn introduced it with ACT, their action-chunking transformer: they ``query the policy at every timestep'' and weight the $i$-th prediction by $\exp(-m i)$, with $w_0$ the oldest action. \Cref{lst:vrs:visuomotor-and-diffusion-policies:ensemble} does the same with $m = 0.1$.
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/rollout.py}{45}{54}{From \texttt{rollout.py}, the chapter's test of a policy: at each decision, the executed action is the newest chunk's or, with ensembling, the weighted mean of every live chunk's prediction for this decision, oldest first.}\label{lst:vrs:visuomotor-and-diffusion-policies:ensemble}
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s08_ensemble.py}{1}{11}{A new file: the chunked policy queried at every decision, executing its newest chunk's first action, or the ensemble.}\label{lst:vrs:visuomotor-and-diffusion-policies:ensembled}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s08_ensemble.txt}{Replanning at every decision with the newest chunk: success 82\,\%, hits 14\,\%, 0.58 sign changes per episode. With the ensemble: success 84\,\%, hits 16\,\%, 0.12 sign changes.}
+
+Replanning at every decision brings the hits back down, to 14\,\%, and keeps most of the chunks' consistency, and the ensemble makes the motion steadier still, with an eighth as many reversals of the vertical speed as one action at a time, 0.12 against 0.92; its success, 84\,\% against 82, is within what one set of 50 starts can tell apart. Both cost a query at every decision, eight times as many as executing the whole chunk, which matters when each query is 50 denoising steps (\cref{sec:vrs:visuomotor-and-diffusion-policies:cost}).
+
+A chunk executed without looking cannot react to a change, which is the case against long \omterm{def:vrs:visuomotor-and-diffusion-policies:action-horizon}{action horizons}. The next file knocks the block 5\,cm to the right after 1\,s and runs the chunked policy with $H_a = 8$, 4 and 1.
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s09_replan.py}{1}{11}{A new file: the chunked policy at three \omterm{def:vrs:visuomotor-and-diffusion-policies:action-horizon}{action horizons}, with the block in place and with the block moved after 1\,s.}\label{lst:vrs:visuomotor-and-diffusion-policies:replan}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s09_replan.txt}{Executing 8: success 64\,\% with the block in place, 66\,\% with it moved. Executing 4: 76 and 78\,\%. Executing 1: 82 and 82\,\%.}
+
+The planned failure did not happen. Moving the block costs nothing at any \omterm{def:vrs:visuomotor-and-diffusion-policies:action-horizon}{action horizon}, because in this task the hand stops where the mark says, not where the block started: a block pushed from 5\,cm further on still ends on the mark. What the run does show is the cost of the long horizon itself, 64\,\% for $H_a = 8$ against 82\,\% for $H_a = 1$, with no disturbance at all. A disturbance that changes where the hand must go, an obstacle that moves, would be the fair test; \cref{exo:vrs:visuomotor-and-diffusion-policies:6} asks for it.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.5cm,ymin=0,ymax=1.05,xmin=0.5,xmax=4.5,ylabel={share of the 50 starts},
+  xtick={1,2,3,4},xticklabels={regression,mixture,diffusion,chunked diffusion},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend columns=2,legend style={font=\scriptsize,at={(0.5,-0.18)},anchor=north,/tikz/every even column/.append style={column sep=0.3cm}}]
+\addplot[only marks,mark=*,mark size=1.6pt,omThm] table[x=position,y=success]{figdata/vision-robotics-science/17-visuomotor-and-diffusion-policies/success.csv};
+\addlegendentry{success}
+\addplot[only marks,mark=x,mark size=2.2pt,black] table[x expr={\thisrow{position}+0.15},y=hit]{figdata/vision-robotics-science/17-visuomotor-and-diffusion-policies/success.csv};
+\addlegendentry{hit the obstacle}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Success and hits on the 50 test starts for three training seeds of each policy (the chunked one executes 4 of 8). Regression succeeds in 16, 24 and 86\,\%; the mixture in 16, 0 and 42\,\%; diffusion one action at a time in 56, 16 and 4\,\%; diffusion in chunks in 76, 68 and 74\,\%, the only policy whose success does not depend on its seed. Data: \texttt{fig\_policies.py} (\texttt{success.csv}).}\label{fig:vrs:visuomotor-and-diffusion-policies:success}
+\end{omfigure}
+
+\section{What it costs to sample}\label{sec:vrs:visuomotor-and-diffusion-policies:cost}
+
+Each query of the \omterm{def:vrs:visuomotor-and-diffusion-policies:diffusion-policy}{diffusion policy} runs the denoiser 50 times; the regressor runs its head once. Book~12's chapter~14 gave the remedy: DDIM's deterministic sampler, which skips most of the steps by jumping along the trajectory the model implies. Chi and co-authors train with 100 noise levels and sample with 10, and report that ``using DDIM with 100 training iterations and 10 inference iterations enables 0.1s inference latency on a Nvidia 3080 GPU''. The next file tries 10 and 2 steps on the chunked policy.
+
+\begin{failure}{wrong}{Ten DDIM steps, and the policy forgets the task}
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s10_steps.py}{1}{11}{A new file: the chunked policy sampled by 50 ancestral steps, and by DDIM with 10 and 2 steps; success, hits and time per query per task, on this laptop.}\label{lst:vrs:visuomotor-and-diffusion-policies:steps}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s10_steps.txt}{Ancestral sampling, 50 steps: success 76\,\%, hits 22\,\%, 2.01\,ms per query on this laptop. DDIM with 10 steps: success 2\,\%, hits 32\,\%, 0.63\,ms. With 2 steps: success 0\,\%, hits 74\,\%, 0.34\,ms.}
+DDIM is three times as fast and useless. The reason is in its first step. The cosine schedule of 50 steps ends with $\bar\alpha_{50} = 9.7 \times 10^{-7}$, so the clean chunk implied by the predicted noise, $\hat x_0 = (x_{50} - \sqrt{1 - \bar\alpha_{50}}\,\hat\varepsilon) / \sqrt{\bar\alpha_{50}}$, divides the noise prediction's error by $\sqrt{\bar\alpha_{50}} = 0.00099$: an error of 0.01 in $\hat\varepsilon$ becomes 10 in $\hat x_0$, ten times the top speed. The ancestral step from 50 to 49 multiplies that estimate by 0.031 and then has 49 more steps to correct it; DDIM's jump from 50 to 45 multiplies it by $\sqrt{\bar\alpha_{45}} = 0.155$, five times as much, and its nine later steps trust where it lands. The size of the jump is not the whole story: without the clip, DDIM fails at 50 steps too (\cref{fig:vrs:visuomotor-and-diffusion-policies:steps}), although its first step is then as small as the ancestral one, and the run does not say which part of ancestral sampling saves it, its fresh noise at every step or something else. Nothing warns: the samples are clipped to the speed limit at the end, and the arm executes them.
+\end{failure}
+
+The repair used here is to clip $\hat x_0$ at every step to the range the data can take, and to recompute the noise from the clipped value; \texttt{lab/diffusion.py}'s samplers take a \texttt{clip\_x0} argument for it. The chunks' actions are at most the top speed, so 1.5 times the top speed is a generous bound.
+
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/rollout.py}{69}{82}{From \texttt{rollout.py}: the same policy, sampled by DDIM with its estimate of the clean chunk clipped at every step.}\label{lst:vrs:visuomotor-and-diffusion-policies:clipped}
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s11_clip.py}{1}{11}{A new file: clipped DDIM at 10, 5 and 2 steps, timed per query on this laptop.}\label{lst:vrs:visuomotor-and-diffusion-policies:clip}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s11_clip.txt}{Clipped DDIM with 10 steps: success 76\,\%, hits 24\,\%, 0.66\,ms per query on this laptop; with 5 steps, 62\,\% and 28\,\%, 0.51\,ms; with 2 steps, 0\,\% and 76\,\%, 0.34\,ms.}
+
+With the clip, 10 steps do as well as 50 ancestral ones, 76\,\%, for a third of the time. Below that the policy degrades, and at 2 steps it is back to the regressor: 0\,\% success and 76\,\% hits. A deterministic sampler with one large step from pure noise returns the model's estimate of $x_0$ from pure noise, which is the mean of the data given the observation, the very average that sent the regressor into the obstacle. A \omterm{def:vrs:visuomotor-and-diffusion-policies:diffusion-policy}{diffusion policy} keeps its modes only if its sampler takes enough steps to commit to one. \Cref{fig:vrs:visuomotor-and-diffusion-policies:steps} shows the whole curve.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=10cm,height=5.5cm,xmin=0.8,xmax=60,ymin=0,ymax=1,xlabel={DDIM steps},ylabel={success on 50 starts},
+  xtick={1,2,3,5,10,20,50},xticklabels={1,2,3,5,10,20,50},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.02,0.98)},anchor=north west}]
+\addplot[mark=*,mark size=1.4pt,omThm,thick] table[x=steps,y=clipped]{figdata/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps.csv};
+\addlegendentry{$\hat x_0$ clipped}
+\addplot[mark=square*,mark size=1.3pt,black,densely dashed] table[x=steps,y=plain]{figdata/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps.csv};
+\addlegendentry{not clipped}
+\end{semilogxaxis}
+\end{tikzpicture}\par
+\omcaption{Success of the chunked policy against the number of DDIM steps, with and without clipping $\hat x_0$. Clipped, 50, 20 and 10 steps succeed in 74, 78 and 76\,\% of the starts, 5 in 62\,\%, 3 in 24\,\% and 2 in 0\,\%; not clipped, 28\,\% at 50 steps, 42\,\% at 20 and at most 2\,\% at 10 or fewer. The time per query is in \cref{lst:vrs:visuomotor-and-diffusion-policies:steps,lst:vrs:visuomotor-and-diffusion-policies:clip}. Data: \texttt{fig\_policies.py} (\texttt{steps.csv}).}\label{fig:vrs:visuomotor-and-diffusion-policies:steps}
+\end{omfigure}
+
+A last test checks the data rather than the model. A loader that flips each training picture left to right, as data augmentation for a classifier often does, without flipping the actions, gives the policy pictures whose obstacle and block are on the wrong side of what it was told to do.
+
+\begin{failure}{wrong}{A flipped camera that the policy does not notice}
+\omcode{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/steps/s12_flipped.py}{1}{11}{A new file: the chunked policy trained on pictures as taken and on pictures flipped left to right, both tested on pictures as taken.}\label{lst:vrs:visuomotor-and-diffusion-policies:flipped}
+\omoutput{code/vision-robotics-science/17-visuomotor-and-diffusion-policies/outputs/s12_flipped.txt}{Pictures as taken: training loss 0.0296, success 76\,\%, hits 22\,\%. Pictures flipped: training loss 0.0297, success 72\,\%, hits 22\,\%.}
+The bug costs four points of success, within what 50 starts can tell apart, and nothing in the loss. That is not good news. A policy that does as well with the wrong picture as with the right one is not using the picture much, and this one does not need to: the hand's state is in its input, the mark is always in the same place, and the obstacle moves by at most 2\,cm, so the hand's position says nearly everything. The test the brief planned, flipping the pictures to see a policy collapse, turned into a test of whether the policy looks at all, and every \omterm{def:vrs:visuomotor-and-diffusion-policies:visuomotor-policy}{visuomotor policy} should pass it before its camera is trusted. \Cref{exo:vrs:visuomotor-and-diffusion-policies:8} swaps the pictures between tasks and blanks them.
+\end{failure}
+
+The next chapter takes the policy out of the simulator it was trained in, and asks which of these numbers survive a world with heavier parts and more friction.
+
+\begin{paperfile}{Levine, Finn, Darrell and Abbeel 2016, ``End-to-End Training of Deep Visuomotor Policies''}\label{pap:vrs:visuomotor-and-diffusion-policies:levine}
+\sfield{The problem} Robot policies were built from separate perception, \omterm{def:vrs:state-estimation:state-estimation}{state estimation} and control modules, and the perception was not trained for the task the controller had to do.
+\sfield{The key idea} Train one network that maps ``raw image observations directly to torques at the robot's motors'', with a spatial softmax that turns convolutional maps into feature points, and supervise it by guided policy search, whose trajectory optimisation uses the full state that is available during training.
+\sfield{The derivation} Convolutional layers whose third layer gives 32 response maps; the spatial softmax computes ``the expected image position of each feature, yielding a 2D coordinate for each channel''; a network of about 92\,000 parameters; the policy fitted by a partially observed guided policy search that alternates trajectory optimisation and supervised learning.
+\sfield{What actually mattered} Perception learnt for control, on real tasks such as ``screwing a cap onto a bottle''; and the spatial softmax, which Chi and co-authors' visuomotor policies still use as their image pooling seven years later.
+\sfield{What superseded it} For learning from demonstrations, behavioural cloning of richer action distributions, Diffusion Policy among them, which needs neither a trajectory optimiser nor the full state.
+\sfield{A small reproduction} \Cref{lst:vrs:visuomotor-and-diffusion-policies:encoder,lst:vrs:visuomotor-and-diffusion-policies:regress}: a CNN with a spatial softmax from a $64 \times 64$ picture and the hand's state to a velocity, trained by regression on demonstrations. No guided policy search, no torques, no real robot.
+\end{paperfile}
+
+\begin{paperfile}{Chi, Xu, Feng, Cousineau, Du, Burchfiel, Tedrake and Song 2023, ``Diffusion Policy: Visuomotor Policy Learning via Action Diffusion''}\label{pap:vrs:visuomotor-and-diffusion-policies:chi}
+\sfield{The problem} Behavioural cloning by regression averages multimodal demonstrations, and explicit mixtures or energy-based policies are hard to scale to long sequences of high-dimensional actions.
+\sfield{The key idea} Represent the policy ``as a conditional denoising diffusion process'' over a sequence of actions, conditioned on the recent observations, and execute it with ``receding horizon control'': predict a chunk, execute part of it, predict again.
+\sfield{The derivation} $T_o = 2$ observations, a prediction horizon of 16 and an \omterm{def:vrs:visuomotor-and-diffusion-policies:action-horizon}{action horizon} of 8 for most tasks; a ResNet-18 image encoder with spatial softmax pooling and GroupNorm; DDPM training with 100 noise levels and DDIM sampling with 10.
+\sfield{What actually mattered} Multimodality and temporal consistency together: on 12 tasks from 4 benchmarks, ``an average improvement of 46.9\%'' over the methods compared. The chunk is what keeps consecutive actions in one mode.
+\sfield{What superseded it} Within this book, the vision-language-action models of \cref{ch:vrs:vision-language-action-models}, which take the same pairing of a learnt encoder and a chunked action head to models trained on many tasks.
+\sfield{A small reproduction} \Cref{lst:vrs:visuomotor-and-diffusion-policies:diffusion,lst:vrs:visuomotor-and-diffusion-policies:samples,lst:vrs:visuomotor-and-diffusion-policies:chunked,lst:vrs:visuomotor-and-diffusion-policies:clip}: an MLP denoiser on 128 features, 50 noise levels, chunks of 8 executing 4, and DDIM at 10 steps once $\hat x_0$ is clipped. One picture, not two; a toy task; no real robot.
+\end{paperfile}
+
+\begin{omsources}
+\item S.~Levine, C.~Finn, T.~Darrell and P.~Abbeel, ``End-to-End Training of Deep Visuomotor Policies'', Journal of Machine Learning Research 17, 2016; arXiv:1504.00702 (v5), \url{https://arxiv.org/abs/1504.00702}.
+\item C.~Chi, Z.~Xu, S.~Feng, E.~Cousineau, Y.~Du, B.~Burchfiel, R.~Tedrake and S.~Song, ``Diffusion Policy: Visuomotor Policy Learning via Action Diffusion'', arXiv:2303.04137, extended version of the paper at Robotics: Science and Systems 2023, \url{https://arxiv.org/abs/2303.04137}.
+\item T.~Z.~Zhao, V.~Kumar, S.~Levine and C.~Finn, ``Learning Fine-Grained Bimanual Manipulation with Low-Cost Hardware'', arXiv:2304.13705, 2023 (ACT, action chunking and temporal ensembling), \url{https://arxiv.org/abs/2304.13705}.
+\item P.~Florence, C.~Lynch, A.~Zeng, O.~Ramirez, A.~Wahid, L.~Downs, A.~Wong, J.~Lee, I.~Mordatch and J.~Tompson, ``Implicit Behavioral Cloning'', arXiv:2109.00137, 2021, an energy-based alternative for ``potentially discontinuous and multi-valued (set-valued) functions'', \url{https://arxiv.org/abs/2109.00137}.
+\item Behavioural cloning and compounding error: Book~4, chapter~14. Diffusion models and ancestral sampling: Book~12, chapter~12; DDIM: Book~12, chapter~14. Mixtures of Gaussians: Book~2, chapter~21. The arm and its contacts: \cref{ch:vrs:robot-kinematics-and-dynamics,ch:vrs:simulators}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:vrs:visuomotor-and-diffusion-policies:1}
+Half the demonstrations at a state go up at $(0.36, +0.34)$\,m/s and half go down at $(0.36, -0.34)$. In units of the top speed, 0.5\,m/s, what single action minimises the mean squared error, and what is that error? What is the error of always going up? Which of the two does the regressor's loss prefer, and which would the task prefer?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:visuomotor-and-diffusion-policies:2}
+A channel of the spatial softmax has, along one row of four positions at $x = -1, -1/3, 1/3, 1$, activations $0, 0, 4, 4$. Compute its keypoint. Now add 10 to every activation: what changes? What happens to the keypoint if the activations are $0, 0, 40, 0$? What does that say about how sharply a channel must respond to be a precise keypoint?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:visuomotor-and-diffusion-policies:3}
+\omterm{def:vrs:visuomotor-and-diffusion-policies:temporal-ensembling}{Temporal ensembling} with $m = 0.1$ averages up to 8 predictions of each action, the oldest weighted $\exp(0)$ and the newest $\exp(-0.7)$. What share of the executed action does the oldest prediction carry, and the newest? With what $m$ would all eight weigh the same, and what would make a large $m$ a bad idea?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:visuomotor-and-diffusion-policies:4}
+Count the sign changes of the vertical speed per episode, for the demonstrations, the mixture and the \omterm{def:vrs:visuomotor-and-diffusion-policies:diffusion-policy}{diffusion policy} of one action at a time, split by success (\texttt{mode\_switches.py}). Does switching explain the mixture's failures away from the obstacle? Then check the shares of the two routes: draw 100 first actions at each of the 50 test starts, for the denoiser of one action and the chunked one, and compare the share going up with the 0.44 of the demonstrations (\texttt{mode\_share.py}).
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:visuomotor-and-diffusion-policies:5}
+Train the denoiser of \cref{lst:vrs:visuomotor-and-diffusion-policies:diffusion} with the noise level replaced by 0 at its input, so that it cannot tell a slightly noisy action from pure noise (\texttt{timeless.py}, about 5 minutes once). Compare the loss, the spread of its samples and its success with the real policy's. Why can such a model not denoise in 50 steps?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:visuomotor-and-diffusion-policies:6}
+Run the chunked policy with $H_a = 1, 2, 4, 8$ (\texttt{chunk\_length.py}). Which \omterm{def:vrs:visuomotor-and-diffusion-policies:action-horizon}{action horizon} would you choose here, and what in the task would make you choose a longer one? Then design the fair test of \cref{lst:vrs:visuomotor-and-diffusion-policies:replan}: a disturbance that changes where the hand must go.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:visuomotor-and-diffusion-policies:7}
+Show that a DDIM sampler with one step from $k = T$ returns $\hat x_0(x_T)$, and that for a denoiser trained to the noise-prediction loss with $\bar\alpha_T \to 0$ this tends to the mean of the data given the condition. Use it to explain the 2-step line of \cref{lst:vrs:visuomotor-and-diffusion-policies:clip}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:visuomotor-and-diffusion-policies:8}
+Measure how much the chunked policy looks: test it with each task's picture replaced by the next task's, and by an empty scene (\texttt{swapped.py}). What does the result say about \cref{lst:vrs:visuomotor-and-diffusion-policies:flipped}? Propose a change to the task that would make the picture necessary, and say what you would expect the flipped loader to do then.
+\end{exercise}
+
+\section{Problem: the averaging penalty}
+
+\begin{problem}[{Weekend problem --- The averaging penalty}]\label{pb:vrs:visuomotor-and-diffusion-policies:1}
+A kitchen robot carries a cup past a jug of radius 10\,cm. Its demonstrations pass the jug with a lateral offset of $+d$ (left) in a share $p$ of them and $-d$ (right) in the rest. \texttt{weekend.py} fits a regressor and a one-dimensional denoiser to the offsets for $d = 0.15$ and 0.3\,m and $p = 0.5, 0.7, 0.9$, and counts collisions, offsets smaller than the jug's radius.
+\begin{enumerate}
+\item \emph{The regression loss by hand.} Find the offset that minimises the mean squared error and its loss, as functions of $d$ and $p$. For which $p$ does the regressor clear the jug at each $d$?
+\item \emph{The mixture's weights.} What weights and means should a two-component mixture learn? Show that its negative log-likelihood can be made arbitrarily low, and say what stops a trained one from doing so.
+\item \emph{The averaging penalty.} Run \texttt{weekend.py}. Tabulate the regressor's and the denoiser's collision rates against $d$ and $p$, and the denoiser's share going left against $p$.
+\item \emph{Step budget and chunk length.} The robot must react within 0.3\,s to a person reaching across, decides every 0.1\,s, and its denoiser takes 2\,ms per step on its computer. How many denoising steps per query and what \omterm{def:vrs:visuomotor-and-diffusion-policies:action-horizon}{action horizon} can it afford with replanning at every decision, and with a chunk executed whole?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:vrs:visuomotor-and-diffusion-policies:1}
+Your behavioural-cloning policy has a low validation loss and crashes into things the demonstrators always avoided. What is your first hypothesis, and how do you check it in the data?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:vrs:visuomotor-and-diffusion-policies:2}
+Compare a mixture-density head and a diffusion head for a robot policy: what each can represent, how each is trained and sampled, and what each costs per decision.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:vrs:visuomotor-and-diffusion-policies:3}
+Why does predicting chunks of actions help a policy trained on multimodal demonstrations, and what does it cost? How would you choose the prediction and \omterm{def:vrs:visuomotor-and-diffusion-policies:action-horizon}{action horizons} for a new task?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:vrs:visuomotor-and-diffusion-policies:4}
+A \omterm{def:vrs:visuomotor-and-diffusion-policies:diffusion-policy}{diffusion policy} needs 50 denoising steps and the robot's control loop runs at 10\,Hz on an embedded computer. What are your options to make it fit, and what do you measure after each?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:vrs:visuomotor-and-diffusion-policies:5}
+How would you test whether a \omterm{def:vrs:visuomotor-and-diffusion-policies:visuomotor-policy}{visuomotor policy} actually uses its camera rather than its proprioception? Name two tests and what each result would mean.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:vrs:visuomotor-and-diffusion-policies:6}
+A deterministic few-step sampler makes your \omterm{def:vrs:visuomotor-and-diffusion-policies:diffusion-policy}{diffusion policy} collide like a regressor. Explain why, and compare the fixes: more steps, a stochastic sampler, distillation into a one-step model, or a different parametrisation of the denoiser.
+\end{interviewq}

@@ -1,0 +1,390 @@
+\chapter{Spacetime Patches}\label{ch:gii:spacetime-patches}
+
+A clip of 16 frames of $32 \times 32$ pixels has 16\,384 pixel positions. Cut it into blocks of 4 frames by $8 \times 8$ pixels and it is 64 tokens, the length of a sentence for our language model. Compress it first with a small video autoencoder, by 4 in time and 8 in space, cut the latent into $2 \times 2$ patches, and it is 16 tokens. Every cut throws something away. Which cuts keep the motion?
+
+Chapter~2 kept the image model's grid of positions and added attention across frames. This chapter follows the other road, the one most recent video generators take: treat a clip as a three-dimensional block of numbers, cut it into small blocks of space and time, and hand the blocks to a transformer as a sequence. We cut and embed clips, train a transformer denoiser on the tokens, watch it fail when its tokens are too narrow, and compare joint attention over all the tokens with chapter~2's factorised attention. Then we compress clips with a 3D convolutional autoencoder, measure what it keeps, run flow matching in its latent, and see how much time one latent frame can stand for. Last, we pack clips of different lengths and sizes into one sequence, and count what a minute of real video would cost.
+
+The data is chapter~2's: one square moving in a straight line across 8 frames of $16 \times 16$, from \texttt{lab.videogen}, generated from a seed. The objective and the sampler are Book~12's flow matching (One Artificial Intelligence Book~12, chapter~15), 20 Euler steps. The new code is in \texttt{lab/spacetime.py}. Each model trains once, in 2 to 7 minutes on one thread, and later runs load it from the cache.
+
+\section{Patches in time}
+
+An image transformer cuts an image into $p \times p$ patches and maps each one linearly to a token, its patch embedding (Book~12, chapter~20). A clip has one more axis. Cut it along time too, into blocks of $t$ frames by $p \times p$ pixels, and each block becomes one token.
+
+\begin{definition}[Spacetime patch, tubelet embedding]\label{def:gii:spacetime-patches:tubelet}
+A \emph{spacetime patch}\index{spacetime patch} (or tubelet) of a clip $(F, C, H, W)$ is a block of $t$ consecutive frames by $p \times p$ pixels, $C \cdot t \cdot p^2$ numbers; a clip has $(F/t)(H/p)(W/p)$ of them. A \emph{tubelet embedding}\index{tubelet embedding} maps each spacetime patch, flattened, to a token of width $d$ by one shared linear map.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,x=0.42cm,y=0.42cm]
+\foreach \f/\c in {3/omDef,2/omDef,1/omThm,0/omThm} {
+  \begin{scope}[shift={(0.9*\f,0.9*\f)}]
+    \fill[white] (0,0) rectangle (4,4);
+    \draw[gray!60] (0,0) grid[step=1] (4,4);
+    \draw[\c,thick] (0,0) rectangle (4,4);
+    \fill[\c!25] (0,3) rectangle (1,4);
+  \end{scope}
+}
+\node[anchor=north] at (2,-0.2) {frame 0};
+\node[anchor=west] at (6.9,6.4) {frame 3};
+\draw[omThm,very thick] (0,3) -- (0.9,3.9) (1,4) -- (1.9,4.9);
+\node[omThm,anchor=east,align=right] at (-0.3,3.5) {one tubelet:\\ 2 frames, $p \times p$};
+\draw[->,thick] (8.4,2.2) -- (10.6,2.2) node[midway,above] {embed};
+\foreach \i in {0,...,7} {
+  \fill[omThm!25] (11+0.85*\i,1.8) rectangle (11.7+0.85*\i,2.6);
+  \draw[omThm] (11+0.85*\i,1.8) rectangle (11.7+0.85*\i,2.6);
+}
+\foreach \i in {8,...,15} {
+  \fill[omDef!20] (11+0.85*\i,1.8) rectangle (11.7+0.85*\i,2.6);
+  \draw[omDef] (11+0.85*\i,1.8) rectangle (11.7+0.85*\i,2.6);
+}
+\node[anchor=north,align=center] at (17.8,1.6) {32 tokens: 16 positions of frames 0--1, then of frames 2--3};
+\end{tikzpicture}
+
+\omcaption{A clip of 4 frames cut into tubelets of 2 frames by $p \times p$ pixels: each frame has $4 \times 4$ patches, and frames 0 and 1 (red) form the first 16 tubelets, frames 2 and 3 (blue) the next 16. The shaded corner patch of frames 0 and 1 is one tubelet. Each becomes one token, in time-major order.}\label{fig:gii:spacetime-patches:tubelets}
+\end{omfigure}
+
+Cutting is a reshape, as in chapter~2: a view that splits each axis in two, a permutation that brings the block axes together, and a flatten.
+
+\omcode{code/lab/spacetime.py}{16}{28}{In \texttt{lab/spacetime.py}: a clip cut into tubelets, frames-then-rows-then-columns of blocks, and the inverse.}\label{lst:gii:spacetime-patches:cut}
+
+\omcode{code/generative-media/03-spacetime-patches/steps/s01_tubelets.py}{1}{11}{A new file: a 16-frame $32 \times 32$ clip of \texttt{lab.clips} cut five ways.}\label{lst:gii:spacetime-patches:count}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s01_tubelets.txt}{Larger tubelets, fewer and wider tokens: every row holds the same 49\,152 numbers.}
+
+Every cut keeps all 49\,152 numbers; what changes is how many tokens share them. With $(1, 4, 4)$ tubelets each token is one patch of one frame and the clip is 1\,024 tokens, so attention over the clip computes a million scores per head and layer. With $(4, 8, 8)$ it is 64 tokens of 768 numbers, and $(16, 8, 8)$ folds the whole clip's time into 16 tokens. The tubelet does not lose information, but it hands the model a harder job: whatever happens inside one tubelet, a square moving four pixels in four frames, must be read out of one token by one linear map.
+
+The embedding is a linear map applied to every tubelet. Applying the same linear map to every non-overlapping block of a grid is what a convolution does when its stride equals its kernel, so the embedding is a 3D convolution of kernel and stride $(t, p, p)$. That is how it is written in practice, and how we write it.
+
+\omcode{code/lab/spacetime.py}{31}{41}{In \texttt{lab/spacetime.py}: the \omterm{def:gii:spacetime-patches:tubelet}{tubelet embedding} as a strided \texttt{Conv3d}; its output, flattened, is the tokens in the order of \texttt{tubelets}.}\label{lst:gii:spacetime-patches:embed}
+\omcode{code/generative-media/03-spacetime-patches/steps/s02_embed.py}{1}{14}{A new file: the convolution's weights copied into a \texttt{Linear} on the flattened tubelets, and the two outputs compared.}\label{lst:gii:spacetime-patches:embedcheck}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s02_embed.txt}{The two agree to $10^{-6}$, rounding in a different order of sums. The embedding of $(2, 4, 4)$ tubelets into 64 numbers has $96 \cdot 64 + 64 = 6\,208$ parameters.}
+
+The check matters because the two orders must agree: \texttt{tubelets} flattens each block as channel, then frame, then row, then column, which is the order of the convolution's weight tensor $(d, C, t, p, p)$. Get it wrong and either version still trains, but the weights of one, copied into the other, compute something else.
+
+\section{A video transformer}
+
+A transformer denoiser on these tokens is Book~12's diffusion transformer with a three-dimensional cut: embed the tubelets, add a learned position for each of the $T \cdot N$ tokens, run blocks whose layer norms the noise level shifts and scales (adaLN-zero, Book~12, chapter~20), and map each output token back to a tubelet with a linear layer that starts at zero. In the first version every block attends over all the tokens of the clip.
+
+\begin{definition}[Joint space-time attention]\label{def:gii:spacetime-patches:joint}
+\emph{Joint space-time attention}\index{joint space-time attention} is self-attention over all $T \cdot N$ spacetime-patch tokens of a clip at once, so that any token can attend directly to any other, in any frame and at any position. Its cost per head and layer is $(TN)^2$ scores, against $TN^2 + NT^2$ for factorised attention (\cref{def:gii:temporal-attention:factorised}).
+\end{definition}
+
+\omcodes{code/lab/spacetime.py}{53-73,78-95}{In \texttt{lab/spacetime.py}: the spacetime denoiser. With \texttt{attention} set to \texttt{joint} each block attends over all the tokens; with \texttt{factorised} the even blocks attend within each time step and the odd ones across time at each position.}\label{lst:gii:spacetime-patches:denoiser}
+
+The step trains it on chapter~2's clips with tubelets of 2 frames by $4 \times 4$ pixels, 64 tokens a clip, and tokens 64 numbers wide, the width of chapter~2's temporal blocks.
+
+\omcode{code/generative-media/03-spacetime-patches/steps/s03_transformer.py}{1}{34}{A new file: the model trained once through \texttt{lab.stepruns}, then 64 clips sampled and measured with chapter~2's \omterm{def:gii:temporal-attention:trackerror}{track error} and share of square frames.}\label{lst:gii:spacetime-patches:narrow}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s03_transformer.txt}{The model's clips miss a straight path by 1.15 pixels at the median, but not one frame of the 512 is a clean square, and the training loss ended at 0.540.}
+
+\begin{failure}{nolearn}{Tokens narrower than their tubelets}\label{brk:gii:spacetime-patches:narrow}
+A loss that stops falling far above zero, and frames that are never clean. Chapter~2's U-Net reached a loss near 0.07 on the same clips; this model stalled at 0.540, and the samples are faint smudges whose centres happen to move. Count the numbers. A tubelet of 2 frames by $4 \times 4$ pixels in 3 channels is 96 numbers; the token that carries it through the model is 64. The output layer maps 64 numbers back to 96, so every prediction for a tubelet lies in a space of 64 dimensions.
+
+\omcode{code/lab/spacetime.py}{184}{190}{In \texttt{lab/spacetime.py}: the chapter's three pixel-space denoisers. \texttt{narrow} keeps the $(2, 4, 4)$ tubelets; the other two use $(2, 2, 2)$, 24 numbers per token of 64.}\label{lst:gii:spacetime-patches:kinds}
+
+The output layer's 96 outputs are 64 numbers times a fixed $96 \times 64$ matrix, plus a bias: they lie in a space of 64 dimensions, and the 32 directions outside it never change. The target is the velocity $\varepsilon - x_0$, whose noise has variance 1 in every direction and is independent of the clip. So in each of the 32 directions the target varies with variance at least 1 while the prediction stays constant: the squared error there is at least 1, and the loss, a mean over 96 numbers, is at least $32/96 = 1/3$, whatever the network learns. Training reached 0.540, on top of that floor. The fix is a token at least as wide as its tubelet: wider tokens, or smaller tubelets. The next section takes smaller tubelets, $(2, 2, 2)$, 24 numbers in a token of 64, which quadruples the tokens. Real models face the same arithmetic in the other direction: their tubelets are cut from a latent of few channels precisely so that a token of a thousand numbers can hold one.
+\end{failure}
+
+\section{Joint against factorised attention}
+
+The fix of the failure box quadruples the tokens: tubelets of $(2, 2, 2)$ give 4 time steps of 64 positions, 256 tokens a clip, each 24 numbers in a token of 64. That is where joint attention starts to cost. The step trains the same blocks twice, once attending jointly and once factorised as in chapter~2, with the same parameters (\cref{lst:gii:spacetime-patches:denoiser}), and then times sampling at 8, 16 and 32 frames with untrained models of each shape.
+
+\omcodes{code/generative-media/03-spacetime-patches/steps/s04_joint_vs_factorised.py}{1-3,34-46}{Built from \cref{lst:gii:spacetime-patches:narrow}: change the first line, import \texttt{time}, measure both trained models, and time 20-step sampling of 4 clips at three lengths.}\label{lst:gii:spacetime-patches:joint}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s04_joint_vs_factorised.txt}{Measured on the laptop's Core Ultra 7 155H, one thread. Both models end near a loss of 0.12, more than four times below the narrow model's, but neither draws a clean square yet. Sampling time is where they differ: at 32 frames joint attention takes 10.33 seconds, factorised 1.23.}
+
+The losses, 0.119 joint and 0.129 factorised, are a quarter of the narrow model's, and below its floor of a third: the wider tokens did their job. The samples are not there yet. Neither model drew one clean square in 512 frames, and both miss a straight path by about 1.3 pixels, worse than the narrow model's smudges, whose centres are easier to track because a smudge is one blob. A transformer has none of the U-Net's convolutions, which build a square from neighbouring pixels at every layer; it must learn from the data that pixels of a tubelet belong with those of the next, and 1\,500 steps of 16 clips are not enough. At this size and budget the comparison of quality is a draw, within 0.04 pixels at the median, and the next sections give the transformer an easier sequence to model instead of more steps.
+
+The cost is not a draw. From 8 to 16 frames the joint model's sampling time grows by a factor of 4.2 and from 16 to 32 by 3.9, close to the factor of 4 per doubling of its scores, $(TN)^2$; the factorised model's grows by 1.5 and then 1.9, closer to the factor of 2 of its tokens. \Cref{fig:gii:spacetime-patches:time} times one call at more lengths.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=9cm,height=5.6cm,xlabel={frames},ylabel={milliseconds per call},
+  tick label style={font=\small},label style={font=\small},log basis x=2,
+  grid=major,grid style={gray!25},legend cell align=left,
+  legend style={font=\footnotesize,at={(1.03,0.5)},anchor=west,draw=none},
+  table/col sep=comma]
+\addplot[omThm,very thick,mark=*,mark size=1.4pt] table[x=frames,y=joint_ms]{figdata/generative-media/03-spacetime-patches/measured_time.csv};
+\addplot[omDef,very thick,dashed,mark=square*,mark size=1.4pt] table[x=frames,y=factorised_ms]{figdata/generative-media/03-spacetime-patches/measured_time.csv};
+\legend{joint,factorised}
+\end{loglogaxis}
+\end{tikzpicture}
+
+\omcaption{One call of the spacetime denoiser on one clip of $16 \times 16$ frames, tubelets $(2, 2, 2)$, against the number of frames (32 tokens a frame), on the laptop, one thread, medians of 7 calls. Data: \texttt{bench\_time.py}, measured.}\label{fig:gii:spacetime-patches:time}
+\end{omfigure}
+
+The published comparisons point the same way at a far larger scale. ViViT found its unfactorised model the more accurate classifier, at nearly twice the run time of its factorised one (paper file below). Joint attention buys direct interaction between any two tokens, which motion needs (chapter~2, \cref{exo:gii:temporal-attention:7}); the price is quadratic in the tokens. Recent generators pay it, and keep the tokens few by cutting a compressed latent rather than pixels, which is where we go next.
+
+\begin{paperfile}{Arnab, Dehghani, Heigold, Sun, Lu\v{c}i\'c and Schmid, 2021, ViViT: A Video Vision Transformer}\label{pap:gii:spacetime-patches:vivit}
+\sfield{The problem} The vision transformer had matched convolutional networks on images by attending over patches. Video classifiers were still mostly 3D convolutional networks, and a transformer over all the patches of a clip meant a sequence too long to attend over.
+\sfield{The key idea} Tokenise a clip as a transformer tokenises an image, with one more axis. Uniform frame sampling embeds each frame's 2D patches; \omterm{def:gii:spacetime-patches:tubelet}{tubelet embedding} extracts non-overlapping spatio-temporal tubes and maps each one linearly, which is a 3D convolution, so that smaller tubelets give more tokens. Then the paper proposes four ways to attend over them, from full attention over all tokens to models that factorise space and time.
+\sfield{The derivation} Model 1 forwards all spatio-temporal tokens through one encoder, at a cost quadratic in their number. Model 2 runs a spatial encoder on each time index and a temporal encoder over the per-frame results. Model 3 factorises each block, attending first spatially, then temporally. Model 4 splits the heads of one attention layer between space and time. Because data were scarce, the models start from image transformers; the \omterm{def:gii:spacetime-patches:tubelet}{tubelet embedding} is initialised from the 2D patch embedding either by inflation, replicating the filter over time and averaging, or by central-frame initialisation, zero except at the middle of the temporal extent.
+\sfield{What actually mattered} In its comparison of the variants (table~2), the unfactorised Model~1 was more accurate on Kinetics-400 than Model~3 with its factorised blocks, 80.0 against 77.4 top-1, at more computation (455 against 372 billion FLOPs) and nearly twice the run time on its accelerator (58.9 against 31.7 milliseconds). Initialisation from strong image models and regularisation were what let transformers train on video datasets of that size.
+\sfield{What superseded it} Video generators that treat clips as sequences of \omterm{def:gii:spacetime-patches:tubelet}{spacetime patches} in the latent of a video autoencoder, with joint attention over all of them (\cref{sec:gii:spacetime-patches:latent}).
+\sfield{A small reproduction} \Cref{lst:gii:spacetime-patches:embedcheck} checks that a \omterm{def:gii:spacetime-patches:tubelet}{tubelet embedding} is a 3D convolution; \cref{lst:gii:spacetime-patches:joint} compares joint attention (Model~1) with factorised blocks (close to Model~3) on generated clips, as a denoiser rather than a classifier. \Cref{exo:gii:spacetime-patches:4} implements the two initialisations. The classification results were not reproduced.
+\end{paperfile}
+
+\section{Compressing a clip}
+
+A clip of 8 frames of $16 \times 16$ is 6\,144 numbers, and almost all of them are black. Video generators do not attend over pixels: they first train an autoencoder that maps a clip to a much smaller latent clip and back, and run diffusion on the latent (latent diffusion, Book~12, chapter~19). For video the autoencoder compresses time as well as space.
+
+\begin{definition}[Video latent, temporal compression factor]\label{def:gii:spacetime-patches:latent}
+A \emph{video latent}\index{video latent} is the output of a video autoencoder's encoder: a clip $(F', C', H', W')$ with fewer frames, fewer positions and usually more channels than the clip it encodes, from which the decoder reconstructs the clip. The \emph{temporal compression factor}\index{temporal compression factor} is $F/F'$, the number of frames that one latent frame stands for; the spatial factor is $H/H'$.
+\end{definition}
+
+Our autoencoder is made of 3D convolutions, kernels of $3 \times 3 \times 3$ that see three frames at once. Each downsampling layer has a stride of 2 along the axes it compresses; the decoder mirrors it with nearest-neighbour upsampling. It is Book~12's VAE in its interface: the encoder returns a mean and a log-variance, and \texttt{lab.vae.train\_vae} trains it, with the KL term weighted by \texttt{beta}; \texttt{beta=0} makes it a plain autoencoder.
+
+\omcode{code/lab/spacetime.py}{108}{146}{In \texttt{lab/spacetime.py}: the video autoencoder. \texttt{time\_halvings} and \texttt{space\_halvings} set the compression; channels double up to four times the base width.}\label{lst:gii:spacetime-patches:vae}
+
+\omcode{code/generative-media/03-spacetime-patches/steps/s05_autoencoder.py}{1}{37}{A new file: an autoencoder that halves time once and space twice, trained once, encodes and decodes the 64 held-out clips.}\label{lst:gii:spacetime-patches:ae}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s05_autoencoder.txt}{The latent has 4 frames of $4 \times 4$ positions and 4 channels, 24 times fewer numbers than the clip, and the decoder rebuilds the clip with a root mean square error of 0.089, on values that span 2.}
+
+Halving time once and space twice turns 2\,048 pixel positions into 64 latent positions, 32 times fewer; each latent position holds 4 numbers where a pixel held 3, so the numbers shrink 24 times. The error is small against the range of the values, but an average over mostly black pixels says little about the square, which is what we care about. Two questions matter more: is every frame equally well rebuilt, and does the reconstruction still move?
+
+\omcodes{code/generative-media/03-spacetime-patches/steps/s06_reconstruct.py}{1-1,33-36}{Built from \cref{lst:gii:spacetime-patches:ae}: change the first line, and replace the end by the error of each frame and the motion of the reconstruction.}\label{lst:gii:spacetime-patches:recon}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s06_reconstruct.txt}{The error is flat across the 8 frames, from 0.083 to 0.098. The reconstructions move as straight as the data, 0.15 pixels from a straight path at the median, and 89\,\% of their frames are clean squares.}
+
+The first and last frames are rebuilt slightly worse, 0.098 and 0.092, because the convolutions pad time with zeros at the clip's ends. The motion survives: the reconstructions' \omterm{def:gii:temporal-attention:trackerror}{track error} is even a little lower than the data's, probably because the decoder's soft edges average away the rounding of squares to whole pixels, and 11\,\% of the frames lose the sharp edge that our square test asks for. A latent frame stands for two clip frames, and a square moving under one pixel a frame changes little between them, so nothing forces the decoder to choose.
+
+\omcodes{code/generative-media/03-spacetime-patches/steps/s07_kl.py}{1-5,30-38}{Built from \cref{lst:gii:spacetime-patches:ae}: change the first line, import \texttt{gaussian\_kl}, and replace the end: the posterior means of a plain autoencoder and of a VAE with \texttt{beta=1}, side by side.}\label{lst:gii:spacetime-patches:kl}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s07_kl.txt}{The plain autoencoder's latent is off-centre, spread to a standard deviation of 1.63 and reaches $-9.6$. The VAE's is centred, its standard deviation 0.56 and its range a third as wide, at the price of a higher reconstruction error, 0.113 against 0.089.}
+
+A plain autoencoder's latent has whatever scale its training happened to give it: the decoder can absorb any factor, so nothing in the loss pins the scale down. The KL term of a VAE (One Artificial Intelligence Book~12, chapter~3) pulls each posterior towards $\mathcal{N}(0, I)$; here it centres the latent and bounds its range, and it charges for it in reconstruction, since the posterior's noise blurs the code. Neither latent has unit variance. Latent diffusion therefore also divides the latent by its measured standard deviation before training, as Rombach and colleagues did for images, and multiplies it back before decoding (\texttt{lab.vae.latent\_scale}, Book~12, chapter~19). The next section trains on both latents, scaled, and on one that is not.
+
+\section{Diffusion in a video latent}\label{sec:gii:spacetime-patches:latent}
+
+Diffusion in the latent is the same flow matching on a smaller clip: encode every training clip once, scale the latents, train a denoiser on them, and to sample, run the sampler in the latent and decode its end point. Our latent clip has 4 frames of $4 \times 4$ positions with 4 channels, so the spacetime denoiser cuts it into tubelets of one latent position each, $(1, 1, 1)$: 64 tokens of 4 numbers, far narrower than the token of 64. Each latent step is cheap, so in about the time the pixel models took for 1\,500 steps the latent models take 5\,000.
+
+\omcodes{code/lab/spacetime.py}{230-237,251-264}{In \texttt{lab/spacetime.py}: the chapter's latents and how they are trained. A latent kind names its autoencoder and its factor; \texttt{None} scales the latents to unit standard deviation.}\label{lst:gii:spacetime-patches:latents}
+
+\omcodes{code/generative-media/03-spacetime-patches/steps/s08_latent_diffusion.py}{1-6,32-53}{Built from \cref{lst:gii:spacetime-patches:ae}: change the first line, import \texttt{time} and Book~12's sampler, load a latent model with its scale, and sample three latent models and the joint pixel model.}\label{lst:gii:spacetime-patches:latent}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s08_latent_diffusion.txt}{Times measured on the laptop's Core Ultra 7 155H, one thread. Sampled in the scaled latent of the plain autoencoder, 61\,\% of the frames are clean squares and half the clips miss a straight path by less than 0.29 pixels; the pixel model manages 0\,\% and 1.29. The VAE's latent gives 46\,\%, and the latent multiplied by 10 fails, at 5\,\%. Each latent model samples 64 clips in about 1.3 seconds, decoding included; the pixel model takes 14.}
+
+The latent model is the same transformer, as wide and as deep, and it wins on every measure here. Its task is easier in two ways. The sequence is 64 tokens, not 256, so each attention layer computes 16 times fewer scores; and drawing a clean square is no longer its job, since the decoder already knows how. The denoiser only has to place a code of 256 numbers near the codes of real clips, and the decoder turns a code that is roughly right into sharp edges. What is left of the gap to the data is the denoiser's: the autoencoder alone rebuilds 89\,\% of the frames as squares (\cref{lst:gii:spacetime-patches:recon}), and its samples reach 61\,\%.
+
+The sampling time falls by a factor of about 10, not 16: the latent model's layers still pay a fixed cost per call that does not shrink with the sequence, and the decoder runs once per clip, a cost the pixel model does not have. \Cref{fig:gii:spacetime-patches:samples} shows one clip of each kind.
+
+The VAE's latent is the better-behaved one, centred and bounded, yet its samples are worse: 46\,\% of their frames are squares, and more than a quarter of the clips have a frame where no square is found at all, which makes their \omterm{def:gii:temporal-attention:trackerror}{track error} infinite. Its decoder was trained on codes blurred by the posterior's noise and rebuilds the data less well, 0.113 against 0.089, and the denoiser inherits that. A KL weight of 1 is too strong here; image latent diffusion keeps only a slight KL penalty for the same reason (Book~12, chapter~19). Scaling, on the other hand, is not optional.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=6.2cm,axis equal image,hide axis,enlargelimits=false,
+  xmin=-0.5,xmax=141.5,ymin=-0.5,ymax=69.5,clip=false]
+\addplot[matrix plot*,mesh/cols=142,mesh/color input=explicit mathparse,
+  mesh/colorspace explicit color input=rgb,point meta={symbolic={\thisrow{r},\thisrow{g},\thisrow{b}}}]
+  table[x=x,y=y,col sep=comma]{figdata/generative-media/03-spacetime-patches/samples.csv};
+\node[font=\small,anchor=east] at (axis cs:-2,61.5) {data};
+\node[font=\small,anchor=east] at (axis cs:-2,43.5) {pixel, joint};
+\node[font=\small,anchor=east] at (axis cs:-2,25.5) {latent};
+\node[font=\small,anchor=east] at (axis cs:-2,7.5) {latent $\times 10$};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Frames 0 to 7 of a held-out clip (top), and of one sample each of the joint pixel model, the latent model on the scaled autoencoder latent, and the latent model on that latent times 10, each the fourth of its set of 64. Data: \texttt{fig\_samples.py}, from the models of \cref{lst:gii:spacetime-patches:latent}.}\label{fig:gii:spacetime-patches:samples}
+\end{omfigure}
+
+\begin{failure}{nolearn}{A latent of arbitrary scale}\label{brk:gii:spacetime-patches:scale}
+Train the same latent denoiser for the same 5\,000 steps on the plain autoencoder's latent multiplied by 10, not divided by its standard deviation: the latent an equally good autoencoder would give if its encoder happened to output larger numbers, which nothing in its loss prevents (\cref{lst:gii:spacetime-patches:kl}). The decoder divides by the same 10, so the autoencoder is unchanged. The samples are not: 5\,\% of the frames are squares, and more than three quarters of the clips have a frame with no square at all.
+
+The flow path $x_t = (1 - t)\,z + t\,\varepsilon$ assumes that $z$ and the noise are on the same scale. With a latent of standard deviation 16 against noise of 1, the latent dominates the path almost everywhere: the noise outweighs it only for $t$ above 0.94, so the part of the path where the clip's coarse layout emerges from noise is crossed in the first one or two of the 20 sampling steps (\cref{exo:gii:spacetime-patches:7}), and the velocity the network must predict, $\varepsilon - z$, is mostly $-z$, sixteen times larger than it was. Nothing crashes and the loss falls; only the samples show it. The fix is the one line of \cref{lst:gii:spacetime-patches:latents} that divides the latent by its measured standard deviation, and the scale must be stored with the model, since the decoder needs it back.
+\end{failure}
+
+\begin{paperfile}{Blattmann, Rombach, Ling, Dockhorn, Kim, Fidler and Kreis, 2023, Align your Latents}\label{pap:gii:spacetime-patches:videoldm}
+\sfield{The problem} Latent diffusion had made high-resolution image generation affordable by running diffusion in the latent of an autoencoder. Video at high resolution was still too expensive to train from scratch, and video data far scarcer than images.
+\sfield{The key idea} Pre-train a latent diffusion model on images only, then turn it into a video generator: insert temporal layers between its spatial ones and train only those on encoded video, so that the model learns to align the frames' latents in time. The image backbone stays fixed.
+\sfield{The derivation} The spatial layers treat the frames as a batch of images; each temporal layer, attention or 3D convolution over the frames, is mixed with the spatial output through a learned merge parameter $\alpha$, so the image model can be recovered. Training is the same denoising objective, now on clips of latents. The autoencoder was trained on images, and decoding each frame alone causes flickering, so the decoder is fine-tuned on video with temporal layers of its own while the encoder stays unchanged, keeping the latent space the diffusion model was trained in.
+\sfield{What actually mattered} Reusing the image model: the temporal layers are a small addition trained on comparatively little video, and the expensive spatial knowledge comes from images. Fixing the encoder and fine-tuning only the decoder in time kept the two halves compatible. Among its results are driving videos at $512 \times 1\,024$.
+\sfield{What superseded it} Video autoencoders that compress time as well as space, trained on video, and transformers over \omterm{def:gii:spacetime-patches:tubelet}{spacetime patches} of their latents, trained on images and video together (\cref{dat:gii:spacetime-patches:moviegen}).
+\sfield{A small reproduction} \Cref{lst:gii:spacetime-patches:latent} runs flow matching in the latent of a 3D convolutional autoencoder trained on clips; chapter~2's inflation (\cref{sec:gii:temporal-attention:inflating}) is the temporal-layer half of the recipe. The image pre-training, the merge parameter and the temporal fine-tuning of the decoder were not reproduced.
+\end{paperfile}
+
+How much time can one latent frame stand for? Our autoencoder halved time once. Halve it twice and a latent frame stands for 4 frames; three times, and one latent frame holds the whole clip.
+
+\omcodes{code/generative-media/03-spacetime-patches/steps/s09_time_halvings.py}{1-1,29-36}{Built from \cref{lst:gii:spacetime-patches:ae}: change the first line, and replace the end by three autoencoders that halve time once, twice and three times, measured on the same clips.}\label{lst:gii:spacetime-patches:coarse}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s09_time_halvings.txt}{Halving time twice and three times still keeps the motion: the reconstructions miss a straight path by 0.12 pixels at the median. What they lose is the frames themselves: the error rises from 0.089 to 0.107 and 0.119, and clean squares fall from 89\,\% to 75\,\%.}
+
+We expected the motion to go first, and it did not. The autoencoder that turns all 8 frames into one latent frame of $4 \times 4$ positions still rebuilds a square that moves in a straight line; its \omterm{def:gii:temporal-attention:trackerror}{track error} is even lower than the data's, for the reason given above. A clip of this data is a start, a direction, a speed, a colour and a size: a dozen numbers, and the 64 numbers of one latent frame hold them easily. What compression costs here is the drawing: the squares come back with rounded corners and soft edges (\cref{fig:gii:spacetime-patches:recon}), because every latent number must now serve all 8 frames at once.
+
+Real clips are not a dozen numbers. A ball that bounces, a hand that opens or a cut between shots is an event inside the frames that one latent frame stands for, and the decoder can only rebuild it if the channels carry it. \Cref{exo:gii:spacetime-patches:6} raises the speed and sees the most compressed autoencoder lose most. This is one reason the published autoencoder of \cref{dat:gii:spacetime-patches:moviegen}, which compresses time by 8, gives each latent position 16 channels where ours gives 4, and why the temporal factor is measured against what moves in the data, not chosen once and for all.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=6.2cm,axis equal image,hide axis,enlargelimits=false,
+  xmin=-0.5,xmax=141.5,ymin=-0.5,ymax=69.5,clip=false]
+\addplot[matrix plot*,mesh/cols=142,mesh/color input=explicit mathparse,
+  mesh/colorspace explicit color input=rgb,point meta={symbolic={\thisrow{r},\thisrow{g},\thisrow{b}}}]
+  table[x=x,y=y,col sep=comma]{figdata/generative-media/03-spacetime-patches/recon.csv};
+\node[font=\small,anchor=east] at (axis cs:-2,61.5) {data};
+\node[font=\small,anchor=east] at (axis cs:-2,43.5) {\texttt{ae2}};
+\node[font=\small,anchor=east] at (axis cs:-2,25.5) {\texttt{ae4}};
+\node[font=\small,anchor=east] at (axis cs:-2,7.5) {\texttt{ae8}};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Frames 0 to 7 of the first held-out clip (top) and its reconstructions by autoencoders whose latent frame stands for 2, 4 and all 8 frames. The square still moves; its corners round as time is compressed. Data: \texttt{fig\_recon.py}, from the models of \cref{lst:gii:spacetime-patches:coarse}.}\label{fig:gii:spacetime-patches:recon}
+\end{omfigure}
+
+\section{Many sizes in one model}
+
+Real training sets hold clips of every length, size and shape. A model built for one shape, like ours, would need every clip cropped or resized to it, which throws away what a wide shot or a long take shows. A transformer does not need a fixed shape: it needs a sequence. Cut each clip into tubelets, and the clips become token sets of different lengths. To batch them, pad every set to the longest, or concatenate several sets into one sequence and keep them apart with a mask.
+
+\begin{definition}[Patch packing]\label{def:gii:spacetime-patches:packing}
+\emph{Patch packing}\index{patch packing} puts the token sets of several examples of different sizes into one sequence and gives the attention a block-diagonal mask, so that each token attends only to tokens of its own example. The packed sequence behaves as the separate examples would, and no compute goes to padding.
+\end{definition}
+
+\omcode{code/lab/spacetime.py}{149}{166}{In \texttt{lab/spacetime.py}: packing token sets with their mask, and one residual attention layer that takes the mask or not.}\label{lst:gii:spacetime-patches:pack}
+\omcode{code/generative-media/03-spacetime-patches/steps/s10_packing.py}{1}{18}{A new file: three random clips, 8 frames of $16 \times 16$, 4 frames of $16 \times 16$ and 8 frames of $8 \times 8$, embedded, packed and passed through one layer with the mask, then each alone.}\label{lst:gii:spacetime-patches:packing}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s10_packing.txt}{64, 32 and 16 tokens packed into one sequence of 112. The mask allows 5\,376 of the 12\,544 pairs, and each clip's output is what it gets alone, to rounding.}
+
+\Cref{fig:gii:spacetime-patches:pack} draws the mask for a smaller pack. The allowed pairs are the sum of the squares of the set sizes, $64^2 + 32^2 + 16^2 = 5\,376$; the full matrix is $112^2$. A plain attention kernel still computes the full matrix and throws most of it away; kernels that skip masked blocks compute only the allowed part (\cref{exo:gii:spacetime-patches:5}).
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,x=0.45cm,y=0.45cm]
+% three token sets of 4, 2 and 3 tokens
+\foreach \i in {0,...,3} {\fill[omThm!30] (\i,10.2) rectangle (\i+0.9,11); }
+\foreach \i in {4,5} {\fill[omDef!30] (\i,10.2) rectangle (\i+0.9,11); }
+\foreach \i in {6,7,8} {\fill[omStrat!30] (\i,10.2) rectangle (\i+0.9,11); }
+\node[anchor=west] at (9.3,10.6) {packed sequence: clips of 4, 2 and 3 tokens};
+% mask
+\draw[gray!50] (0,0) grid[step=1] (9,9);
+\fill[omThm!30] (0,5) rectangle (4,9);
+\fill[omDef!30] (4,3) rectangle (6,5);
+\fill[omStrat!30] (6,0) rectangle (9,3);
+\draw[gray!50] (0,0) grid[step=1] (9,9);
+\draw (0,0) rectangle (9,9);
+\node[anchor=south,rotate=90] at (-0.3,4.5) {query token};
+\node[anchor=north] at (4.5,-0.3) {key token};
+\node[anchor=west,align=left] at (9.6,4.5) {shaded: attention allowed\\ (same clip)\\ white: masked out};
+\end{tikzpicture}
+
+\omcaption{Packing. Three clips' tokens go into one sequence, and a block-diagonal mask lets each token attend only within its own clip: 29 of the 81 pairs are allowed. Without the mask every token attends to all 9.}\label{fig:gii:spacetime-patches:pack}
+\end{omfigure}
+
+\begin{failure}{wrong}{Packed without the mask}\label{brk:gii:spacetime-patches:leak}
+The mask is one argument, and forgetting it raises no error: the shapes are the same. Drop it, and measure two things: how far each clip's output moves from what it gets alone, and how much of each clip's attention lands on the other clips.
+
+\omcodes{code/generative-media/03-spacetime-patches/steps/s11_pack_leak.py}{1-1,15-23}{Built from \cref{lst:gii:spacetime-patches:packing}: change the first line, call the layer without its mask, and read its attention weights.}\label{lst:gii:spacetime-patches:leak}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s11_pack_leak.txt}{Without the mask every clip's output moves, by up to 0.20, and the smallest clip spends 86\,\% of its attention on tokens that are not its own.}
+
+The shares are no accident: 43\,\%, 71\,\% and 86\,\% are $48/112$, $80/112$ and $96/112$, the share of the pack that belongs to other clips. An untrained layer attends almost uniformly, so each clip reads its neighbours in proportion to their size. A trained model attends less evenly, but nothing in its loss stops it from reading the neighbours, and then its output for a clip depends on which other clips happened to share the batch: the same prompt, packed with different neighbours, gives different samples. The packed shapes are right, the losses look normal, and only a comparison with each clip alone, as here, shows the leak. The Patch n' Pack paper adds exactly these masks to keep packed images from attending to each other.
+\end{failure}
+
+The last step counts what we cannot run. A model like ours sees 256 tokens of pixels, or 64 of latent. A minute of video is another matter.
+
+\omcode{code/generative-media/03-spacetime-patches/steps/s12_scale_down.py}{1}{19}{A new file: the tokens of six clips after a latent compression and patches, and the scores of one joint attention layer over them.}\label{lst:gii:spacetime-patches:scale}
+\omoutput{code/generative-media/03-spacetime-patches/outputs/s12_scale_down.txt}{Our models see 256 or 64 tokens. A minute of 720p video at 24 frames a second, compressed by 4 in time and 8 in space and cut into $2 \times 2$ patches, is 1\,296\,000 tokens, and one joint layer would compute $1.7 \times 10^{12}$ scores per head.}
+
+Each line multiplies the same three factors: latent frames, latent rows over the patch, latent columns over the patch. The tokens grow linearly with duration and with area, and the joint scores with their square: a minute of 720p is 5\,000 times our tokens and over 25 million times our scores. Compressing time by 8 instead of 4 halves the tokens and quarters the scores, which is why published autoencoders compress time as hard as their reconstructions allow; skipping the latent multiplies the tokens by 4 again even with $16 \times 16$ patches. None of this can be tested on a laptop, and the dated box gives one published answer.
+
+\begin{dated}{2026-11}{\omterm{def:gii:spacetime-patches:tubelet}{Spacetime patches} in a published video generator}\label{dat:gii:spacetime-patches:moviegen}
+The Movie Gen report (the Movie Gen team at Meta, 2024) describes a temporal autoencoder, a VAE, that compresses video by 8 in time and in each spatial axis into 16 channels, built by inflating an image autoencoder with a 1D temporal convolution after each spatial convolution and \omterm{def:gii:temporal-attention:temporal}{temporal attention} after each \omterm{def:gii:temporal-attention:temporal}{spatial attention}. Its latent is cut into patches by a 3D convolution, $2 \times 2$ in space and 1 in time, and a 30-billion-parameter transformer attends over the result, with a maximum context of about 73 thousand tokens: by the report's own example, 256 frames of $768 \times 768$ pixels. Its own report, not reproduced here.
+\end{dated}
+
+What carries forward is this. A clip becomes a sequence by cutting it into \omterm{def:gii:spacetime-patches:tubelet}{spacetime patches}, and a transformer over that sequence needs tokens at least as wide as what they carry. Joint attention over the sequence is the most direct and the most expensive; a video autoencoder makes the sequence short enough to afford it, if its latent keeps the motion and is scaled for the diffusion that follows. Packing lets one model learn from clips of every size. Chapter~4 makes clips longer than any window, and chapter~5 measures them.
+
+\begin{omsources}
+\item A. Arnab, M. Dehghani, G. Heigold, C. Sun, M. Lu\v{c}i\'c and C. Schmid, ``ViViT: A Video Vision Transformer'', arXiv:2103.15691, 2021: sections~3.2 to~3.4 and table~2.
+\item A. Blattmann, R. Rombach, H. Ling, T. Dockhorn, S. W. Kim, S. Fidler and K. Kreis, ``Align your Latents: High-Resolution Video Synthesis with Latent Diffusion Models'', arXiv:2304.08818, 2023: section~3.1.
+\item M. Dehghani and colleagues, ``Patch n' Pack: NaViT, a Vision Transformer for any Aspect Ratio and Resolution'', arXiv:2307.06304, 2023: abstract and section~2.1.
+\item The Movie Gen team, ``Movie Gen: A Cast of Media Foundation Models'', arXiv:2410.13720, 2024: sections~3.1.1, 3.1.3 and~3.1.6.
+\item Every clip of this chapter is generated by \texttt{lab.videogen} or \texttt{lab.clips} from a seed; no video is downloaded, and no pretrained weights are used.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gii:spacetime-patches:1}
+A clip $(F, C, H, W)$ is cut into tubelets $(t, p, p)$. Write the number of tokens and the number of values per token, and show that their product does not depend on $t$ or $p$. Write the number of parameters of a \omterm{def:gii:spacetime-patches:tubelet}{tubelet embedding} of width $d$, and check it against \cref{lst:gii:spacetime-patches:embedcheck}. What is it for $(4, 8, 8)$ tubelets of an RGB clip into $d = 768$?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gii:spacetime-patches:2}
+Our autoencoder turns a clip of $8 \times 3 \times 16 \times 16$ values into a latent of $4 \times 4 \times 4 \times 4$. By what factor does it reduce the number of values, and by what factor the number of positions? A published autoencoder compresses by 8 in time and in each spatial axis into 16 channels. By what factor does it reduce the values of an RGB clip? Why is the factor on values smaller than the factor on positions in both cases?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gii:spacetime-patches:3}
+Count the attention scores per head of one layer of each model of \cref{lst:gii:spacetime-patches:narrow,lst:gii:spacetime-patches:joint}: the narrow model (tubelets $(2, 4, 4)$), and the joint and factorised models (tubelets $(2, 2, 2)$), for 8-frame clips. For the factorised model, average over its spatial and temporal layers. Then do the same for the latent model of \cref{lst:gii:spacetime-patches:latent}.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:spacetime-patches:4}
+ViViT initialises a \omterm{def:gii:spacetime-patches:tubelet}{tubelet embedding} from an image model's patch embedding $E$ in two ways: \emph{inflation}, which copies $E$ into each of the $t$ frames of the kernel and divides by $t$, and \emph{central frame}, which puts $E$ in the middle frame and zeros elsewhere. Implement both for a \texttt{TubeletEmbed} with $t = 2$ (take frame 0 as the central one) and show that on a clip that does not move, both give the token the image model gives each frame. What does each give on a clip whose frames differ?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:spacetime-patches:5}
+A batch holds three clips of 256, 128 and 64 tokens. Count the attention scores a joint layer computes per head if the clips are padded to 256 tokens each, if they are packed into one sequence of 448 tokens and the mask is applied to a full score matrix, and if each clip is attended alone. Which of the three counts does a kernel that skips masked blocks achieve? What does padding cost that packing does not?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gii:spacetime-patches:6}
+Our autoencoders were trained on squares that move at most one pixel a frame. Generate 64 clips whose squares move 1.25 pixels a frame (\texttt{speed=(1.25, 1.25)}) and measure the reconstruction error and the \omterm{def:gii:temporal-attention:trackerror}{track error} of \texttt{ae2}, \texttt{ae4} and \texttt{ae8} on them. Which suffers most from the faster motion, and why?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gii:spacetime-patches:7}
+On the path $x_t = (1 - t)\,z + t\,\varepsilon$, a latent of standard deviation $s$ has a signal-to-noise ratio $\left((1-t)s/t\right)^2$ at time $t$. Find the time $t^\ast$ at which it equals 1, for $s = 1$ and for the standard deviation of the latent of \cref{brk:gii:spacetime-patches:scale}. Our sampler takes 20 equal steps from $t = 1$ to $t = 0$: how many of them are spent above $t^\ast$ in each case? Use this to explain the failure, and give two ways of fixing it other than rescaling the latent.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gii:spacetime-patches:8}
+A \emph{causal} 3D convolution pads time only on the past side, so that output frame $f$ depends on input frames $f$ and earlier. Write one, with kernel 3 in time, and check by perturbing input frame 5 that output frames 0 to 4 do not change. Why would a video autoencoder used for streaming generation, or one that must encode a single image as a one-frame clip, want its encoder causal in time?
+\end{exercise}
+
+\section{Problem: A latent budget}
+
+\begin{problem}[{Weekend problem --- A latent budget}]\label{pb:gii:spacetime-patches:1}
+You will count what a clip costs at each compression, find the longest clip our laptop samples in a minute, and measure what each compression lets through. Use the outputs of \cref{lst:gii:spacetime-patches:count,lst:gii:spacetime-patches:joint,lst:gii:spacetime-patches:latent,lst:gii:spacetime-patches:coarse,lst:gii:spacetime-patches:scale} and the times of \cref{fig:gii:spacetime-patches:time}.
+
+\medskip\noindent\textbf{Part I --- Tokens.}
+\begin{enumerate}
+\item A clip $(F, C, H, W)$ goes through an autoencoder with temporal factor $a$, spatial factor $b$ and $C'$ latent channels, and the latent is cut into tubelets $(t, p, p)$. Write the number of tokens.
+\item Evaluate it for this chapter's latent model ($F = 8$, $H = W = 16$, $a = 2$, $b = 4$, $t = p = 1$) and for the pixel model (no autoencoder, $t = p = 2$), and check both against the chapter's outputs.
+\item Evaluate it for one minute of $1280 \times 720$ video at 24 frames a second, with $a = 4$, $b = 8$ and $p = 2$, $t = 1$, and check it against \cref{lst:gii:spacetime-patches:scale}.
+\item By what factor does an autoencoder with $a = b = 8$ and $C' = 16$ reduce the number of values of an RGB clip? By what factor the number of positions?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- Scores.}
+\begin{enumerate}[resume]
+\item How many attention scores does one joint layer compute per head for $T$ tokens? By what factor does doubling $a$ reduce them? Doubling $b$?
+\item Check your answer against the first two rows of \cref{lst:gii:spacetime-patches:scale}.
+\item In float32, how many bytes would one head's score matrix take for the minute of video at $a = b = 8$, $p = 2$? Can it be stored on any accelerator you know of? What does an attention kernel do instead?
+\item With factorised attention over the same latent, how many scores per head would a spatial plus a temporal layer compute? By what factor fewer than joint attention?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Seconds on our laptop.}
+\begin{enumerate}[resume]
+\item From \cref{fig:gii:spacetime-patches:time}, by what factor does one joint call's time grow from 32 to 64 frames, and the factorised call's? What does each model of cost predict?
+\item Fit a time $\alpha T + \beta T^2$ to the joint calls at 32 and 64 frames, with $T$ the number of tokens.
+\item A sample takes 20 calls. With your fit, what is the longest clip, in frames of $16 \times 16$, that the joint pixel model samples in one minute?
+\item With the same fit, how long a clip could the latent model of \cref{lst:gii:spacetime-patches:latent} sample in one minute, if its call cost only depended on its number of tokens? Count its tokens per frame first.
+\item From \cref{lst:gii:spacetime-patches:latent}, by what factor is sampling 64 clips in the latent faster than in pixels? Compare it with the ratio of tokens and with the ratio of scores, and explain where it falls between them.
+\item Which part of latent sampling does not shrink with the latent, and runs once per clip rather than once per step?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- What compression lets through.}
+\begin{enumerate}[resume]
+\item From \cref{lst:gii:spacetime-patches:coarse}, give the median \omterm{def:gii:temporal-attention:trackerror}{track error} and the share of square frames of the reconstructions of \texttt{ae2}, \texttt{ae4} and \texttt{ae8}.
+\item The squares move 0.75 to 1 pixel a frame. How far does a square move during the frames that one latent frame of each autoencoder stands for? Compare with the square's radius.
+\item From \cref{exo:gii:spacetime-patches:6}, how did faster squares change \texttt{ae2}'s and \texttt{ae4}'s reconstructions?
+\item Turn your answers into a rule of thumb that links the temporal factor $a$, the speed $v$ of what moves, and its size.
+\item A published autoencoder compresses time by 8 at 16 frames a second. How long does one of its latent frames last? Give two differences between it and our \texttt{ae8} that could let it keep motion ours loses.
+\item In one paragraph: you must sample one-minute clips in under a minute on our laptop. Which compression would you choose, what would you measure before training the diffusion model, and what would you expect to lose?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, applied}]\label{iq:gii:spacetime-patches:1}
+What is a \omterm{def:gii:spacetime-patches:tubelet}{spacetime patch}, and how is it embedded?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, pretraining}]\label{iq:gii:spacetime-patches:2}
+Why do video generators run diffusion in the latent of an autoencoder rather than on pixels?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gii:spacetime-patches:3}
+How do you choose the \omterm{def:gii:spacetime-patches:latent}{temporal compression factor} of a video autoencoder? What goes wrong if it is too large?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:gii:spacetime-patches:4}
+You train one transformer on clips of many lengths and resolutions. How do you batch them, and what must you mask?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, pretraining}]\label{iq:gii:spacetime-patches:5}
+Your latent diffusion model produces garbage although the autoencoder reconstructs well. What do you check first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, infra}]\label{iq:gii:spacetime-patches:6}
+Joint or factorised attention over spacetime tokens: what does each cost and what does each buy?
+\end{interviewq}

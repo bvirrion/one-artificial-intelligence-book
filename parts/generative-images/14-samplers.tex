@@ -1,0 +1,331 @@
+\chapter{Samplers}\label{ch:gi:samplers}
+
+\Cref{ch:gi:denoising-diffusion}'s sampler calls its network a thousand times for every sample. \omterm{def:gi:samplers:ddim}{DDIM}, with the same network and no retraining, keeps all eight modes of the ring in 50 calls, and at 10 calls it still draws digits that a classifier reads. Below that, every sampler breaks, and they break differently: on the same two models, the order of four samplers at 11 calls is not their order at 101.
+
+Song, Meng and Ermon (2020) state the cost plainly: \omterm{def:gi:denoising-diffusion:forward}{diffusion models} ``require simulating a Markov chain for many steps to produce a sample.'' Their answer, ``with the same training procedure as DDPMs'', changes only how the trained network is used. This chapter builds that sampler, shows that it is the Euler method on \cref{ch:gi:the-sde-view}'s \omterm{def:gi:the-sde-view:ode}{probability flow ODE}, and then treats sampling as numerical integration: a solver, a grid of noise levels, and a budget of network calls. Every comparison runs on two models trained once and cached: \cref{ch:gi:denoising-diffusion}'s ring, scored by the \omterm{def:gi:stabilising-gans:sliced}{sliced Wasserstein distance} of \cref{ch:gi:stabilising-gans}, and the $8 \times 8$ digits of scikit-learn, scored by a classifier.
+
+\section{Why a thousand steps}\label{sec:gi:samplers:why}
+
+The reverse step of \cref{ch:gi:denoising-diffusion} is Gaussian because the forward step is small: with $\beta_k \le 0.02$, the posterior $q(x_{k-1} \mid x_k)$ is close to a Gaussian whose mean the network predicts. Each step removes the noise that one forward step added. A sample needs all thousand of them.
+
+\begin{definition}[Number of function evaluations]\label{def:gi:samplers:nfe}
+The \emph{number of function evaluations}\index{number of function evaluations} (NFE) of a sampler is the number of times it calls the network to produce one batch of samples. Every other cost of sampling a \omterm{def:gi:denoising-diffusion:forward}{diffusion model} is negligible next to it, so samplers are compared at equal NFE, here called calls.
+\end{definition}
+
+\omcode{code/generative-images/14-samplers/steps/s01_baseline.py}{1}{31}{The noise-prediction model of \cref{ch:gi:denoising-diffusion} on the ring, trained once through the lab and cached, as in \cref{ch:gi:the-sde-view}. A new file.}\label{lst:gi:samplers:baseline}
+\omcode{code/generative-images/14-samplers/steps/s01_baseline.py}{33}{47}{The \omterm{def:gi:score-matching:score}{score} used throughout: \omterm{def:gi:stabilising-gans:sliced}{sliced Wasserstein distance} to 4\,000 fresh true points, the modes found, the share of points on a cluster, and the fewest and most points per cluster. Continues \cref{lst:gi:samplers:baseline}.}\label{lst:gi:samplers:quality}
+\omoutput{code/generative-images/14-samplers/outputs/s01_baseline.txt}{\omterm{def:gi:denoising-diffusion:ancestral}{Ancestral sampling} in 1\,000 calls finds all eight modes with 96\,\% of its points on a cluster; 4\,000 true points \omterm{def:gi:score-matching:score}{score} a distance of 0.137, the floor of this measure.}
+
+Two samples of 4\,000 true points are at distance 0.137 from each other, so no sampler can \omterm{def:gi:score-matching:score}{score} below that. The ancestral sampler \omterm{def:gi:score-matching:score}{scores} 0.173, with clusters of 386 to 610 points where the truth has 459 to 535. That is the reference: the model's quality with the most expensive sampler.
+
+The obvious way to save calls is to visit fewer steps: run the same loop at 100 of the thousand values of $k$, evenly spaced.
+
+\omcode{code/generative-images/14-samplers/steps/s02_skip.py}{1}{20}{Ancestral steps at 100 and at 10 evenly spaced values of $k$, each with the one-step mean and variance, as if the next step were $k - 1$. A new file.}\label{lst:gi:samplers:skip}
+\omoutput{code/generative-images/14-samplers/outputs/s02_skip.txt}{No mode is found at either budget: 13\,\% of the points are on a cluster at 100 calls and 5\,\% at 10.}
+
+\begin{failure}{wrong}{Skipping steps without recomputing the variances}\label{brk:gi:samplers:skip}
+\textbf{Symptom.} The ancestral sampler run at 100 of its 1\,000 steps returns a cloud of spread 1.16 with no mode found and 13\,\% of its points on a cluster; at 10 steps, 5\,\%. Nothing crashes, and the samples look like a blurred ring. \textbf{Cause.} Each step of \cref{ch:gi:denoising-diffusion}'s loop removes the noise of one forward step, $\beta_k$ at most 0.02 of the variance, and adds back $\beta_k$ of fresh noise. Visiting a tenth of the steps removes about a tenth of the noise; the chain ends where it should have been after a tenth of its journey. \textbf{Fix.} A step from $k$ to $k' < k$ needs the mean and variance of $q(x_{k'} \mid x_k, x_0)$, computed from $\bar\alpha_k$ and $\bar\alpha_{k'}$. \omterm{def:gi:samplers:ddim}{DDIM}, below, writes them down for any pair.
+\end{failure}
+
+\section{DDIM: a non-Markov forward process}\label{sec:gi:samplers:ddim}
+
+The training loss of \cref{ch:gi:denoising-diffusion} draws $x_k = \sqrt{\bar\alpha_k}\, x_0 + \sqrt{1 - \bar\alpha_k}\, \epsilon$ in one shot and asks the network for $\epsilon$. It sees only the marginals $q(x_k \mid x_0)$, never the chain that links them. Song, Meng and Ermon ``construct a class of non-Markovian diffusion processes that lead to the same training objective'': any family of conditionals $q(x_{k'} \mid x_k, x_0)$ that keeps the marginals is trained by the same loss, so a network trained for one serves all of them. The family they use is Gaussian,
+\[
+q_\sigma(x_{k'} \mid x_k, x_0) = \mathcal{N}\Bigl(\sqrt{\bar\alpha_{k'}}\, x_0 + \sqrt{1 - \bar\alpha_{k'} - s^2}\; \frac{x_k - \sqrt{\bar\alpha_k}\, x_0}{\sqrt{1 - \bar\alpha_k}},\; s^2 I\Bigr),
+\]
+for any $s^2 \le 1 - \bar\alpha_{k'}$: the fraction $\frac{x_k - \sqrt{\bar\alpha_k} x_0}{\sqrt{1 - \bar\alpha_k}}$ is the noise $\epsilon$ in $x_k$, and the mean puts a part of it back at the level of $k'$ (\cref{exo:gi:samplers:1} checks the marginals).
+
+\begin{definition}[DDIM]\label{def:gi:samplers:ddim}
+\emph{DDIM}\index{DDIM} (denoising diffusion implicit model) is the sampler that steps from $x_k$ to $x_{k'}$, for any $k' < k$, by guessing $\hat x_0 = (x_k - \sqrt{1 - \bar\alpha_k}\, \epsilon_\theta(x_k, k)) / \sqrt{\bar\alpha_k}$ from the noise guess, then
+\[
+x_{k'} = \sqrt{\bar\alpha_{k'}}\, \hat x_0 + \sqrt{1 - \bar\alpha_{k'} - s^2}\; \epsilon_\theta(x_k, k) + s\, z, \qquad s = \eta \sqrt{\frac{1 - \bar\alpha_{k'}}{1 - \bar\alpha_k}} \sqrt{1 - \frac{\bar\alpha_k}{\bar\alpha_{k'}}},
+\]
+with $z$ a standard Gaussian and $\eta \in [0, 1]$. The network is the noise predictor of \cref{ch:gi:denoising-diffusion}, unchanged.
+\end{definition}
+
+At $\eta = 0$ the step adds no noise: the guessed noise is put back at the next level, scaled. The grid of steps is \omterm{def:gi:samplers:ddim}{DDIM}'s choice: \texttt{lab.diffusion.ddim\_grid} spaces $n$ steps evenly in $k$ from 1\,000 to 1.
+
+\omcode{code/generative-images/14-samplers/steps/s03_ddim.py}{1}{32}{The \omterm{def:gi:samplers:ddim}{DDIM} step, and \omterm{def:gi:samplers:ddim}{DDIM} along a decreasing list of steps, on the ring at 1\,000, 50 and 10 calls. A new file.}\label{lst:gi:samplers:ddim}
+\omoutput{code/generative-images/14-samplers/outputs/s03_ddim.txt}{All eight modes at every budget; 92\,\% of the points on a cluster at 1\,000 and at 50 calls, 76\,\% at 10.}
+
+At 50 calls \omterm{def:gi:samplers:ddim}{DDIM} matches itself at 1\,000: distance 0.299 against 0.286, 92\,\% on a cluster both times. At 10 calls it still finds all eight modes, with 76\,\% of its points on them. It is worse than \omterm{def:gi:denoising-diffusion:ancestral}{ancestral sampling} at 1\,000, 0.286 against 0.173: the \omterm{def:gi:samplers:deterministic}{deterministic sampler} carries the model's errors in a way the noisy one does not, as \cref{ch:gi:the-sde-view} found for the \omterm{def:gi:the-sde-view:ode}{probability flow ODE}. The next section shows why that is the same finding.
+
+\section{Deterministic sampling}\label{sec:gi:samplers:deterministic}
+
+\begin{definition}[Deterministic sampler]\label{def:gi:samplers:deterministic}
+A \emph{deterministic sampler}\index{deterministic sampler} of a \omterm{def:gi:denoising-diffusion:forward}{diffusion model} draws only its starting noise $x_T$; every later step is a fixed function of the current point. Its sample is a function of $x_T$.
+\end{definition}
+
+Two claims connect \omterm{def:gi:samplers:ddim}{DDIM} to the earlier chapters. With $\eta = 1$ and every step visited, $s^2$ is $\frac{1 - \bar\alpha_{k-1}}{1 - \bar\alpha_k} \beta_k$, the posterior variance of \cref{ch:gi:denoising-diffusion}, and the step is the ancestral step with that variance. With $\eta = 0$, divide the step by $\sqrt{\bar\alpha}$. Write $y = x / \sqrt{\bar\alpha}$ and $\sigma = \sqrt{(1 - \bar\alpha)/\bar\alpha}$; then $y_k = \hat x_0 + \sigma_k\, \epsilon_\theta$ and the step reads
+\[
+y_{k'} = \hat x_0 + \sigma_{k'}\, \epsilon_\theta = y_k + (\sigma_{k'} - \sigma_k)\, \epsilon_\theta(x_k, k) ,
+\]
+one Euler step of the ODE $\mathrm{d}y / \mathrm{d}\sigma = \epsilon_\theta$. That ODE is \cref{ch:gi:the-sde-view}'s \omterm{def:gi:the-sde-view:ode}{probability flow ODE}, written in the variable $\sigma$ (\cref{exo:gi:samplers:2}).
+
+\omcode{code/generative-images/14-samplers/steps/s04_same_marginals.py}{1}{28}{\omterm{def:gi:samplers:ddim}{DDIM} at $\eta = 1$ over all 1\,000 steps against the ancestral sampler with the posterior variance, from the same noise; and one \omterm{def:gi:samplers:ddim}{DDIM} step at $\eta = 0$ against an Euler step in $\sigma$. A new file.}\label{lst:gi:samplers:same}
+\omoutput{code/generative-images/14-samplers/outputs/s04_same_marginals.txt}{The two stochastic samplers give the same samples to $7 \times 10^{-4}$; the \omterm{def:gi:samplers:ddim}{DDIM} step and the Euler step agree to $10^{-7}$.}
+
+The two stochastic samplers draw the same random numbers in the same order and end within $7.2 \times 10^{-4}$ of each other, the rounding of two different formulas in single precision over a thousand steps: they are one sampler. The \omterm{def:gi:samplers:ddim}{DDIM} step from 600 to 550 and the Euler step agree to $1.2 \times 10^{-7}$. So \omterm{def:gi:samplers:ddim}{DDIM} is a solver of an ODE, and the questions of numerical integration apply: how accurate is each step, and where should the steps go?
+
+In the $\sigma$ variable the network gives a denoiser $D(y, \sigma) = y - \sigma\, \epsilon_\theta$, the guess of $x_0$, and the ODE is $\mathrm{d}y / \mathrm{d}\sigma = (y - D(y, \sigma)) / \sigma$. This is the form Karras and his co-authors (2022) use. Its noise levels run from $\sigma_{\max} = \sqrt{1/\bar\alpha(1) - 1} = 152.2$ for \cref{ch:gi:the-sde-view}'s VP SDE to 0, and the time $t$ the network expects is recovered from $\sigma$ by solving $\bar\alpha(t) = 1/(1 + \sigma^2)$.
+
+\section{Higher-order ODE solvers}\label{sec:gi:samplers:heun}
+
+\begin{definition}[Discretisation error (of a sampler)]\label{def:gi:samplers:discretisation}
+The \emph{discretisation error}\index{discretisation error (of a sampler)} of a \omterm{def:gi:samplers:deterministic}{deterministic sampler} is the distance between its output and the exact solution of the ODE it integrates, from the same starting noise; here, the mean over points of the Euclidean distance. It measures the solver, not the model: the exact solution carries all of the model's own errors.
+\end{definition}
+
+Euler's method is first order: halving the step halves the error at the end. A second-order method quarters it, at the price of more calls per step.
+
+\begin{definition}[Heun's method]\label{def:gi:samplers:heun}
+\emph{Heun's method}\index{Heun's method} takes an Euler step from $\sigma$ to $\sigma'$ with the slope $d = f(y, \sigma)$, evaluates the slope $d' = f(y', \sigma')$ at the point it reached, and replaces the step by one with the average slope, $y + (\sigma' - \sigma)(d + d')/2$. It is the trapezoidal rule with an Euler predictor, second order, two calls per step.
+\end{definition}
+
+The slope $(y - D)/\sigma$ cannot be evaluated at $\sigma' = 0$. Karras and his co-authors make the last step an Euler step; their reference code applies the ``2nd order correction'' only ``if i < num\_steps - 1''. With $n$ noise levels and the final 0, Heun costs $2n - 1$ calls.
+
+\begin{definition}[Sampling time grid]\label{def:gi:samplers:grid}
+The \emph{sampling time grid}\index{sampling time grid} of a sampler is the decreasing list of noise levels (or times) at which it evaluates the network, from the top level to 0. \omterm{def:gi:samplers:ddim}{DDIM}'s grid is evenly spaced in $k$. The grid of Karras and his co-authors is $\sigma_i = \bigl(\sigma_{\max}^{1/\rho} + \frac{i}{n-1}(\sigma_{\min}^{1/\rho} - \sigma_{\max}^{1/\rho})\bigr)^\rho$ for $i = 0, \dots, n-1$, followed by 0, with $\rho = 7$.
+\end{definition}
+
+\omcode{code/generative-images/14-samplers/steps/s05_euler_heun.py}{1}{39}{The VP SDE's noise levels, the time for a noise level, the denoiser in $\sigma$, the $\rho$ grid, and one solver for Euler and Heun. A new file.}\label{lst:gi:samplers:heun}
+\omcode{code/generative-images/14-samplers/steps/s05_euler_heun.py}{41}{52}{Euler and Heun at 11 to 101 calls against a 999-call Heun reference from the same start, and Heun with a last evaluation at $\sigma = 0$. Continues \cref{lst:gi:samplers:heun}.}\label{lst:gi:samplers:heunrun}
+\omoutput{code/generative-images/14-samplers/outputs/s05_euler_heun.txt}{Heun's error falls from 0.148 to 0.0044 between 21 and 101 calls, Euler's from 0.085 to 0.016; at 11 calls Heun collapses; with a last evaluation at $\sigma = 0$ every point is nan.}
+
+From 21 to 101 calls, Euler's error falls by a factor 5.2 and Heun's by 34: at 51 calls Heun is already better than Euler at 101, 0.0141 against 0.0164. The distance to the truth falls far less, because the solvers converge to the ODE's solution, and the ODE's solution is the model's: 0.283 for Heun at 101 calls, the 0.286 of \omterm{def:gi:samplers:ddim}{DDIM} at 1\,000. A smaller \omterm{def:gi:samplers:discretisation}{discretisation error} is not always a better sample. Heun at 21 calls \omterm{def:gi:score-matching:score}{scores} 0.243, better than its own converged 0.283: its error happens to move points towards the clusters. Nothing guarantees that on another model.
+
+At 11 calls Heun breaks: no mode found, 0.1\,\% of the points on a cluster. Its corrector takes the second slope at the point the Euler predictor reached, so an error in that point enters the step multiplied by $(\sigma - \sigma')/2$ times the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} at which the noise guess changes with $y$ at $\sigma'$. While $\sigma'$ is larger than the width of the data's clusters, a point moved by $\delta$ changes its noise guess by about $\delta / \sigma'$, and the factor is about $(\sigma - \sigma')/(2\sigma')$; above 1, the corrector enlarges the predictor's error instead of averaging it away. The 11-call grid has six levels, 152, 49.0, 12.7, 2.36, 0.259 and 0.010, and its steps have factors 1.05, 1.43, 2.18, 4.07 and 12.4. \Cref{exo:gi:samplers:4} makes one step at a time an Euler step: the one that breaks Heun is the step from 2.36 to 0.259, from the scale of the ring's radius to near its clusters' width of 0.1. With eleven levels the largest factor is 2.6 and Heun at 21 calls works; with three, at 5 calls, the factors are 12.7 and 287 and the points leave the data's scale entirely (\cref{pb:gi:samplers:1}). Euler evaluates the slope only where the point already is.
+
+\begin{failure}{crashes}{A last evaluation at sigma equal to zero}\label{brk:gi:samplers:zero}
+\textbf{Symptom.} A Heun sampler applied to every step of a grid ending at $\sigma = 0$ returns nan for all 4\,000 points, with no error raised. \textbf{Cause.} The corrector of the last step evaluates the slope $(y - D(y, 0)) / 0$: both terms are finite and the division gives an infinity or a nan, which the average carries into every coordinate. \textbf{Fix.} Make the step to $\sigma = 0$ an Euler step, which evaluates the slope only at its start, or stop at a small $\sigma_{\min}$, and test a sampler with an assertion that its output is finite.
+\end{failure}
+
+\section{Where to put the steps}\label{sec:gi:samplers:grid}
+
+The ODE's slope changes slowly where $\sigma$ is large, since a point that is mostly noise has a noise guess close to itself, and fast where $\sigma$ is small and the denoiser must decide which cluster a point belongs to. A grid should spend its steps where the slope changes. \Cref{lst:gi:samplers:grid} measures the local error of each Euler step, against 20 Heun substeps over the same interval from the same point.
+
+\omcode{code/generative-images/14-samplers/steps/s06_time_grid.py}{1}{38}{\omterm{def:gi:samplers:ddim}{DDIM}'s grid as noise levels, a grid that jumps from the top to $\sigma = 2$, and the local error of each Euler step along a grid; the two grids at 20 steps, and the jump. A new file.}\label{lst:gi:samplers:grid}
+\omoutput{code/generative-images/14-samplers/outputs/s06_time_grid.txt}{The two grids make 0.29 and 0.36 of summed local error; the jump to $\sigma = 2$ finds five modes and puts 543 points on one cluster and 3 on another.}
+
+Both grids are close to geometric in $\sigma$: the linear $\beta$ schedule already spaces $\sigma_k$ nearly evenly in $\log \sigma$ over most of its range. \omterm{def:gi:samplers:ddim}{DDIM}'s 20 levels go from 157 to 0.19, then 0.01 and 0; the $\rho$ grid's from 152 to 0.028, then 0.01 and 0. They differ at the bottom. \omterm{def:gi:samplers:ddim}{DDIM}'s grid makes its largest single error, 0.069, on its jump from 0.19 to 0.01, and 48\,\% of its total above $\sigma = 1$; the $\rho$ grid puts more levels down there and makes its largest errors, 0.067 and 0.071, between $\sigma = 1.7$ and 1.0, and 71\,\% of its total above $\sigma = 1$ (\cref{fig:gi:samplers:grid}). The totals are close, and so are the samples (\cref{sec:gi:samplers:budget}). The spacing matters more than the choice between these two: a grid evenly spaced in $\sigma$, $\rho = 1$, finds no mode at 20 calls (\cref{exo:gi:samplers:6}).
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.6cm,xmode=log,xmin=0.005,xmax=250,x dir=reverse,ymin=0,
+  xlabel={noise level $\sigma$ at the start of the step},ylabel={local error of the step},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.5,-0.32)},anchor=north},legend columns=2,legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=sigma_uniform,y=err_uniform]{figdata/generative-images/14-samplers/grid.csv};
+\addplot[omThm,thick,mark=square*,mark size=1.2pt] table[x=sigma_rho,y=err_rho]{figdata/generative-images/14-samplers/grid.csv};
+\legend{DDIM's grid (even in $k$),$\rho = 7$ grid}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The local error of each of 20 Euler steps on the ring, against the noise level where it starts, from $\sigma \approx 150$ on the left to 0.01 on the right, averaged over 1\,000 points. Both grids make their largest errors below $\sigma = 3$: \omterm{def:gi:samplers:ddim}{DDIM}'s on its last jump from 0.19 to 0.01, the $\rho$ grid's between 1.7 and 1.0. The last step of each, from 0.01 to 0, makes almost none, $6 \times 10^{-5}$. Data: \texttt{fig\_grid.py}.}\label{fig:gi:samplers:grid}
+\end{omfigure}
+
+The grid can also be wrong in the other direction: spend everything at low noise, where the samples' details are made, and skip the levels where their coarse layout is decided.
+
+\begin{failure}{wrong}{A grid that spends its steps at low noise}\label{brk:gi:samplers:lownoise}
+\textbf{Symptom.} An Euler sampler that jumps in one step from $\sigma = 152$ to $\sigma = 2$ and spends its other 19 steps below 2 finds five of the eight modes and puts 543 points on one cluster and 3 on another; on the digits (\cref{exo:gi:samplers:8}), 343 of 700 samples are 2s and one is a 6. The classifier is sure of 88\,\% of them, more than of \omterm{def:gi:samplers:ddim}{DDIM}'s samples. \textbf{Cause.} At $\sigma$ between 150 and 2 the denoiser decides which cluster a point goes to. One Euler step across that range uses the slope at its start, where every point's noise guess is nearly itself, and moves all points by the same rule; the mode weights are set wrong there and the low-noise steps only sharpen the result. \textbf{Fix.} Use a grid that is close to geometric in $\sigma$ over the whole range, such as the $\rho$ grid, and check mode weights or class counts, not only how sure a classifier is.
+\end{failure}
+
+\section{Step count against quality}\label{sec:gi:samplers:budget}
+
+The ring has two dimensions. The same samplers run on the 1\,400 training digits of scikit-learn's $8 \times 8$ set, scaled to $[-1, 1]$: a noise predictor of 64 inputs, trained for 8\,000 steps and cached, and a small classifier trained on the same digits. Two \omterm{def:gi:score-matching:score}{scores} read the samples, both from the classifier: the share it labels with a probability above 0.9, the sure share of \cref{ch:gi:project-cause-and-cure-mode-collapse}, and the Frechet distance between Gaussians fitted to its 128 hidden features on the samples and on 700 training digits, the recipe that \cref{ch:gi:measuring-image-models} turns into FID.
+
+\omcode{code/generative-images/14-samplers/steps/s07_digits.py}{1}{15}{The digits, scaled to $-1$ to 1 and flattened to 64 numbers. A new file.}\label{lst:gi:samplers:digitsdata}
+\omcode{code/generative-images/14-samplers/steps/s07_digits.py}{18}{42}{A noise predictor and a classifier on the digits, trained once in a child process and cached. Continues \cref{lst:gi:samplers:digitsdata}.}\label{lst:gi:samplers:digits}
+\omcode{code/generative-images/14-samplers/steps/s07_digits.py}{45}{63}{The two \omterm{def:gi:score-matching:score}{scores}, for test digits, the ancestral sampler and \omterm{def:gi:samplers:ddim}{DDIM} at 5 to 1\,000 calls. Continues \cref{lst:gi:samplers:digits}.}\label{lst:gi:samplers:digitsrun}
+\omoutput{code/generative-images/14-samplers/outputs/s07_digits.txt}{Test digits \omterm{def:gi:score-matching:score}{score} 2.2; the ancestral sampler 11.6; \omterm{def:gi:samplers:ddim}{DDIM} 24.9 at 1\,000 calls, 26.7 at 50, 37.8 at 10 and 70.7 at 5.}
+
+Real test digits \omterm{def:gi:score-matching:score}{score} a Frechet distance of 2.2 and a sure share of 0.96. The ancestral sampler at 1\,000 calls \omterm{def:gi:score-matching:score}{scores} 11.6 and 0.79. \omterm{def:gi:samplers:ddim}{DDIM} is worse at 1\,000 calls, 24.9 and 0.74, as on the ring; it holds that level down to 50 calls, 26.7, and degrades slowly to 37.8 at 10 calls and fast below, 70.7 at 5. The sure share barely moves, 0.74 to 0.70: it reads whether a sample looks like some digit, not whether the samples have the data's spread. \Cref{fig:gi:samplers:digits} shows ten starting noises at five budgets.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\node[anchor=north west,inner sep=0] at (0,0) {\includegraphics[width=9cm]{figdata/generative-images/14-samplers/digits.png}};
+\foreach \r/\t in {0/5 calls,1/10 calls,2/20 calls,3/50 calls,4/1\,000 calls}
+  \node[anchor=east,font=\scriptsize] at (-0.1,{-0.4186-0.9070*\r}) {\t};
+\end{tikzpicture}
+
+\omcaption{Ten starting noises (columns) sampled by \omterm{def:gi:samplers:ddim}{DDIM} at five budgets (rows), from the same noise in each column. Deterministic sampling makes each column one digit from 10 calls on, refined as the budget grows; at 5 calls the strokes are blurred and some digits differ. Data: \texttt{fig\_digits.py}.}\label{fig:gi:samplers:digits}
+\end{omfigure}
+
+The ancestral sampler beats \omterm{def:gi:samplers:ddim}{DDIM} at 1\,000 calls on both problems. Is that true at every budget, and how do Euler and Heun on the $\rho$ grid compare? \Cref{lst:gi:samplers:crossing} runs the four samplers at 11 and 101 calls. \omterm{def:gi:samplers:ddim}{DDIM} at $\eta = 1$ on a respaced grid is the ancestral sampler with fewer steps done right, so it stands for \omterm{def:gi:denoising-diffusion:ancestral}{ancestral sampling} here.
+
+\omcode{code/generative-images/14-samplers/steps/s08_crossing.py}{1}{33}{Four samplers by name, at 11 and 101 calls, on the ring and on the digits. A new file.}\label{lst:gi:samplers:crossing}
+\omoutput{code/generative-images/14-samplers/outputs/s08_crossing.txt}{The respaced ancestral sampler is first at both budgets on both problems; Heun is last of the four at 11 calls and first of the three deterministic ones at 101.}
+
+The ranking crosses, but not where expected. Among the \omterm{def:gi:samplers:deterministic}{deterministic samplers}, Heun is last at 11 calls, at 0.994 and 62.2, and first at 101, at 0.283 and 24.1. \omterm{def:gi:samplers:ddim}{DDIM} and Euler on the $\rho$ grid are within 0.003 and 2.7 of each other at both budgets, the near-equality the grids of \cref{fig:gi:samplers:grid} predicted. And the stochastic sampler is first at both budgets on both problems: 0.249 and 20.5 at 11 calls, better than every \omterm{def:gi:samplers:deterministic}{deterministic sampler} at 101. On these two models, the noise that \omterm{def:gi:samplers:ddim}{DDIM} removes was worth more than the order of the solver. \Cref{fig:gi:samplers:calls} runs the four samplers from 5 to 999 calls.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=6cm,xmode=log,xmin=4,xmax=1200,ymin=0,ymax=1.05,
+  restrict y to domain=0:2,xlabel={network calls},ylabel={sliced Wasserstein to the truth},
+  log ticks with fixed point,xtick={5,11,21,51,101,201,501,999},
+  tick label style={font=\scriptsize},label style={font=\small},table/col sep=comma,
+  legend style={font=\scriptsize,at={(0.98,0.97)},anchor=north east},legend cell align=left]
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=calls,y=ancestral]{figdata/generative-images/14-samplers/calls.csv};
+\addplot[omThm,thick,mark=square*,mark size=1.2pt] table[x=calls,y=ddim]{figdata/generative-images/14-samplers/calls.csv};
+\addplot[omMeth,thick,dashed,mark=triangle*,mark size=1.4pt] table[x=calls,y=euler]{figdata/generative-images/14-samplers/calls.csv};
+\addplot[black,thick,mark=diamond*,mark size=1.4pt] table[x=calls,y=heun]{figdata/generative-images/14-samplers/calls.csv};
+\addplot[gray,dashed] table[x=calls,y=floor]{figdata/generative-images/14-samplers/calls.csv};
+\legend{respaced ancestral,DDIM,{Euler, $\rho = 7$},{Heun, $\rho = 7$},true samples}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{\omterm{def:gi:stabilising-gans:sliced}{Sliced Wasserstein distance} to the ring against network calls for four samplers on one model, from the same 4\,000 starting points. Heun at 5 calls, about 120, is off the scale. The three \omterm{def:gi:samplers:deterministic}{deterministic samplers} converge to the same value, 0.284 to 0.286 at 999 calls, the model's own error under its ODE; the stochastic sampler stays between 0.15 and 0.18 from 101 calls on, closer to the floor of true samples, 0.137 (dashed). Data: \texttt{fig\_calls.py}.}\label{fig:gi:samplers:calls}
+\end{omfigure}
+
+\section{Stochasticity, eta}\label{sec:gi:samplers:eta}
+
+\omterm{def:gi:samplers:ddim}{DDIM}'s $\eta$ interpolates between the \omterm{def:gi:samplers:deterministic}{deterministic sampler} and the respaced ancestral one at the same grid and the same calls.
+
+\omcode{code/generative-images/14-samplers/steps/s09_eta_sweep.py}{1}{18}{\omterm{def:gi:samplers:ddim}{DDIM} at 20 calls with $\eta$ from 0 to 1, on the ring and on the digits. A new file.}\label{lst:gi:samplers:eta}
+\omoutput{code/generative-images/14-samplers/outputs/s09_eta_sweep.txt}{Both \omterm{def:gi:score-matching:score}{scores} improve at every step of $\eta$: the ring from 0.324 to 0.184, the digits from 30.0 to 18.9.}
+
+Both \omterm{def:gi:score-matching:score}{scores} improve steadily with $\eta$, with no optimum inside the interval. \Cref{fig:gi:samplers:sure} follows the classifier's sure share at both ends of $\eta$ across budgets. The reason is \cref{ch:gi:the-sde-view}'s: the noise injected at one step and removed by the next acts as a Langevin step at that noise level, which pulls the samples towards the distribution the model learned and undoes part of the errors made earlier, of the solver and of the network. A \omterm{def:gi:samplers:deterministic}{deterministic sampler} keeps every error it makes. The price is stated by the next listing: the sample is no longer a function of its start.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.4cm,xmode=log,xmin=4,xmax=1200,ymin=0.55,ymax=1,
+  log ticks with fixed point,xtick={5,10,20,50,100,200,500,1000},xlabel={network calls},
+  ylabel={sure share},tick label style={font=\scriptsize},label style={font=\small},
+  table/col sep=comma,legend style={font=\scriptsize,at={(0.98,0.03)},anchor=south east},
+  legend cell align=left]
+\addplot[omThm,thick,mark=square*,mark size=1.2pt] table[x=calls,y=eta0]{figdata/generative-images/14-samplers/sure.csv};
+\addplot[omDef,thick,mark=*,mark size=1.2pt] table[x=calls,y=eta1]{figdata/generative-images/14-samplers/sure.csv};
+\addplot[gray,dashed,domain=4:1200] {0.957};
+\legend{DDIM $\eta = 0$,DDIM $\eta = 1$,test digits}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{The share of 700 digit samples that the classifier labels with a probability above 0.9, against network calls, for \omterm{def:gi:samplers:ddim}{DDIM} at $\eta = 0$ and $\eta = 1$; real test digits \omterm{def:gi:score-matching:score}{score} 0.957 (dashed). The \omterm{def:gi:samplers:deterministic}{deterministic sampler} is flat at 0.70 to 0.75 from 5 calls on; the stochastic one is worse at 5 calls, better from 10, and peaks at 0.84 at 200 calls. Data: \texttt{fig\_digits.py}.}\label{fig:gi:samplers:sure}
+\end{omfigure}
+
+\omcode{code/generative-images/14-samplers/steps/s10_determinism.py}{1}{20}{One starting noise sampled twice with different fresh noise, and once with four threads, at $\eta = 0$ and $\eta = 1$. A new file.}\label{lst:gi:samplers:determinism}
+\omoutput{code/generative-images/14-samplers/outputs/s10_determinism.txt}{At $\eta = 0$ the fresh noise changes nothing and four threads change the last bits; at $\eta = 1$ the fresh noise moves points by up to 4.2, the ring's diameter.}
+
+At $\eta = 0$ the fresh noise is never used and the output is exactly the same, and four threads change only rounding, $2.4 \times 10^{-7}$. At $\eta = 1$ another fresh noise moves points by up to 4.23, across the ring. Determinism is what makes a starting noise meaningful: it can be stored, interpolated, or found by running the ODE backwards from an image, which \cref{ch:gi:editing-and-inpainting} uses for editing. A stochastic sampler gives better samples per call here and no such map.
+
+\begin{dated}{2026-11}{The reference sampler of one published design (not reproduced)}\label{dat:gi:samplers:edm}
+In the public code of Karras and his co-authors, the sampling function's defaults are 18 noise levels, $\sigma_{\min} = 0.002$, $\sigma_{\max} = 80$ and $\rho = 7$, with Heun steps and a final Euler step, and no added noise by default: $2 \times 18 - 1 = 35$ calls, the ``35 network evaluations per image'' of their abstract. Their models are trained in $\sigma$ directly, with scalings of the network's input and output chosen for that, which this chapter's MLP trained in $t$ does not have. Defaults in published code change with releases; read them from the code, not from this box.
+\end{dated}
+
+\section{Choosing a sampler}\label{sec:gi:samplers:choosing}
+
+The lab carries both samplers. The function \texttt{ddim\_sample} of \texttt{lab.diffusion} is \cref{lst:gi:samplers:ddim}'s \omterm{def:gi:samplers:ddim}{DDIM}, and \texttt{ode\_sample} of \texttt{lab.flowmatch}, built for the models of \cref{ch:gi:flow-matching}, integrates any velocity field in $t$ with Euler or Heun.
+
+\omcode{code/generative-images/14-samplers/steps/s11_lab.py}{1}{28}{The chapter's \omterm{def:gi:samplers:ddim}{DDIM} against the lab's; the \omterm{def:gi:the-sde-view:ode}{probability flow ODE} in $t$ integrated by the lab's Heun solver, stopping at $t = 0.001$; and the chapter's Heun in $\sigma$. A new file.}\label{lst:gi:samplers:lab}
+\omoutput{code/generative-images/14-samplers/outputs/s11_lab.txt}{The lab's \omterm{def:gi:samplers:ddim}{DDIM} matches the chapter's to $10^{-5}$, and Heun in $t$ and in $\sigma$ give the same sample quality at about 100 calls.}
+
+The two \omterm{def:gi:samplers:ddim}{DDIMs} agree to $1.4 \times 10^{-5}$. The same ODE integrated by Heun in $t$ on an evenly spaced grid, 100 calls, \omterm{def:gi:score-matching:score}{scores} 0.284 and 91.5\,\% on a cluster, against 0.283 and 92.2\,\% in $\sigma$ on the $\rho$ grid: at this budget the variable and the grid hardly matter, and the solver's error is far below the model's. The grid in $t$ stops at $t = 0.001$; one that ends at $t = 0$ divides by $\sqrt{1 - \bar\alpha(0)} = 0$ in the velocity and returns nan, the failure of \cref{brk:gi:samplers:zero} in another variable.
+
+What the chapter measured gives a procedure rather than a winner. Fix the quality measure first and the budget second. Run the candidate samplers at a few budgets around it on the actual model, from the same starting noise, and read the result against the floor of real data. Expect the ranking at a small budget to differ from the ranking at a large one: on these models Heun went from last to first among \omterm{def:gi:samplers:deterministic}{deterministic samplers} between 11 and 21 calls, and the stochastic sampler was first throughout. Choose a \omterm{def:gi:samplers:deterministic}{deterministic sampler} when the starting noise must determine the sample: for editing, for reproducible outputs, for likelihoods. Lu and his co-authors (2022) derive solvers dedicated to the diffusion ODE's structure, ``suitable for both discrete-time and continuous-time DPMs without any further training'', which report ``high-quality samples in only 10 to 20'' function evaluations; \cref{ch:gi:straighter-and-faster-paths} changes the model instead, so that the ODE itself becomes easy to integrate.
+
+\begin{paperfile}{Song, Meng and Ermon 2020, ``Denoising Diffusion Implicit Models''}\label{pap:gi:samplers:ddim}
+\sfield{The problem} \omterm{def:gi:denoising-diffusion:forward}{Diffusion models} gave high-quality images but ``require simulating a Markov chain for many steps to produce a sample'', a thousand network calls each.
+\sfield{The key idea} The training loss sees only the marginals $q(x_k \mid x_0)$, so a family of non-Markov forward processes with the same marginals shares the trained network; their reverse processes can jump between any two steps.
+\sfield{The derivation} A Gaussian $q_\sigma(x_{k'} \mid x_k, x_0)$ with a free variance keeps the marginals; with the network's $\hat x_0$ in place of $x_0$ it gives a sampler, ancestral at one end of the variance and deterministic at the other.
+\sfield{What actually mattered} Samples of high quality ``10$\times$ to 50$\times$ faster in terms of wall-clock time'', no retraining, and a deterministic map from noise to image that could be inverted and interpolated; the paper was published at ICLR 2021.
+\sfield{What superseded it} Its \omterm{def:gi:samplers:deterministic}{deterministic sampler} is Euler's method on the \omterm{def:gi:the-sde-view:ode}{probability flow ODE}; second-order and dedicated solvers, and better grids, took fewer calls for the same quality.
+\sfield{A small reproduction} \Cref{lst:gi:samplers:ddim} for the sampler; \cref{lst:gi:samplers:same} for its two limits; \cref{lst:gi:samplers:eta} for $\eta$.
+\end{paperfile}
+
+\begin{paperfile}{Karras, Aittala, Aila and Laine 2022, ``Elucidating the Design Space of Diffusion-Based Generative Models''}\label{pap:gi:samplers:edm}
+\sfield{The problem} The authors ``argue that the theory and practice of diffusion-based \omterm{def:gi:what-generative-modelling-is:generative}{generative models} are currently unnecessarily convoluted'': samplers, \omterm{def:gi:denoising-diffusion:forward}{noise schedules} and network scalings came bundled, each paper changing several at once.
+\sfield{The key idea} Write every model as a denoiser $D(y, \sigma)$ and every sampler as the ODE $\mathrm{d}y/\mathrm{d}\sigma = (y - D)/\sigma$ with a separate choice of solver, grid, added noise, and training details, so that each can be studied alone.
+\sfield{The derivation} \omterm{def:gi:samplers:heun}{Heun's method}, with an Euler last step, on the grid $\sigma_i$ of \cref{def:gi:samplers:grid} with $\rho = 7$, optionally with noise added and removed along the way; separately, scalings of the network's input and output and a training distribution of noise levels.
+\sfield{What actually mattered} An FID of 1.79 on CIFAR-10 class-conditional and 1.97 unconditional, with ``35 network evaluations per image''; the sampler improved models trained by others without retraining them. It was published at NeurIPS 2022.
+\sfield{What superseded it} Its framing became the common language of later samplers and of flow models; \cref{ch:gi:flow-matching} trains the velocity of a straight path directly.
+\sfield{A small reproduction} \Cref{lst:gi:samplers:heun,lst:gi:samplers:heunrun} for Heun and the grid; \cref{lst:gi:samplers:grid} and \cref{exo:gi:samplers:6} for $\rho$.
+\end{paperfile}
+
+\begin{omsources}
+\item J.~Song, C.~Meng and S.~Ermon, ``Denoising diffusion implicit models'', ICLR 2021, arXiv:\allowbreak 2010.02502: the abstract and the comments line.
+\item T.~Karras, M.~Aittala, T.~Aila and S.~Laine, ``Elucidating the design space of diffusion-based generative models'', NeurIPS 2022, arXiv:\allowbreak 2206.00364: the abstract; and the sampling defaults of the authors' public code, \texttt{generate.py} in the NVlabs \texttt{edm} repository, read 2026-11-15.
+\item C.~Lu, Y.~Zhou, F.~Bao, J.~Chen, C.~Li and J.~Zhu, ``DPM-Solver: a fast ODE solver for diffusion probabilistic model sampling in around 10 steps'', NeurIPS 2022, arXiv:\allowbreak 2206.00927: the abstract.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gi:samplers:1}
+Show that if $x_k \sim \mathcal{N}(\sqrt{\bar\alpha_k} x_0, (1 - \bar\alpha_k) I)$ and $x_{k'}$ is drawn from $q_\sigma(x_{k'} \mid x_k, x_0)$ of \cref{sec:gi:samplers:ddim}, then $x_{k'} \sim \mathcal{N}(\sqrt{\bar\alpha_{k'}} x_0, (1 - \bar\alpha_{k'}) I)$ for every allowed $s$. Why does that make the training loss of \cref{ch:gi:denoising-diffusion} the right one for every $\eta$?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:samplers:2}
+Starting from the \omterm{def:gi:the-sde-view:ode}{probability flow ODE} of the VP SDE, $\mathrm{d}x/\mathrm{d}t = -\frac12 \beta(t)\, x - \frac12 \beta(t)\, \nabla \log p_t$, with the \omterm{def:gi:score-matching:score}{score} $-\epsilon_\theta / \sqrt{1 - \bar\alpha}$, show that $y = x / \sqrt{\bar\alpha}$ obeys $\mathrm{d}y / \mathrm{d}\sigma = \epsilon_\theta$ with $\sigma = \sqrt{(1 - \bar\alpha)/\bar\alpha}$. Conclude that \omterm{def:gi:samplers:ddim}{DDIM} at $\eta = 0$ is Euler's method for this ODE.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:samplers:3}
+Show that at $\eta = 1$ and $k' = k - 1$ the variance $s^2$ of \omterm{def:gi:samplers:ddim}{DDIM} equals the posterior variance $\tilde\beta_k = \frac{1 - \bar\alpha_{k-1}}{1 - \bar\alpha_k} \beta_k$, and that the mean then equals the posterior mean of \cref{ch:gi:denoising-diffusion} with $\hat x_0$ for $x_0$. Why do the two samplers of \cref{lst:gi:samplers:same} differ by $7 \times 10^{-4}$ and not by 0?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:samplers:4}
+\texttt{exercises/heun\_variants.py} prints the six noise levels of the 11-call Heun grid and runs Heun throughout, Heun with one of its five steps made an Euler step, with the last two, and Euler alone. Which step breaks Heun? Compute the factor $(\sigma - \sigma')/(2\sigma')$ of \cref{sec:gi:samplers:heun} for each step of this grid and of the 21-call grid. Does the largest factor point to the step that breaks it, and if not, why?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:samplers:5}
+\texttt{exercises/eta\_calls.py} runs \omterm{def:gi:samplers:ddim}{DDIM} at $\eta = 0$ and $\eta = 1$ on the digits from 5 to 1\,000 calls. At which budgets does $\eta = 1$ win on the Frechet distance, and on the sure share? How many calls does $\eta = 0$ need to match $\eta = 1$ at 10 calls?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:samplers:6}
+\texttt{exercises/grid\_rho.py} runs Euler with 20 calls on the $\rho$ grid for $\rho$ from 1 to 20, and prints the \omterm{def:gi:samplers:discretisation}{discretisation error} against a 999-call Heun reference and the sample's \omterm{def:gi:score-matching:score}{score}. Which $\rho$ minimises the error? Why does $\rho = 1$ fail so badly, and why does the \omterm{def:gi:score-matching:score}{score} not follow the error between $\rho = 2$ and 20?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:samplers:7}
+\texttt{exercises/order.py} measures the \omterm{def:gi:samplers:discretisation}{discretisation error} of Euler and Heun on the $\rho$ grid from 21 to 401 calls against a 1\,999-call reference, and the order between successive budgets. Does Euler show order 1 and Heun order 2? Give two reasons why a second-order method measured this way can show orders between 1 and 2.5.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:samplers:8}
+\texttt{exercises/digit\_grids.py} runs Euler with 20 calls on the digits along \omterm{def:gi:samplers:ddim}{DDIM}'s grid, the $\rho$ grid and the jump to $\sigma = 2$ of \cref{brk:gi:samplers:lownoise}, and prints the classifier's class counts of 700 samples next to those of the training digits. Which grid gets the class weights wrong, and how wrong? Explain why its sure share is the highest of the three while its Frechet distance is the worst.
+\end{exercise}
+
+\section{Problem: A sampling budget}
+
+\begin{problem}[{Weekend problem --- A sampling budget}]\label{pb:gi:samplers:1}
+A product team will give a \omterm{def:gi:denoising-diffusion:forward}{diffusion model} a fixed number of network calls per image and asks which sampler to use. \texttt{exercises/budget.py} runs the four samplers of \cref{lst:gi:samplers:crossing} at 5, 11, 21, 51, 101 and 201 calls on the ring, scored by the \omterm{def:gi:stabilising-gans:sliced}{sliced Wasserstein distance}, and on the digits, scored by the Frechet distance.
+
+\medskip\noindent\textbf{Part I --- The references.}
+\begin{enumerate}
+\item From \cref{lst:gi:samplers:baseline,lst:gi:samplers:digitsrun}, what does each \omterm{def:gi:score-matching:score}{score} give for real data, and for the ancestral sampler at 1\,000 calls? Which of the two is the right target for a sampler of this model?
+\item The three \omterm{def:gi:samplers:deterministic}{deterministic samplers} converge to the same \omterm{def:gi:score-matching:score}{score} as the calls grow. Why, and what is that value on each problem?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The budgets.}
+\begin{enumerate}[resume]
+\item Take as the target a ring distance below 0.31 and a Frechet distance below 27. Give, for each sampler, the fewest calls among those run that meet each target.
+\item Where do the rankings of the \omterm{def:gi:samplers:deterministic}{deterministic samplers} cross on each problem? Is the stochastic sampler ever overtaken?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- The result.}
+\begin{enumerate}[resume]
+\item Heun at 5 calls \omterm{def:gi:score-matching:score}{scores} about 120 on the ring and $6 \times 10^6$ on the digits. Use \cref{sec:gi:samplers:heun} to say why, and what a test of a sampler should check before any \omterm{def:gi:score-matching:score}{score}.
+\item State the result in two sentences: the fewest calls each sampler needs for the stated quality on these two models, and the budget at which the ranking changes; then say what would have to be measured again on a different model.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, inference}]\label{iq:gi:samplers:1}
+Why can \omterm{def:gi:samplers:ddim}{DDIM} sample a model trained with the DDPM loss without retraining?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:gi:samplers:2}
+What does $\eta$ control in \omterm{def:gi:samplers:ddim}{DDIM}, and what do you gain and lose at each end?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, inference}]\label{iq:gi:samplers:3}
+Why use \omterm{def:gi:samplers:heun}{Heun's method} rather than Euler's for a diffusion ODE, and when can Heun be worse at the same number of network calls?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gi:samplers:4}
+How would you choose where to put 20 sampling steps between the top noise level and zero?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, evals}]\label{iq:gi:samplers:5}
+You halve the number of sampling steps and the FID gets better. How can that happen, and what do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, inference}]\label{iq:gi:samplers:6}
+Two samplers are compared at 10 network calls and the ranking is reversed at 100. Explain how, and design the comparison you would run before choosing one for production.
+\end{interviewq}

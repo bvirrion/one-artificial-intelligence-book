@@ -1,0 +1,333 @@
+\chapter{Vision-Language-Action Models}\label{ch:vrs:vision-language-action-models}
+
+One small transformer reads a $32 \times 32$ picture of an arm over a table with four coloured blocks, the arm's own state and an instruction such as ``push the red block left'', and writes the arm's next action as three tokens. It is trained on demonstrations of 12 of the 16 colour-and-direction pairs. Trained on those demonstrations alone, from random weights, it never moves a block. Trained first to answer ``where is the red block'' about pictures of the same table, a toy stand-in for the vision-language pretraining real systems inherit, and then on the same demonstrations, it carries out 62\,\% of the instructions it was trained on in new scenes, and 64\,\% of the four pairs it never saw. This chapter builds that model one piece at a time, the action tokens, the sequence of image and word tokens, the two stages of training, and then asks what it has learnt: whether it reads the instruction, whether it combines words it has only seen apart, what too few or too many bins cost, whether a diffusion head does better than tokens, and whether one model can drive two different arms. Every arm in it is a simulated one.
+
+\section{One model for many tasks}\label{sec:vrs:vision-language-action-models:many}
+
+The policies of \cref{ch:vrs:visuomotor-and-diffusion-policies} each did one task: a picture went in and a hand velocity came out. A robot that is told what to do needs the task as an input too, and the most general way to give it one is in words.
+
+\begin{definition}[Language-conditioned policy]\label{def:vrs:vision-language-action-models:language-conditioned-policy}
+A \emph{language-conditioned policy}\index{language-conditioned policy} is a policy whose input includes an instruction in natural language, $\pi(a \mid o, \ell)$, so that one policy carries out every task the instructions can name, the task being chosen at run time by the words $\ell$ rather than by which policy is loaded.
+\end{definition}
+
+\begin{definition}[Vision-language-action model]\label{def:vrs:vision-language-action-models:vla}
+A \emph{vision-language-action model}\index{vision-language-action model}, or VLA, is a \omterm{def:vrs:vision-language-action-models:language-conditioned-policy}{language-conditioned policy} built as one transformer over tokens of the camera's pictures, of the instruction and of the robot's actions, usually starting from a vision-language model that was pretrained on pictures and text, and fine-tuned on robot demonstrations to write actions as it would write text.
+\end{definition}
+
+The vision-language model it starts from is the one of Book~13's chapter~22: a vision encoder turns a picture into image tokens, and a language model reads them with the text. The VLA keeps that reading and adds an output: the next action. The chapter's version is small enough to train here, and it has no web pretraining; what it has instead is said in \cref{sec:vrs:vision-language-action-models:train}.
+
+The task is a table seen from above, with four blocks of four colours, red, green, blue and yellow, placed at random at least 17\,cm apart, and an arm over it, the two-link arm of \cref{ch:vrs:robot-kinematics-and-dynamics}, 0.6 and 0.5\,m long. The instruction is ``push the \emph{colour} block \emph{direction}'', with four directions, left, right, up and down: 16 instructions. An action is a hand velocity, at most 0.3\,m/s along each axis, and a height, up or down; a hand that is down pushes any block it touches, one that is up passes over them. The episode lasts 50 decisions of 0.1\,s, and it succeeds if the named block has moved at least 8\,cm the named way and no other block more than 2\,cm.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/pushworld.py}{72}{88}{From \texttt{pushworld.py}: one decision. The arm's controller turns the hand velocity into joint speeds through the Jacobian's pseudo-inverse of \cref{ch:vrs:robot-kinematics-and-dynamics}; a hand that is down pushes any block it touches out of its way and counts how far it has pushed.}\label{lst:vrs:vision-language-action-models:move}
+
+The demonstrations come from a scripted demonstrator, which knows where every block is: it goes up to a point behind the named block, lowers the hand within 3\,cm of it, pushes 14\,cm at 15\,cm/s while steering onto the block's centre line, and lifts the hand.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/pushworld.py}{118}{141}{From \texttt{pushworld.py}: the scripted demonstrator, and what it records at each decision: the picture, the arm's state and the action.}\label{lst:vrs:vision-language-action-models:demonstrate}
+
+The state the model is given is what an arm knows of itself: its joint angles, as cosines and sines, the hand's place, which follows from the angles, whether the hand is down, and how far it has pushed so far. The last one is a counter the model could not otherwise know: the model has no memory of earlier decisions, and the end of a push is not visible in a picture.
+
+Four of the 16 pairs are never demonstrated: red left, green right, blue up and yellow down. They form a Latin square, so every colour and every direction is still demonstrated three times; the held-out pairs test whether the model combines a colour and a direction it has only seen apart.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s01_demos.py}{1}{17}{A new file: 10\,000 demonstrations of the 12 seen pairs, the $k$-th of pair $k \bmod 12$, generated once and cached; ten decisions drawn at random from each.}\label{lst:vrs:vision-language-action-models:s01}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s01_demos.txt}{Every demonstration succeeds; the instruction is five word numbers; the hand is down in a fifth of the decisions and still in 60\,\%.}
+
+The demonstrator never fails: it knows where every block is. Each instruction is five numbers into a vocabulary of 11 words. Of the 100\,000 decisions kept, the hand is down, pushing, in a fifth, and still in 60\,\%: a push is over well before the 50 decisions of an episode end, and after it the demonstrator waits. A model that only ever kept still would match 60\,\% of the demonstrations' velocities; a low loss alone says little.
+
+\section{Actions as tokens}\label{sec:vrs:vision-language-action-models:tokens}
+
+A language model ends in a softmax over a vocabulary. To write an action the way it writes a word, each number of the action must become one of a fixed set of tokens.
+
+\begin{definition}[Action tokenisation]\label{def:vrs:vision-language-action-models:action-tokenisation}
+\emph{Action tokenisation}\index{action tokenisation} turns each continuous dimension of a robot's action into one of $B$ discrete tokens, here by cutting its range into $B$ equal bins and keeping the bin it falls in, so that a policy can predict actions with a softmax and a cross-entropy loss, as a language model predicts words; the action is read back as the centre of each predicted bin.
+\end{definition}
+
+Over a range $[-R, R]$ cut into $B$ equal bins, each bin is $2R/B$ wide and the centre of a bin is at most half that from any value in it:
+\[
+\lvert a - \hat a \rvert \le \frac{R}{B}.
+\]
+This is the chapter's binning error rule: the worst error of an action that went through the tokens is the range over twice the number of bins. Our range is 0.3\,m/s each way; with 64 bins the worst error is $0.3 / 64 = 0.47$\,cm/s, and in a decision of 0.1\,s the hand ends at most 0.47\,mm from where a continuous action would have put it. The height takes only two values, $-1$ and $+1$, and goes through the same bins.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/vla.py}{40}{48}{From \texttt{vla.py}: a number between $-1$ and $1$ to its bin, and back.}\label{lst:vrs:vision-language-action-models:tokenise}
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s02_tokens.py}{1}{21}{A new file: the demonstrations' actions through 64 bins, the error of the binned velocities, and 200 demonstrations replayed with their actions read back from the bins.}\label{lst:vrs:vision-language-action-models:s02}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s02_tokens.txt}{The binned velocities are at most 0.469\,cm/s off, and every replayed demonstration still succeeds.}
+
+The worst error is the rule's $0.3/64$\,m/s, and all 200 demonstrations replayed through the bins succeed: at 64 bins the tokens cost the task nothing. Whatever a trained model gets wrong, the tokens are not the cause. The example action shows the coding: $-0.979$ falls in the first bin, 0, and $-0.204$ in bin 25, whose centre is $-0.203$.
+
+\section{Images and instructions as tokens}\label{sec:vrs:vision-language-action-models:sequence}
+
+The model's input is one sequence. The picture is cut into 16 patches of $8 \times 8$ pixels, and each patch, 192 numbers, is mapped to a token by one linear layer, the patch embedding of Book~12's chapter~20; a second linear map of the patch's centre is added, so that every patch says where it is. The five words of the instruction are looked up in a table of word embeddings. The arm's state is one more token, with an embedding of which arm it is, used in \cref{sec:vrs:vision-language-action-models:embodiment}. Three query tokens close the sequence, one for each axis of the action: their outputs, after three transformer blocks of Book~3's chapter~20 built on the attention of \texttt{lab/attention.py}, are the model's answer, each mapped by one linear layer to 64 logits.
+
+One more piece comes from RT-1, the robotics transformer of Brohan and co-authors, which conditions its picture encoder on the instruction with FiLM layers: each patch token is scaled and shifted by amounts computed from the words, so that the patches can carry what the instruction asks for before any attention is paid. RT-1's FiLM layers are initialised to do nothing, so that they do not disturb a pretrained encoder; ours are too.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/vla.py}{144}{158}{From \texttt{vla.py}: the sequence. Patches, words, the state and the queries are joined into 25 tokens; the outputs at the three queries are returned.}\label{lst:vrs:vision-language-action-models:features}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}[font=\scriptsize,tok/.style={draw,minimum width=0.36cm,minimum height=0.55cm,inner sep=0pt},>=stealth]
+\foreach \i in {0,...,15} {\node[tok,fill=gray!15] (p\i) at (\i*0.4,0) {};}
+\foreach \w [count=\j from 0] in {push,the,red,block,left} {\node[tok,fill=omDef!15,minimum width=0.82cm] (w\j) at (6.8+\j*0.88,0) {\w};}
+\node[tok,fill=omThm!15,minimum width=0.7cm] (s) at (11.3,0) {state};
+\foreach \q [count=\k from 0] in {x,y,h} {\node[tok,fill=orange!25] (q\k) at (12.05+\k*0.45,0) {$q_\q$};}
+\draw[decorate,decoration={brace,amplitude=4pt,mirror}] (-0.2,-0.4) -- (6.2,-0.4) node[midway,below=4pt] {16 patches of $8 \times 8 \times 3$ pixels};
+\draw[decorate,decoration={brace,amplitude=4pt,mirror}] (6.35,-0.4) -- (10.8,-0.4) node[midway,below=4pt] {5 words};
+\draw[decorate,decoration={brace,amplitude=4pt,mirror}] (11.8,-0.4) -- (13.2,-0.4) node[midway,below=4pt,align=center] {3 queries};
+\node[draw,rounded corners=2pt,fill=gray!8,minimum width=13.5cm,minimum height=0.7cm] (tf) at (6.5,1.25) {transformer: 3 blocks of attention over all 25 tokens};
+\foreach \i in {0,5,10,15} {\draw[->] (p\i.north) -- (p\i.north |- tf.south);}
+\foreach \j in {0,...,4} {\draw[->] (w\j.north) -- (w\j.north |- tf.south);}
+\draw[->] (s.north) -- (s.north |- tf.south);
+\foreach \k in {0,1,2} {\draw[->] (q\k.north) -- (q\k.north |- tf.south);
+  \node[tok,fill=orange!25,minimum width=0.42cm] (a\k) at (12.05+\k*0.45,2.55) {$t_{\k}$};
+  \draw[->] (q\k.north |- tf.north) -- (a\k.south);}
+\node[align=left,anchor=west] at (0,2.55) {each query's output: 64 logits over the bins of one axis, $x$ and $y$ velocity and height};
+\end{tikzpicture}\par
+\omcaption{The model's sequence for one decision: 16 patch tokens of the picture, scaled and shifted by the instruction, the five word tokens, one state token and three query tokens. After three transformer blocks, each query's output becomes 64 logits over the bins of one axis of the action. Schematic.}\label{fig:vrs:vision-language-action-models:sequence}
+\end{omfigure}
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s03_sequence.py}{1}{17}{A new file: one picture through the patching, and the model's sequence and size.}\label{lst:vrs:vision-language-action-models:s03}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s03_sequence.txt}{The sequence is 25 tokens of width 96; the model has 384\,737 parameters.}
+
+Sixteen patches, five words, one state and three queries make 25 tokens; the three queries' outputs each give 64 logits. The model has 384\,737 parameters, about one eighteen-thousandth of OpenVLA's 7 billion.
+
+\section{Training on demonstrations}\label{sec:vrs:vision-language-action-models:train}
+
+Training is behavioural cloning, Book~4's chapter~14: the cross-entropy between the model's logits and the demonstrator's tokens, averaged over the three axes, by Adam with weight decay, for 6\,000 steps of 64 decisions, about 4 passes over the 100\,000 decisions. It takes about 7 minutes on one core and is cached. The test is 20 new scenes of each pair, from seeds no demonstration uses, run in closed loop: each action the model chooses moves the arm, and the next picture shows the result.
+
+\begin{failure}{nolearn}{A transformer from scratch that never moves a block}
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s04_scratch.py}{1}{12}{A new file: the model trained from random weights on the demonstrations (cached), and its success on 20 new scenes of each seen pair.}\label{lst:vrs:vision-language-action-models:s04}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s04_scratch.txt}{From random weights the loss ends at 0.714, and no block moves in any of the 240 scenes.}
+The loss falls, from $\ln 64 = 4.16$ for a uniform guess to 0.714, and yet in none of the 240 scenes does any block move 2\,cm. A loss of 0.714 is mostly what can be learnt without finding the named block: 60\,\% of the decisions are still, and the height is easy to read from the state. The demonstrations say only which way the hand went; to learn from them that it went towards the red block, the model must find the red block in the picture from that signal alone, and with 100\,000 decisions it does not.
+\end{failure}
+
+Real VLAs do not start from random weights. RT-2, of Brohan and co-authors, starts from vision-language models trained on pictures and text from the web and is trained on robot trajectories and web vision-language tasks together, ``co-fine-tuning''; OpenVLA starts from a 7-billion-parameter vision-language model. What a vision-language model knows that a policy needs first is where things are and what they are called. The toy version of that inheritance is a first stage of training on questions about the same table, ``where is the red block'', answered by regression from the first two queries' outputs: 20\,000 pictures with the hand moved at random, two new words, ``where'' and ``is'', and 3\,000 steps. No action is involved.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/vla.py}{185}{200}{From \texttt{vla.py}: the questions of the first stage, each with the block's place as its answer.}\label{lst:vrs:vision-language-action-models:questions}
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/vla.py}{259}{262}{From \texttt{vla.py}: the second stage starts from the first stage's weights, all but the action head.}\label{lst:vrs:vision-language-action-models:start}
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s05_pretrain.py}{1}{17}{A new file: the question stage (cached), the same training on the demonstrations from its weights (cached), the same test, and the scripted demonstrator on the same scenes.}\label{lst:vrs:vision-language-action-models:s05}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s05_pretrain.txt}{After the question stage, the same fine-tuning succeeds in 62\,\% of the new scenes of the seen pairs; the demonstrator succeeds in all of them.}
+
+The first stage puts its answers 1.7\,cm from the named block on average, less than one pixel, which covers 2.2\,cm of the table. Fine-tuned from those weights, on the same demonstrations, for the same 6\,000 steps, the model succeeds in 62\,\% of 240 new scenes, where the demonstrator succeeds in all. The only difference from \cref{lst:vrs:vision-language-action-models:s04} is the first stage: the model that already knows where each named block is learns to push it, and the model that had to learn both from the actions alone learnt neither. The gap of 38 points to the demonstrator is the model's, not the tokens': \cref{exo:vrs:vision-language-action-models:4} sorts its failures.
+
+\section{What generalises}\label{sec:vrs:vision-language-action-models:generalise}
+
+\begin{definition}[Compositional generalisation (of a policy)]\label{def:vrs:vision-language-action-models:compositional}
+A policy shows \emph{compositional generalisation}\index{compositional generalisation (of a policy)} when it carries out instructions that combine parts it has only been trained on separately, here a colour and a direction never demonstrated together, as well as the instructions it was trained on; it is measured on a compositional split, Book~3's chapter~22, whose test pairs are absent from training while each of their parts is present.
+\end{definition}
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s06_held_out.py}{1}{26}{A new file: the model on 20 new scenes of each of the four held-out pairs, and what went wrong in each failure.}\label{lst:vrs:vision-language-action-models:s06}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s06_held_out.txt}{On the four held-out pairs the model succeeds in 64\,\% of 80 scenes; no failure moved another block most.}
+
+On the four pairs no demonstration contained, the model succeeds about as often as on the seen ones: 64\,\% of 80 scenes, from 45\,\% for blue up to 80\,\% for green right. Of its 29 failures, 10 moved no block, 13 moved the named block the named way, too little or with a neighbour, and 6 moved the named block another way; in none did another block move most. The colour is never what fails: the model finds the named block for colours it has never pushed that way. On this split, what the model learnt of each colour and each direction combines. Eighty scenes are few, and \cref{exo:vrs:vision-language-action-models:5} puts intervals on both rates: they cannot tell 64\,\% from 62\,\%, nor rule out a held-out rate several points lower. A Latin square is also the easiest split there is, since each held-out colour has been pushed in three other directions; \cref{exo:vrs:vision-language-action-models:3} designs a harder one.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=7cm,height=7cm,axis equal image,xmin=-0.5,xmax=3.5,ymin=-0.5,ymax=3.5,y dir=reverse,
+  xtick={0,1,2,3},xticklabels={left,right,up,down},ytick={0,1,2,3},yticklabels={red,green,blue,yellow},
+  xlabel={direction},ylabel={colour},tick label style={font=\scriptsize},label style={font=\small},
+  colorbar,colormap={greys}{gray(0cm)=(0.97);gray(1cm)=(0.45)},point meta min=0,point meta max=1,
+  colorbar style={ylabel={success},ylabel style={font=\small},tick label style={font=\scriptsize},width=0.3cm},
+  table/col sep=comma]
+\addplot[matrix plot*,mesh/cols=4,point meta=explicit,nodes near coords,nodes near coords style={font=\scriptsize,anchor=center},
+  every node near coord/.append style={/pgf/number format/.cd,fixed,fixed zerofill,precision=2}] table[x=col,y=row,meta=success]{figdata/vision-robotics-science/19-vision-language-action-models/pairs.csv};
+\foreach \k in {0,1,2,3} {\edef\tmp{\noexpand\draw[omDef,very thick] (axis cs:\k-0.47,\k-0.47) rectangle (axis cs:\k+0.47,\k+0.47);}\tmp}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Success of the fine-tuned model on 20 new scenes of each of the 16 pairs; the outlined diagonal is the four pairs no demonstration showed. The seen pairs range from 0.30, yellow left, to 0.80; the held-out ones, from 0.45 to 0.80, lie inside that range. Data: \texttt{fig\_vla.py} (\texttt{pairs.csv}).}\label{fig:vrs:vision-language-action-models:pairs}
+\end{omfigure}
+
+Does the model read the instruction at all? The ablation removes it: the same two stages, with every word of every demonstration and test replaced by one blank token.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s07_no_words.py}{1}{12}{A new file: the model fine-tuned and tested without the instruction (cached), how often the block that moved most was the instructed one, and how often none moved.}\label{lst:vrs:vision-language-action-models:s07}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s07_no_words.txt}{Without the instruction, no scene succeeds, and no block moves 2\,cm in any of them.}
+
+Without the words the model moves no block in any of the 240 scenes. Nothing in the picture or the state says which block to push; from the same picture the demonstrations go to any of the four, and the model, given no way to tell them apart, does not settle on one: it does not even fall back on the nearest block. Every success of \cref{lst:vrs:vision-language-action-models:s05} comes from reading the instruction. The next failure gives the scene a way to say which block without the words.
+
+\begin{failure}{wrong}{Demonstrations that all start near the block}
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s11_near.py}{1}{13}{A new file: demonstrations whose hand always starts within 20\,cm of the instructed block (cached), the model fine-tuned on them (cached), and its success on such starts and on starts anywhere; and how often the block nearest the start was the one that moved most.}\label{lst:vrs:vision-language-action-models:s11}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s11_near.txt}{Trained on starts near the named block, the model succeeds in 38\,\% of such starts and 35\,\% of starts anywhere; on starts anywhere, the block nearest the start moved most in 24\,\% of the scenes.}
+The shortcut was there to take. With every start within 20\,cm of the named block, the named block is the nearest one in most demonstrations, and on such starts the nearest block moved most in 62\,\% of the scenes. On starts anywhere it moved most in 24\,\%, about the one in four of chance: the model did not learn to push the nearest block, and still reads the instruction. The cost of the narrow demonstrations is elsewhere: 38\,\% on the very starts they came from and 35\,\% on starts anywhere, against 62\,\% for the model trained on starts anywhere. Starting near the block, a demonstration leaves out most of the approach, so the model sees fewer of the places its own small errors lead it to, and closed loop it has to recover from them. A shortcut is one way narrow demonstrations fail; here they failed by being narrow.
+\end{failure}
+
+\section{Bins, diffusion and a second arm}\label{sec:vrs:vision-language-action-models:embodiment}
+
+The number of bins trades precision against learning: more bins make the worst error smaller, and give each bin fewer examples and the softmax more classes to tell apart.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s08_bins.py}{1}{20}{A new file: 8, 64 and 256 bins per axis; 100 demonstrations replayed through each, and the model fine-tuned with each (cached).}\label{lst:vrs:vision-language-action-models:s08}
+
+\begin{failure}{wrong}{A replay test that ranks the bin counts backwards}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s08_bins.txt}{Replayed through 8 bins, 29\,\% of the demonstrations succeed, against 100\,\% through 64 or 256; trained with 8 bins, the model succeeds in 69\,\% of the scenes, against 62\,\% with 64 and 37\,\% with 256.}
+The replay test of \cref{lst:vrs:vision-language-action-models:s02} says 8 bins are too few: only 29\,\% of the demonstrations survive them. The trained models say the opposite: 8 bins do as well as 64, 69\,\% against 62\,\%, a difference within the noise of 240 scenes, and 256 bins do worst, 37\,\%. The replay is open loop. Each decision's binning error, up to 3.75\,mm at 8 bins, stays in the hand's path, the next recorded action does not know about it, and fifty such errors add up: the hand comes down at the recorded decision wherever the drift has put it. A trained policy runs closed loop: each decision is taken from the picture and state the last one produced, so an error is seen and corrected at the next decision and never accumulates. What the bins cost a policy is learning. With 8 bins each class of an axis has on average 12\,500 of the 100\,000 decisions; with 256, about 390, and the softmax must learn from the data alone that neighbouring bins are nearly the same action. The final losses, 0.105, 0.401 and 0.705, are cross-entropies over 8, 64 and 256 classes and cannot be compared with one another. The binning error rule bounds what one decision can lose; whether those losses add up depends on whether the policy sees their result, and a replay is the one test in which it does not.
+\end{failure}
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=8.5cm,height=5cm,ybar,bar width=14pt,ymin=0,ymax=1.15,ytick={0,0.5,1},ylabel={success},
+  xlabel={bins per axis},xtick={1,2,3},xticklabels={8,64,256},xmin=0.5,xmax=3.5,
+  tick label style={font=\scriptsize},label style={font=\small},nodes near coords,nodes near coords style={font=\tiny},
+  every node near coord/.append style={/pgf/number format/.cd,fixed,fixed zerofill,precision=2},
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south},legend columns=2,table/col sep=comma]
+\addplot[fill=gray!50,draw=gray] table[x=position,y=replayed]{figdata/vision-robotics-science/19-vision-language-action-models/bins.csv};
+\addlegendentry{demonstrations replayed, open loop}
+\addplot[fill=omDef!60,draw=omDef] table[x=position,y=success]{figdata/vision-robotics-science/19-vision-language-action-models/bins.csv};
+\addlegendentry{trained model, closed loop}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Success against the number of bins per axis, on the seen pairs: 100 demonstrations replayed through the bins, and the model fine-tuned with them on 240 new scenes. Open loop, 8 bins lose most of the demonstrations; closed loop, the model with 8 bins does best, and the one with 256 worst. Data: \texttt{fig\_vla.py} (\texttt{bins.csv}).}\label{fig:vrs:vision-language-action-models:bins}
+\end{omfigure}
+
+Tokens are one way to give a transformer continuous outputs. The other is the diffusion head of \cref{ch:vrs:visuomotor-and-diffusion-policies}, conditioned on the queries' outputs: $\pi_0$, of Black and co-authors, puts a flow-matching head of the same family on a pretrained vision-language model.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s09_diffusion.py}{1}{11}{A new file: the same two stages with a diffusion head of 50 noise levels on the three queries' outputs (cached), against the 64 tokens, on the seen and the held-out pairs.}\label{lst:vrs:vision-language-action-models:s09}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s09_diffusion.txt}{The diffusion head succeeds in 36\,\% of the scenes, seen and held out, against 62 and 64\,\% for the tokens, with three times the parameters.}
+
+On this task the tokens win: 62 and 64\,\% against 36\,\% on both, for a model of 1.19 million parameters against 0.38, the head alone being two thirds of it, and with 50 passes of the head for every action instead of one. The diffusion head's strength in \cref{ch:vrs:visuomotor-and-diffusion-policies} was actions with several modes, which a softmax over bins also represents; its other strength, continuous precision, is what \cref{lst:vrs:vision-language-action-models:s08} found this task barely needs closed loop. The comparison is narrow: one schedule, one width, the same 6\,000 steps as the tokens, nothing tuned. $\pi_0$ puts its flow-matching head on a far larger model, trained on far more data, and what this table says about that scale is nothing.
+
+\begin{definition}[Embodiment]\label{def:vrs:vision-language-action-models:embodiment}
+The \emph{embodiment}\index{embodiment} of a robot policy is the body it acts through: the robot's links, joints, sensors and controller, which decide what its pictures look like, what its state contains and what an action does.
+\end{definition}
+
+\begin{definition}[Cross-embodiment training]\label{def:vrs:vision-language-action-models:cross-embodiment}
+\emph{Cross-embodiment training}\index{cross-embodiment training} trains one policy on demonstrations from several \omterm{def:vrs:vision-language-action-models:embodiment}{embodiments}, with an action space they share or map to, so that each robot's data can help the others and one model serves them all.
+\end{definition}
+
+The second \omterm{def:vrs:vision-language-action-models:embodiment}{embodiment} is a three-link arm, 0.45, 0.35 and 0.3\,m long, on the same table, with the same action, a hand velocity and a height: its controller turns the velocity into three joint speeds instead of two. Its pictures differ, three links instead of two, and so does its state, six angle numbers instead of four, padded to the same length, with a token embedding that says which arm it is. Shared actions in the hand's frame are also what the large \omterm{def:vrs:vision-language-action-models:embodiment}{cross-embodiment} collections use to pool robots.
+
+\omcode{code/vision-robotics-science/19-vision-language-action-models/steps/s10_two_arms.py}{1}{12}{A new file: one model fine-tuned on both arms' demonstrations, 10\,000 each (cached), against one model for each arm, on the seen and held-out pairs of each arm.}\label{lst:vrs:vision-language-action-models:s10}
+\omoutput{code/vision-robotics-science/19-vision-language-action-models/outputs/s10_two_arms.txt}{Each arm's own model: 62 and 64\,\% for the two-link arm, 47 and 61\,\% for the three-link arm; the shared model: 55 and 62\,\%, 47 and 51\,\%.}
+
+One model for both arms does no better than one for each. On the two-link arm it loses 7 points on the seen pairs, 55 against 62\,\%, and 2 on the held-out ones; on the three-link arm it ties on the seen pairs, 47\,\%, and loses 10 points on the held-out ones, 51 against 61\,\%. The largest of these gaps, on 80 scenes, is under two standard errors; what the table shows is the absence of a gain, not a clear loss. The three-link arm is harder on its own, 47\,\% on the seen pairs against 62\,\%: its pictures show one more link, and the question stage saw only the two-link arm. The comparison is at a fixed budget: the shared model takes the same 6\,000 steps as each single model, so each arm gets about half the updates, from twice the data. Pooling pays when one robot's data are scarce and another's teach it what it lacks; here each arm has 10\,000 demonstrations of its own, and the other arm's only compete with them for updates.
+
+\begin{omfigure}
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.2cm,ybar=2pt,bar width=12pt,ymin=0,ymax=1.1,ytick={0,0.5,1},ylabel={success},
+  xtick={1,2},xticklabels={two-link arm,three-link arm},xmin=0.4,xmax=2.6,
+  tick label style={font=\scriptsize},label style={font=\small},nodes near coords,
+  nodes near coords style={font=\tiny,rotate=90,anchor=west},
+  every node near coord/.append style={/pgf/number format/.cd,fixed,fixed zerofill,precision=2},
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south},legend columns=2,table/col sep=comma]
+\addplot[fill=gray!35,draw=gray] table[x=position,y=own_seen]{figdata/vision-robotics-science/19-vision-language-action-models/arms.csv};
+\addlegendentry{own model, seen}
+\addplot[fill=gray!70,draw=gray] table[x=position,y=own_held]{figdata/vision-robotics-science/19-vision-language-action-models/arms.csv};
+\addlegendentry{own model, held out}
+\addplot[fill=omDef!35,draw=omDef] table[x=position,y=shared_seen]{figdata/vision-robotics-science/19-vision-language-action-models/arms.csv};
+\addlegendentry{shared model, seen}
+\addplot[fill=omDef!75,draw=omDef] table[x=position,y=shared_held]{figdata/vision-robotics-science/19-vision-language-action-models/arms.csv};
+\addlegendentry{shared model, held out}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Success of each arm's own model and of the model shared by both, on the seen and the held-out pairs of each arm. The shared model, trained for the same number of steps, gains nothing on either arm. Data: \texttt{fig\_vla.py} (\texttt{arms.csv}).}\label{fig:vrs:vision-language-action-models:arms}
+\end{omfigure}
+
+\section{Foundation models for robots: what is reported}\label{sec:vrs:vision-language-action-models:reported}
+
+Our model has 0.38 million parameters, a single synthetic table, one demonstrator and a pretraining stage of 20\,000 questions about that table. The systems it imitates differ from it in every number, and their claims are about generalisation that this chapter cannot test: to objects, words and scenes from the web.
+
+\begin{dated}{2026-11}{Robot foundation models}\label{dat:vrs:vla:reported}
+RT-1 (Brohan and co-authors, 2022) has 35 million parameters, 16 million in the encoder that turns pictures into tokens and 19 million in its transformer, and was trained on over 130\,000 demonstrations of over 700 instructions, collected with 13 robots over 17 months; a FiLM-conditioned EfficientNet reads the pictures, and each action dimension is cut into bins. RT-2 (2023) expressed actions ``as text tokens'', 256 uniform bins per dimension, and co-fine-tuned vision-language models on robot trajectories and web vision-language tasks. The Open \omterm{def:vrs:vision-language-action-models:embodiment}{X-Embodiment} collaboration (2023) pooled data ``from 22 different robots'', collected by 21 institutions, covering ``527 skills (160266 tasks)'', and trained RT-X models on it. OpenVLA (Kim and co-authors, 2024) is a 7-billion-parameter model trained on 970\,000 robot episodes from Open \omterm{def:vrs:vision-language-action-models:embodiment}{X-Embodiment}, with 256 bins per dimension set between the 1st and 99th percentiles of the training actions. $\pi_0$ (Black and co-authors, 2024) built ``a novel flow matching architecture'' on a pretrained vision-language model. The field moves fast; read the current literature for what is used now.
+\end{dated}
+
+The next chapter gives a model of the world to the policy instead, and lets it plan inside it.
+
+\begin{paperfile}{Brohan and co-authors 2023, ``RT-2: Vision-Language-Action Models Transfer Web Knowledge to Robotic Control''}\label{pap:vrs:vision-language-action-models:rt2}
+\sfield{The problem} Robot data are scarce, and a policy trained only on them knows only the objects and words its demonstrations contain.
+\sfield{The key idea} Start from a vision-language model trained on the web and teach it to write actions as text: ``express the actions as text tokens and incorporate them directly into the training set of the model''.
+\sfield{The derivation} The end effector's displacement and rotation, ``discretized into 256 bins uniformly'', with a gripper and a termination command, written as 8 integers; for one base model the integers are its own number tokens, for another ``the 256 least frequently used tokens'' are overwritten. The model is co-fine-tuned on robot trajectories and on web vision-language tasks together.
+\sfield{What actually mattered} The pretrained knowledge transferred: the robot could follow instructions about objects and concepts that its demonstrations never contained.
+\sfield{What superseded it} Open models of the same shape trained on pooled data from many robots, OpenVLA among them, and continuous action heads, flow matching in $\pi_0$.
+\sfield{A small reproduction} \Cref{lst:vrs:vision-language-action-models:s02,lst:vrs:vision-language-action-models:s05}: actions as tokens in a 0.38-million-parameter transformer, with a pretraining stage of 20\,000 questions about the same table instead of the web. No web knowledge is reproduced.
+\end{paperfile}
+
+\begin{paperfile}{Kim and co-authors 2024, ``OpenVLA: An Open-Source Vision-Language-Action Model''}\label{pap:vrs:vision-language-action-models:openvla}
+\sfield{The problem} The strongest VLAs were closed, and fine-tuning one for a new robot was out of reach.
+\sfield{The key idea} An open 7-billion-parameter VLA, built on a pretrained vision-language model and trained on 970\,000 robot episodes from the Open \omterm{def:vrs:vision-language-action-models:embodiment}{X-Embodiment} collection.
+\sfield{The derivation} Each action dimension cut separately ``into one of 256 bins'', the bins spanning ``the interval between the 1st and 99th quantile of the actions in the training data'', and written as ``the 256 least used tokens'' of the language model's vocabulary.
+\sfield{What actually mattered} An open model, data and code that others could fine-tune for their own robots.
+\sfield{What superseded it} Continuous action heads and larger pooled collections; the field moves fast.
+\sfield{A small reproduction} \Cref{lst:vrs:vision-language-action-models:s08,lst:vrs:vision-language-action-models:s10}: the bin count, and one model for two arms through a shared action in the hand's frame. Uniform bins over a known range, not quantile bins; two simulated arms, not 22 robots.
+\end{paperfile}
+
+\begin{omsources}
+\item A.~Brohan and co-authors, ``RT-1: Robotics Transformer for Real-World Control at Scale'', arXiv:2212.06817, 2022, \url{https://arxiv.org/abs/2212.06817}.
+\item A.~Brohan and co-authors, ``RT-2: Vision-Language-Action Models Transfer Web Knowledge to Robotic Control'', arXiv:2307.15818, 2023, \url{https://arxiv.org/abs/2307.15818}.
+\item Open X-Embodiment Collaboration, ``Open X-Embodiment: Robotic Learning Datasets and RT-X Models'', arXiv:2310.08864, 2023, \url{https://arxiv.org/abs/2310.08864}.
+\item M.~J.~Kim and co-authors, ``OpenVLA: An Open-Source Vision-Language-Action Model'', arXiv:2406.09246, 2024, \url{https://arxiv.org/abs/2406.09246}.
+\item K.~Black and co-authors, ``$\pi_0$: A Vision-Language-Action Flow Model for General Robot Control'', arXiv:2410.24164, 2024, \url{https://arxiv.org/abs/2410.24164}.
+\item Vision-language models and image tokens: Book~13, chapter~22. Patch embedding: Book~12, chapter~20. Attention and transformers: Book~3, chapters~19 and~20; compositional splits: Book~3, chapter~22. Behavioural cloning: Book~4, chapter~14. The arm: \cref{ch:vrs:robot-kinematics-and-dynamics}; diffusion policies: \cref{ch:vrs:visuomotor-and-diffusion-policies}.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:vrs:vision-language-action-models:1}
+With the range $\pm 0.3$\,m/s of each axis, compute the worst error of a binned velocity for 8, 64 and 256 bins, and how far, at most, it moves the hand in one decision of 0.1\,s. Compare each with the two tolerances of the task: the demonstrator lowers the hand within 3\,cm of its target point, and success asks for 8\,cm of push with no other block moved 2\,cm.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:vision-language-action-models:2}
+Count the tokens the model reads and writes at each decision, and at 10 decisions a second. RT-2 writes 8 integer tokens per action, one at a time, as a language model writes; ours writes its three at once, one per query. What does writing them one at a time allow that ours cannot represent, and what does it cost at a fixed action rate?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:vrs:vision-language-action-models:3}
+Show that the four held-out pairs leave every colour and every direction in exactly three of the twelve demonstrated pairs. Design a harder split, in which one direction is never demonstrated with two of the colours, and say what a success on it would show that \cref{lst:vrs:vision-language-action-models:s06} does not.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:vision-language-action-models:4}
+Sort the fine-tuned model's failures on the seen pairs by what went wrong (\texttt{phases.py}): no block moved, the named block pushed too little, another block pushed. What does the commonest kind say about which part of the task the model has not learnt?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:vision-language-action-models:5}
+Give 95\,\% intervals for the success on the seen pairs, out of 240 scenes, and on the held-out pairs, out of 80 (\texttt{intervals.py}, which takes the two rates and counts), and test whether they differ. What would you need to run to say that the model generalises to the held-out pairs as well as it does to the seen ones?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:vrs:vision-language-action-models:6}
+Change the instruction after 10 decisions, to the next colour with the same direction (\texttt{swap.py}). Which block does the model push? What does the answer say about how it uses the words: once at the start, or at every decision?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:vision-language-action-models:7}
+Replay 100 demonstrations through 2 to 32 bins per axis (\texttt{fewest\_bins.py}). Find the fewest bins that still replay, and explain from the binning error rule and the demonstrator's speeds why fewer fail. Is that floor what limits the trained models of \cref{lst:vrs:vision-language-action-models:s08}?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:vrs:vision-language-action-models:8}
+Hide parts of the arm's state from the fine-tuned model at test time, the hand's place and the distance pushed so far, by setting them to zero (\texttt{state\_inputs.py}). Which does the model depend on, and what would a model without the pushed distance need instead to know when to stop?
+\end{exercise}
+
+\section{Problem: a warehouse arm that takes spoken commands}
+
+\begin{problem}[{Weekend problem --- The binning error rule}]\label{pb:vrs:vision-language-action-models:1}
+A warehouse arm moves totes between six shelves and a conveyor when told, ``move the blue tote to shelf three''. A speech recogniser gives the words; a VLA of this chapter's shape gives the actions: the gripper's velocity along three axes, at most 0.5\,m/s, its rotation about the vertical, at most 1\,rad/s, and the gripper open or closed.
+\begin{enumerate}
+\item \emph{Tokens and rate.} With $16 \times 16$ patches of a $224 \times 224$ picture, an instruction of up to 12 words, one state token and one query per action dimension, count the tokens of one decision. At 5 decisions a second, how many does the model read per second?
+\item \emph{Bins against precision.} The gripper must stop within 5\,mm of a handle, from a velocity it holds for one decision of 0.2\,s. With the binning error rule, find the fewest uniform bins of the velocity that meet that tolerance, and the fewest of the rotation for a tolerance of 1 degree. Compare with this chapter's measurement: the success of the replayed demonstrations and of the trained models at 8, 64 and 256 bins (\cref{lst:vrs:vision-language-action-models:s08}).
+\item \emph{A compositional split.} Design the held-out instructions for six totes and seven places, so that every tote and every place is still demonstrated, and say how many test scenes you need to tell a held-out success of 60\,\% from one of 75\,\%.
+\item \emph{A held-out failure.} In testing, ``move the red tote to the conveyor'' fails, and the arm moves the red tote to shelf two instead. Say what that failure tells you, and what it does not, about the model, and what you would measure next.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:vrs:vision-language-action-models:1}
+What is a \omterm{def:vrs:vision-language-action-models:vla}{vision-language-action model}, and how does it differ from a vision-language model and from a single-task \omterm{def:vrs:visuomotor-and-diffusion-policies:visuomotor-policy}{visuomotor policy}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:vrs:vision-language-action-models:2}
+RT-2 and OpenVLA cut each action dimension into 256 bins. What is gained and what is lost by discretising actions, and how would you choose the number of bins and their range?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, research}]\label{iq:vrs:vision-language-action-models:3}
+Your VLA succeeds on the instructions it was trained on. How do you test whether it understands the instruction, rather than doing the most common task in each scene?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:vrs:vision-language-action-models:4}
+Why do robot policies start from vision-language models pretrained on web data, when the web contains no robot actions?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:vrs:vision-language-action-models:5}
+A 7-billion-parameter VLA must control an arm at 10 decisions a second on one GPU in the robot. Where does the time go, and what would you change: the action head, the number of tokens, the model, the hardware?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:vrs:vision-language-action-models:6}
+You pool demonstrations from three robots with different arms and cameras into one model. How do you make their actions and observations compatible, and how do you tell whether pooling helped each robot or hurt it?
+\end{interviewq}

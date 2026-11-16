@@ -1,0 +1,257 @@
+\chapter{Latent Diffusion}\label{ch:gi:latent-diffusion}
+
+\Cref{ch:gi:project-from-points-to-small-images}'s \omterm{def:gi:denoising-diffusion:forward}{diffusion model} works on the 784 pixels of each image, and most of what it learns there is detail that the chapter's classifier cannot see. Train an autoencoder first, diffuse its $4 \times 7 \times 7$ latents instead, and decode: each training step costs a third of the operations, and at the same 6\,000 steps the samples \omterm{def:gi:score-matching:score}{score} a Frechet distance of 41.8 on the classifier's features against the pixel model's 158.8. Two things decide whether this works, and neither shows in the training loss. The latents must be rescaled to unit spread, or the \omterm{def:gi:denoising-diffusion:forward}{noise schedule} is wrong for them by a factor of their variance. And the first stage must be regularised a little: the autoencoder that rebuilds images best gives the \omterm{def:gi:denoising-diffusion:forward}{diffusion model} the worst latents to learn.
+
+This chapter trains the latent model on \texttt{lab.genzoo.fashion\_vae}, the convolutional VAE of \cref{ch:gi:project-a-vae-on-small-images}, with \cref{ch:gi:project-from-points-to-small-images}'s loop, schedule and $v$ target unchanged. It measures where the bits of an image go, what the scale factor does to the schedule, what a step costs, and the floor that the decoder sets under every sample.
+
+\section{Where the bits go}\label{sec:gi:latent-diffusion:bits}
+
+A model of pixels must model every pixel, and most of an image's information is in detail that changes nothing a viewer, or a classifier, would say about it. \Cref{ch:gi:project-a-vae-on-small-images} measured this trade as \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} and \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion}: the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} is the KL term of a VAE, the nats per image its latents carry, and the \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion} is the error of its rebuilds. \texttt{lab.genzoo.fashion\_vae} trains that VAE at a given KL weight $\beta$ and caches it; its encoder takes a $28 \times 28$ image to a $4 \times 7 \times 7$ latent, four channels on a grid four times coarser. The first listing reads six of them with the classifier of \cref{ch:gi:project-a-vae-on-small-images}, which we call the reader: of 2\,000 test images, how many does it put in the same class after the round trip?
+
+\omcode{code/generative-images/19-latent-diffusion/steps/s01_bits.py}{1}{25}{\omterm{def:gi:project-a-vae-on-small-images:rate}{Rate}, \omterm{def:gi:project-a-vae-on-small-images:rate}{distortion} and the share of rebuilt images the reader puts in the original's class, for six KL weights. The rebuild decodes the encoder's mean. A new file.}\label{lst:gi:latent-diffusion:bits}
+\omoutput{code/generative-images/19-latent-diffusion/outputs/s01_bits.txt}{From $\beta = 0$ to $\beta = 0.01$ the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} falls thirteenfold and the rebuilds stay as good; from 0.25 on the reader starts to lose the class.}
+
+The first three rows are the point. With no KL weight the latents carry 4\,150 nats per image; at $\beta = 0.01$ they carry 322, thirteen times less, and the squared error and the reader's agreement do not move: 0.0062 and 0.94 in both. The 3\,800 nats in between were spent on detail the rebuild does not need, precision the encoder kept because nothing charged it for it. Past $\beta = 0.25$ the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} starts to cost the content: at $\beta = 4$, 11 nats per image, the reader agrees on 58\,\% of the rebuilds. Between the two regimes is a wide range where a latent of 196 numbers keeps what the reader reads, and a \omterm{def:gi:what-generative-modelling-is:generative}{generative model} of those 196 numbers has a quarter of the pixels' dimensions and much less than a quarter of their information to model.
+
+\section{Perceptual and semantic compression}\label{sec:gi:latent-diffusion:compression}
+
+Rombach and his co-authors split the work of an image model in two. A first stage removes detail that is costly to model and invisible to a viewer; a second stage learns what is left, which is how the parts of an image go together.
+
+\begin{definition}[Perceptual compression]\label{def:gi:latent-diffusion:perceptual}
+\emph{Perceptual compression} is the removal of the high-frequency detail of an image that a viewer does not notice, by an autoencoder trained to rebuild images that look the same, while keeping almost all of the image's content. What it keeps is a latent in which the image's meaning, its \emph{semantic} content, is still to be modelled; the \omterm{def:gi:what-generative-modelling-is:generative}{generative model} that learns that content does the \emph{semantic compression}.
+\end{definition}
+
+The paper's words are that the first stage ``removes high-frequency details but still learns little semantic variation'' (\cref{pap:gi:latent-diffusion:ldm}). A blur also removes high frequencies, and it is not perceptual compression: averaging the image over $2 \times 2$ blocks keeps the same 196 numbers as the VAE's latent, and its rebuilds \omterm{def:gi:score-matching:score}{score} a Frechet distance of 105 against the VAE's 8.9 (the weekend problem). The difference is what the autoencoder learned: where in the image the detail that matters is, and how to draw it back. The ratio between the image's size and the latent's is the compression factor; Rombach and his co-authors name it by the side, $f$, so that our $28 \to 7$ is $f = 4$, the size of their LDM-4. In numbers per image ours is a factor of 4, since the latent has four channels.
+
+\section{A first-stage autoencoder}\label{sec:gi:latent-diffusion:firststage}
+
+\begin{definition}[First-stage autoencoder]\label{def:gi:latent-diffusion:firststage}
+The \emph{first-stage autoencoder} of a latent \omterm{def:gi:what-generative-modelling-is:generative}{generative model} is an encoder $E$ and a decoder $D$, trained once on images and then frozen, such that $D(E(x))$ looks like $x$. Every later model is trained on $E(x)$ and samples are decoded with $D$. A small KL weight or a quantiser keeps the latents' scale bounded; the first stage is not asked to be a \omterm{def:gi:generative-adversarial-networks:gan}{generator} itself.
+\end{definition}
+
+We take the VAE at $\beta = 0.001$, which keeps the rebuilds of $\beta = 0$ with a fifth of its \omterm{def:gi:project-a-vae-on-small-images:rate}{rate}, and encode the 60\,000 training images once, keeping the encoder's means as the data of the second stage. The latents are cached, 47\,MB, so every later model starts from the same ones.
+
+\omcode{code/generative-images/19-latent-diffusion/steps/s02_first_stage.py}{1}{33}{The first stage: chapter 18's steps on the path, encoding and decoding by chunks, and the cached latents of the training set. A new file.}\label{lst:gi:latent-diffusion:firststage}
+\omcode{code/generative-images/19-latent-diffusion/steps/s02_first_stage.py}{35}{45}{The first stage's size, and what its decoder makes of the standard normal its prior assumes. Continues \cref{lst:gi:latent-diffusion:firststage}.}\label{lst:gi:latent-diffusion:prior}
+\omoutput{code/generative-images/19-latent-diffusion/outputs/s02_first_stage.txt}{86\,345 parameters; 784 pixels become 196 latent numbers. Decoded standard normal noise is not clothing: the reader is sure of 17\,\% of it.}
+
+The first stage is no \omterm{def:gi:generative-adversarial-networks:gan}{generator}. Its prior is $\mathcal N(0, I)$, but at $\beta = 0.001$ the KL term barely pulls the encoder towards it, so decoded draws from that prior are dark smudges, mean pixel 0.014 against 0.287, that the reader is sure of 17\,\% of the time against 74\,\% for test images. That is the division of labour: the first stage only has to rebuild; learning the distribution of its latents is the \omterm{def:gi:denoising-diffusion:forward}{diffusion model}'s job (\cref{fig:gi:latent-diffusion:pipeline}).
+
+\begin{omfigure}
+\begin{tikzpicture}[box/.style={draw,rounded corners=2pt,minimum height=0.9cm,inner sep=4pt,font=\small,align=center},
+  frozen/.style={box,fill=omDef!8},learn/.style={box,fill=omThm!8,draw=omThm},arr/.style={-{Stealth[length=2mm]},thick},lab/.style={font=\scriptsize,midway,above}]
+\node[box] (x) {image\\[1pt]\scriptsize $1 \times 28 \times 28$};
+\node[frozen,right=0.7cm of x] (enc) {encoder $E$\\[1pt]\scriptsize frozen};
+\node[box,right=0.7cm of enc] (z) {latent\\[1pt]\scriptsize $4 \times 7 \times 7$};
+\node[learn,right=0.7cm of z] (dm) {diffusion on $s\,z$\\[1pt]\scriptsize U-Net, 100 steps};
+\node[box,below=1.0cm of dm] (zs) {sampled $s\,z$\\[1pt]\scriptsize $4 \times 7 \times 7$};
+\node[frozen,left=0.7cm of zs] (dec) {decoder $D$\\[1pt]\scriptsize frozen};
+\node[box,left=0.7cm of dec] (out) {sample\\[1pt]\scriptsize $1 \times 28 \times 28$};
+\draw[arr] (x) -- (enc); \draw[arr] (enc) -- (z); \draw[arr] (z) -- node[lab] {$\times s$} (dm);
+\draw[arr] (dm) -- (zs); \draw[arr] (zs) -- node[lab] {$\div s$} (dec); \draw[arr] (dec) -- (out);
+\end{tikzpicture}
+
+\omcaption{Latent diffusion with this chapter's shapes. The first stage (blue) is trained once and frozen; only the \omterm{def:gi:denoising-diffusion:forward}{diffusion model} (red) is trained on the latents, multiplied by the scale factor $s$. Sampling runs the \omterm{def:gi:denoising-diffusion:forward}{diffusion model} from noise of the latent's shape, divides by $s$ and decodes once.}\label{fig:gi:latent-diffusion:pipeline}
+\end{omfigure}
+
+\section{Diffusing latents}\label{sec:gi:latent-diffusion:latents}
+
+\begin{definition}[Latent diffusion model]\label{def:gi:latent-diffusion:ldm}
+A \emph{latent \omterm{def:gi:denoising-diffusion:forward}{diffusion model}} is a \omterm{def:gi:denoising-diffusion:forward}{diffusion model} trained on the latents $E(x)$ of a frozen \omterm{def:gi:latent-diffusion:firststage}{first-stage autoencoder}, usually multiplied by a scale factor, rather than on the images. A sample is the decoder's image of a sampled latent, $D(z_0 / s)$.
+\end{definition}
+
+Vahdat, Kreis and Kautz trained score-based models in a VAE's latent space a few months earlier; Rombach and his co-authors froze the first stage and trained only the \omterm{def:gi:denoising-diffusion:forward}{diffusion model}, the form this chapter follows. Nothing in the diffusion code changes. The latents are a tensor of shape $4 \times 7 \times 7$, \cref{ch:gi:project-from-points-to-small-images}'s loop takes any shape, and the schedule is that chapter's linear one rescaled to 100 steps, whose last step leaves no signal. But the schedule was made for data whose spread is about 1, and the latents' is not.
+
+\omcode{code/generative-images/19-latent-diffusion/steps/s03_latents.py}{1}{17}{The latents' statistics per channel, and the scale factor of \texttt{lab.vae}. A new file.}\label{lst:gi:latent-diffusion:stats}
+\omoutput{code/generative-images/19-latent-diffusion/outputs/s03_latents.txt}{The latents have a standard deviation of 1.74, and their channels differ: from 2.57 to 0.80. Unscaled, every step's \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} is 3.0 times the schedule's.}
+
+A step of the schedule mixes $\sqrt{\bar\alpha_t}\,z$ with $\sqrt{1 - \bar\alpha_t}\,\varepsilon$, so its \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} is $\bar\alpha_t \operatorname{Var}(z) / (1 - \bar\alpha_t)$: the schedule's own ratio times the data's variance. With $\operatorname{Var}(z) = 1.74^2 = 3.04$, every step keeps three times the signal it was built to keep, a shift of $+1.11$ in log SNR. The steps where signal outweighs noise run to step 36 of 100 instead of 26 (\cref{exo:gi:latent-diffusion:2}), and the model spends fewer of its steps on the coarse decisions that come at high noise. The first latent models diffuse the latents as they come.
+
+\omcode{code/generative-images/19-latent-diffusion/steps/s04_unscaled.py}{1}{24}{A latent model: chapter 18's run, schedule and $v$ target on the latents times a scale, with a U-Net of four channels in and out and attention at the coarse level. A new file.}\label{lst:gi:latent-diffusion:model}
+\omcode{code/generative-images/19-latent-diffusion/steps/s04_unscaled.py}{27}{49}{Three \omterm{def:gi:score-matching:score}{scores} against 2\,000 held-out test images, and two models trained on unscaled latents. Continues \cref{lst:gi:latent-diffusion:model}.}\label{lst:gi:latent-diffusion:unscaled}
+\omoutput{code/generative-images/19-latent-diffusion/outputs/s04_unscaled.txt}{Unscaled, the latent model on the $\beta = 0.001$ latents \omterm{def:gi:score-matching:score}{scores} 45.2; on the wider latents of the first stage with no KL weight, 74.7. Both match the spread of their data.}
+
+The three \omterm{def:gi:score-matching:score}{scores} read the samples through the reader, which is what makes a Frechet distance on $28 \times 28$ images possible on a laptop. The Frechet distance compares Gaussians fitted to the reader's hidden features on the samples and on the reference images, \cref{ch:gi:measuring-image-models}'s recipe for FID with our classifier in place of Inception; the class gap is half the summed differences of the ten class shares; the sure share is the share of samples the reader gives a probability of at least 0.9. One thousand test images \omterm{def:gi:score-matching:score}{score} 5.7, 0.048 and 0.74: that is the noise floor of the \omterm{def:gi:score-matching:score}{scores} themselves. The unscaled model on the $\beta = 0.001$ latents \omterm{def:gi:score-matching:score}{scores} 45.2 and its samples have the data's spread, 1.72 against 1.74; the model on the latents of the first stage with no KL weight, whose spread is 4.39, \omterm{def:gi:score-matching:score}{scores} 74.7. Whether these numbers are bad needs the scaled models of the next section.
+
+\begin{failure}{wrong}{Latents diffused without rescaling}\label{brk:gi:latent-diffusion:unscaled}
+Two latent models were trained on latents as the encoder gives them, with the schedule of \cref{ch:gi:project-from-points-to-small-images}. Both train without complaint, and both draw samples with the right spread, 1.72 against 1.74 and 4.41 against 4.39: the network learns to output whatever scale it is trained on. What is wrong is the schedule. Unscaled, every step's \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} is $\operatorname{Var}(z)$ times what it was built to be, 3.0 times for the $\beta = 0.001$ latents and 19.3 times for those of the first stage with no KL weight, and the steps at high noise, where an image's layout is decided, are too few. Scaled to unit spread and trained again from the same noise, the two models improve from 45.2 to 41.8 and from 74.7 to 51.7 (\cref{lst:gi:latent-diffusion:scaled,lst:gi:latent-diffusion:klweight}): the larger the variance, the larger the loss. The fix is one number, $s = 1/\operatorname{std}(z)$, computed before training and kept with the first stage, since the sampler must divide by it too.
+\end{failure}
+
+\section{The scale factor}\label{sec:gi:latent-diffusion:scale}
+
+\begin{definition}[Latent scale factor]\label{def:gi:latent-diffusion:scale}
+The \emph{latent scale factor} of a latent \omterm{def:gi:denoising-diffusion:forward}{diffusion model} is the number $s$ by which the first stage's latents are multiplied before diffusion, and divided after sampling, chosen so that the scaled latents have unit standard deviation: $s = 1 / \operatorname{std}(E(x))$ over training images. It makes the \omterm{def:gi:denoising-diffusion:forward}{noise schedule}'s \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratios} the ones the schedule was designed for.
+\end{definition}
+
+Rombach and his co-authors note that ``the \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} (induced by the scale of the latent space) significantly affects the results'', and rescale by one number for all channels, estimated from the first batch of data. \texttt{lab.vae.latent\_scale} computes it from 5\,000 images, 0.5722; on all 60\,000 latents it is 0.5738. We use the second.
+
+\omcode{code/generative-images/19-latent-diffusion/steps/s05_scale.py}{1}{30}{The scale factor, one number for all four channels, the same latent model on the scaled latents, and the gap to the unscaled model against two other sets of reference images. A new file.}\label{lst:gi:latent-diffusion:scaled}
+\omoutput{code/generative-images/19-latent-diffusion/outputs/s05_scale.txt}{Scaled, the latents have unit spread and the samples have 0.974 of it; the Frechet distance falls from 45.2 to 41.8, and by 5.0 and 4.3 against other references.}
+
+The scaled model \omterm{def:gi:score-matching:score}{scores} 41.8 against the unscaled model's 45.2, from the same starting noise. With two other sets of 2\,000 reference images the gap is 5.0 and 4.3, so it is not an accident of the reference, but it is about 10\,\% of the \omterm{def:gi:score-matching:score}{score}: at a log SNR shift of 1.1 the unscaled schedule is wrong, and only a little. One number does not make every channel's spread 1 (\cref{fig:gi:latent-diffusion:spread}): channel 0 is left at 1.47 and channel 2 at 0.46, a factor of 10 apart in variance. Each channel has its own effective schedule, a fact that \cref{sec:gi:latent-diffusion:decoder} comes back to.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.4cm,ybar,bar width=10pt,ymin=0,ymax=3,
+  xtick={0,1,2,3},xticklabels={channel 0,channel 1,channel 2,channel 3},
+  ylabel={standard deviation},legend style={at={(0.98,0.97)},anchor=north east,font=\scriptsize},
+  extra y ticks={1},extra y tick style={grid=major,grid style={dashed,gray}}]
+\addplot[fill=omThm!50,draw=omThm] table[x=channel,y=std,col sep=comma] {figdata/generative-images/19-latent-diffusion/spread.csv};
+\addplot[fill=omDef!50,draw=omDef] table[x=channel,y=scaled_std,col sep=comma] {figdata/generative-images/19-latent-diffusion/spread.csv};
+\legend{as encoded, times $s = 0.574$}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Each latent channel's standard deviation, as the encoder gives it (red) and after the one scale factor (blue). The factor brings the spread of all channels together to 1 (dashed), and leaves channel 0 at 1.47 and channel 2 at 0.46. Data: \texttt{fig\_spread.py}.}\label{fig:gi:latent-diffusion:spread}
+\end{omfigure}
+
+\section{Cost per step}\label{sec:gi:latent-diffusion:cost}
+
+The reason to diffuse latents is the cost. A training step of the pixel U-Net of \cref{ch:gi:project-from-points-to-small-images} and one of the latent U-Net are counted with PyTorch's FLOP counter and timed.
+
+\omcode{code/generative-images/19-latent-diffusion/steps/s06_cost.py}{1}{39}{Operations and seconds of one training step of 32, pixel against latent, and the first stage's cost per batch. A new file.}\label{lst:gi:latent-diffusion:cost}
+\omoutput{code/generative-images/19-latent-diffusion/outputs/s06_cost.txt}{A latent step costs 2.05 GFLOP against 6.30 for a pixel step, a ratio of 3.1, and the time on a laptop falls by the same factor. Encoding and decoding a batch costs 0.72 GFLOP.}
+
+A step of the latent U-Net costs 2.05 billion operations for a batch of 32, forward and backward, against 6.30 for the pixel U-Net: 3.1 times fewer, and the measured time falls by the same factor, 0.090 against 0.275 seconds on a loaded laptop. The latent U-Net has more channels, 32 at the first level against 16, and attention at its $4 \times 4$ level, and still costs a third, because it works on 49 positions instead of 784. The first stage costs little: encoding and decoding 32 images is 0.72 billion operations, paid once per image when the latents are cached for training and once per sample at the end, against 100 network calls per sample for the \omterm{def:gi:denoising-diffusion:forward}{diffusion model}. So 6\,000 pixel steps buy about 18\,400 latent steps, and the next listing compares the pixel model with latent models at 6\,000 and 18\,000 steps: equal steps, and roughly equal compute.
+
+\omcode{code/generative-images/19-latent-diffusion/steps/s07_quality.py}{1}{13}{The pixel model and the latent model at 6\,000 and 18\,000 steps, scored the same way. A new file.}\label{lst:gi:latent-diffusion:quality}
+\omoutput{code/generative-images/19-latent-diffusion/outputs/s07_quality.txt}{At 6\,000 steps the latent model \omterm{def:gi:score-matching:score}{scores} 41.8 against the pixel model's 158.8; at 18\,000 steps, the pixel model's compute, 24.3.}
+
+At equal steps the latent model is far ahead, 41.8 against 158.8, with a class gap of 0.079 against 0.240, for a third of the compute. Given the pixel model's compute, 18\,000 steps, it improves to 24.3 and its sure share to 0.51 (\cref{fig:gi:latent-diffusion:compute}). The pixel model's samples show why (\cref{fig:gi:latent-diffusion:samples}): its items have the right shapes and are covered in speckle, high-frequency noise that the 100-step sampler leaves and the reader's features see. The latent model cannot draw speckle at all: its decoder only draws the smooth images it was trained to rebuild, which is the perceptual compression of \cref{sec:gi:latent-diffusion:compression} at work, and \cref{exo:gi:latent-diffusion:5} measures how much of the gap that alone explains. One run of each, at one seed and these sizes, does not rank pixel and latent diffusion in general; it does say that at this budget the latent model gets more from each operation.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.6cm,xmin=0,xmax=45,ymin=0,ymax=180,
+  xlabel={training compute (TFLOP)},ylabel={Frechet distance},
+  legend style={at={(0.02,0.97)},anchor=north west,font=\scriptsize}]
+\addplot[omThm,only marks,mark=square*,mark size=2.5pt] table[x=tflop,y=frechet,col sep=comma] {figdata/generative-images/19-latent-diffusion/compute_pixel.csv};
+\addplot[omDef,thick,mark=*] table[x=tflop,y=frechet,col sep=comma] {figdata/generative-images/19-latent-diffusion/compute_latent.csv};
+\addplot[omMeth,dashed,domain=0:45] {8.949};
+\legend{pixel model, latent model, decoder floor}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Frechet distance on the reader's features against training compute. The latent model at 6\,000 steps uses a third of the pixel model's compute and \omterm{def:gi:score-matching:score}{scores} a quarter of its distance; at 18\,000 steps, the same compute as the pixel model, it reaches 24.3. Both are far above the decoder's floor of 8.9 (dashed), which bounds the latent model only. Data: \texttt{fig\_compute.py}.}\label{fig:gi:latent-diffusion:compute}
+\end{omfigure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\node[anchor=north west,inner sep=0] at (0,0) {\includegraphics[width=10cm]{figdata/generative-images/19-latent-diffusion/samples.png}};
+\foreach \y/\t in {0.5/{pixel, 6\,000}, 1.55/{latent, 6\,000}, 2.6/{latent, 18\,000}} \node[anchor=east,font=\scriptsize] at (-0.1,-\y) {\t};
+\end{tikzpicture}
+
+\omcaption{Ten samples from each model, from the same seed of starting noise (dark is a high pixel value). The pixel model's items are speckled; the latent models' are smooth, and at 18\,000 steps a little sharper than at 6\,000. The latent models start from the same noise and draw the same items. Data: \texttt{fig\_samples.py}.}\label{fig:gi:latent-diffusion:samples}
+\end{omfigure}
+
+\section{What the decoder limits}\label{sec:gi:latent-diffusion:decoder}
+
+Every sample of a latent model passes through the decoder, so no sample can be better than the decoder's rebuild of a real image. That floor is measured by encoding test images, decoding them, and scoring the rebuilds as if they were samples.
+
+\omcode{code/generative-images/19-latent-diffusion/steps/s08_ceiling.py}{1}{11}{The decoder's floor: test images and their rebuilds, scored the same way. A new file.}\label{lst:gi:latent-diffusion:ceiling}
+\omoutput{code/generative-images/19-latent-diffusion/outputs/s08_ceiling.txt}{Rebuilt test images \omterm{def:gi:score-matching:score}{score} 8.9 against 5.7 for the images themselves: the first stage costs 3.2 of Frechet distance before the \omterm{def:gi:denoising-diffusion:forward}{diffusion model} starts.}
+
+The rebuilds lose a little: a Frechet distance of 8.9 against 5.7, and the reader sure of 68\,\% instead of 74\,\%, at a squared error of 0.0061 per pixel. For this latent model, at 41.8, the floor is far below; the \omterm{def:gi:denoising-diffusion:forward}{diffusion model}'s own error is the main cost. It would not stay so. A latent model that came within a few points of 8.9 would need a better first stage to go further, and a better first stage seems a matter of turning its KL weight down. The last experiment trains three latent models on three first stages.
+
+\omcode{code/generative-images/19-latent-diffusion/steps/s09_kl_weight.py}{1}{29}{Three first stages, at KL weights 0, 0.001 and 0.01: each one's latents, its rebuilds, and a latent model trained on its scaled latents. A new file.}\label{lst:gi:latent-diffusion:klweight}
+\omoutput{code/generative-images/19-latent-diffusion/outputs/s09_kl_weight.txt}{The first stage with no KL weight rebuilds best, 8.5, and gives the worst samples, 51.7; the one at 0.01 rebuilds worst, 10.9, and gives the best, 39.4.}
+
+\begin{failure}{wrong}{The best rebuilds, the worst samples}\label{brk:gi:latent-diffusion:nokl}
+With no KL weight the first stage rebuilds test images best, a Frechet distance of 8.5, and the latent model trained on its latents samples worst, 51.7, against 41.8 at $\beta = 0.001$ and 39.4 at $\beta = 0.01$. All three were scaled to unit spread, trained for 6\,000 steps and sampled from the same noise. Nothing in the first stage's own numbers warns of it: its rebuild error, 0.0062, is the same as the others'. What differs is the latents. With nothing to bound them, the encoder spread them to a standard deviation of 4.39 overall and very unevenly: its channels' variances span a factor of 13, and after one scale factor channel 0 has a standard deviation of 1.43 while channel 1's is 0.40 (\cref{exo:gi:latent-diffusion:7}). The \omterm{def:gi:denoising-diffusion:forward}{diffusion model} sees one schedule that is too noisy for some channels and too clean for others. The fix is a first stage chosen for the second stage: a small KL weight, here 0.01, buys smoother and more even latents for a rebuild that is 2.4 points worse, and the samples gain 12.
+\end{failure}
+
+The order of the three models follows the evenness of their channels, not their rebuilds: the largest gap between a scaled channel's log variance and 0 is 1.82, 1.55 and 1.27 for $\beta = 0$, 0.001 and 0.01, and the samples \omterm{def:gi:score-matching:score}{score} 51.7, 41.8 and 39.4. Three models at one seed do not prove the rule; they show that the first stage must be judged by what the second stage makes of it, which is how Rombach and his co-authors chose theirs, and why the weight they put on the KL term, about $10^{-6}$ for their images, is small but not zero. Public image models kept the shape and changed the channels (\cref{dat:gi:latent-diffusion:shapes}).
+
+\begin{dated}{2026-11}{Latent shapes in published image models (not reproduced)}\label{dat:gi:latent-diffusion:shapes}
+Rombach and his co-authors compared first stages with downsampling factors $f$ from 1 to 32 and found that ``LDM-4 and -8 offer the best conditions'' for their models; they rescaled the latents to unit standard deviation estimated ``from the first batch in the data''. Esser and his co-authors (2024) compared autoencoders with 4, 8 and 16 latent channels, all at $f = 8$, found that more channels ``significantly boosts reconstruction performance'', and chose 16 for their model. Neither is reproduced here, and shapes change from release to release.
+\end{dated}
+
+\begin{paperfile}{Rombach, Blattmann, Lorenz, Esser and Ommer 2022, ``High-Resolution Image Synthesis with Latent Diffusion Models''}\label{pap:gi:latent-diffusion:ldm}
+\sfield{The problem} \omterm{def:gi:denoising-diffusion:forward}{Diffusion models} in pixel space gave the best images, but the ``optimization of powerful DMs often consumes hundreds of GPU days'', and sampling was as costly, because every step works on every pixel.
+\sfield{The key idea} Train the \omterm{def:gi:denoising-diffusion:forward}{diffusion model} ``in the latent space of powerful pretrained autoencoders'': a first stage does the perceptual compression once, and the \omterm{def:gi:denoising-diffusion:forward}{diffusion model} does only the semantic part, at ``a near-optimal point between complexity reduction and detail preservation''.
+\sfield{The derivation} Little new theory: the diffusion loss of \cref{ch:gi:denoising-diffusion} on $E(x)$, with the first stage trained separately, with a perceptual loss, an adversarial one and either a slight KL penalty or a vector-quantisation layer; the latents are rescaled to unit variance; conditioning enters by cross-attention.
+\sfield{What actually mattered} The two-stage split, which cut training and sampling cost enough that one first stage could serve many \omterm{def:gi:denoising-diffusion:forward}{diffusion models}; the finding that $f = 4$ to 8 balances cost and detail; and conditioning by cross-attention, which \cref{ch:gi:text-conditioning-and-guidance} takes up.
+\sfield{What superseded it} Later models kept the frozen first stage and the scale factor, widened the latent to more channels (\cref{dat:gi:latent-diffusion:shapes}), replaced the U-Net by a transformer (\cref{ch:gi:u-nets-and-diffusion-transformers}) and the noise objective by \omterm{def:gi:flow-matching:fm}{flow matching} (\cref{ch:gi:flow-matching}).
+\sfield{A small reproduction} \Cref{lst:gi:latent-diffusion:model,lst:gi:latent-diffusion:scaled}: a latent model at $f = 4$ on Fashion-MNIST; \cref{lst:gi:latent-diffusion:cost,lst:gi:latent-diffusion:quality}: its cost and quality against pixels; \cref{lst:gi:latent-diffusion:ceiling,lst:gi:latent-diffusion:klweight}: the decoder's floor and the KL weight.
+\end{paperfile}
+
+The vector-quantised first stage of \cref{ch:gi:vq-vae}, with continuous diffusion on its codes before quantisation, is the other first stage that the paper tried; it is left as a thought experiment in \cref{iq:gi:latent-diffusion:5}, since our VQ-VAE's codes are of another shape and its training would double the chapter's compute.
+
+\begin{omsources}
+\item R.~Rombach, A.~Blattmann, D.~Lorenz, P.~Esser and B.~Ommer, ``High-resolution image synthesis with latent diffusion models'', CVPR 2022, arXiv:\allowbreak 2112.10752: the abstract, sections 3 and 4.1, and Appendix G.
+\item A.~Vahdat, K.~Kreis and J.~Kautz, ``Score-based generative modeling in latent space'', NeurIPS 2021, arXiv:\allowbreak 2106.05931: the abstract.
+\item P.~Esser, S.~Kulal and others, ``Scaling rectified flow transformers for high-resolution image synthesis'', arXiv:\allowbreak 2403.03206, 2024: section 5.2.1 and Table 3.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:gi:latent-diffusion:1}
+From \cref{lst:gi:latent-diffusion:bits}'s output, compute the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} per latent number, in nats and in bits, at $\beta = 0$, 0.001 and 0.01. Why can the \omterm{def:gi:project-a-vae-on-small-images:rate}{rate} at $\beta = 0$ be so large, when the KL term is not in its loss at all?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:latent-diffusion:2}
+\texttt{exercises/shift.py} takes the latents of the three first stages unscaled, and prints each one's variance, the log SNR shift it causes, the last step at which signal still outweighs noise, and the prior divergence per image at the last step. Which first stage's schedule is most wrong? Is the last step's divergence the problem, as it was in \cref{ch:gi:project-from-points-to-small-images}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:gi:latent-diffusion:3}
+From \cref{lst:gi:latent-diffusion:cost}'s output, how many latent training steps cost as much as one pixel step, in operations and in seconds? Drawing 1\,000 samples takes 100 network calls each and, for the latent model, one decode. What share of the latent model's sampling operations does the decode take?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:latent-diffusion:4}
+Show that diffusing latents $c\,z$ with a schedule $\bar\alpha_t$ is the same process as diffusing $z$ with a schedule $\bar\alpha'_t$ whose \omterm{def:gi:denoising-diffusion:snr}{signal-to-noise ratio} is $c^2$ times as large, up to a rescaling of $z_t$ at each step. Give $\bar\alpha'_t$ in terms of $\bar\alpha_t$ and $c$, and say why the scale factor can therefore be read as a choice of schedule.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:latent-diffusion:5}
+\texttt{exercises/rebuild\_pixel.py} passes the pixel model's 1\,000 samples through the first stage and \omterm{def:gi:score-matching:score}{scores} them again. If the latent model's advantage came only from the decoder cleaning up its samples, what would the rebuilt pixel samples \omterm{def:gi:score-matching:score}{score}? What do they \omterm{def:gi:score-matching:score}{score}, and what does that say?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:gi:latent-diffusion:6}
+From \cref{lst:gi:latent-diffusion:stats}'s output, compute each channel's standard deviation after the one scale factor, and its log SNR shift, $2 \ln \sigma_c$. Which channel's schedule keeps too much signal, and which too little? What would one scale factor per channel change in \cref{lst:gi:latent-diffusion:scaled}, and what would it leave the same?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:latent-diffusion:7}
+\texttt{exercises/scale\_check.py} is a check to run before training a latent model: it fails when the log variance of the latents, overall or in any one channel, is more than 0.5 from 0. Run it on the three first stages, raw and scaled. What does it pass? Is its per-channel limit too strict, given the three models of \cref{lst:gi:latent-diffusion:klweight}? Propose a limit and say what you would need to train to defend it.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:gi:latent-diffusion:8}
+A smooth latent space is often given as a reason to diffuse latents. \texttt{exercises/interpolate.py} walks from 200 test images to 200 others in nine steps, in pixels and through the latents of the first stages at $\beta = 0.001$ and $\beta = 1$, and counts the in-between images the reader is sure of. Which walk gives the most confident images, and at the midpoint? Does this support the claim? What would a fairer test of it measure?
+\end{exercise}
+
+\section{Problem: When latent diffusion stops paying}
+
+\begin{problem}[{Weekend problem --- When latent diffusion stops paying}]\label{pb:gi:latent-diffusion:1}
+A team plans a latent model for small images and asks how far to compress. Every factor of 2 in $f$ divides the latent's positions by 4, and with it, roughly, the cost of a step; but every sample passes through the decoder, so the decoder's floor rises with $f$. \texttt{exercises/floor\_by\_factor.py} measures the floor of a first stage that needs no training: it averages $f \times f$ blocks and spreads them back, at $f = 1$, 2, 4, 7 and 14.
+\begin{enumerate}
+\item From \cref{lst:gi:latent-diffusion:cost}, write the cost of a latent step as a share of a pixel step, and the number of latent steps that cost as much as the pixel model's 6\,000.
+\item Tabulate the block-averaging floor against $f$. Where does the floor alone exceed the pixel model's \omterm{def:gi:score-matching:score}{score} at 6\,000 steps, 158.8?
+\item Name the result: the compression factor at which latent diffusion stops paying on these images, for this first stage. Why is it an upper bound on how far one may compress with it, and not an estimate of the best $f$?
+\item The learned first stage at $f = 4$ has a floor of 8.9 where block averaging at $f = 4$ has 445. What does that say about where the result of part 3 lies for a learned first stage, and what would you measure to find it?
+\item The latent model at 6\,000 steps \omterm{def:gi:score-matching:score}{scores} 41.8, far above its floor. Which of the two costs, the \omterm{def:gi:denoising-diffusion:forward}{diffusion model}'s error or the decoder's floor, decides the best $f$ at this budget, and which at a budget 100 times larger?
+\item Write the recommendation in three sentences.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, pretraining}]\label{iq:gi:latent-diffusion:1}
+Why do most image \omterm{def:gi:denoising-diffusion:forward}{diffusion models} diffuse in the latent space of an autoencoder rather than on pixels?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, infra}]\label{iq:gi:latent-diffusion:2}
+What is the scale factor of a latent \omterm{def:gi:denoising-diffusion:forward}{diffusion model}, how is it computed, and what goes wrong without it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, evals}]\label{iq:gi:latent-diffusion:3}
+You improve the \omterm{def:gi:latent-diffusion:firststage}{first-stage autoencoder}: its reconstructions are measurably better. Retrained on the new latents, the \omterm{def:gi:denoising-diffusion:forward}{diffusion model}'s samples get worse. How can that be, and what do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, applied}]\label{iq:gi:latent-diffusion:4}
+Where does the time go when a latent \omterm{def:gi:denoising-diffusion:forward}{diffusion model} generates one image, and which parts can be made cheaper without retraining?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research}]\label{iq:gi:latent-diffusion:5}
+Latent diffusion has been run on the latents of a KL-regularised autoencoder and of a vector-quantised one. What are the trade-offs, and what changes in the \omterm{def:gi:denoising-diffusion:forward}{diffusion model}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, pretraining}]\label{iq:gi:latent-diffusion:6}
+A new image model's autoencoder has 16 latent channels instead of 4, at the same downsampling. What does that buy, what does it cost the \omterm{def:gi:denoising-diffusion:forward}{diffusion model}, and how would you decide?
+\end{interviewq}

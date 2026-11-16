@@ -1,0 +1,289 @@
+\chapter{Training-Serving Skew}\label{ch:pml:training-serving-skew}
+
+The risk model is retrained with two new features, validated on the test months at an AUC of 0.944, and deployed. It blocks 5.68\,\% of orders instead of the 1.45\,\% the validation promised, and costs \$1\,517 per 1\,000 orders instead of \$626. Every test passed, and a comparison of the two feature pipelines on 1\,000 random orders agreed on every value. Two lines of the checkout service compute the new features differently from the training pipeline. One reads the server's clock, which is set to UTC; the training pipeline uses the shop's. The other writes 0 where the training pipeline wrote ``missing''.
+
+This chapter stages both, measures what each costs, and builds the three things that find and prevent them: a log of what was served, a report that ranks features by the decisions they change, and a parity test that runs both paths on rows chosen to break them. Everything is \textbf{measured here}, on chapter~1's generated shop, except the guide and the documentation quoted in the dated box and the sources.
+
+\section{Two code paths, one feature}\label{sec:pml:training-serving-skew:paths}
+
+The spec for the two new features fits in two lines. \texttt{hour\_local}: the hour of the day on the shop's clock, which runs at UTC minus five hours. \texttt{hours\_since\_card\_prev}: hours since the previous order on the same card. The data team writes the training pipeline, one vectorised pass over a year of orders.
+
+\omcode{code/production-ml/03-training-serving-skew/steps/s01_batch.py}{1}{20}{A new file: the training pipeline's feature function, vectorised over a table of orders, and a summary of the two new features.}\label{lst:pml:training-serving-skew:batch}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s01_batch.txt}{The hour runs from 0 to 23; the gap since the card's previous order is missing for the 13.25\,\% of orders that are the first on their card.}
+
+A card's first order has no previous order, and the pipeline leaves the gap missing (NaN), which LightGBM treats as a missing value by default. The checkout service cannot run this function. It sees one order at a time, within a time budget, and it does not hold the year of orders that \texttt{groupby} needs. So the payments team writes the same spec again, in plain Python, for one request.
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s02_online.py}{1-4,10-11,23-40,43-45}{Grows from \cref{lst:pml:training-serving-skew:batch}: add the service's feature function, which reads the hour from the server's clock and remembers each card's last order, and a replay that runs it over every order in time order; print both paths' features for a card's first order, on a developer's machine set to the shop's clock.}\label{lst:pml:training-serving-skew:online}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s02_online.txt}{On a card's first order the two paths agree on every column except the gap: missing in training, 0.0 at checkout.}
+
+Each function is a reasonable reading of the spec. ``Hours since the previous order'' has no value when there is none, and the payments team chose 0, the value an empty count would have. ``The hour of the day'' is what \texttt{datetime.fromtimestamp} returns, and on the developer's machine, which runs on the shop's clock, it returns the shop's hour.
+
+\begin{definition}[Training-serving skew]\label{def:pml:training-serving-skew:skew}
+\emph{Training-serving skew}\index{training-serving skew} is a difference between the inputs a model was trained on and the inputs it receives when serving, for the same events: a feature computed by different code, from different data, or at a different time in the two paths. It is a property of the system, not of the model, and it shows up as served behaviour that differs from what \omterm{def:pml:what-changes-in-production:offline}{offline evaluation} predicted.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\footnotesize,
+  box/.style={draw=omDef,fill=omDef!6,rounded corners=2pt,minimum width=2.5cm,minimum height=0.9cm,align=center},
+  bad/.style={draw=omThm,fill=omThm!5,rounded corners=2pt,minimum width=2.5cm,minimum height=0.9cm,align=center},
+  arr/.style={-{Stealth[length=2mm]},thick,gray!70}]
+\node[box] (spec) at (0,0) {the spec\\(two sentences)};
+\node[box] (batch) at (3.6,1.1) {training pipeline\\vectorised, a year\\of orders};
+\node[bad] (online) at (3.6,-1.1) {checkout service\\one request,\\server's clock};
+\node[box] (train) at (7.2,1.1) {training table\\gap missing\\shop's hour};
+\node[bad] (req) at (7.2,-1.1) {served vector\\gap 0\\UTC hour};
+\node[box] (model) at (10.4,0) {the model};
+\node[draw=omMeth,fill=omMeth!6,rounded corners=2pt,align=center] (log) at (7.2,-2.9) {feature log};
+\draw[arr] (spec) -- (batch); \draw[arr] (spec) -- (online);
+\draw[arr] (batch) -- (train); \draw[arr] (online) -- (req);
+\draw[arr] (train) -- node[above,sloped,text=black]{fit} (model); \draw[arr] (req) -- node[below,sloped,text=black]{score} (model);
+\draw[arr] (req) -- (log);
+\draw[arr,dashed,omMeth] (log.west) -| node[pos=0.25,below]{parity check} (2.0,0) |- (batch.west);
+\end{tikzpicture}\par
+\omcaption{One spec, two code paths, one model. The model is fitted on what the training pipeline computed and scores what the service computed; the red boxes are where the two differ. The feature log records the served vectors, and the parity check compares them with the training pipeline's values for the same orders.}\label{fig:pml:training-serving-skew:paths}
+\end{omfigure}
+
+The definition excludes the world changing, the distribution shift that chapter~7 measures: there the same code meets different events. Skew is the same events meeting different code.
+
+\section{A gap that stays silent}\label{sec:pml:training-serving-skew:silent}
+
+Before deployment the teams compare their functions on a random sample of orders. The gap is missing in one path and 0 in the other, and both teams agree that ``no previous order'' means zero hours, so the comparison fills the missing values with 0 first.
+
+\omcode{code/production-ml/03-training-serving-skew/steps/s03_agree.py}{44}{48}{Replace the last lines of \cref{lst:pml:training-serving-skew:online}: compare the two paths on 1\,000 random orders, with missing gaps counted as 0.}\label{lst:pml:training-serving-skew:agree}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s03_agree.txt}{All twelve features agree on all 1\,000 orders.}
+
+The check passed, and it checked the wrong thing twice. It filled the missing values the way one path does, so it could not see that the paths differ there. And it ran on a developer's machine, whose clock is the shop's. The production containers run on UTC, as containers usually do. We change one line, the clock, and compare again.
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s04_timezone.py}{10-10,44-50}{Grows from \cref{lst:pml:training-serving-skew:agree}: replace the clock line with UTC, as in the production containers, and replace the last lines to print the hour each path gives for a few of the shop's hours.}\label{lst:pml:training-serving-skew:timezone}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s04_timezone.txt}{On UTC, the served hour agrees on none of the 1\,000 orders: it is the shop's hour plus five, so 19:00 in the shop is served as hour 0.}
+
+Every served hour is wrong by five. Whether that matters depends on what the model learned about hours. In this shop fraud is concentrated at night, from 01:00 to 05:59, and the shop's evening orders, from 19:00 to 00:59, arrive at checkout labelled as night hours 0 to 5. We train the model on the training pipeline's features, choose its threshold on the validation month with chapter~1's costs, and score the test months twice: with the training pipeline's hour, and with the served hour.
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s05_effect.py}{5-6,9-9,47-69}{Grows from \cref{lst:pml:training-serving-skew:timezone}: add the model's imports, and replace the last lines: train the model on the batch features, choose the threshold on the validation month, and compare block rates and costs on the test months with the batch hour and with the served hour.}\label{lst:pml:training-serving-skew:effect}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s05_effect.txt}{With the served hour, the block rate rises from 1.45\,\% to 1.82\,\%, and in the evening from 1.40\,\% to 2.48\,\%. The cost rises from \$626 to \$667 per 1\,000 orders.}
+
+The skew changes every served value and costs \$41 per 1\,000 orders. Almost all of the change is in the evening, where the block rate nearly doubles: ordinary evening shoppers are scored as if they were buying at 03:00. \Cref{fig:pml:training-serving-skew:hours} shows it hour by hour. No error is raised, and the AUC falls by only 0.6 points, less than the month-to-month noise of chapter~1.
+
+\begin{failure}{wrong}{The server's clock}\label{brk:pml:training-serving-skew:clock}
+\textbf{Symptom.} After deployment the model blocks 1.82\,\% of orders instead of 1.45\,\%, and 2.48\,\% in the shop's evening; no test fails. \textbf{Cause.} The service computes the hour with \texttt{datetime.fromtimestamp}, which converts ``to the platform's local date and time'', that is, the time zone of the machine it runs on. The developers' machines run on the shop's clock, the containers on UTC. \textbf{Fix.} Compute every time feature from the timestamp with an explicit time zone, in one function both paths call (\cref{lst:pml:training-serving-skew:single}), and run the parity test under several clocks (\cref{lst:pml:training-serving-skew:parity}).
+\end{failure}
+
+The second skew is the gap's default. A served 0 means ``the previous order on this card was zero hours ago'', which in training only bursts of fraud had. We score the test months with the served gap alone and with the whole served vector.
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s06_default.py}{64-73}{Grows from \cref{lst:pml:training-serving-skew:effect}: replace the scoring loop to also score with the served gap and with every feature as served, and add a line for the cards' first orders.}\label{lst:pml:training-serving-skew:default}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s06_default.txt}{With the served gap, a card's first order scores 0.535 on average instead of 0.072, and 62.80\,\% of them are blocked. With both skews, the model blocks 5.68\,\% of all orders and costs \$1\,517 per 1\,000.}
+
+\begin{failure}{wrong}{A missing value served as zero}\label{brk:pml:training-serving-skew:default}
+\textbf{Symptom.} The block rate nearly quadruples, from 1.45\,\% to 5.68\,\%, and most of the new blocks are a card's first order: 76.49\,\% of them are blocked. \textbf{Cause.} The training pipeline leaves a first order's gap missing; the service writes 0. In training, a gap of zero hours meant a second order seconds after the first, the signature of a stolen card's burst, so every first order now looks like the middle of a burst. \textbf{Fix.} Give ``no value'' one encoding in both paths. Which encoding matters little, as long as it is the same (Exercise~\ref{exo:pml:training-serving-skew:4}).
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=12cm,height=5.6cm,xmin=-0.5,xmax=23.5,ymin=0,ymax=22,xtick={0,3,6,9,12,15,18,21},
+  xlabel={hour of the order on the shop's clock},ylabel={orders blocked (\%)},grid=major,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.98,0.97)},anchor=north east,fill=white,legend cell align=left},
+  table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.3pt] table[x=hour,y=batch]{figdata/production-ml/03-training-serving-skew/block_hour.csv};
+\addplot[omProp,thick,mark=square*,mark size=1.3pt] table[x=hour,y=served_hour]{figdata/production-ml/03-training-serving-skew/block_hour.csv};
+\addplot[omThm,thick,mark=triangle*,mark size=1.6pt] table[x=hour,y=served_all]{figdata/production-ml/03-training-serving-skew/block_hour.csv};
+\legend{training pipeline's features,served hour (UTC clock),every feature as served}
+\end{axis}
+\end{tikzpicture}\par
+\omcaption{Share of test orders blocked, by the hour of the order on the shop's clock. Same model, same threshold, three inputs. The served hour raises the evening hours, which arrive labelled as night; the served gap raises every hour. Data: \texttt{fig\_ch03.py}.}\label{fig:pml:training-serving-skew:hours}
+\end{omfigure}
+
+\section{Logging what was served}\label{sec:pml:training-serving-skew:logging}
+
+Both skews were found here because we could run the service's code over the year. In production nobody replays the service; what can be done is to keep what it actually used.
+
+\begin{definition}[Feature logging]\label{def:pml:training-serving-skew:logging}
+\emph{Feature logging}\index{feature logging} records, for each served prediction or a sample of them, the exact feature vector the model received, with the request's identifier, the model version and the output. The log is the only record of what serving saw, and it can be joined to the training pipeline's values for the same events.
+\end{definition}
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s07_log.py}{1-11,64-72}{Grows from \cref{lst:pml:training-serving-skew:default}: add two imports, delete the unused metric import, and replace the scoring loop with a log. The service logs each test-month request, with its order identifier, features, model version, score and decision, as one line of JSON; print the count and the first line. The replay scores the logged vectors in one call, for speed; a live service scores and logs one request at a time.}\label{lst:pml:training-serving-skew:log}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s07_log.txt}{84\,124 requests logged, about 300 bytes each.}
+
+A line of about 300 bytes per request is cheap for this shop's 885.5 orders a day (Exercise~\ref{exo:pml:training-serving-skew:6} prices it at larger volumes). The log also serves chapter~4, which needs the scores the model gave, and chapter~9, which can retrain on it.
+
+\section{Finding the gap}\label{sec:pml:training-serving-skew:finding}
+
+With the log, finding the skew is a join. The training pipeline is rerun over the same orders, the two copies of each feature are compared, and each feature gets a mismatch rate.
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s08_compare.py}{1-2,70-84}{Grows from \cref{lst:pml:training-serving-skew:log}: delete the \texttt{textwrap} import, and replace the last lines: read the log back, rerun the training pipeline for the logged orders, and print the share of rows on which each feature differs.}\label{lst:pml:training-serving-skew:compare}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s08_compare.txt}{The hour differs on 100.00\,\% of logged requests, the gap on 5.59\,\%, and nothing else.}
+
+The mismatch rate ranks the hour first. That is the wrong order for fixing, because a mismatch does not say what it costs. The skew report adds the cost: swap one feature at a time from its training value to its served value and count the decisions that change.
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s09_report.py}{83-93}{Grows from \cref{lst:pml:training-serving-skew:compare}: replace the last two lines with a skew report, with each feature's mismatch rate, the decisions that change when it alone is served, and the mean change in score, ranked by decisions changed.}\label{lst:pml:training-serving-skew:report}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s09_report.txt}{The gap mismatches on 5.59\,\% of requests and changes 2\,634 decisions; the hour mismatches on all of them and changes 401.}
+
+Ranked by decisions, the gap comes first by a factor of six and a half, although it is wrong eighteen times less often. A feature can differ on every row and change nothing that matters (Exercise~\ref{exo:pml:training-serving-skew:8} adds a cent to every amount), and a feature that differs on one row in twenty can quadruple the block rate. A report that ranks by mismatch alone sends the team to the wrong bug first.
+
+\section{One definition, two runtimes}\label{sec:pml:training-serving-skew:single}
+
+Both bugs were in code written twice. The fix that removes the class is to write each feature once, as a function that both paths call, on a whole column in the batch and on one value at checkout. Numpy arithmetic works on both, as long as the function uses only arithmetic.
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s10_single.py}{1-4,14-38,54-56}{Grows from \cref{lst:pml:training-serving-skew:timezone}, not from the previous listing: delete the \texttt{datetime} import and add \texttt{numpy}; add one function for the shop's hour and one for the gap, and replace the bodies of both paths to call them, with NaN when a card has no earlier order; replace the last lines to compare every feature of every order, on a UTC server.}\label{lst:pml:training-serving-skew:single}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s10_single.txt}{No order of the year differs in any feature, and the 35\,413 first orders are missing in both paths.}
+
+The hour is computed from the timestamp and the shop's offset, so the machine's clock no longer enters. The gap's missing value is NaN in both paths, because both call the same function with the same missing input. The functions are trivial, which is the point: the skew was never in the difficulty of the arithmetic, but in two people reading one sentence.
+
+A single definition does not remove every skew. The two paths still read different data: the batch reads a warehouse table written after the fact, the service a request and its own memory of each card. A late event, a dropped join or a cache that misses produces skew with identical code, and chapter~4 meets several. \omterm{def:pml:data-and-features:featurestore}{Feature stores}, as in chapter~2, push the same idea further: one definition, one store, two read paths.
+
+\section{Tests that would have caught it}\label{sec:pml:training-serving-skew:tests}
+
+\begin{definition}[Feature parity check]\label{def:pml:training-serving-skew:parity}
+A \emph{feature parity check}\index{feature parity check} runs the training path and the serving path on the same inputs and compares every feature value exactly, with a missing value equal only to a missing value. It runs before deployment on rows chosen to break the features, and after deployment on logged requests.
+\end{definition}
+
+It differs from the inference parity test of Book~10, chapter~25, which compares a model's outputs between two runtimes for the same inputs. A parity check compares the inputs. Our check uses six rows built to break the features: a second before and after the shop's midnight, a second before and after 19:00 (which is midnight on UTC), two orders on one card in the same second, and the card's first order. It adds 1\,000 random orders, and it runs under three clocks.
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s11_parity_test.py}{51-76}{Grows from \cref{lst:pml:training-serving-skew:single}: add adversarial rows at the day's edges and a parity check that compares every value of both paths, and replace the last lines to run the check under three clocks.}\label{lst:pml:training-serving-skew:parity}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s11_parity_test.txt}{The single definition passes under every clock.}
+
+A test that passes proves little until it has been seen to fail. We run it on the service as first deployed.
+
+\omcodes{code/production-ml/03-training-serving-skew/steps/s12_mutant.py}{1-4,53-61,84-88}{Grows from \cref{lst:pml:training-serving-skew:parity}: add two imports and the first deployed service as a mutant, and replace the loop to run the parity check on it under the three clocks, counting the failures by feature.}\label{lst:pml:training-serving-skew:mutant}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s12_mutant.txt}{On UTC and on Tokyo's clock both skews fail, on 1\,006 hour values and 974 gaps. On the shop's clock only the gap fails.}
+
+On the shop's own clock the time-zone bug is invisible to any test, however many rows it checks. A test suite that runs only on machines set to the shop's clock can never see it. That is why the check sets the clock itself, to several values.
+
+\begin{failure}{wrong}{A parity check that agreed}\label{brk:pml:training-serving-skew:check}
+\textbf{Symptom.} Before deployment, the two feature paths agreed on 1\,000 random orders for every feature (\cref{lst:pml:training-serving-skew:agree}); after deployment the block rate quadrupled. \textbf{Cause.} The comparison filled the missing values as one path does, which made the gap's skew equal by construction. And it ran on a machine set to the shop's clock, where the hour's skew does not exist. More rows would not have helped. \textbf{Fix.} Compare exact values with missing equal only to missing, run under several clocks, add rows built to break each feature (\cref{lst:pml:training-serving-skew:parity}), and check the test against a mutant (\cref{lst:pml:training-serving-skew:mutant}).
+\end{failure}
+
+There is a cheaper fix than finding the bug: retrain the model on the logged features, so that training sees what serving sees. Zinkevich's rules recommend logging serving features for this purpose (dated box below). We retrain on the served features of the training months and look at both possible futures: the service keeps its bugs, or someone fixes them.
+
+\omcode{code/production-ml/03-training-serving-skew/steps/s13_retrain.py}{59}{67}{Grows from \cref{lst:pml:training-serving-skew:default}, not from the previous listing: replace everything after the cost function to train one model on the batch features and one on the served features, and score each on the buggy service and on the fixed one.}\label{lst:pml:training-serving-skew:retrain}
+\omoutput{code/production-ml/03-training-serving-skew/outputs/s13_retrain.txt}{Trained on served features and served the same, the model costs \$616 per 1\,000 orders, as good as the original on correct features. When the service is later fixed it costs \$635.}
+
+Retraining on what is served works here, fully: a missing gap and a gap of 0 carry the same information if they always mean the same thing, and the trees learn the served encoding as well as the other. The cost is that the bug is now part of the model. The served hour and the served 0 are the model's contract, and fixing the service later is a model change: the retrained model costs \$19 more per 1\,000 orders on correct features, and it must be retrained again. Two teams that do not talk will fix the service one week and retrain the next. So the fix and the retraining should ship together, and the log, which recorded what the model saw, tells which features were trained on which encoding.
+
+\begin{dated}{2026-11}{\omterm{def:pml:training-serving-skew:skew}{Training-serving skew} in a public guide}\label{dat:pml:training-serving-skew:rules}
+Google's ``Rules of Machine Learning: Best Practices for ML Engineering'', by Martin Zinkevich, defines \omterm{def:pml:training-serving-skew:skew}{training-serving skew} as ``a difference between performance during training and performance during serving'', a wider notion than ours, which is about inputs. It lists three causes: ``A discrepancy between how you handle data in the training and serving pipelines'', ``A change in the data between when you train and when you serve'' and ``A feedback loop between your model and your algorithm''. Its rule~29 begins ``The best way to make sure that you train like you serve is to save the set of features used at serving time'', and its rule~32 reads ``Re-use code between your training pipeline and your serving pipeline whenever possible.'' Quoted as stated on the page read in November 2026, which shows no date; not reproduced here.
+\end{dated}
+
+Our three remedies are those rules made concrete: the log of \cref{lst:pml:training-serving-skew:log}, the shared functions of \cref{lst:pml:training-serving-skew:single}, and a check that would have caught the discrepancy before either rule was needed. The second cause in the guide, the data changing, is chapter~7's distribution shift. The third, the model changing its own data, is chapter~20's feedback loop.
+
+\begin{omsources}
+\item M.~Zinkevich, ``Rules of Machine Learning: Best Practices for ML Engineering'', Google for Developers, \texttt{developers.\allowbreak google.com/\allowbreak machine-\allowbreak learning/\allowbreak guides/\allowbreak rules-of-ml}, accessed 2026-11-14.
+\item Python documentation, \texttt{datetime.fromtimestamp}, \texttt{docs.python.org/\allowbreak 3/\allowbreak library/\allowbreak datetime.html} (version 3.15), accessed 2026-11-14.
+\item LightGBM documentation, ``Advanced Topics: Missing Value Handle'', \texttt{lightgbm.readthedocs.io/\allowbreak en/\allowbreak latest/\allowbreak Advanced-Topics.html}, accessed 2026-11-14.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:pml:training-serving-skew:1}
+The gap is missing on 13.25\,\% of the year's orders (\cref{lst:pml:training-serving-skew:batch}) but on 5.59\,\% of the test months' (\cref{lst:pml:training-serving-skew:compare}). How many test orders is that, and why is the share lower at the end of the year?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:training-serving-skew:2}
+Using \cref{lst:pml:training-serving-skew:timezone}, list the shop's hours that the UTC server serves as hours 0 to 5. How many hours a day is that? Which hours does it serve as 7 to 11, and what would you expect the block rate to do there? Check against \cref{fig:pml:training-serving-skew:hours}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:pml:training-serving-skew:3}
+From \cref{lst:pml:training-serving-skew:retrain}, compute what retraining on served features saves while the bugs stand, and what it costs after the fix, per 1\,000 orders and per day at 885.5 orders a day.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:training-serving-skew:4}
+\texttt{exercises/default\_choice.py} trains and serves the model with four encodings of ``no earlier order'': missing, 0 hours, $-1$ and one year. Compare them. Why do trees care so little about the encoding, when the served 0 of \cref{lst:pml:training-serving-skew:default} cost so much? Would a linear model care more?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:training-serving-skew:5}
+\texttt{exercises/other\_clocks.py} serves the hour from servers on four clocks. Which clock costs most? The Paris server's shift is printed as its most common value: why is it not the same all year, and what does that imply for a feature computed from a clock with daylight saving time?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:pml:training-serving-skew:6}
+The first log line of \cref{lst:pml:training-serving-skew:log} is 300 bytes. Estimate the size of a year's log for this shop, and for a service of 2\,000 requests a second. What would you drop or compress first, and what must you keep for \cref{lst:pml:training-serving-skew:report} to work?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:training-serving-skew:7}
+\texttt{exercises/fuzz\_parity.py} is a randomised parity test: batches of 50 random rows on five cards, compared exactly, on the shop's clock and on UTC. In which batch does each skew first fail? \Cref{lst:pml:training-serving-skew:agree} compared 1\,000 rows and found nothing. Explain why the number of rows was not the problem, and say which skew no random test on the shop's clock can find.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:pml:training-serving-skew:8}
+\texttt{exercises/cents\_report.py} applies \cref{lst:pml:training-serving-skew:report}'s method to three skews of the amount and the item count: amounts in cents, one cent added, one item added. Each differs on every request. Rank them by decisions changed, explain the ranking from what the trees can split on, and say what a skew report that ranked by mismatch would have told you.
+\end{exercise}
+
+\section{Problem: The silent gap}
+
+\begin{problem}[{Weekend problem --- The silent gap}]\label{pb:pml:training-serving-skew:1}
+A parity check on logged requests compares a sample of them. How many must it compare to see a skew that touches only some requests? \texttt{exercises/silent\_gap.py} measures, on the test months, the share $q$ of requests touched by each skew of this chapter and two narrower ones. It prints the number of requests a check needs to see at least one at confidence 99\,\% and 99.9\,\%, and how many days that takes when 1\,\% of requests are checked. \Cref{fig:pml:training-serving-skew:detect} draws the chance of seeing each skew against the number of requests checked.
+
+\medskip\noindent\textbf{Part I --- The shares.}
+\begin{enumerate}
+\item Read $q$ for the hour on a UTC server, the gap, a changed decision, a first order placed in the shop's evening, and a skew confined to one hour a year.
+\item Why is $q$ for the gap equal to the share of first orders? Convert $q$ for a changed decision into a number of requests and compare it with the sum of the decisions changed by each skew alone in \cref{lst:pml:training-serving-skew:report}. Why do they differ?
+\item The hour's $q$ is 1 on a UTC server. What is it on a server set to the shop's clock, and what does that do to every sample size below?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part II --- The sample size.}
+\begin{enumerate}[resume]
+\item Requests are checked independently, each touched with probability $q$. Show that a check of $n$ requests misses the skew with probability $(1 - q)^n$.
+\item Derive the smallest $n$ that sees the skew with probability at least $c$.
+\item Show that for small $q$ this is close to $-\ln(1 - c)/q$, and give the constant for $c = 95\,\%$. (This is the ``rule of three''.)
+\item Compute $n$ at 99\,\% for the gap from your formula, and check the script.
+\item Compute it from the approximation, and say how far off it is.
+\end{enumerate}
+
+\medskip\noindent\textbf{Part III --- Narrow skews.}
+\begin{enumerate}[resume]
+\item Compute $n$ at 99\,\% for a first order in the evening, and the days it takes at 1\,\% sampling.
+\item A skew that occurs one hour a year (a daylight-saving change, a leap second, a year-end batch) has $q = 1/8\,760$. How many requests, and how many days at 1\,\% sampling? What does that say about finding such a skew by sampling the log?
+\item What does find it? Relate your answer to \cref{lst:pml:training-serving-skew:parity}'s adversarial rows.
+\item Requests are not independent: a stolen card's burst puts several touched requests next to each other. Does that make a sample of $n$ consecutive requests more or less likely to see the skew than $n$ random ones?
+\end{enumerate}
+
+\medskip\noindent\textbf{Part IV --- The parity sample size.}
+\begin{enumerate}[resume]
+\item A team wants to know within a week, with 99\,\% confidence, if any skew touches more than 0.1\,\% of requests. At 885.5 requests a day, what sampling rate does it need? At 2\,000 requests a second?
+\item Comparing features needs the training pipeline rerun for the sampled requests; comparing decisions needs only the model. Which sees a skew sooner, and which tells you its cost? Use the gap's two values of $q$.
+\item State \emph{the parity sample size} as a result: the number of logged requests a parity check must compare to see, with confidence $c$, a skew touching a share $q$ of them. Give its exact and approximate forms, its value for this chapter's gap, and the class of skews it cannot help with.
+\end{enumerate}
+\end{problem}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=11cm,height=5.2cm,xmin=1,xmax=1000,ymin=0,ymax=1.05,
+  xtick={1,10,100,1000},xticklabels={1,10,100,1\,000},
+  xlabel={logged requests compared, $n$},ylabel={chance of seeing the skew},grid=major,grid style={gray!20},
+  tick label style={font=\small},label style={font=\small},
+  legend style={font=\footnotesize,at={(0.5,-0.42)},anchor=north,fill=white,legend columns=3,
+    /tikz/every even column/.append style={column sep=0.4cm}},
+  table/col sep=comma]
+\addplot[omDef,thick,mark=*,mark size=1.3pt] table[x=n,y=gap]{figdata/production-ml/03-training-serving-skew/detect.csv};
+\addplot[omProp,thick,mark=square*,mark size=1.3pt] table[x=n,y=decision]{figdata/production-ml/03-training-serving-skew/detect.csv};
+\addplot[omThm,thick,mark=triangle*,mark size=1.6pt] table[x=n,y=evening_first]{figdata/production-ml/03-training-serving-skew/detect.csv};
+\legend{the gap differs,a decision differs,a first order in the evening}
+\draw[gray,dashed] (axis cs:1,0.99) -- (axis cs:1000,0.99);
+\end{semilogxaxis}
+\end{tikzpicture}\par
+\omcaption{The chance that a parity check of $n$ random logged requests sees at least one request touched by a skew, $1 - (1 - q)^n$, for three shares $q$ measured on the test months. The dashed line is 99\,\%. Data: \texttt{fig\_ch03.py}.}\label{fig:pml:training-serving-skew:detect}
+\end{omfigure}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{applied}]\label{iq:pml:training-serving-skew:1}
+What is \omterm{def:pml:training-serving-skew:skew}{training-serving skew}? Give two causes that a code review would not catch.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{applied, infra}]\label{iq:pml:training-serving-skew:2}
+Why log the features a model received at serving time, when you could recompute them?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, evals}]\label{iq:pml:training-serving-skew:3}
+A model's \omterm{def:pml:what-changes-in-production:offline}{offline evaluation} is excellent, and after deployment it blocks four times as many orders as predicted. How do you find out why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied, infra}]\label{iq:pml:training-serving-skew:4}
+How would you test that the training and serving pipelines compute the same features? What rows would you put in the test?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{applied}]\label{iq:pml:training-serving-skew:5}
+Your colleague proposes to fix a skew by retraining on the logged serving features. What does that buy, and what does it cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{applied, infra}]\label{iq:pml:training-serving-skew:6}
+You sample 1\,\% of requests for a daily parity check. How long until you would see a skew that affects one request in a thousand, and what would you do about skews rarer than that?
+\end{interviewq}
