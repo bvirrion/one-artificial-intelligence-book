@@ -1,6 +1,5 @@
 """lab.videometrics: targets, flow speeds, consistency, the rater and the frozen generator."""
 import torch
-
 from lab import videogen
 from lab import videometrics as vm
 

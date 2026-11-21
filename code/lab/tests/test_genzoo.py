@@ -1,10 +1,14 @@
 """lab.genzoo: shapes at each depth, batched helpers equal to the plain calls, scene labels by hand, cache keys,
-and one tiny cached run end to end in a temporary cache (about 10 s; it reads the approved Fashion-MNIST cache)."""
+and one tiny cached run end to end in a temporary cache (about 10 s; it reads the approved Fashion-MNIST cache, and
+is skipped where that cache is absent, as in CI)."""
 import lab.genzoo as Z
 import pytest
 import torch
-from lab.images import SHAPES
+from lab.images import CACHE, SHAPES
 from lab.scenes import COLOURS, make_scenes
+
+# The classifier trains in a worker process, so no stand-in dataset can be patched in from here.
+FASHION = CACHE / "fashion-train-images-idx3-ubyte.gz"
 
 
 def test_features_have_the_documented_sizes_at_each_depth():
@@ -49,6 +53,7 @@ def test_cache_keys_change_with_every_setting():
     assert base != Z._stem("fashion_classifier", {**Z.VAE, "beta": 1.0})
 
 
+@pytest.mark.skipif(not FASHION.exists(), reason="no Fashion-MNIST cache here (CI): tools/fetch_data.py deep-learning")
 def test_a_tiny_cached_classifier_trains_once_then_loads_frozen(tmp_path, monkeypatch):
     monkeypatch.setenv("LAB_CACHE", str(tmp_path))
     assert not Z.is_cached("fashion_classifier", steps=3)

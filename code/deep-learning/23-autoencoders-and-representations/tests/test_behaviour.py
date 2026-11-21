@@ -92,7 +92,11 @@ def test_a_linear_autoencoder_cannot_go_below_the_floor_and_comes_close():
     x = 0.5 + 3 * (torch.randn(2048, 6, generator=g) * spreads) @ directions.T
     _, s, _ = pca(x)
     floor = ((s[3:] ** 2).sum() / x.numel()).item()
+    # Large steps on batches of 16 stop at a noisy distance from the floor: 4 % to 64 % above it over eight seeds, and
+    # 69 % on a CI processor. Two quieter stages settle the weights: under 1 % above the floor on every seed tried.
     model = train(linear_autoencoder(3), x, epochs=40, lr=3e-3, batch=16)
+    model = train(model, x, epochs=40, lr=3e-4, batch=64)
+    model = train(model, x, epochs=20, lr=3e-5, batch=256)
     assert floor <= mse(model, x) < 1.1 * floor
 
 
