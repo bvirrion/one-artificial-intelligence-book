@@ -1,5 +1,6 @@
 """The numbers the solutions and the weekend problem quote, recomputed by the exercise scripts. hierarchical.py and
-bandwidth.py are measured on this laptop: their timings are checked against the solutions' rounded words."""
+bandwidth.py are measured on this laptop: their timings are checked against the solutions' rounded words (marked
+reference, skipped in CI), and what the solutions argue from them is checked on any machine."""
 import os
 import re
 import subprocess
@@ -81,14 +82,30 @@ def ms(text, label):
     return float(re.search(re.escape(label) + r"\s*:\s+([\d.]+) ms", text).group(1))
 
 
+def bandwidth_rows():
+    return [float(x) for x in re.findall(r": +([\d.]+) ms per step", script("bandwidth.py"))]
+
+
+def test_measured_exercises_hold_on_any_machine():
+    """What the solutions argue from the timings, without the laptop's digits: a CI runner's four processes on few
+    cores wait longer than this laptop's (49.9 ms against about 37 for one row on GitHub's ubuntu-24.04)."""
+    h = script("hierarchical.py")
+    assert len(set(re.findall(r"validation loss ([\d.]+)", h))) == 1  # the same loss three times
+    assert ms(h, "35 ms, two levels") < ms(h, "35 ms, ring")
+    rows = bandwidth_rows()
+    assert len(rows) == 8
+    assert rows[3] > max(rows[1], rows[2]) > rows[0]  # every step: both costs add
+    for one, eight in ((rows[1], rows[5]), (rows[2], rows[6]), (rows[3], rows[7])):
+        assert eight < one / 2  # averaging every 8 steps pays each cost far less often
+
+
+@pytest.mark.reference
 def test_measured_exercises_match_the_words():
     h = script("hierarchical.py")
     base, ring, tree = ms(h, "no delay, ring"), ms(h, "35 ms, ring"), ms(h, "35 ms, two levels")
     assert "about 45 ms" in SOL and "about 220 ms for the ring" in SOL
     assert abs(tree - (base + 35)) < 12 and 190 < ring < 250
-    assert len(set(re.findall(r"validation loss ([\d.]+)", h))) == 1  # the same loss three times
-    b = script("bandwidth.py")
-    rows = [float(x) for x in re.findall(r": +([\d.]+) ms per step", b)]
+    rows = bandwidth_rows()
     assert "the delay alone costs about 220 ms a step and the bandwidth alone about 235" in SOL
     assert 190 < rows[1] < 250 and 205 < rows[2] < 265 and 400 < rows[3] < 490
     assert "about 34 ms with the delay, 37 with the bandwidth, 62 with both" in SOL
