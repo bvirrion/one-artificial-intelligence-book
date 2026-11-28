@@ -1,0 +1,399 @@
+\chapter{Number Formats and Mixed Precision}\label{ch:hw:number-formats-and-mixed-precision}
+
+Train SMALL for 300 steps with its forward and backward passes in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}, its weights kept in float32 for the update, and nothing else changed. There is no error, no NaN and no skipped step. The loss drops for a few steps and then goes nowhere: 5.505 after 25 steps, 6.082 after 250, against 3.963 for the same run in float32. It looks like a learning rate set far too low. The cause is that most of the gradient arriving at the network's activations is too small for \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} and was rounded to zero, silently, on the way back.
+
+This chapter takes the formats apart bit by bit, so that every limit it meets can be computed before it is measured: the largest number, the smallest, the gap between neighbours. It rounds by hand and checks the rounding against PyTorch's, finds where 16 bits break a training run and why, and builds the remedy the field settled on, \omterm{def:hw:number-formats-and-mixed-precision:mixed}{mixed precision}: low-precision arithmetic where it is safe, float32 where it is not, and a scale on the loss so that small gradients survive. It ends with the two 8-bit floating-point formats. The ranges, the rounding and the counts are \textbf{exact}: they hold on any hardware. The loss curves are \textbf{measured}, from short runs on the laptop's CPU, one thread. Nothing here measures speed: 16-bit arithmetic on this CPU says nothing about an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}'s, and the chapter makes no claim about it.
+
+\section{The bits of a float}\label{sec:hw:number-formats-and-mixed-precision:bits}
+
+Book~1, chapter~1 defined a floating-point number by its sign, its significand and its exponent. A 32-bit float, float32, stores one sign bit, eight bits of exponent and 23 bits of fraction. With $s$ the sign bit, $E$ the exponent field read as an unsigned integer and $f$ the fraction field, its value is
+\[
+(-1)^s \times \Bigl(1 + \frac{f}{2^{23}}\Bigr) \times 2^{E - 127},
+\]
+for $E$ between 1 and 254. The leading 1 of the significand is not stored: every normal number has one, so the format gets a 24th bit for free. The constant 127 is the \emph{bias}\index{exponent bias}, which lets an unsigned field hold negative exponents. \Cref{lst:hw:number-formats-and-mixed-precision:bits} takes four values apart with nothing but shifts and masks:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s01_bits.py}{1}{17}{A new file: the sign, exponent and fraction of four float32 values, read from their bits and rebuilt from the formula.}\label{lst:hw:number-formats-and-mixed-precision:bits}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s01_bits.txt}{Exact: every value rebuilt from its three fields is the float32 that struct stored.}
+
+The value 0.1 has no finite binary expansion: its significand repeats 1100 and is cut after 23 bits, rounded up at the end, so the float32 called 0.1 is 0.10000000149011612. The number 65\,504 needs only eleven significant bits, $1.1111111111_2 \times 2^{15}$, and float32 holds it exactly; it will return as the largest \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}. And $10^{-8}$ sits at $2^{-27}$, far inside float32's range, which reaches below $10^{-38}$. Three fields, one formula: everything else in this chapter is the same formula with fewer bits.
+
+\section{float16 and bfloat16}\label{sec:hw:number-formats-and-mixed-precision:formats}
+
+Two 16-bit formats split the bits differently.
+
+\begin{definition}[float16]\label{def:hw:number-formats-and-mixed-precision:float16}
+\emph{float16}\index{float16} (IEEE~754's binary16, also called half precision or FP16) is the 16-bit floating-point format with one sign bit, five exponent bits with a bias of 15, and ten fraction bits. Its normal numbers run from $2^{-14}$ to $65\,504$, and it keeps about three decimal digits.
+\end{definition}
+
+\begin{definition}[bfloat16]\label{def:hw:number-formats-and-mixed-precision:bfloat16}
+\emph{bfloat16}\index{bfloat16} (``brain floating point'', BF16) is the 16-bit format with one sign bit, eight exponent bits with a bias of 127, and seven fraction bits: the top 16 bits of a float32. It has float32's range and about two decimal digits.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.31cm,y=0.8cm]
+\foreach \name/\e/\m/\row in {float32/8/23/0,float16/5/10/1,bfloat16/8/7/2,E4M3/4/3/3,E5M2/5/2/4} {
+  \pgfmathtruncatemacro{\n}{1+\e+\m}
+  \fill[ocRed!45] (0,{-\row-0.3}) rectangle (1,{-\row+0.3});
+  \fill[ocBlue!40] (1,{-\row-0.3}) rectangle ({1+\e},{-\row+0.3});
+  \fill[ocMint!60] ({1+\e},{-\row-0.3}) rectangle (\n,{-\row+0.3});
+  \foreach \b in {0,...,\n} \draw[ocInk!60] (\b,{-\row-0.3}) -- (\b,{-\row+0.3});
+  \draw[ocInk!60] (0,{-\row-0.3}) -- (\n,{-\row-0.3}) (0,{-\row+0.3}) -- (\n,{-\row+0.3});
+  \node[anchor=east,font=\small] at (-0.4,-\row) {\name};
+  \node[font=\scriptsize] at ({1+\e/2},-\row) {\e};
+  \node[font=\scriptsize] at ({1+\e+\m/2},-\row) {\m};
+  \node[anchor=west,font=\scriptsize] at ({\n+0.4},-\row) {\n\ bits};
+}
+\node[font=\scriptsize,anchor=south] at (0.5,0.3) {sign};
+\node[font=\scriptsize,anchor=south] at (5,0.3) {exponent};
+\node[font=\scriptsize,anchor=south] at (20.5,0.3) {fraction};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the five formats' bit layouts: sign in red, exponent in blue, fraction in green, with the number of bits in each field. \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} is float32 with its last 16 fraction bits cut off; \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} trades exponent bits for fraction bits; the two \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} formats split eight bits two ways.}\label{fig:hw:number-formats-and-mixed-precision:layouts}
+\end{omfigure}
+
+\Cref{fig:hw:number-formats-and-mixed-precision:layouts} draws the layouts. The exponent field sets how far the format reaches, the fraction field how finely it divides. \Cref{lst:hw:number-formats-and-mixed-precision:formats} computes the limits of the three formats from their two field widths alone, and checks each one against \texttt{torch.finfo} and against \texttt{ml\_dtypes}, the library that gives NumPy its \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s02_formats.py}{1}{19}{A new file: the largest number, the smallest normal and \omterm{def:hw:number-formats-and-mixed-precision:subnormal}{subnormal numbers}, and the machine epsilon of three formats, from their bit layouts.}\label{lst:hw:number-formats-and-mixed-precision:formats}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s02_formats.txt}{Exact: the formulas agree with torch.finfo and ml\_dtypes for every format.}
+
+The largest finite number has the largest exponent that is not reserved and a fraction of all ones: $(2 - 2^{-10}) \times 2^{15} = 65\,504$ for \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}. The all-ones exponent is kept for infinities and NaNs. The smallest normal number has an exponent field of 1 and no fraction: $2^{-14}$, about $6.1 \times 10^{-5}$. Machine epsilon, Book~1's gap between 1 and the next number, is $2^{-m}$ for $m$ fraction bits: $2^{-10}$ for \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}, $2^{-7}$ for \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, eight times coarser. Below the smallest normal number there is a further band.
+
+\begin{definition}[Subnormal number]\label{def:hw:number-formats-and-mixed-precision:subnormal}
+A \emph{subnormal number}\index{subnormal number} (or denormal) is a nonzero floating-point number whose exponent field is all zeros: its value is $0.f \times 2^{1 - \text{bias}}$, with no hidden leading 1. Subnormals fill the gap between zero and the smallest normal number with evenly spaced values, at the cost of significant bits: the smallest, $2^{1 - \text{bias} - m}$, has only one.
+\end{definition}
+
+For \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} the subnormals run down to $2^{-24}$, about $6 \times 10^{-8}$; anything smaller in size rounds to zero, Book~1's underflow. A gradient entry of $3 \times 10^{-5}$ is a subnormal in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} and keeps about nine of its eleven bits; one of $10^{-7}$ keeps one bit; one of $10^{-8}$ is zero. The formats differ far more in reach than in precision, and the measure of reach has a name.
+
+\begin{definition}[Dynamic range]\label{def:hw:number-formats-and-mixed-precision:range}
+The \emph{dynamic range}\index{dynamic range} of a number format is the span of magnitudes it represents, usually stated as the ratio of its largest finite number to its smallest normal one, or as the number of powers of two between them. Precision, set by the fraction bits, says how finely each power of two is divided; dynamic range, set by the exponent bits, says how many powers of two there are.
+\end{definition}
+
+\omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s normal numbers span 30 powers of two, 40 with its subnormals: a factor of about $10^{9}$, or $10^{12}$. \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} spans 254, exactly as float32 does. Google's documentation for its \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPUs} says so in as many words: ``the \omterm{def:hw:number-formats-and-mixed-precision:range}{dynamic range} of \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} and float32 are equivalent'', and \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} ``uses half of the memory space''. That one property decides most of what follows: a value float32 can hold, \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} can hold too, roughly; \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} often cannot.
+
+\section{Rounding to fewer bits}\label{sec:hw:number-formats-and-mixed-precision:rounding}
+
+Casting a float32 to \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} drops 16 fraction bits. Dropping them, truncation, always rounds toward zero, and its errors all have the same sign. The standard rule is different.
+
+\begin{definition}[Round to nearest even]\label{def:hw:number-formats-and-mixed-precision:rne}
+\emph{Round to nearest even}\index{round to nearest even} is the default rounding of IEEE~754 arithmetic: a value is replaced by the nearest representable number, and a value exactly halfway between two is replaced by the one whose last significand bit is 0. Ties are rare, and breaking them toward the even neighbour makes them go up as often as down, so the rounding has no bias.
+\end{definition}
+
+\Cref{lst:hw:number-formats-and-mixed-precision:round} rounds by integer arithmetic on the bits: adding $\texttt{0x7FFF}$ plus the last kept bit, then shifting off the low 16 bits, rounds up exactly when the dropped part is above one half, or equal to one half with an odd kept bit. It compares the result with PyTorch's own cast on a million values spread over 60 powers of ten, and does the same for truncation:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s03_round.py}{1}{26}{A new file: \omterm{def:hw:number-formats-and-mixed-precision:rne}{round to nearest even} from float32 to \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} by bit manipulation, and truncation as the mutant, both against PyTorch's cast.}\label{lst:hw:number-formats-and-mixed-precision:round}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s03_round.txt}{Exact: the hand-written rounding matches PyTorch on all million values; truncation is wrong on half of them.}
+
+The hand-written rule agrees with PyTorch on every one of the million values, and truncation differs on 499\,550 of them, about half, which is what it should do: half the time the dropped bits are above one half. The two ties show the even rule: $1 + 2^{-8}$ lies halfway between 1 and $1 + 2^{-7}$ and goes down to 1, whose last bit is even; $1 + 3 \times 2^{-8}$ lies halfway between $1 + 2^{-7}$ and $1 + 2^{-6}$ and goes up, to the even one.
+
+Rounding error is small for one operation, at most half of the gap between neighbours. It becomes large when the same total is rounded again and again. \Cref{lst:hw:number-formats-and-mixed-precision:sum} adds 1 to a running total ten thousand times, the total kept in each format:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s04_sum.py}{1}{9}{A new file: 10,000 additions of 1 to a total kept in \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} and in float32.}\label{lst:hw:number-formats-and-mixed-precision:sum}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s04_sum.txt}{Exact: the \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} total stops at 256, the \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} total at 2,048.}
+
+The \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} total stops at 256 and the \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} one at 2\,048. At 256, \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}'s neighbours are two apart, $256 \times 2^{-7}$: the sum 257 is a tie between 256 and 258, the even rule sends it back to 256, and every further addition does the same. \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} meets the same wall at 2\,048, where its gap is two. Nothing overflowed and nothing was reported: 9\,744 additions simply had no effect. float32 accumulates all 10\,000. This is why the \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units} of chapter~4 take 8- and 16-bit inputs but accumulate their products in 32 bits, and \cref{exo:hw:number-formats-and-mixed-precision:4} shows what accumulating 16-bit inputs in float32 recovers.
+
+There is a second way out, which changes the rounding rather than the total's width.
+
+\begin{definition}[Stochastic rounding]\label{def:hw:number-formats-and-mixed-precision:stochastic}
+\emph{Stochastic rounding}\index{stochastic rounding} rounds a value $x$ lying between two neighbours $a < b$ up to $b$ with probability $(x - a) / (b - a)$ and down to $a$ otherwise. Each rounding is less accurate than rounding to nearest, but its expected value is $x$ itself, so many small additions that rounding to nearest would discard all survive on average.
+\end{definition}
+
+With \omterm{def:hw:number-formats-and-mixed-precision:stochastic}{stochastic rounding}, the \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} total of \cref{lst:hw:number-formats-and-mixed-precision:sum} grows on average by one each step instead of stopping: \cref{exo:hw:number-formats-and-mixed-precision:5} implements it in three lines of bit arithmetic and finds eight runs ending between 9\,536 and 10\,624, with a mean of 9\,984. Most training code avoids the problem differently, by keeping the totals that matter in float32, as \cref{sec:hw:number-formats-and-mixed-precision:mixed} does.
+
+\section{Where 16 bits break training}\label{sec:hw:number-formats-and-mixed-precision:break}
+
+Gradients are small numbers. \Cref{lst:hw:number-formats-and-mixed-precision:gradients} trains SMALL for 50 steps in float32, then takes one more batch and collects two kinds of gradient: the gradients of the 171\,264 weights, and the gradients flowing back into the activations, at the output of each block and at the logits. Then it asks what \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} would make of each entry if the loss were divided by $k$:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s05_gradients.py}{1}{27}{A new file: SMALL's activation and weight gradients after 50 float32 steps, and the share of each that \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} would round to zero or to a subnormal, with the loss divided by k.}\label{lst:hw:number-formats-and-mixed-precision:gradients}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s05_gradients.txt}{Exact on this CPU: with k = 256, 77.5 \% of the nonzero activation-gradient entries round to zero in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}.}
+
+The division by $k$ is not an artifice. Book~6, chapter~12 accumulates a large batch over $k$ micro-batches and divides each micro-batch's loss by $k$, the division that is easy to forget; each backward then produces gradients $k$ times smaller than the step's. SMALL, with batches of 16 sequences of 64 tokens, has gradients large enough for \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} to train (\cref{exo:hw:number-formats-and-mixed-precision:3}), though even at $k = 1$, 90.2\,\% of SMALL's activation-gradient entries are subnormal and keep only part of their bits. At $k = 256$, 77.5\,\% of them round to zero and the rest are subnormal; at $k = 4\,096$, 96.1\,\%. The weight gradients, larger by the sums that form them, fare better: 2.7\,\% to zero at $k = 256$ but 97.3\,\% subnormal. And the largest activation gradient at $k = 256$ is $3.8 \times 10^{-6}$, about $2^{-18}$: of \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s 40 powers of two, these gradients use the bottom few and leave the 34 above them unused.
+
+To train in 16 bits we need a runner that can do it several ways. \Cref{lst:hw:number-formats-and-mixed-precision:runner} keeps a float32 model, the \emph{master} copy, which always takes the AdamW update; in the \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} mode, each step copies it into a \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} model, which runs the forward and the backward, and hands the \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} gradients back:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/precision_runs.py}{1}{29}{A new file, precision\_runs.py: SMALL warmed up by 50 float32 steps, used by several steps of the chapter.}\label{lst:hw:number-formats-and-mixed-precision:warm}
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/precision_runs.py}{32}{63}{The end of the file: 300 training steps in float32, in a \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} copy of the float32 weights, or under \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast}, with a fixed loss scale or a scaler object.}\label{lst:hw:number-formats-and-mixed-precision:runner}
+
+The loss is always computed in float32, from logits cast up, and the update always happens on float32 weights. In \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} mode everything between them, every activation, every intermediate of the backward and every gradient, is \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}. \Cref{lst:hw:number-formats-and-mixed-precision:fp16} runs it at $k = 256$ with no scale, beside the same 300 steps in float32:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s06_fp16_training.py}{1}{11}{A new file: 300 steps of SMALL in float32 and in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} with float32 weights, each backward one micro-batch of an accumulation over 256.}\label{lst:hw:number-formats-and-mixed-precision:fp16}
+
+\begin{failure}{nolearn}{\omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} gradients without \omterm{def:hw:number-formats-and-mixed-precision:scaling}{loss scaling}}\label{brk:hw:number-formats-and-mixed-precision:unscaled}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s06_fp16_training.txt}{Run on the laptop: float32 reaches 3.976; \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} stays between 5.4 and 6.1, with no inf, no NaN and no skipped step.}
+The \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} run's loss falls once, to 5.408 by step 50, and then wanders between 5.4 and 6.1 while float32 goes on to 3.976. Nothing in the output says why. The arithmetic was correct; it was the representation that failed: with the loss divided by 256, three quarters of the activation gradients round to zero on the way back (\cref{lst:hw:number-formats-and-mixed-precision:gradients}), and the weights behind them stop receiving any signal. \Cref{exo:hw:number-formats-and-mixed-precision:3} names the victims: in the second block, 99.0\,\% of the key matrix's gradient entries and 96.6\,\% of the query's are exactly zero in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}, and half of the output head's. Those layers train on noise or not at all, and the loss behaves like a run with too small a learning rate, or a broken data pipeline. The same exercise runs the same two models at $k = 1$, where \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} tracks float32 to within 0.005: the format breaks the run only once the gradients are small enough, which is why the failure appears when the batch is accumulated, or the model grows, and not before. The diagnosis is a histogram of the gradients' magnitudes, with \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s limits drawn on it (\cref{fig:hw:number-formats-and-mixed-precision:histogram}); the remedy is \cref{sec:hw:number-formats-and-mixed-precision:scaling}'s.
+\end{failure}
+
+The weights have the opposite problem. A weight of size 0.02 lives where \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}'s neighbours are $2^{-6} \times 2^{-7} = 2^{-13}$, about $1.2 \times 10^{-4}$ apart; an update smaller than half of that changes nothing. \Cref{lst:hw:number-formats-and-mixed-precision:stagnation} takes the AdamW update each weight of the warmed-up SMALL would receive, at three learning rates, and counts the updates that leave a \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} weight unchanged:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s07_stagnation.py}{1}{18}{A new file: the share of AdamW's nonzero updates that a weight stored in \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} loses to rounding, at three learning rates, and in float32.}\label{lst:hw:number-formats-and-mixed-precision:stagnation}
+
+\begin{failure}{wrong}{Weights held in \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}}\label{brk:hw:number-formats-and-mixed-precision:stagnation}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s07_stagnation.txt}{Exact on this CPU: at a learning rate of 2e-5, 83.5 \% of the updates leave a \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} weight unchanged; in float32, none.}
+At the run's learning rate of $2 \times 10^{-3}$, 2.2\,\% of the updates are lost; at $2 \times 10^{-4}$, 21.9\,\%; at $2 \times 10^{-5}$, 83.5\,\%, while float32 loses none at any of the three. The rounding gives no warning: the step runs, the weights are written back, and most of them are what they were. A learning-rate schedule makes it worse with time, since its decay shrinks every update toward the size at which \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} drops it: the run trains well at the peak and stalls during the decay, which looks like convergence. Micikevicius and colleagues, whose paper is filed in \cref{sec:hw:number-formats-and-mixed-precision:scaling}, give the condition: an update is lost once the weight is about 2\,048 times larger than it, in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s terms; \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, with three fewer fraction bits, loses it at 256 times. The fix is to keep the weights the update is applied to in float32. \Cref{exo:hw:number-formats-and-mixed-precision:5} tries the other fix, \omterm{def:hw:number-formats-and-mixed-precision:stochastic}{stochastic rounding}, which moves the weights by 1.012 times the update's total size on average, against 0.311 for rounding to nearest.
+\end{failure}
+
+\section{Mixed precision}\label{sec:hw:number-formats-and-mixed-precision:mixed}
+
+The two failures point to the same design: keep the numbers that accumulate in float32, and use 16 bits only for the numbers that are computed and then thrown away.
+
+\begin{definition}[Mixed precision]\label{def:hw:number-formats-and-mixed-precision:mixed}
+\emph{Mixed precision}\index{mixed precision} training runs the bulk of the arithmetic, the matrix products of the forward and backward passes, in a 16-bit (or 8-bit) format, and keeps in float32 the quantities that accumulate or that span a wide range: the weights that take the update, the optimiser's state, the products' accumulators, and reductions such as softmax sums, norms and the loss.
+\end{definition}
+
+\begin{definition}[Master weights]\label{def:hw:number-formats-and-mixed-precision:master}
+The \emph{master weights}\index{master weights} of a mixed-precision run are the float32 copy of the parameters that the optimiser updates. Each step casts them to the low-precision format for the forward and backward passes; the gradients come back, are converted to float32, and the update is added to the master copy, where small updates are not lost to rounding.
+\end{definition}
+
+In \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}, with \cref{lst:hw:number-formats-and-mixed-precision:runner}'s explicit copy, \omterm{def:hw:number-formats-and-mixed-precision:master}{master weights} cost memory: Micikevicius and colleagues count 50\,\% more for the weights. On a CPU, and in most code written for \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, PyTorch does the casting operator by operator instead.
+
+\begin{definition}[Autocast]\label{def:hw:number-formats-and-mixed-precision:autocast}
+\emph{Autocast}\index{autocast} is PyTorch's mechanism, \texttt{torch.autocast}, that runs selected operators in a lower-precision format inside a region of code: on entry to each listed operator, its float32 inputs are cast down, and the operator runs in the low format; operators on a second list are kept in, or cast up to, float32. The parameters themselves stay float32, so they serve as \omterm{def:hw:number-formats-and-mixed-precision:master}{master weights} with no separate copy.
+\end{definition}
+
+PyTorch's documentation lists the operators. On the CPU, \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} uses \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} by default and lowers the matrix products and convolutions: \texttt{mm}, \texttt{bmm}, \texttt{addmm}, \texttt{baddbmm}, \texttt{addbmm}, \texttt{linear}, \texttt{matmul}, \texttt{conv1d} to \texttt{conv3d} and \texttt{linalg\_vecdot}, among others. Losses such as \texttt{mse\_loss} and \texttt{nll\_loss} are on the float32 list. \Cref{lst:hw:number-formats-and-mixed-precision:master} reruns \cref{lst:hw:number-formats-and-mixed-precision:fp16}'s experiment in \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} mode:
+
+\omcodes{code/hardware/06-number-formats-and-mixed-precision/steps/s08_master.py}{1-2,7-9}{In the file of \cref{lst:hw:number-formats-and-mixed-precision:fp16}, change the docstring, run the second model under \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast}, and rename its column.}\label{lst:hw:number-formats-and-mixed-precision:master}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s08_master.txt}{Run on the laptop: \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} with float32 weights ends at 4.001 against 3.976, with no loss scale.}
+
+With no loss scale and the same division by 256, \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} trains: 4.001 after 300 steps against 3.976. Its 7 fraction bits make every product coarser, which costs a little at every step, visible in \cref{fig:hw:number-formats-and-mixed-precision:curves} as a curve slightly above float32's; its 8 exponent bits mean that no gradient underflows. Kalamkar and colleagues report the same for much larger models: \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} has float32's range, and ``no hyper-parameter tuning is required for convergence'', where \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} ``requires hyper-parameter tuning'' in the form of a loss scale.
+
+\section{Loss scaling}\label{sec:hw:number-formats-and-mixed-precision:scaling}
+
+\omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} can still be used, and the paper filed in this section trained large networks in it, because its unused range can be put to work. The gradients of \cref{lst:hw:number-formats-and-mixed-precision:gradients} occupy the bottom of \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s range and leave the top empty; multiplying them all by one constant moves them up.
+
+\begin{definition}[Loss scaling]\label{def:hw:number-formats-and-mixed-precision:scaling}
+\emph{Loss scaling}\index{loss scaling} multiplies the loss by a constant $S$, usually a power of two, before the backward pass, so that by the chain rule every gradient of the backward is $S$ times larger and fewer of them round to zero in a low-precision format. The weight gradients are divided by $S$, \emph{unscaled}, in float32, before the optimiser or anything else that reads them; with $S$ a power of two, both multiplications are exact.
+\end{definition}
+
+\Cref{lst:hw:number-formats-and-mixed-precision:static} applies $S$ to the gradients of \cref{lst:hw:number-formats-and-mixed-precision:gradients}'s step at $k = 256$, the logits' and the weights', and counts what \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} loses for seven values of $S$; then it trains with $S = 4\,096$:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s09_static_scale.py}{1}{22}{A new file: the share of SMALL's gradients lost to zero or to overflow in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} for seven loss scales, then 300 steps with a scale of 4,096.}\label{lst:hw:number-formats-and-mixed-precision:static}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s09_static_scale.txt}{Run on the laptop: from S = 256 nothing rounds to zero; with S = 4,096 \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} ends at 3.970 against 3.976.}
+
+At $S = 1$, 74.3\,\% of the entries round to zero; at $2^{4}$, 36.4\,\%; from $2^{8}$ on, none. At the other end, the largest scaled entry reaches 2\,280 at $S = 2^{24}$, still far below 65\,504: these gradients leave room for scales up to about $2^{28}$. \Cref{fig:hw:number-formats-and-mixed-precision:histogram} draws the whole picture: at $k = 256$, most of the gradient entries sit below \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s smallest subnormal, and a scale of $2^{8}$ shifts the whole histogram right by eight bins, past the limit. With $S = 4\,096$, \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} trains as float32 does, 3.970 against 3.976 after 300 steps; \cref{fig:hw:number-formats-and-mixed-precision:curves} draws the four runs.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11.5cm,height=6cm,xmin=-36,xmax=18,ymin=0,ymax=17,
+  xlabel={$\log_2$ of the gradient entry's magnitude},ylabel={share of entries (\%)},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.98,0.97)},anchor=north east,fill=white},
+  legend cell align=left]
+\addplot[ocBlue,thick,const plot mark mid] table[x=log2,y=k1]{figdata/hardware/06-number-formats-and-mixed-precision/histogram.csv};
+\addlegendentry{$k = 1$}
+\addplot[ocRed,thick,const plot mark mid] table[x=log2,y=k256]{figdata/hardware/06-number-formats-and-mixed-precision/histogram.csv};
+\addlegendentry{$k = 256$}
+\draw[ocInk,dashed] (axis cs:-24,0) -- (axis cs:-24,17);
+\draw[ocInk,dashed] (axis cs:-14,0) -- (axis cs:-14,17);
+\draw[ocInk,dashed] (axis cs:16,0) -- (axis cs:16,17);
+\node[font=\scriptsize,anchor=north west,align=left] at (axis cs:-23.8,16.8) {smallest\\subnormal};
+\node[font=\scriptsize,anchor=north west,align=left] at (axis cs:-13.8,16.8) {smallest\\normal};
+\node[font=\scriptsize,anchor=north east,align=right] at (axis cs:15.8,9) {largest\\float16};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the magnitudes of SMALL's logit and weight gradients after 50 float32 steps, in bins of one power of two, for one backward of the whole batch ($k = 1$) and of one micro-batch out of 256, with \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s limits. Everything left of $2^{-24}$ is zero in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}; a loss scale of $2^{j}$ shifts the curves $j$ bins right. Exact on this CPU (\texttt{fig\_precision.py}, the gradients of \cref{lst:hw:number-formats-and-mixed-precision:static}).}\label{fig:hw:number-formats-and-mixed-precision:histogram}
+\end{omfigure}
+
+A fixed scale has to be chosen, and the right one moves during training: gradients shrink as the loss falls, and grow during a spike. A scale large enough for the quiet phases overflows in the loud ones. The overflow is easy to detect, unlike the underflow: an overflowing entry becomes an infinity, and its sums and products become infinities or NaNs, which a check for finite values finds.
+
+\begin{definition}[Dynamic loss scaling]\label{def:hw:number-formats-and-mixed-precision:dynamic}
+\emph{Dynamic loss scaling}\index{dynamic loss scaling} adjusts the loss scale during training: after each backward, if any gradient holds an infinity or a NaN, the update is skipped and the scale is multiplied by a back-off factor, usually one half; after a run of a set number of steps with no overflow, the scale is multiplied by a growth factor, usually two. The scale thus stays near the largest value that does not overflow.
+\end{definition}
+
+\Cref{lst:hw:number-formats-and-mixed-precision:dynamic,lst:hw:number-formats-and-mixed-precision:dynamic2} write the rule as a class of twenty lines, and run it beside PyTorch's \texttt{torch.amp.GradScaler} on the same \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} run, from a deliberately absurd first scale of $2^{32}$ and with growth after ten good steps so that 60 steps show both directions:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s10_dynamic.py}{1}{33}{A new file: \omterm{def:hw:number-formats-and-mixed-precision:dynamic}{dynamic loss scaling} by hand, with the interface the runner expects from a scaler.}\label{lst:hw:number-formats-and-mixed-precision:dynamic}
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s10_dynamic.py}{34}{64}{The end of the file: a wrapper that records the scale after every step, and the two scalers on the same 60 steps.}\label{lst:hw:number-formats-and-mixed-precision:dynamic2}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s10_dynamic.txt}{Run on the laptop: the hand-written scaler and GradScaler choose the same scale at every step and skip the same 11 steps.}
+
+The two choose the same scale after every one of the 60 steps, and their losses are identical. The trace shows the mechanism. Six overflows in a row bring $2^{32}$ down to $2^{26}$; ten good steps later the scale doubles, ten more and it doubles again, to $2^{28}$; two steps later it overflows, and five skips bring it down to $2^{23}$; after which it starts to climb again. It never settles, by design: it probes upward at a fixed rhythm, and pays for each probe that overflows with one skipped step. And the ceiling it probes for moves: steps 29 to 32 overflowed even at $2^{24}$, sixteen times below the top of the room that \cref{lst:hw:number-formats-and-mixed-precision:static}'s gradients, taken after 50 steps, left, because the gradients of those early steps were larger. The scaler followed the ceiling down and up again without being told where it was. PyTorch's defaults are a first scale of $2^{16}$, a back-off of 0.5, growth of 2 and a growth interval of 2\,000 steps, so a run whose ceiling holds still skips about one step in two thousand.
+
+\begin{paperfile}{Micikevicius, Narang, Alben, Diamos, Elsen, Garcia, Ginsburg, Houston, Kuchaiev, Venkatesh and Wu, 2018, Mixed Precision Training}\label{pap:hw:number-formats-and-mixed-precision:micikevicius}
+\sfield{The problem} Training in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} would halve the memory of activations and weights and use the fast 16-bit units of new \omterm{def:hw:gpu-architecture:gpu}{GPUs}, but networks trained naively in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} lost accuracy or diverged, and the fixes known then were specific to each network.
+\sfield{The key idea} Three techniques, with no change to the hyperparameters: a float32 master copy of the weights, updated by the optimiser and cast to \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} for each forward and backward pass; \omterm{def:hw:number-formats-and-mixed-precision:scaling}{loss scaling}, to move small gradients into \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s range; and \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} products accumulated into float32, with large reductions such as batch-norm statistics and softmax sums done in float32 as well.
+\sfield{The derivation} Two mechanisms lose an update. A value below $2^{-24}$ is zero in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}, and in their Mandarin speech model about 5\,\% of the weight gradients had exponents below $-24$. And a weight at least 2\,048 times larger than its update cannot absorb it, since the addition shifts the update past \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s eleven significant bits. \omterm{def:hw:number-formats-and-mixed-precision:scaling}{Loss scaling} follows from the histogram of activation gradients of a Multibox SSD detector, collected over a float32 run: most of \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s range unused, 67\,\% of the values zero, and many values below \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s smallest subnormal. The scale should make the largest gradient times $S$ stay below 65\,504; unscaling happens before gradient clipping and weight decay, so that their hyperparameters keep their meaning.
+\sfield{What actually mattered} Without the master copy, the Mandarin model lost 80\,\% relative accuracy; with it, \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} matched float32. The SSD detector diverged without \omterm{def:hw:number-formats-and-mixed-precision:scaling}{loss scaling}, and a scale of 8 was enough. Constant scales from 8 to 32\,768 covered the networks studied, ``many'' of which needed no scaling. On overflow, the paper proposes simply skipping the update.
+\sfield{What superseded it} The paper's closing suggestion, a scale raised and lowered automatically from overflow checks, became the default (\cref{lst:hw:number-formats-and-mixed-precision:dynamic}'s rule is PyTorch's). \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, with float32's exponent, made the loss scale unnecessary in most runs and kept the \omterm{def:hw:number-formats-and-mixed-precision:master}{master weights}. The \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} formats of \cref{sec:hw:number-formats-and-mixed-precision:fp8} brought scaling back, one scale per tensor.
+\sfield{A small reproduction} \Cref{fig:hw:number-formats-and-mixed-precision:histogram} is the paper's histogram for SMALL: at $k = 256$, 74.3\,\% of the nonzero logit and weight gradients fall below \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s smallest subnormal. The paper's network needed a scale of 8; SMALL at $k = 256$ needs $2^{8}$, after which nothing rounds to zero, and with $2^{12}$ the \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} run ends at 3.970 against float32's 3.976 (\cref{lst:hw:number-formats-and-mixed-precision:static}). Without the scale, the run does not diverge as the SSD network did but stalls (\cref{lst:hw:number-formats-and-mixed-precision:fp16}); and at $k = 1$, like the paper's ``many'' networks, SMALL needs no scale at all (\cref{exo:hw:number-formats-and-mixed-precision:3}).
+\end{paperfile}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11.5cm,height=6.5cm,xmin=0,xmax=310,ymin=3.6,ymax=6.3,
+  xlabel={step},ylabel={training loss},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.98,0.72)},anchor=north east,fill=white},legend cell align=left]
+\addplot[ocInk,thick,mark=*,mark size=1.2pt] table[x=step,y=float32]{figdata/hardware/06-number-formats-and-mixed-precision/curves.csv};
+\addlegendentry{float32}
+\addplot[ocRed,thick,mark=square*,mark size=1.2pt] table[x=step,y=float16]{figdata/hardware/06-number-formats-and-mixed-precision/curves.csv};
+\addlegendentry{float16, no scale}
+\addplot[ocBlue,thick,dashed,mark=triangle*,mark size=1.5pt] table[x=step,y=scaled]{figdata/hardware/06-number-formats-and-mixed-precision/curves.csv};
+\addlegendentry{float16, $S = 4\,096$}
+\addplot[ocMint!70!black,thick,mark=diamond*,mark size=1.5pt] table[x=step,y=bfloat16]{figdata/hardware/06-number-formats-and-mixed-precision/curves.csv};
+\addlegendentry{bfloat16 autocast}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the four 300-step runs of SMALL, each backward one micro-batch of an accumulation over 256, every 25 steps: float32; \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} with float32 \omterm{def:hw:number-formats-and-mixed-precision:master}{master weights} and no loss scale; the same with a scale of 4,096; \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} with no scale. Run on the laptop (\texttt{fig\_precision.py}, from the outputs of \cref{lst:hw:number-formats-and-mixed-precision:fp16,lst:hw:number-formats-and-mixed-precision:master,lst:hw:number-formats-and-mixed-precision:static}).}\label{fig:hw:number-formats-and-mixed-precision:curves}
+\end{omfigure}
+
+\section{An overflow that looks like a learning problem}\label{sec:hw:number-formats-and-mixed-precision:overflow}
+
+Dynamic scaling assumes that an overflow is caused by the scale, so that a smaller scale removes it. Not every overflow is. \Cref{lst:hw:number-formats-and-mixed-precision:skip} replaces SMALL's GELU by a hand-written gate, $h \cdot \min(e^{12h}, 1)$, which damps negative inputs and passes positive ones unchanged. Its forward is finite, since the clamp caps the exponential at one; but $e^{12h}$ itself is infinite in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} as soon as $12h > \ln 65\,504$, for $h$ above about 0.92, and the backward multiplies the clamp's zero gradient by it:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s11_skip_forever.py}{1}{28}{A new file: SMALL with a gate whose exponential overflows in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}, trained 100 steps in float32 and in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} under GradScaler's defaults.}\label{lst:hw:number-formats-and-mixed-precision:skip}
+
+\begin{failure}{nolearn}{A scaler that skips every step}\label{brk:hw:number-formats-and-mixed-precision:skip}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s11_skip_forever.txt}{Run on the laptop: float32 trains to 4.347; \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} holds at 5.653, with 92 of 100 updates skipped and a final scale of 1.3e-23.}
+In float32 the gated model trains, to 4.347 after 100 steps. In \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} the loss sits at 5.653 from step 25 on. Every number the loop prints is finite: the loss is computed from finite logits, and nothing raises. Inside the scaler, 92 of the 100 steps found a NaN in the gradients, skipped the update and halved the scale: 92 halvings, from $2^{16}$ to $2^{-76}$, about $1.3 \times 10^{-23}$. The NaN does not come from the scale. It is $0 \times \infty$ at the gate, where the forward's exponential overflowed, and it appears at any scale, so the back-off can never end. From outside, a run whose loss is flat and finite looks like a learning rate of zero, and that is nearly what it is: 92 of the 100 updates were never applied. The defence is to log the scale and the number of skipped steps beside the loss, and to stop the run when the scale falls below a floor, say 1, or when more than a few steps in a row are skipped. A loss scaler is a NaN guard of its own, Book~6, chapter~15's check that skips a non-finite update, and the same rule holds for it: count what it skips. \Cref{exo:hw:number-formats-and-mixed-precision:7} finds the culprit with backward hooks: the first module whose gradient holds a non-finite value is the gate of the second block.
+\end{failure}
+
+The scaled gradient hides a second trap, which is in Book~6, chapter~12's solution and only shows once a scale is in the loop: the gradient clip. \Cref{lst:hw:number-formats-and-mixed-precision:clip} clips the gradient of one step of SMALL at norm 1 under a scale of $2^{16}$, once after unscaling and once before:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s12_clip_order.py}{1}{23}{A new file: a gradient clip at norm 1 under a loss scale of 65,536, after unscaling and before, with the norm the clip measures and the norm the optimiser receives.}\label{lst:hw:number-formats-and-mixed-precision:clip}
+
+\begin{failure}{wrong}{Clipping the scaled gradient}\label{brk:hw:number-formats-and-mixed-precision:clip}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s12_clip_order.txt}{Exact on this CPU: clipped after unscaling, the gradient keeps its norm of 0.54; clipped before, it reaches the optimiser at 1.5e-5.}
+Unscaled first, the gradient's norm is 0.5435, below the threshold, and the clip leaves it alone. Clipped first, the clip measures the scaled gradient, $0.5435 \times 2^{16} \approx 35\,620$, cuts it to norm 1, and the unscaling then divides by $2^{16}$: the optimiser receives a gradient of norm $1.526 \times 10^{-5}$, $1/2^{16}$, about 35\,600 times too small. The clip is now active on every step, at an effective threshold of $c/S$, and its threshold changes each time a dynamic scaler changes $S$. With plain SGD that divides every step by thousands; with Adam, which divides each gradient entry by its own running size, much of the damage cancels, and what remains is subtler. \Cref{exo:hw:number-formats-and-mixed-precision:6} measures both over 300 steps: AdamW ends at 3.943 against 3.898, and SGD at 6.280 against 4.036. The rule is the paper's and PyTorch's: unscale, with \texttt{scaler.unscale\_(optimizer)}, then clip, then step.
+\end{failure}
+
+\section{Eight-bit floats}\label{sec:hw:number-formats-and-mixed-precision:fp8}
+
+The same trade, range against precision, made with eight bits.
+
+\begin{definition}[float8]\label{def:hw:number-formats-and-mixed-precision:fp8}
+\emph{float8}\index{float8} (FP8) is a family of 8-bit floating-point formats; the two in use for deep learning are \emph{E4M3}, with four exponent bits, three fraction bits and a bias of 7, and \emph{E5M2}, with five exponent bits, two fraction bits and a bias of 15. E5M2 follows IEEE~754's conventions for infinities and NaNs. E4M3 has no infinities and a single NaN pattern per sign, which frees seven more values and raises its largest number to 448.
+\end{definition}
+
+Micikevicius and colleagues' proposal of 2022, from three chip makers, recommends E4M3 for weights and activations, where precision matters more, and E5M2 for gradients, which need range. \Cref{lst:hw:number-formats-and-mixed-precision:fp8} derives both formats' limits from their layouts, then multiplies activations by gradient-sized values with both inputs cast to each format:
+
+\omcode{code/hardware/06-number-formats-and-mixed-precision/steps/s13_fp8.py}{1}{34}{A new file: the limits of E4M3 and E5M2 from their layouts, and the error of a product whose inputs are cast to each, with and without a scale per tensor.}\label{lst:hw:number-formats-and-mixed-precision:fp8}
+\omoutput{code/hardware/06-number-formats-and-mixed-precision/outputs/s13_fp8.txt}{Exact on this CPU: unscaled, E4M3 rounds every gradient to zero; with one scale per tensor, its error is 0.038.}
+
+E4M3 reaches 448, the value $1.75 \times 2^{8}$ that the paper's table gives, and its smallest subnormal is $2^{-9}$, about 0.002: a gradient of size $10^{-4}$ is below it, and every entry of \texttt{g} rounds to zero, an error of 100\,\%. E5M2, which reaches down to $2^{-16}$, keeps 93.9\,\% of the same entries even unscaled, with an error of 0.080. With one scale per tensor, chosen so that the tensor's largest entry lands at the format's largest number, both formats keep every entry: E4M3's error falls to 0.038, E5M2's to 0.075, against \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}'s 0.0023. Eight bits leave no spare range, so \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} needs a scale on every tensor, not only on the loss. The paper also notes that skipping updates on overflow ``is not a good choice for FP8'': overflowing values saturate to the largest number instead. \Cref{exo:hw:number-formats-and-mixed-precision:8} trains SMALL with every linear layer's inputs cast to E4M3, as the paper's simulations did but in the forward pass only, and the loss after 300 steps is 3.984 with a scale per tensor against float32's 3.976.
+
+\omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} and quantisation, Book~10's subject, both store numbers in eight bits, but differently. Quantisation maps a tensor onto evenly spaced integers with one scale and needs a calibration step; \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} spaces its values by powers of two, so each tensor keeps a wide range of magnitudes even under one scale, and the arithmetic is floating-point all the way.
+
+\begin{dated}{2026-11}{Formats in \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units}, from published documents (not measured here)}\label{dat:hw:number-formats-and-mixed-precision:hardware}
+NVIDIA's A100 whitepaper (2020) adds \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} and TF32 to the \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores}, beside \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}: dense \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} and \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} both run at 312 TFLOP/s, 16 times the 19.5 of the FP32 lanes; TF32, a format with float32's 8-bit exponent and \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s 10-bit fraction, runs float32 code at 156. Google's documentation says that its \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPUs} multiply in \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} and accumulate in float32. The \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} formats were proposed in 2022 by authors from NVIDIA, Arm and Intel as an interchange format; which chips implement them in their \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units}, and at what rates, is not checked here.
+\end{dated}
+
+\section{What the chapter measured}
+
+\textbf{Exact, on any hardware.} The bit fields of s01, the formats' limits of s02 and s13, the rounding of s03 against PyTorch, the stalled sums of s04. These follow from the formats' definitions, and PyTorch agreed with every one.
+
+\textbf{Exact on this CPU.} The gradient censuses of s05 and s09, the lost updates of s07, the clip norms of s12 and the \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} errors of s13. They are computed from SMALL's gradients, which depend on the order of floating-point sums, and the digits may differ in the last place on another processor; the shares and orderings should not.
+
+\textbf{Measured on the laptop, one thread.} The loss curves of s06, s08, s09, s10 and s11: short runs of SMALL, deterministic on this machine, whose shape, not their third decimal, is the result.
+
+\textbf{Not measured here.} Any speed of 16-bit or 8-bit arithmetic, and any run on an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}.
+
+\begin{omsources}
+\item IEEE~754-2019, IEEE Standard for Floating-Point Arithmetic: cited for the binary16 format only, not read; every limit quoted is computed in \cref{lst:hw:number-formats-and-mixed-precision:formats} and checked against \texttt{torch.finfo} and \texttt{ml\_dtypes}.
+\item Google Cloud, Improve your model's performance with bfloat16, TPU documentation, \url{https://docs.cloud.google.com/tpu/docs/bfloat16}, read, accessed 2026-11-27.
+\item D. Kalamkar and others, A Study of BFLOAT16 for Deep Learning Training, arXiv:1905.12322, 2019, abstract and introduction read, accessed 2026-11-27.
+\item P. Micikevicius, S. Narang, J. Alben, G. Diamos, E. Elsen, D. Garcia, B. Ginsburg, M. Houston, O. Kuchaiev, G. Venkatesh and H. Wu, Mixed Precision Training, ICLR 2018, arXiv:1710.03740, sections 1 to 4 read, accessed 2026-11-27.
+\item P. Micikevicius and others, FP8 Formats for Deep Learning, arXiv:2209.05433, 2022, sections 1 to 4 and table 1 read, accessed 2026-11-27.
+\item PyTorch 2.15 documentation, Automatic Mixed Precision package, torch.amp, \url{https://docs.pytorch.org/docs/2.15/amp.html}, CPU op lists and GradScaler read, accessed 2026-11-27; the GradScaler docstring of the installed PyTorch.
+\item NVIDIA, \emph{NVIDIA A100 Tensor Core GPU Architecture} (whitepaper, 2020), sections on the third-generation tensor cores, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:number-formats-and-mixed-precision:1}
+\texttt{exercises/ex1\_decode.py} decodes seven 16-bit patterns as \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}, by hand and with NumPy, and one as \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}. Run it. Decode \texttt{0x7BFF}, \texttt{0x0400} and \texttt{0x0001} yourself first, and say which of the seven is a subnormal and why \texttt{0x7E00} is not infinity.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:number-formats-and-mixed-precision:2}
+\texttt{exercises/ex2\_spacing.py} prints the gap between neighbouring \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} and \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} numbers at six magnitudes, and the first integer $n$ for which $n + 1$ rounds back to $n$. Run it. Derive the gap at $2^{e}$ from the number of fraction bits, and explain why the two values of $n$ are those of \cref{lst:hw:number-formats-and-mixed-precision:sum}.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:number-formats-and-mixed-precision:3}
+\texttt{exercises/ex3\_which\_tensors.py} compares the \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} and float32 weight gradients of one step at $k = 256$, tensor by tensor, and then reruns \cref{lst:hw:number-formats-and-mixed-precision:fp16} at $k = 1$. Run it. Which tensors lose most of their gradient, why those, and what does the run at $k = 1$ say about when \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} needs a loss scale?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:number-formats-and-mixed-precision:4}
+\texttt{exercises/ex4\_accumulate.py} sums 10\,000 \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} ones four ways: a \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} total, a float32 total, Kahan's compensated sum kept in \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, and \texttt{torch.sum}. Run it. Why are two of the results 9\,984 and not 10\,000, and which of the four would you use inside a \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:number-formats-and-mixed-precision:5}
+\texttt{exercises/ex5\_stochastic.py} implements \omterm{def:hw:number-formats-and-mixed-precision:stochastic}{stochastic rounding} from float32 to \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} with integer arithmetic, and applies it to \cref{lst:hw:number-formats-and-mixed-precision:sum}'s sum and to \cref{lst:hw:number-formats-and-mixed-precision:stagnation}'s updates at the smallest learning rate. Run it. Show that the rounding is unbiased, explain the spread of the eight sums, and say what \omterm{def:hw:number-formats-and-mixed-precision:stochastic}{stochastic rounding} would let a run do without.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:number-formats-and-mixed-precision:6}
+\texttt{exercises/ex6\_clip\_training.py} trains SMALL 300 steps in float32 with a loss scale of $2^{16}$ and a clip at norm 1, placed after unscaling and before, with AdamW and with SGD. Run it. Why does the wrong order hurt SGD far more than AdamW, and why does it still hurt AdamW?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:number-formats-and-mixed-precision:7}
+\texttt{exercises/ex7\_find\_overflow.py} trains \cref{lst:hw:number-formats-and-mixed-precision:skip}'s gated model 20 steps in float32, copies it to \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}, and lists the modules whose backward gradient holds an inf or a NaN, in the order the backward reaches them. Run it. Which module is the source, why are the following ones also listed, and how would you turn the hook into a check that stops a run?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:number-formats-and-mixed-precision:8}
+\texttt{exercises/ex8\_fp8\_training.py} trains SMALL 300 steps with the weight and input of every linear layer cast to E4M3 in the forward pass, with one scale per tensor and with none, and the gradient passed through the cast unchanged. Run it. Compare with float32, explain why the unscaled run still trains, and list what this simulation leaves out of a real \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} training step.
+\end{exercise}
+
+\section{Problem: Choosing a format}
+
+\begin{problem}[{Weekend problem --- Choosing a format}]\label{pb:hw:number-formats-and-mixed-precision:1}
+Given SMALL's gradients, which loss scales make \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} safe, and does \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} need one at all? \texttt{exercises/pb\_scale\_window.py} takes the logit and weight gradients of \cref{lst:hw:number-formats-and-mixed-precision:static}'s step and, for one backward of $k = 1$, 256 and 4\,096 micro-batches, finds the powers of two $S$ that keep at least 99\,\% of the nonzero entries nonzero in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} with none overflowing, the same with ``normal'' in place of ``nonzero'', and the share \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} loses with no scale.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item From \cref{lst:hw:number-formats-and-mixed-precision:formats}, write \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s smallest subnormal, smallest normal and largest number as powers of two.
+\item Read \cref{fig:hw:number-formats-and-mixed-precision:histogram}: at $k = 1$, between which powers of two do most entries lie?
+\item Write the condition on $S$ for no entry to overflow, in terms of the largest gradient entry.
+\item Write the condition on $S$ for 99\,\% of the entries to be nonzero, in terms of a percentile of the magnitudes.
+\item Before running anything: how many powers of two wide do you expect the window to be at $k = 1$, and how does $k$ move it?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run \texttt{pb\_scale\_window.py}. What is the window for nonzero entries at $k = 1$, 256 and 4\,096?
+\item What is the window for normal entries, and why is it narrower?
+\item What share does \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} lose with no scale, at each $k$?
+\item From the window, predict what \cref{lst:hw:number-formats-and-mixed-precision:static}'s 300-step run would give at $k = 256$ with $S = 2^{20}$ and with $S = 2^{4}$, and check the second against the table at the top of its output.
+\item Read \cref{lst:hw:number-formats-and-mixed-precision:dynamic2}'s trace of the scale. Where did it overflow, compared with the window's top, and why is that not a contradiction?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The census uses one step's gradients after 50 steps. How would you expect the window to move after 3\,000 steps, and during a loss spike?
+\item The census counts the logit and weight gradients, not the activation gradients inside the blocks. Which way would including them move the window's bottom?
+\item ``99\,\% nonzero'' treats a subnormal entry as kept. When would you require ``normal'' instead?
+\item The overflow test uses the gradients' largest entry. Which intermediate values of the backward could overflow before any gradient does?
+\item With $k = 4\,096$ the window starts at $2^{12}$. Why does the window's width stay the same as $k$ grows?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the named result: the window of loss scales that keeps 99\,\% of SMALL's gradient entries representable in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} with no overflow, at $k = 256$, and whether \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} needs scaling at all.
+\item Give the rule for choosing a static scale from a gradient histogram.
+\item Say when a dynamic scaler is worth its skipped steps, and when a static scale is enough.
+\item Say what you would log during a \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} run to see a scale going wrong before the loss does.
+\item Given a new model and an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} that supports both 16-bit formats, which would you train in, and why?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:number-formats-and-mixed-precision:1}
+Why does \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} usually train without \omterm{def:hw:number-formats-and-mixed-precision:scaling}{loss scaling}, when \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} needs it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:number-formats-and-mixed-precision:2}
+What are \omterm{def:hw:number-formats-and-mixed-precision:master}{master weights} for in mixed-precision training, and what do they cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:number-formats-and-mixed-precision:3}
+A \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} run's loss has been flat for a thousand steps, with no NaN in the logs. How do you tell a precision problem from a bad learning rate?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:number-formats-and-mixed-precision:4}
+Walk through \omterm{def:hw:number-formats-and-mixed-precision:dynamic}{dynamic loss scaling}. What happens when one operator overflows on every step?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:number-formats-and-mixed-precision:5}
+In a mixed-precision loop, where do gradient clipping and gradient accumulation go relative to the loss scale?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:number-formats-and-mixed-precision:6}
+What changes when you move training from \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} to \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8}? Which tensors go to which format, and what extra machinery does the run need?
+\end{interviewq}

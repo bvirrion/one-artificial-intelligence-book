@@ -1,0 +1,362 @@
+\chapter{FlashAttention}\label{ch:hw:flashattention}
+
+Standard attention over 4,096 tokens computes, for each head, a $4096 \times 4096$ matrix of scores, writes it to the \omterm{def:hw:gpu-architecture:gpu}{GPU}'s memory, reads it back to take its softmax, writes the result, and reads it again to multiply by the values. \omterm{def:hw:flashattention:flash}{FlashAttention} computes the same output, to rounding, without ever storing that matrix. It reads and writes far fewer bytes, and on a \omterm{def:hw:gpu-architecture:gpu}{GPU}, where attention's time goes mostly into moving bytes, that is what makes it fast.
+
+This chapter builds \omterm{def:hw:flashattention:flash}{FlashAttention} from the identity that makes it possible, the \omterm{def:hw:flashattention:online}{online softmax}, and checks every version against standard attention. The algorithm runs in numpy, where its results are exact to rounding; its traffic is counted with a model and on the simulator \texttt{lab.gpusim}; a \omterm{def:hw:cuda-basics:cuda}{CUDA} version is compiled for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 and never run. The papers' speedups are quoted as published, in a dated box. Results are \textbf{exact} (numpy, float64 where it matters), \textbf{counted} or \textbf{compiled}; no time is measured.
+
+\section{Standard attention's traffic}\label{sec:hw:flashattention:standard}
+
+Book~3 defined scaled dot-product attention: for queries $Q$, keys $K$ and values $V$, each $T \times d$ for one head, the output is $O = \mathrm{softmax}(QK^\top / \sqrt{d})\,V$, the softmax taken along each row. Written as three steps, each reads its inputs from memory and writes its output back.
+
+\omcode{code/hardware/11-flashattention/steps/s01_standard.py}{1}{32}{A new file: standard attention in three steps, and the elements each step reads and writes, by formula.}\label{lst:hw:flashattention:standard}
+\omoutput{code/hardware/11-flashattention/outputs/s01_standard.txt}{Counted: 130 MiB for one head at $T = 4096$, $d = 64$, of which the $T \times T$ matrices are 98.5\,\%.}
+
+The inputs and the output are $4 T d$ elements, 2~MiB; the score matrix $S$ and the probability matrix $P$ account for the rest, $4T^2$ elements, each written once and read once. Chapter 5's roofline says what that means: the softmax step does a handful of operations per element it moves, so it is \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound} on any \omterm{def:hw:gpu-architecture:gpu}{GPU}, and the two products do about $d$ operations per byte of $S$ or $P$. Attention at long context spends its time reading and writing matrices that the result does not keep. The memory is a second cost: the backward pass needs $P$, so standard attention holds $T^2$ numbers per head per layer until then (\cref{exo:hw:flashattention:3}).
+
+\section{Online softmax}\label{sec:hw:flashattention:online}
+
+To avoid storing a row of $S$, the softmax must be computed from pieces of the row, one \omterm{def:hw:triton:tile}{tile} at a time. The obstacle is the maximum: a numerically safe softmax subtracts the row's largest value before exponentiating, and the largest value is not known until the whole row has been seen. Chapter 10's last exercise met the way round it.
+
+\begin{definition}[Online softmax]\label{def:hw:flashattention:online}
+The \emph{online softmax}\index{online softmax} computes the normaliser of a softmax in one pass over its inputs, in any number of pieces. It keeps the largest value seen so far, $m$, and the sum $\ell = \sum e^{x_j - m}$ over the values seen. When a new piece raises the maximum to $m'$, the sum is rescaled by $e^{m - m'}$ before the piece's own terms are added. At the end, $m$ is the maximum and $\ell$ the normaliser, and $\log \ell + m$ is the log-sum-exp of the inputs.
+\end{definition}
+
+\omcode{code/hardware/11-flashattention/steps/s02_online.py}{1}{24}{A new file: the online normaliser of a vector, taken in chunks of 1 to 1,000.}\label{lst:hw:flashattention:online}
+\omoutput{code/hardware/11-flashattention/outputs/s02_online.txt}{Exact: whatever the chunk size, the softmax equals the one computed with the whole vector, to $10^{-15}$.}
+
+The rescale rests on one identity: if $\ell = \sum_j e^{x_j - m}$ and $m' \ge m$, then $\ell\, e^{m - m'} = \sum_j e^{x_j - m'}$, since $e^{x_j - m} e^{m - m'} = e^{x_j - m'}$ term by term.
+
+\omcode{code/hardware/11-flashattention/steps/s03_rescale_proof.py}{1}{15}{A new file: the identity checked on 10,000 random pairs of chunks.}\label{lst:hw:flashattention:identity}
+\omoutput{code/hardware/11-flashattention/outputs/s03_rescale_proof.txt}{Exact: the rescaled sum and the sum computed afresh agree to $1.6 \times 10^{-15}$ relative.}
+
+Milakov and Gimelshein proposed this normaliser in 2018 to compute a softmax with fewer memory accesses. Rabe and Staats showed in 2021 that attention itself can run in memory that does not grow with the sequence. \omterm{def:hw:flashattention:flash}{FlashAttention} combined the \omterm{def:hw:flashattention:online}{online softmax} with \omterm{def:hw:triton:tile}{tiles} sized for a \omterm{def:hw:gpu-architecture:gpu}{GPU}'s \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory}.
+
+\section{Tiling attention}\label{sec:hw:flashattention:tiling}
+
+\begin{definition}[IO-aware algorithm]\label{def:hw:flashattention:io}
+An \emph{IO-aware algorithm}\index{IO-aware algorithm} is one designed to minimise the data moved between a slow, large memory and a fast, small one, here the \omterm{def:hw:gpu-architecture:gpu}{GPU}'s \omterm{def:hw:gpu-architecture:hbm}{high-bandwidth memory} and the on-chip shared memory of its SMs, and analysed by counting those accesses as well as its arithmetic.
+\end{definition}
+
+\begin{definition}[FlashAttention]\label{def:hw:flashattention:flash}
+\emph{FlashAttention}\index{FlashAttention} is an \omterm{def:hw:flashattention:io}{IO-aware algorithm} for exact attention, published by Dao, Fu, Ermon, Rudra and Ré in 2022. It splits $Q$, $K$ and $V$ into \omterm{def:hw:triton:tile}{tiles} that fit on chip, computes each \omterm{def:hw:triton:tile}{tile} of scores on chip, applies the \omterm{def:hw:flashattention:online}{online softmax} row by row, and accumulates the output. The $T \times T$ matrices $S$ and $P$ are never written to global memory. For the backward pass it keeps only the output and one statistic per row, and recomputes the \omterm{def:hw:triton:tile}{tiles} of $S$ and $P$.
+\end{definition}
+
+The paper's Algorithm 1 has two loops. The outer one takes a \omterm{def:hw:triton:tile}{tile} of $b_c$ keys and values and loads it once; the inner one takes every \omterm{def:hw:triton:tile}{tile} of $b_r$ queries, with the matching rows of $O$ and their statistics $m$ and $\ell$, updates them with the new keys, and writes them back. \Cref{fig:hw:flashattention:tiles} shows one step.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.36cm,y=-0.36cm]
+\draw[gray] (0,0) rectangle (3,12); \node[font=\small] at (1.5,-0.7) {$Q$};
+\fill[ocBlue!30] (0,4) rectangle (3,6); \draw[ocBlue,thick] (0,4) rectangle (3,6);
+\draw[gray] (5,0) rectangle (17,3); \node[font=\small,anchor=west] at (17.2,1.5) {$K^\top$};
+\fill[ocMint!40] (11,0) rectangle (14,3); \draw[ocMint!70!black,thick] (11,0) rectangle (14,3);
+\draw[gray,dashed] (5,4) rectangle (17,16); \node[font=\scriptsize,gray,anchor=north] at (11,16.1) {$S$ and $P$: never stored};
+\fill[ocRed!35] (11,4) rectangle (14,6); \draw[ocRed,thick] (11,4) rectangle (14,6);
+\node[font=\scriptsize] at (12.5,5) {$S_{ij}$};
+\draw[gray] (19,0) rectangle (22,12); \node[font=\small] at (20.5,-0.7) {$V$};
+\fill[ocMint!40] (19,6) rectangle (22,9); \draw[ocMint!70!black,thick] (19,6) rectangle (22,9);
+\draw[gray] (24,0) rectangle (27,12); \node[font=\small] at (25.5,-0.7) {$O$, $m$, $\ell$};
+\fill[ocBlue!30] (24,4) rectangle (27,6); \draw[ocBlue,thick] (24,4) rectangle (27,6);
+\draw[->,ocMint!70!black,thick] (5.2,-1.2) -- (16.8,-1.2) node[midway,above,font=\scriptsize] {outer loop: tile $j$ of $K$, $V$};
+\draw[->,ocBlue,thick] (-0.8,0.2) -- (-0.8,11.8) node[midway,left,font=\scriptsize,align=right] {inner\\loop:\\tile $i$\\of $Q$};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw one step of Algorithm 1: a \omterm{def:hw:triton:tile}{tile} of $K$ and $V$ (green) stays on chip for the whole inner loop; a \omterm{def:hw:triton:tile}{tile} of $Q$ and its rows of $O$, $m$ and $\ell$ (blue) come in, the \omterm{def:hw:triton:tile}{tile} $S_{ij}$ of scores (red) is computed and used on chip, and the updated rows go back out. A schematic.}\label{fig:hw:flashattention:tiles}
+\end{omfigure}
+
+\omcode{code/hardware/11-flashattention/steps/s04_tiled.py}{1}{38}{A new file: Algorithm 1 in numpy, checked against \cref{lst:hw:flashattention:standard} in float64 for four \omterm{def:hw:triton:tile}{tile} shapes.}\label{lst:hw:flashattention:tiled}
+\omoutput{code/hardware/11-flashattention/outputs/s04_tiled.txt}{Exact to rounding: every \omterm{def:hw:triton:tile}{tile} shape, down to single elements, is as close to the float64 result as standard attention in float32 is.}
+
+The update of the output is the \omterm{def:hw:flashattention:online}{online softmax} applied to a weighted sum. The rows of $O$ hold $\sum_j P_{rj} V_j$ normalised by the old $\ell$; to add a \omterm{def:hw:triton:tile}{tile}, the code multiplies them back by the old $\ell$, rescales them by $a = e^{m - m'}$ like the sum, adds the new \omterm{def:hw:triton:tile}{tile}'s $e^{S - m'}V$ term (written with the \omterm{def:hw:triton:tile}{tile}'s own maximum and the factor $b$), and divides by the new $\ell$. No \omterm{def:hw:triton:tile}{tile} ever needs another \omterm{def:hw:triton:tile}{tile}'s scores. The result is exact in the sense that matters: a different order of floating-point operations, with an error of the same size as the standard computation's, $3.5 \times 10^{-7}$ against $3.9 \times 10^{-7}$.
+
+\section{The rescale you can forget}\label{sec:hw:flashattention:rescale}
+
+The factor $a$ is easy to drop. When the scores are small, the maximum barely changes from \omterm{def:hw:triton:tile}{tile} to \omterm{def:hw:triton:tile}{tile}, $a$ is close to 1, and the result without it is close to right.
+
+\begin{failure}{wrong}{The accumulator not rescaled}\label{brk:hw:flashattention:rescale}
+\omcodes{code/hardware/11-flashattention/steps/s05_no_rescale.py}{1-3,23-23,32-34}{In the file of \cref{lst:hw:flashattention:tiled}, delete the factor $a$ from the update of $O$, and replace the test by scores scaled by 0.01, 0.1 and 1.}\label{lst:hw:flashattention:norescale}
+\omoutput{code/hardware/11-flashattention/outputs/s05_no_rescale.txt}{Exact: the error grows with the scores, from $2.4 \times 10^{-3}$ to 1.8.}
+
+With scores scaled by 0.01, the error is $2.4 \times 10^{-3}$: a test with a loose tolerance and small random inputs would pass it. With scores of the size a trained model produces, outputs are off by 1.8, as large as the values themselves. The rows of $O$ from earlier \omterm{def:hw:triton:tile}{tiles} were computed against a smaller maximum; without the rescale, they keep weights that are too large by $e^{m' - m}$ against the new \omterm{def:hw:triton:tile}{tile}'s. The tests of chapter 10 apply: test with scores of realistic size, and with a large score placed late in the row, where it raises the maximum after other \omterm{def:hw:triton:tile}{tiles} have been accumulated.
+\end{failure}
+
+The opposite mistake looks harmless: starting the running maximum at 0 instead of $-\infty$. In exact arithmetic it changes nothing, since $m$ only has to be an upper bound that the rescale keeps consistent.
+
+\begin{failure}{wrong}{The running maximum started at 0}\label{brk:hw:flashattention:zero}
+\omcode{code/hardware/11-flashattention/steps/s06_zero_init.py}{1}{27}{A new file: \cref{lst:hw:flashattention:tiled}'s loop with $m$ starting at 0.}\label{lst:hw:flashattention:zero}
+\omcode{code/hardware/11-flashattention/steps/s06_zero_init.py}{28}{41}{The end of the file: both versions on scores shifted down by 0 to 120.}\label{lst:hw:flashattention:zero2}
+\omoutput{code/hardware/11-flashattention/outputs/s06_zero_init.txt}{Exact: from $-\infty$, every row stays finite; from 0, precision falls from about $-90$ and every row is NaN at $-118$.}
+
+Starting from 0, each \omterm{def:hw:triton:tile}{tile} computes $e^{s - 0}$ while every score $s$ is negative. Float32's smallest normal number is about $e^{-87.3}$; below it the exponentials lose precision, and below about $e^{-103.3}$ they are 0. A row whose scores are all below that sums to $\ell = 0$, and $0/0$ is NaN. Scores that far below zero are rare in a trained model, but masked positions and some attention biases put them there, and the bug costs one character to fix.
+\end{failure}
+
+\section{Counting the traffic}\label{sec:hw:flashattention:traffic}
+
+Algorithm 1 reads each \omterm{def:hw:triton:tile}{tile} of $K$ and $V$ once. For each of the $\lceil T/b_c\rceil$ \omterm{def:hw:triton:tile}{tiles} of keys it reads all of $Q$, and reads and writes all of $O$ and the $2T$ statistics. The paper sets $b_c = \lceil M / 4d \rceil$ and $b_r = \min(b_c, d)$ for $M$ elements of \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory}, and proves that the number of accesses is $\Theta(T^2 d^2 / M)$ against standard attention's $\Theta(Td + T^2)$. A count with every access and its constant says what that means for real sizes.
+
+\omcode{code/hardware/11-flashattention/steps/s07_traffic_model.py}{1}{33}{A new file: Algorithm 1's global traffic, counted, against \cref{lst:hw:flashattention:standard}'s.}\label{lst:hw:flashattention:traffic}
+\omoutput{code/hardware/11-flashattention/outputs/s07_traffic_model.txt}{Counted: with 96~KiB on chip, 3.7 times less traffic at $T = 4096$; the ratio grows with $M$, not with $T$.}
+
+Both counts grow as $T^2$; \omterm{def:hw:flashattention:flash}{FlashAttention}'s constant is smaller by about $M/(3d^2)$, which is 4 for $d = 64$ and 96~KiB. More \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory} buys a bigger \omterm{def:hw:triton:tile}{tile} of keys, fewer passes over $Q$ and $O$, and a better ratio; a longer sequence does not change it. \Cref{fig:hw:flashattention:traffic} plots both counts. The paper's own measurement on an A100 (\cref{dat:hw:flashattention:published}) shows a ninefold reduction in bytes for GPT-2 medium's attention, forward and backward together, with its implementations; the count here is a forward pass, and counts nothing but the three steps and the \omterm{def:hw:triton:tile}{tiles}.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=10.5cm,height=5.6cm,xlabel={sequence length $T$},ylabel={global traffic (MiB)},
+  log basis x=2,xmin=200,xmax=40000,legend style={font=\small,at={(0.03,0.97)},anchor=north west},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[ocRed,thick,mark=*] table[x=T,y=standard]{figdata/hardware/11-flashattention/traffic_vs_T.csv};
+\addplot[ocBlue,thick,mark=square*] table[x=T,y=flash]{figdata/hardware/11-flashattention/traffic_vs_T.csv};
+\legend{standard attention,Algorithm 1 (96 KiB on chip)}
+\end{loglogaxis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot one head's forward traffic against $T$, $d = 64$, 2 bytes an element: two parallel lines of slope 2 on log scales, a constant factor of about 4 apart. Counted (\texttt{fig\_traffic.py}), never timed.}\label{fig:hw:flashattention:traffic}
+\end{omfigure}
+
+\Cref{fig:hw:flashattention:tilesize} turns the question around: for a sequence of 4,096, how does the traffic fall as the \omterm{def:hw:triton:tile}{tile} of keys grows, and where does each size of \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory} stop it? The weekend problem searches the \omterm{def:hw:triton:tile}{tile} sizes, and finds that the paper's rule is not the one that minimises this count.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=10.5cm,height=5.6cm,xlabel={keys per tile $b_c$ (queries per tile: 16)},ylabel={global traffic (MiB)},
+  log basis x=2,xmin=12,xmax=1400,ymin=4,ymax=600,legend style={font=\small,at={(0.97,0.97)},anchor=north east},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[ocBlue,thick,mark=square*,mark size=1.5pt] table[x=bc,y=flash]{figdata/hardware/11-flashattention/traffic_vs_tile.csv};
+\addplot[only marks,ocRed,mark=*,mark size=3pt] table[x=bc,y=flash]{figdata/hardware/11-flashattention/largest_tile.csv};
+\addplot[gray,dashed,thick,domain=12:1400] {130};
+\node[font=\scriptsize,anchor=south west] at (axis cs:128,50) {48 KiB};
+\node[font=\scriptsize,anchor=south west] at (axis cs:256,25.5) {96 KiB};
+\node[font=\scriptsize,anchor=south west] at (axis cs:512,13.25) {192 KiB};
+\legend{Algorithm 1,largest tile that fits,standard attention}
+\end{loglogaxis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot Algorithm 1's forward traffic at $T = 4096$, $d = 64$ against the number of keys per \omterm{def:hw:triton:tile}{tile}, with the largest \omterm{def:hw:triton:tile}{tile} that fits in 48, 96 and 192~KiB of \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory} marked in red. Below 64 keys a \omterm{def:hw:triton:tile}{tile}, the tiled algorithm moves more than standard attention. Counted (\texttt{fig\_traffic.py}), never timed.}\label{fig:hw:flashattention:tilesize}
+\end{omfigure}
+
+\section{On the simulator}\label{sec:hw:flashattention:sim}
+
+A count is only as good as the assumption that the \omterm{def:hw:gpu-architecture:kernel}{kernel} does what the count says. The simulator checks it: it executes a \omterm{def:hw:gpu-architecture:kernel}{kernel} thread by thread and counts every byte requested from global memory, with no cache to hide a repeated read. First, standard attention as three \omterm{def:hw:gpu-architecture:kernel}{kernels} at $T = 64$, $d = 16$, each working in $16 \times 16$ \omterm{def:hw:triton:tile}{tiles}.
+
+\omcode{code/hardware/11-flashattention/steps/s08_gpusim_standard.py}{1}{35}{A new file: the scores and softmax \omterm{def:hw:gpu-architecture:kernel}{kernels} of standard attention on \texttt{lab.gpusim}.}\label{lst:hw:flashattention:simstd}
+\omcode{code/hardware/11-flashattention/steps/s08_gpusim_standard.py}{36}{74}{The end of the file: the $PV$ \omterm{def:hw:gpu-architecture:kernel}{kernel}, the three launches, and the bytes each moves.}\label{lst:hw:flashattention:simstd2}
+\omoutput{code/hardware/11-flashattention/outputs/s08_gpusim_standard.txt}{Counted: 29,696 elements moved; $S$ and $P$ are written and read once each.}
+
+The three \omterm{def:hw:gpu-architecture:kernel}{kernels} move 29,696 elements. \Cref{lst:hw:flashattention:standard}'s formula gives 20,480 at this size, if each input were read once; the tiled products read $Q$, $K$ and $V$ once per \omterm{def:hw:triton:tile}{tile} of the other operand, four times each here. Now Algorithm 1 as one \omterm{def:hw:gpu-architecture:kernel}{kernel}, run by one block, as the first \omterm{def:hw:flashattention:flash}{FlashAttention} ran one block per head.
+
+\omcode{code/hardware/11-flashattention/steps/s09_gpusim_flash.py}{1}{40}{A new file: Algorithm 1 as a single \texttt{lab.gpusim} \omterm{def:hw:gpu-architecture:kernel}{kernel}, with the \omterm{def:hw:triton:tile}{tiles} in shared memory.}\label{lst:hw:flashattention:simflash}
+\omcode{code/hardware/11-flashattention/steps/s09_gpusim_flash.py}{41}{56}{The end of the file: the launch, the check, and the count against \cref{lst:hw:flashattention:traffic}'s model.}\label{lst:hw:flashattention:simflash2}
+\omoutput{code/hardware/11-flashattention/outputs/s09_gpusim_flash.txt}{Counted: 15,360 elements, exactly the model's count; no race.}
+
+The simulator's count equals the model's to the element, so the model counts what the \omterm{def:hw:gpu-architecture:kernel}{kernel} does. At $T = 64$ the saving is a factor of 1.9; the model's factor grows with the \omterm{def:hw:triton:tile}{tile}, which shared memory limits. On a real \omterm{def:hw:gpu-architecture:gpu}{GPU}, the \omterm{def:hw:triton:tile}{tile} sizes also decide whether the \omterm{def:hw:gpu-architecture:kernel}{kernel} compiles at all.
+
+\omcode{code/hardware/11-flashattention/steps/s10_tile.cu}{1}{37}{A new file: a small \omterm{def:hw:flashattention:flash}{FlashAttention} \omterm{def:hw:gpu-architecture:kernel}{kernel} in \omterm{def:hw:cuda-basics:cuda}{CUDA}, one thread per query row, \omterm{def:hw:triton:tile}{tiles} of 32 keys in shared memory.}\label{lst:hw:flashattention:cuda}
+\omoutput{code/hardware/11-flashattention/outputs/s10_tile.txt}{Compiled by nvcc 13.3 for sm\_80, not run: 167 registers a thread, 16,384 bytes of shared memory.}
+
+Each thread holds its query row and its accumulator, 64 floats each, in registers: 167 a thread, which at \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 allows at most 384 threads on an SM, 12 \omterm{def:hw:gpu-architecture:warp}{warps} of a possible 64. The two \omterm{def:hw:triton:tile}{tiles} take 16~KiB of shared memory. Staging more keys at a time would cut the passes, until the \omterm{def:hw:triton:tile}{tile} no longer fits.
+
+\begin{failure}{crashes}{A \omterm{def:hw:triton:tile}{tile} too big for shared memory}\label{brk:hw:flashattention:smem}
+\omcodes{code/hardware/11-flashattention/steps/s11_tile_too_big.cu}{1-2,6-6}{In the file of \cref{lst:hw:flashattention:cuda}, replace the \omterm{def:hw:triton:tile}{tile} of 32 keys by one of 256.}\label{lst:hw:flashattention:toobig}
+\omoutput{code/hardware/11-flashattention/outputs/s11_tile_too_big.txt}{Compiled by nvcc 13.3 for sm\_80: ptxas refuses 128~KiB of static shared memory; the maximum it names is 0xc000, 48~KiB.}
+
+The compiler stops, and names 0xc000 bytes, 48~KiB, as the maximum. NVIDIA's Ampere tuning guide explains the number: a block on \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 can address up to 163~KB of shared memory, but static allocations remain limited to 48~KB, and more needs dynamic shared memory with an explicit opt-in. The arithmetic of \omterm{def:hw:triton:tile}{tile} sizes, the traffic model's best case, has to be checked against what the target accepts, which is what the weekend problem does for the model's footprint.
+\end{failure}
+
+\section{The backward pass}\label{sec:hw:flashattention:backward}
+
+Training needs the gradients with respect to $Q$, $K$ and $V$. The standard backward pass reads the stored $P$; \omterm{def:hw:flashattention:flash}{FlashAttention} stored nothing of size $T^2$, so it recomputes each \omterm{def:hw:triton:tile}{tile} of $P$ from $Q$, $K$ and one number per row saved by the forward pass, its log-sum-exp $L = m + \log \ell$: $P = e^{S - L}$. The softmax's backward needs one more number per row, $D_r = \sum_c dO_{rc} O_{rc}$, computed once from the output and its gradient.
+
+\omcode{code/hardware/11-flashattention/steps/s12_backward.py}{1}{39}{A new file: the backward pass from $O$ and $L$, \omterm{def:hw:triton:tile}{tile} by \omterm{def:hw:triton:tile}{tile}, checked against torch's autograd.}\label{lst:hw:flashattention:backward}
+\omoutput{code/hardware/11-flashattention/outputs/s12_backward.txt}{Exact: all three gradients equal autograd's to $7 \times 10^{-16}$ in float64; 4,224 numbers kept instead of 32,768.}
+
+The recomputation is more arithmetic: the score product is done twice. \Cref{exo:hw:flashattention:7} counts it: 25\,\% more matrix FLOPs in the backward, 16.7\,\% over a training step's attention. It pays because the bytes it saves were the cost. This is rematerialisation, which chapter 18 treats in general: recomputing a value is cheaper than storing it when memory, or the traffic to it, is the scarcer resource.
+
+\section{Causal masks and skipped blocks}\label{sec:hw:flashattention:causal}
+
+A language model's attention is causal: query $r$ may attend only to keys $c \le r$, and the masked scores are set to $-\infty$. Standard attention computes all $T^2$ scores and masks half of them. A tiled \omterm{def:hw:gpu-architecture:kernel}{kernel} can do better.
+
+\begin{definition}[Block skipping]\label{def:hw:flashattention:skip}
+\emph{Block skipping}\index{block skipping} is the omission, in a tiled attention \omterm{def:hw:gpu-architecture:kernel}{kernel}, of every \omterm{def:hw:triton:tile}{tile} whose scores would all be masked, such as a \omterm{def:hw:triton:tile}{tile} whose first key comes after its last query under a causal mask. Only the \omterm{def:hw:triton:tile}{tiles} that straddle the mask's boundary need the mask applied element by element.
+\end{definition}
+
+\omcode{code/hardware/11-flashattention/steps/s13_causal.py}{1}{33}{A new file: Algorithm 1 with causal masking, skipping the \omterm{def:hw:triton:tile}{tiles} above the diagonal.}\label{lst:hw:flashattention:causal}
+\omcode{code/hardware/11-flashattention/steps/s13_causal.py}{34}{50}{The end of the file: a causal reference, three \omterm{def:hw:triton:tile}{tile} shapes, and the \omterm{def:hw:triton:tile}{tiles} visited at $T = 4096$.}\label{lst:hw:flashattention:causal2}
+\omoutput{code/hardware/11-flashattention/outputs/s13_causal.txt}{Exact and counted: every shape agrees with the reference; at $T = 4096$ with \omterm{def:hw:triton:tile}{tiles} of 128, 51.6\,\% of the \omterm{def:hw:triton:tile}{tiles} are visited.}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.42cm,y=-0.42cm]
+\foreach \i in {0,...,7} { \foreach \j in {0,...,7} {
+  \ifnum\j<\i \fill[ocBlue!35] (\j,\i) rectangle ++(1,1); \fi
+  \ifnum\j=\i \fill[ocBlue!35] (\j,\i) -- ++(0,1) -- ++(1,0) -- cycle; \fill[ocRed!25] (\j,\i) -- ++(1,0) -- ++(0,1) -- cycle; \fi
+  \ifnum\j>\i \fill[gray!12] (\j,\i) rectangle ++(1,1); \fi } }
+\draw[gray] (0,0) grid (8,8);
+\draw[ocRed,thick] (0,0) -- (8,8);
+\node[font=\small] at (4,-0.8) {keys, by tile};
+\node[font=\small,rotate=90] at (-0.8,4) {queries, by tile};
+\fill[ocBlue!35] (10,1) rectangle ++(0.8,0.8); \node[font=\small,anchor=west] at (11,1.4) {computed whole: 28};
+\fill[ocBlue!35] (10,3) -- ++(0,0.8) -- ++(0.8,0) -- cycle; \fill[ocRed!25] (10,3) -- ++(0.8,0) -- ++(0,0.8) -- cycle;
+\node[font=\small,anchor=west] at (11,3.4) {masked element by element: 8};
+\fill[gray!12] (10,5) rectangle ++(0.8,0.8); \draw[gray] (10,5) rectangle ++(0.8,0.8);
+\node[font=\small,anchor=west] at (11,5.4) {skipped: 28};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the 64 square \omterm{def:hw:triton:tile}{tiles} of \cref{lst:hw:flashattention:causal} for $T = 256$ and \omterm{def:hw:triton:tile}{tiles} of 32: below the diagonal, \omterm{def:hw:triton:tile}{tiles} computed whole; on it, \omterm{def:hw:triton:tile}{tiles} masked element by element; above it, \omterm{def:hw:triton:tile}{tiles} skipped. A schematic, with the counts of \cref{lst:hw:flashattention:causal}.}\label{fig:hw:flashattention:causal}
+\end{omfigure}
+
+With $n$ \omterm{def:hw:triton:tile}{tiles} a side, the \omterm{def:hw:gpu-architecture:kernel}{kernel} visits $n(n + 1)/2$ of $n^2$: half, plus the diagonal. The FlashAttention-2 paper reports that skipping gives about 1.7 to 1.8 times the speed of attention without a mask; the count here says the work is $51.6\,\%$ of it at $T = 4096$. The skip test is where an off-by-one hides.
+
+\begin{failure}{wrong}{A skip test written with the wrong row}\label{brk:hw:flashattention:skipbug}
+\omcodes{code/hardware/11-flashattention/steps/s14_skip_off_by_one.py}{1-3,14-14,43-48}{In the file of \cref{lst:hw:flashattention:causal}, replace the skip test's last query $i + b_r - 1$ by the first, $i$, and replace the test by two \omterm{def:hw:triton:tile}{tile} shapes.}\label{lst:hw:flashattention:skipbug}
+\omoutput{code/hardware/11-flashattention/outputs/s14_skip_off_by_one.txt}{Exact: with square \omterm{def:hw:triton:tile}{tiles}, nothing is wrong; with \omterm{def:hw:triton:tile}{tiles} of 32 queries and 16 keys, 128 rows are, from row 16 on.}
+
+With square \omterm{def:hw:triton:tile}{tiles}, $j > i$ and $j > i + b_r - 1$ select the same \omterm{def:hw:triton:tile}{tiles}, because both are multiples of the \omterm{def:hw:triton:tile}{tile} size, so the bug cannot show. With 32 queries and 16 keys a \omterm{def:hw:triton:tile}{tile}, the test skips the \omterm{def:hw:triton:tile}{tile} of keys 16 to 31 for queries 0 to 31, which queries 16 to 31 need: the second half of every \omterm{def:hw:triton:tile}{tile} of queries loses its nearest keys. A test suite with square \omterm{def:hw:triton:tile}{tiles} only would pass this \omterm{def:hw:gpu-architecture:kernel}{kernel}. The general rule is chapter 10's: vary every size a \omterm{def:hw:gpu-architecture:kernel}{kernel} takes, here $b_r$ and $b_c$ independently.
+\end{failure}
+
+\section{What FlashAttention-2 changed}\label{sec:hw:flashattention:fa2}
+
+In 2023, Dao published FlashAttention-2 with three changes. It swaps the loops: the outer loop takes a \omterm{def:hw:triton:tile}{tile} of queries, so each block owns its rows of $O$, keeps them in registers, and writes them once; the paper credits the swap to Phil Tillet's \omterm{def:hw:triton:triton}{Triton} implementation. Blocks then work on separate \omterm{def:hw:triton:tile}{tiles} of queries, so one head's attention runs on many SMs at once, which the first version did only across heads and the batch. And it removes non-matrix work: the accumulator stays unnormalised and is divided by $\ell$ once at the end, and the backward pass keeps only $L$, not $m$ and $\ell$. The paper's reason is the A100's 312~TFLOP/s for \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} matrix products against 19.5 for float32 arithmetic outside them: a non-matrix operation costs as much as 16 matrix ones.
+
+\omcode{code/hardware/11-flashattention/steps/s15_fa2.py}{1}{36}{A new file: FlashAttention-2's loop order as a \texttt{lab.gpusim} \omterm{def:hw:gpu-architecture:kernel}{kernel}, one block per \omterm{def:hw:triton:tile}{tile} of queries.}\label{lst:hw:flashattention:fa2}
+\omcode{code/hardware/11-flashattention/steps/s15_fa2.py}{37}{53}{The end of the file: both \omterm{def:hw:gpu-architecture:kernel}{kernels} launched, and their counts side by side.}\label{lst:hw:flashattention:fa22}
+\omoutput{code/hardware/11-flashattention/outputs/s15_fa2.txt}{Counted: 4 blocks instead of 1, 10,304 elements moved instead of 15,360, 6.5\,\% fewer \omterm{def:hw:gpu-architecture:warp}{warp} instructions.}
+
+The swap changes what is re-read: $Q$ and $O$ now cross memory once, and $K$ and $V$ once per \omterm{def:hw:triton:tile}{tile} of queries. At this size that moves a third fewer elements; at $T = 4096$ it depends on the \omterm{def:hw:triton:tile}{tile} of queries, from nearly twice the first version's traffic with \omterm{def:hw:triton:tile}{tiles} of 64 to half of it with \omterm{def:hw:triton:tile}{tiles} of 256 (\cref{exo:hw:flashattention:5}). On a \omterm{def:hw:gpu-architecture:gpu}{GPU}, the blocks that run at the same time read the same \omterm{def:hw:triton:tile}{tiles} of $K$ and $V$, which the L2 cache can serve once; the simulator has no cache and counts every read. The main gain is the four blocks: the work of one head now spreads over the SMs.
+
+\begin{paperfile}{Dao, Fu, Ermon, Rudra and Ré, 2022, FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness}\label{pap:hw:flashattention:fa1}
+\sfield{The problem} Attention's time and memory grow as the square of the sequence. Approximate methods reduced the arithmetic but often not the wall-clock time, because the cost on a \omterm{def:hw:gpu-architecture:gpu}{GPU} was in moving the $T \times T$ intermediate matrices to and from \omterm{def:hw:gpu-architecture:hbm}{high-bandwidth memory}.
+\sfield{The key idea} Count memory accesses, not FLOPs. Split $Q$, $K$ and $V$ into \omterm{def:hw:triton:tile}{tiles} that fit in on-chip SRAM, compute attention \omterm{def:hw:triton:tile}{tile} by \omterm{def:hw:triton:tile}{tile} with the \omterm{def:hw:flashattention:online}{online softmax} so that $S$ and $P$ never reach HBM, and in the backward pass recompute them from $Q$, $K$ and per-row statistics instead of storing them.
+\sfield{The derivation} Algorithm 1 with block sizes $\lceil M/4d \rceil$ and $\min(\lceil M/4d\rceil, d)$. Theorem 2: for $d \le M \le Td$, standard attention needs $\Theta(Td + T^2)$ HBM accesses and \omterm{def:hw:flashattention:flash}{FlashAttention} $\Theta(T^2 d^2 / M)$. Proposition 3: no exact algorithm does asymptotically better for every $M$ in that range. Measured on an A100: fewer HBM reads and writes and a faster run despite more FLOPs, a training speedup on BERT-large, GPT-2 and the long-range arena, and the first better-than-chance results on Path-X and Path-256 from longer context.
+\sfield{What actually mattered} That attention was \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound} and the remedy was to restructure it around the \omterm{def:hw:cpus-caches-and-simd:hierarchy}{memory hierarchy}, with exactly the same result. Exactness meant it could replace standard attention in any model, and it did; long contexts became affordable in memory as well as time.
+\sfield{What superseded it} FlashAttention-2 (2023) reordered the loops and work partitioning; FlashAttention-3 (2024) targets the H100's asynchronous units and low precision. The idea itself has not been superseded.
+\sfield{A small reproduction} \Cref{lst:hw:flashattention:tiled,lst:hw:flashattention:backward}: the forward and backward in numpy, exact to rounding. \Cref{lst:hw:flashattention:traffic,lst:hw:flashattention:simflash}: the traffic counted with every constant, and confirmed by the simulator: 3.7 times less than standard attention at $T = 4096$, $d = 64$ and 96~KiB, a constant of about 12 over $T^2 d^2 / M$ (the weekend problem). We did not reproduce any timing, the block-sparse variant, or any model result.
+\end{paperfile}
+
+\begin{paperfile}{Dao, 2023, FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning}\label{pap:hw:flashattention:fa2}
+\sfield{The problem} \omterm{def:hw:flashattention:flash}{FlashAttention} reached only 25 to 40\,\% of the theoretical maximum FLOP rate, far below a matrix multiplication, because of how work was divided among blocks and \omterm{def:hw:gpu-architecture:warp}{warps} and because of its non-matrix operations.
+\sfield{The key idea} Three changes that leave the output unchanged: fewer non-matrix FLOPs (an unscaled accumulator divided once, and only the log-sum-exp saved); parallelism over the sequence, one block per \omterm{def:hw:triton:tile}{tile} of queries, with the loops swapped; and a split of work among the \omterm{def:hw:gpu-architecture:warp}{warps} of a block that avoids exchanging partial results through shared memory.
+\sfield{The derivation} An argument from the A100's throughputs (312~TFLOP/s for \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} matrix products, 19.5 for float32 non-matrix work), then measurements on the A100: about twice \omterm{def:hw:flashattention:flash}{FlashAttention}'s speed, 50 to 73\,\% of the theoretical maximum, and up to 225~TFLOP/s per A100 when training GPT-style models end to end. Causal blocks above the diagonal are skipped.
+\sfield{What actually mattered} The parallelism over the sequence, which keeps the \omterm{def:hw:gpu-architecture:gpu}{GPU} busy when batch and heads are few, as with long contexts; and the habit of counting non-matrix work on hardware whose \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units} are much faster than everything else.
+\sfield{What superseded it} FlashAttention-3 for the H100. PyTorch's scaled dot-product attention lists FlashAttention-2 among its implementations (\cref{dat:hw:flashattention:published}).
+\sfield{A small reproduction} \Cref{lst:hw:flashattention:fa2}: the swapped loops on the simulator, exact, with four blocks for one head and the traffic counted, and \cref{lst:hw:flashattention:causal}'s \omterm{def:hw:flashattention:skip}{block skipping}, counted. We did not reproduce the \omterm{def:hw:gpu-architecture:warp}{warp} partitioning or any timing.
+\end{paperfile}
+
+\begin{dated}{2026-11}{\omterm{def:hw:flashattention:flash}{FlashAttention}'s published results (as published, not reproduced here)}\label{dat:hw:flashattention:published}
+The \omterm{def:hw:flashattention:flash}{FlashAttention} paper (2022) reports, for GPT-2 medium's attention on an A100, forward and backward: 66.6 GFLOPs, 40.3~GB of HBM reads and writes and 41.7~ms for standard attention, against 75.2 GFLOPs, 4.4~GB and 7.3~ms for \omterm{def:hw:flashattention:flash}{FlashAttention}; and training 15\,\% faster than the MLPerf 1.1 record for BERT-large, and 3 times faster on GPT-2. FlashAttention-2 (2023) reports 1.7 to 3.0 times \omterm{def:hw:flashattention:flash}{FlashAttention}'s speed on an A100. FlashAttention-3 (2024) reports that FlashAttention-2 reaches 35\,\% of the H100's peak, and up to 740~TFLOP/s in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} (75\,\%) for itself. PyTorch 2.15's documentation lists three implementations of scaled dot-product attention, FlashAttention-2 among them, selected automatically; on backends other than \omterm{def:hw:cuda-basics:cuda}{CUDA}, its own implementation is used.
+\end{dated}
+
+\section{What the chapter measured}
+
+\textbf{Exact.} s01 to s06 and s12 to s14: numpy, against standard attention or autograd, float64 where the question is exactness.
+
+\textbf{Counted.} The traffic model of s07 and the figures; the simulator's bytes in s08, s09 and s15, equal to the model; the causal \omterm{def:hw:triton:tile}{tiles} of s13.
+
+\textbf{Compiled, not run.} s10 and s11, by nvcc 13.3 for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0.
+
+\textbf{Published.} The papers' speedups and measured bytes (\cref{dat:hw:flashattention:published}).
+
+\textbf{Not measured.} Any time. The model and the simulator count global traffic with no cache; a real \omterm{def:hw:gpu-architecture:kernel}{kernel}'s speed also depends on registers, \omterm{def:hw:gpu-architecture:occupancy}{occupancy} and the L2 cache.
+
+\begin{omsources}
+\item T. Dao, D. Y. Fu, S. Ermon, A. Rudra and C. Ré, FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness, 2022, arXiv 2205.14135 v2, Algorithm 1, Theorem 2, Proposition 3, Figure 2, read.
+\item T. Dao, FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning, 2023, arXiv 2307.08691, sections 3 and 4, read.
+\item M. Milakov and N. Gimelshein, Online normalizer calculation for softmax, 2018, arXiv 1805.02867, abstract read.
+\item M. N. Rabe and C. Staats, Self-attention Does Not Need $O(n^2)$ Memory, 2021, arXiv 2112.05682, abstract read.
+\item J. Shah, G. Bikshandi, Y. Zhang, V. Thakkar, P. Ramani and T. Dao, FlashAttention-3, 2024, arXiv 2407.08608, abstract read.
+\item PyTorch 2.15 documentation, \emph{torch.nn.functional.scaled\_dot\_product\_attention}, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:flashattention:1}
+\texttt{exercises/ex1\_rescales.py} counts how often the running maximum changes in one pass over $n$ random values, element by element and in chunks of 256. Run it. Why is the element-by-element count close to $\ln n + 0.58$, and what does that say about how much of the rescaling work a \omterm{def:hw:gpu-architecture:kernel}{kernel} does in practice?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:flashattention:2}
+\texttt{exercises/ex2\_crossover.py} uses \cref{lst:hw:flashattention:standard}'s formula to give the share of the traffic due to the $T \times T$ matrices, for $d = 64$ and $128$. Run it. At what $T$ do they make up half, and why there?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:flashattention:3}
+\texttt{exercises/ex3\_memory.py} compares what standard attention keeps for the backward pass, $P$ for 32 heads, with \omterm{def:hw:flashattention:flash}{FlashAttention}'s $L$. Run it. At what context length does $P$ alone exceed an 80~GB device, for one layer?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:flashattention:4}
+\texttt{exercises/ex4\_footprint.py} checks whether the paper's \omterm{def:hw:triton:tile}{tile} sizes fit when every \omterm{def:hw:triton:tile}{tile} is counted: $Q$, $O$, $K$, $V$, the scores and the statistics, at 2 bytes an element. Run it. Which cases do not fit, and what does the paper's $O(\cdot)$ notation leave out?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:flashattention:5}
+\texttt{exercises/ex5\_fa2\_traffic.py} counts FlashAttention-2's traffic at $T = 4096$, $d = 64$, for \omterm{def:hw:triton:tile}{tiles} of 64 to 256 queries. Run it. When does the swapped order move less than Algorithm 1, and what does a larger \omterm{def:hw:triton:tile}{tile} of queries cost in exchange?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:flashattention:6}
+\texttt{exercises/ex6\_causal\_share.py} gives the share of \omterm{def:hw:triton:tile}{tiles} a causal \omterm{def:hw:gpu-architecture:kernel}{kernel} visits and masks, for square \omterm{def:hw:triton:tile}{tiles} of 16 to 4,096 at $T = 4096$. Run it. Prove the formula $\tfrac12 + \tfrac1{2n}$, and say why smaller \omterm{def:hw:triton:tile}{tiles} skip more but are not free.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:flashattention:7}
+\texttt{exercises/ex7\_backward\_flops.py} counts the matrix FLOPs of one head's forward and backward passes with and without recomputation. Run it. Derive the four products of the standard backward pass, and say when the 25\,\% extra arithmetic would not pay.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:flashattention:8}
+\texttt{exercises/ex8\_backward\_float32.py} runs \cref{lst:hw:flashattention:backward}'s backward pass in float32 against autograd in float64, for $T$ from 64 to 1,024, beside autograd's own float32 error. Run it. Is the recomputed backward less accurate than the stored one? Derive the softmax's backward, $dS = P \circ (dP - D)$, and say why $D_r = \sum_c dO_{rc} O_{rc}$ equals $\sum_c P_{rc}\, dP_{rc}$.
+\end{exercise}
+
+\section{Problem: The traffic budget}
+
+\begin{problem}[{Weekend problem --- The traffic budget}]\label{pb:hw:flashattention:1}
+For \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory} $M$ and head size $d$, which \omterm{def:hw:triton:tile}{tile} sizes minimise one head's forward traffic at $T = 4096$, and how much do they save against standard attention? \texttt{exercises/pb\_traffic\_budget.py} searches \omterm{def:hw:triton:tile}{tiles} of 16 to 1,024 that fit on chip with every \omterm{def:hw:triton:tile}{tile} counted, under Algorithm 1's count and FlashAttention-2's, beside the paper's rule, for $d = 64$ and 128 and $M$ of 48, 96 and 192~KiB.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Algorithm 1's traffic depends on only one of the two \omterm{def:hw:triton:tile}{tile} sizes. Which, and why?
+\item FlashAttention-2's depends on the other. Why?
+\item Write the footprint of the \omterm{def:hw:triton:tile}{tiles} on chip as a function of $b_r$, $b_c$ and $d$.
+\item Will the best \omterm{def:hw:triton:tile}{tiles} under the count be square?
+\item Predict the ratio to standard attention for $d = 128$ and 48~KiB.
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run the script and record, for each case, the rule's \omterm{def:hw:triton:tile}{tiles} and ratio and the best \omterm{def:hw:triton:tile}{tiles} of each order.
+\item In which cases does the paper's rule not fit?
+\item What is the counted traffic over $T^2 d^2 / M$, and how much does it vary?
+\item Where does the tiled computation move more than standard attention?
+\item By how much does the best FlashAttention-2 tiling beat the best Algorithm 1 tiling?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The best \omterm{def:hw:triton:tile}{tiles} are 16 rows by hundreds of keys, or the reverse. Why do real \omterm{def:hw:gpu-architecture:kernel}{kernels} not use them?
+\item Accumulators are usually float32, 4 bytes, not 2. Redo the footprint for $O$ and the scores in float32. Which best \omterm{def:hw:triton:tile}{tiles} change?
+\item The scores of a \omterm{def:hw:triton:tile}{tile} usually live in registers, not in shared memory. Drop $b_r b_c$ from the footprint. What changes?
+\item The model reads $K$ and $V$ again for every \omterm{def:hw:triton:tile}{tile} of queries. If an L2 cache of 40~MB served those re-reads, what would FlashAttention-2's count become at $T = 4096$, $d = 64$?
+\item Compare the constant found in question 8 with the paper's $\Theta(T^2 d^2/M)$. Is the theorem wrong?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State, for $d = 64$, how much \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory} per block \omterm{def:hw:flashattention:flash}{FlashAttention} needs to move less than standard attention, under this count.
+\item Why is \omterm{def:hw:flashattention:flash}{FlashAttention}'s main saving at $d = 128$ the memory footprint rather than the traffic, under this count?
+\item What would you measure first on a real \omterm{def:hw:gpu-architecture:gpu}{GPU} to test this model?
+\item What does the model say about larger head sizes in future models?
+\item Write one sentence on when an IO-aware rewrite of an operation pays.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{research, inference}]\label{iq:hw:flashattention:1}
+Derive the \omterm{def:hw:flashattention:online}{online softmax}. What two quantities does it keep, and how are they updated when a new block raises the maximum?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{research, pretraining}]\label{iq:hw:flashattention:2}
+Is \omterm{def:hw:flashattention:flash}{FlashAttention} an approximation? What does it change, and what does it leave the same?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:hw:flashattention:3}
+\omterm{def:hw:flashattention:flash}{FlashAttention} does more FLOPs than standard attention and is faster. Explain.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining}]\label{iq:hw:flashattention:4}
+How does \omterm{def:hw:flashattention:flash}{FlashAttention} compute gradients without storing the attention matrix, and what does that cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:flashattention:5}
+What did FlashAttention-2 change, and why does it help most at long context with a small batch?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:flashattention:6}
+How would you choose the \omterm{def:hw:triton:tile}{tile} sizes of an attention \omterm{def:hw:gpu-architecture:kernel}{kernel} for a new \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}, before you can run anything on it?
+\end{interviewq}

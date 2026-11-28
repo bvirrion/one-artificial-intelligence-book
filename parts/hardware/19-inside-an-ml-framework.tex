@@ -1,0 +1,282 @@
+\chapter{Inside an ML Framework}\label{ch:hw:inside-an-ml-framework}
+
+In PyTorch, \texttt{x + y} on two one-element tensors takes about three quarters of a microsecond on the laptop. The addition itself is one instruction, well under a nanosecond. Everything else is the path from a line of Python to that instruction: the Python binding, the choice of which piece of code should handle this call for these tensors in this mode, autograd's bookkeeping, a new tensor for the result. Book~10, chapter~8 called that cost framework overhead and measured it at inference. This chapter walks the path, measures what each part of it costs, adds an operator of our own to it, and builds a small version of it on lab.micro.
+
+Most results here are \emph{exact}: which operators run, which keys a call carries, what a FLOP counter counts, what a compiler requires of a new operator. The costs are \emph{measured} on the laptop's CPU, one core, and only their orders of magnitude travel to other machines.
+
+\section{What happens in one call}\label{sec:hw:inside-an-ml-framework:call}
+
+PyTorch's operators, the ones chapter~1 counted, are those of ATen, its C++ tensor library: \texttt{aten::add}, \texttt{aten::mm} and the rest, 3,113 of them counting each overload. A Python call reaches one or several of them. A dispatch mode is a Python object that PyTorch calls with every ATen operator call it is about to run, after autograd has done its part, which makes it the simplest way to watch.
+
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s01_one_add.py}{1}{34}{A new file: a dispatch mode that records every ATen call, around an add, a backward pass and a linear layer; and the number of ATen operators.}\label{lst:hw:inside-an-ml-framework:one}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s01_one_add.txt}{Exact: one call for the add, six for the backward, three for the layer.}
+
+\texttt{x + y} is one ATen call, \texttt{aten.add.Tensor}: the name of the operator and of its overload, the variant taking two tensors. The backward of \texttt{(w * 2).sum()} is six: the forward's multiply and sum, then autograd's backward, which starts from a gradient of ones, expands it to the shape of \texttt{w}, multiplies by 2, and detaches the result to accumulate it into \texttt{w.grad}. The linear layer is a transpose and one \texttt{addmm}, a matrix product with a bias added in the same \omterm{def:hw:gpu-architecture:kernel}{kernel}. The mode sees what reaches the \omterm{def:hw:gpu-architecture:kernel}{kernels}, not what Python wrote: \texttt{nn.Linear} is not an operator, and neither is \texttt{backward()}.
+
+\section{The dispatcher}\label{sec:hw:inside-an-ml-framework:dispatcher}
+
+\begin{definition}[Dispatcher]\label{def:hw:inside-an-ml-framework:dispatcher}
+A framework's \emph{dispatcher}\index{dispatcher} chooses, for each operator call, which implementation runs. In PyTorch it keeps, for every operator, a table of \omterm{def:hw:gpu-architecture:kernel}{kernels} indexed by \omterm{def:hw:inside-an-ml-framework:key}{dispatch key}; it computes the call's set of keys and runs the \omterm{def:hw:gpu-architecture:kernel}{kernel} of the highest one, which may do its own work and hand the call on to the next key.
+\end{definition}
+
+\begin{definition}[Dispatch key]\label{def:hw:inside-an-ml-framework:key}
+A \emph{dispatch key}\index{dispatch key} names one concern a \omterm{def:hw:gpu-architecture:kernel}{kernel} may handle: a backend such as \texttt{CPU} or \texttt{CUDA}, or a layer of functionality such as \texttt{AutogradCPU}, \texttt{AutocastCPU} or a tracer. Keys are ordered by priority. A call's keys are those of its tensors, plus the thread's included keys, less its excluded keys.
+\end{definition}
+
+Each \omterm{def:hw:gpu-architecture:kernel}{kernel} above the backend does its part and redispatches: it excludes its own key and calls the \omterm{def:hw:inside-an-ml-framework:dispatcher}{dispatcher} again, which finds the next key down. Autograd's \omterm{def:hw:gpu-architecture:kernel}{kernel}, for instance, records what the backward pass needs and hands the call on to the CPU \omterm{def:hw:gpu-architecture:kernel}{kernel}, which computes the sum. The keys are visible from Python.
+
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s02_keys.py}{1}{33}{A new file: a call's keys computed from its tensors' keys and the thread's included and excluded keys, under four modes.}\label{lst:hw:inside-an-ml-framework:keys}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s02_keys.txt}{Exact: the keys of an add under each mode, and the first \omterm{def:hw:gpu-architecture:kernel}{kernel} to run.}
+
+Every ordinary CPU tensor carries the same four keys, whether it requires a gradient or not: \texttt{AutogradCPU}'s \omterm{def:hw:gpu-architecture:kernel}{kernel} runs for every call and checks whether any input requires a gradient, which is part of every call's cost. \texttt{no\_grad} changes nothing in the keys; it switches a flag that autograd's \omterm{def:hw:gpu-architecture:kernel}{kernel} reads, and that \omterm{def:hw:gpu-architecture:kernel}{kernel} still runs. \texttt{inference\_mode} removes the autograd key from the call, and tensors created under it carry neither \texttt{AutogradCPU} nor \texttt{ADInplaceOrView}, the key that tracks views and the version counters of in-place operations: an add of two such tensors goes straight from \texttt{BackendSelect} to the CPU \omterm{def:hw:gpu-architecture:kernel}{kernel}. \omterm{def:hw:number-formats-and-mixed-precision:autocast}{Autocast} works the other way round: its key is on every tensor and excluded by the thread, and entering \texttt{autocast} removes it from the excluded set, so its \omterm{def:hw:gpu-architecture:kernel}{kernel} runs first and casts the inputs of the operators chapter~6 listed.
+
+\begin{omfigure}
+\begin{tikzpicture}[box/.style={draw,rounded corners=2pt,minimum height=0.62cm,text width=3.3cm,align=center,font=\small},note/.style={font=\scriptsize,text=gray!80!black,align=left,anchor=west,text width=6.4cm},>=stealth]
+\node[box,fill=gray!10] (py) at (0,0) {\texttt{x + y} in Python};
+\node[box,fill=ocBlue!8] (bind) at (0,-1.05) {Python binding};
+\node[box,fill=ocBlue!8] (disp) at (0,-2.1) {dispatcher: keys};
+\node[box,fill=ocRed!10] (ac) at (0,-3.15) {AutocastCPU};
+\node[box,fill=ocRed!10] (ag) at (0,-4.2) {AutogradCPU};
+\node[box,fill=ocRed!10] (adv) at (0,-5.25) {ADInplaceOrView};
+\node[box,fill=ocBlue!18] (cpu) at (0,-6.3) {CPU kernel};
+\foreach \a/\b in {py/bind,bind/disp,disp/ac,ac/ag,ag/adv,adv/cpu} \draw[->,thick] (\a) -- (\b);
+\node[note] at (2.0,-1.05) {parses the arguments, finds the ATen operator and overload};
+\node[note] at (2.0,-2.1) {tensors' keys $\cup$ included $-$ excluded; the highest runs};
+\node[note] at (2.0,-3.15) {only inside \texttt{autocast}: casts inputs, redispatches};
+\node[note] at (2.0,-4.2) {skipped under \texttt{inference\_mode}; records the backward if any input requires a gradient};
+\node[note] at (2.0,-5.25) {for views and in-place operators: version counters};
+\node[note] at (2.0,-6.3) {allocates the output, runs the loop: the only part that adds};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the path of one call, from Python to the \omterm{def:hw:gpu-architecture:kernel}{kernel} that computes: each key's \omterm{def:hw:gpu-architecture:kernel}{kernel} does its part, excludes its key and hands the call on. \omterm{def:hw:gpu-architecture:kernel}{Kernels} a call does not need are skipped by the key set, not by a branch in the code. A schematic of \cref{lst:hw:inside-an-ml-framework:keys}.}\label{fig:hw:inside-an-ml-framework:path}
+\end{omfigure}
+
+\section{The cost of the eager path}\label{sec:hw:inside-an-ml-framework:cost}
+
+How much of a call is the path? A call on $n$ elements costs about $a + bn$: $a$ paid whatever the size, $b$ per element. Timing a call of a microsecond needs a loop of many calls timed as one; the next helper does that, and interleaves the variants being compared, as \texttt{lab.timing} does.
+
+\omcode{code/hardware/19-inside-an-ml-framework/steps/calls.py}{1}{20}{A new file, calls.py: loops of calls timed as one and divided, alone or interleaved.}\label{lst:hw:inside-an-ml-framework:calls}
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s03_cost.py}{1}{26}{A new file: one add at 1 to 10 million elements under three modes, and $a + bn$ fitted to each.}\label{lst:hw:inside-an-ml-framework:cost}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s03_cost.txt}{Measured on the laptop, one core: microseconds per add; the fits.}
+
+Below a thousand elements the time hardly moves: about 1.2~microseconds with autograd on, 0.76 under \texttt{no\_grad} and 0.67 under \texttt{inference\_mode}, for one element as for a thousand. That is $a$, and the fits give 1.17, 0.74 and 0.65~microseconds. The cost per element, $b$, is the same in every mode, about 0.1~ns: arithmetic on data in the caches, several elements per cycle. The fixed cost falls under 10\,\% of a call only from about 61,000 to 108,000 elements, depending on the mode; below that, the call's time is mostly the path to the \omterm{def:hw:gpu-architecture:kernel}{kernel}. The modes differ by what they skip: recording the backward costs 0.43~microseconds a call (1.17 against 0.74), and skipping the autograd \omterm{def:hw:gpu-architecture:kernel}{kernel} and the version counters saves another 0.09. Beyond a hundred thousand elements the straight line stops holding: the arrays outgrow the caches, and an element costs 0.2 to 0.3~ns at a million and more than a nanosecond at ten million, which is chapter~5's \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}{memory bandwidth} and a fresh output whose pages must be supplied. The fit weights each point by $1/t$, so the small calls count as much as the large; it describes the sizes that stay in the caches, and only those.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.9\linewidth,height=6cm,xmode=log,ymode=log,xlabel={elements},ylabel={microseconds per add},
+  table/col sep=comma,legend style={font=\small,at={(0.03,0.97)},anchor=north west,fill=white},legend cell align=left,log basis x=10]
+\addplot[ocRed,only marks,mark=*,mark size=1.5pt] table[x=n,y=grad]{figdata/hardware/19-inside-an-ml-framework/cost.csv};
+\addlegendentry{autograd on}
+\addplot[ocBlue,only marks,mark=square*,mark size=1.4pt] table[x=n,y=nograd]{figdata/hardware/19-inside-an-ml-framework/cost.csv};
+\addlegendentry{no\_grad}
+\addplot[black,only marks,mark=triangle*,mark size=1.8pt] table[x=n,y=inference]{figdata/hardware/19-inside-an-ml-framework/cost.csv};
+\addlegendentry{inference\_mode}
+\addplot[ocRed,thin] table[x=n,y=fitgrad]{figdata/hardware/19-inside-an-ml-framework/cost.csv};
+\addplot[ocBlue,thin,dashed] table[x=n,y=fitnograd]{figdata/hardware/19-inside-an-ml-framework/cost.csv};
+\addplot[black,thin,dotted] table[x=n,y=fitinference]{figdata/hardware/19-inside-an-ml-framework/cost.csv};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the time of one add against its number of elements under three modes, with each mode's fit $a + bn$ (lines). Below about a thousand elements the fixed cost is the whole call; above a million it is lost in the arithmetic, and the line, fitted with weights $1/t$, falls below the points once the arrays outgrow the caches. Measured on the laptop, one core (\cref{lst:hw:inside-an-ml-framework:cost}, \texttt{fig\_cost.py}).}\label{fig:hw:inside-an-ml-framework:cost}
+\end{omfigure}
+
+The modes differ only in the fixed part, and the fixed part is what a benchmark taken in one mode carries into a prediction for another.
+
+\begin{failure}{wrong}{Timing with autograd on, for code that runs under inference\_mode}\label{brk:hw:inside-an-ml-framework:modes}
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s04_modes.py}{1}{32}{A new file: an add on 100 elements timed in three modes, interleaved, and the benchmark taken with autograd on used to predict a server running under inference\_mode.}\label{lst:hw:inside-an-ml-framework:modes}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s04_modes.txt}{Measured on the laptop, one core: the benchmark overstates the server's cost.}
+An add of 100 elements costs 1.17~microseconds when one input requires a gradient, 0.74 under \texttt{no\_grad} and 0.65 under \texttt{inference\_mode}. A benchmark taken the first way, say in a notebook where the model's weights require gradients, predicts 11.7~ms for a request of 10,000 such calls; the server, under \texttt{inference\_mode}, takes 6.5~ms. The benchmark is 1.79 times too slow, and wrong in the direction that buys hardware nobody needs. The difference is all in the fixed part, so a benchmark of large calls hides it and one of small calls shows it whole (\cref{fig:hw:inside-an-ml-framework:cost}). Benchmark in the mode that will run: \texttt{inference\_mode} for serving, autograd on for training.
+\end{failure}
+
+\section{Counting what the kernels do}\label{sec:hw:inside-an-ml-framework:counting}
+
+A dispatch mode sees every operator with its arguments, so it can count anything the arguments tell: bytes, shapes, FLOPs. \texttt{torch.utils.flop\_counter} is such a mode. The next step writes one that counts the FLOPs of matrix products, runs one training step of the project's SMALL model under it and under PyTorch's, and compares both with lab.accounting's count, made before anything ran.
+
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s05_flop_counter.py}{1}{35}{A new file: a dispatch mode counting 2 FLOPs per multiply-add of \texttt{mm}, \texttt{addmm} and \texttt{bmm}, and one training step.}\label{lst:hw:inside-an-ml-framework:count}
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s05_flop_counter.py}{36}{53}{The end of the file: the step under our mode and under PyTorch's, against lab.accounting.}\label{lst:hw:inside-an-ml-framework:countrun}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s05_flop_counter.txt}{Exact: three counts of 456,130,560 FLOPs.}
+
+The three counts agree to the FLOP: 456,130,560, made of \texttt{mm} for the projections and their gradients, \texttt{bmm} for attention's two products, and \texttt{addmm} for the forward's linear layers with their biases. lab.accounting counted the forward from the shapes and tripled it for the backward; the dispatch modes saw 362 operator calls, of 30 operators, and added up the products among them. A counter at this level counts what runs, so it catches what an estimate forgets, a recomputation or an extra transpose, and it costs nothing to the \omterm{def:hw:gpu-architecture:kernel}{kernels} it watches, only the Python call per operator. \Cref{exo:hw:inside-an-ml-framework:5} runs it at other lengths.
+
+\section{The operator registry}\label{sec:hw:inside-an-ml-framework:registry}
+
+\begin{definition}[Operator registry]\label{def:hw:inside-an-ml-framework:registry}
+A framework's \emph{operator registry}\index{operator registry} holds, for every operator, its schema and its \omterm{def:hw:gpu-architecture:kernel}{kernels} by \omterm{def:hw:inside-an-ml-framework:key}{dispatch key}. Libraries add operators and \omterm{def:hw:gpu-architecture:kernel}{kernels} to it at import time; the \omterm{def:hw:inside-an-ml-framework:dispatcher}{dispatcher} reads it at every call.
+\end{definition}
+
+\begin{definition}[Operator schema]\label{def:hw:inside-an-ml-framework:schema}
+An \emph{operator schema}\index{operator schema} is an operator's declared signature: its name and overload, its arguments with their types, its outputs, and which arguments it writes into or returns aliases of. Compilers and functionalisation rely on it without looking at the \omterm{def:hw:gpu-architecture:kernel}{kernel}.
+\end{definition}
+
+The add's schema is
+\begin{center}\small\texttt{aten::add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor}\end{center}
+\noindent that is, two tensors and an optional scale, a new tensor out, nothing written in place. An in-place variant, \texttt{add\_.Tensor}, declares \texttt{Tensor(a!) self} and returns \texttt{Tensor(a!)}: it writes into its first argument and returns it. \texttt{torch.\_C.\_dispatch\_dump} prints an operator's registry entry; for the add, it lists \omterm{def:hw:gpu-architecture:kernel}{kernels} for the CPU, the meta device, sparse, nested and zero tensors, oneDNN, batching, the tracer and autograd, each registered from its own file.
+
+\section{A custom operator}\label{sec:hw:inside-an-ml-framework:custom}
+
+\begin{definition}[Custom operator]\label{def:hw:inside-an-ml-framework:custom}
+A \emph{custom operator}\index{custom operator} is an operator a user registers with the framework, with a schema and \omterm{def:hw:gpu-architecture:kernel}{kernels}, so that the \omterm{def:hw:inside-an-ml-framework:dispatcher}{dispatcher}, autograd and compilers treat it like the framework's own: an opaque call with a known signature, not Python to be traced through.
+\end{definition}
+
+The next step registers a bias add followed by a GELU, the pair that ends a feed-forward layer's first product, as one operator with a NumPy \omterm{def:hw:gpu-architecture:kernel}{kernel}.
+
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s06_custom_op.py}{1}{21}{A new file: \texttt{hw::bias\_gelu} with \texttt{torch.library.custom\_op}, its \omterm{def:hw:gpu-architecture:kernel}{kernel} in NumPy; its schema, its result and its registry entry.}\label{lst:hw:inside-an-ml-framework:custom}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s06_custom_op.txt}{Exact: the schema from the type hints; a result within $1.2 \times 10^{-7}$ of PyTorch's GELU in its tanh form.}
+
+The schema was written from the Python type hints, and \texttt{mutates\_args=()} declared that nothing is written in place. The registry entry has one \omterm{def:hw:gpu-architecture:kernel}{kernel} for every backend at once (\texttt{Composite\allowbreak Explicit\allowbreak Autograd}), a meta entry, which will call a fake implementation the operator does not have yet, and an autograd \omterm{def:hw:gpu-architecture:kernel}{kernel} that so far raises an error, since no backward was given. Called from eager code, the operator works. A compiler is another matter.
+
+\begin{failure}{crashes}{A \omterm{def:hw:inside-an-ml-framework:custom}{custom operator} with no fake implementation, under torch.compile}\label{brk:hw:inside-an-ml-framework:nofake}
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s07_no_fake.py}{1}{21}{A new file: a function calling the operator, compiled with \texttt{fullgraph=True}; the root cause of the error.}\label{lst:hw:inside-an-ml-framework:nofake}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s07_no_fake.txt}{Exact: dynamo stops at the operator; it cannot tell the shape of its output.}
+Chapter~15's dynamo traces the function with \omterm{def:hw:inside-an-ml-framework:fake}{fake tensors}, which have shapes and no data, to learn the shape of every intermediate result without computing it. The NumPy \omterm{def:hw:gpu-architecture:kernel}{kernel} cannot run on a tensor without data, and nothing else says what shape the operator returns, so tracing stops. Without \texttt{fullgraph=True}, the call would become a \omterm{def:hw:graphs-and-tracing:break}{graph break} and run eagerly, slower and silently.
+\end{failure}
+
+\section{Fake tensors and the compiled path}\label{sec:hw:inside-an-ml-framework:fake}
+
+\begin{definition}[Fake tensor]\label{def:hw:inside-an-ml-framework:fake}
+A \emph{fake tensor}\index{fake tensor} carries a tensor's metadata, shape, strides, element type and device, and no data. Running operators on fake tensors computes the metadata of their outputs, which is how compilers trace a program without running it. An operator's fake implementation computes its output's metadata from its inputs'.
+\end{definition}
+
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s08_fake.py}{1}{25}{A new file: a fake implementation for the operator, run on \omterm{def:hw:inside-an-ml-framework:fake}{fake tensors} of $1{,}024 \times 4{,}096$; then compiled and eager compared.}\label{lst:hw:inside-an-ml-framework:fake}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s08_fake.txt}{Exact: a fake output of the right shape, and compiled equal to eager.}
+
+The fake implementation is three lines: check that the bias fits, return an empty tensor shaped like \texttt{x}. PyTorch's tutorial puts the rule plainly: fake \omterm{def:hw:gpu-architecture:kernel}{kernels} ``may inspect metadata, but must not read tensor data''. On \omterm{def:hw:inside-an-ml-framework:fake}{fake tensors} of $1{,}024 \times 4{,}096$, the operator returns a fake output of that shape without computing anything, and compiled code calls the real \omterm{def:hw:gpu-architecture:kernel}{kernel} at run time, with results equal to eager's. To be differentiated, the operator needs one more registration.
+
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s09_autograd.py}{1}{31}{A new file: a backward for the operator, written in torch operators, and what to save for it; a backward before and after registering it; gradcheck.}\label{lst:hw:inside-an-ml-framework:autograd}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s09_autograd.txt}{Exact: no backward without a formula; gradcheck passes with one.}
+
+The backward is the derivative of the tanh form of the GELU, applied to the saved $x + b$, and summed over the rows for the bias, which was broadcast. \texttt{gradcheck} compares it with finite differences in float64 and passes. The operator now works in eager code, under the compiler and under autograd, and its \omterm{def:hw:gpu-architecture:kernel}{kernel} is still opaque NumPy. Its schema, though, is a promise the framework cannot check by reading the \omterm{def:hw:gpu-architecture:kernel}{kernel}.
+
+\begin{failure}{wrong}{An operator that writes into its input without saying so}\label{brk:hw:inside-an-ml-framework:mutation}
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s10_mutation.py}{1}{24}{A new file: an operator that scales its input in place, registered with \texttt{mutates\_args=()}; its result, and \texttt{torch.library.opcheck}'s report.}\label{lst:hw:inside-an-ml-framework:mutation}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s10_mutation.txt}{Exact: the right result, a changed input, and opcheck's schema test failing.}
+The operator returns the right numbers, and changes its input as a side effect its schema denies. Eager code that reads the input afterwards sees the new values, so nothing looks wrong. A compiler believes the schema: it may compute something from the input after the call as if before it, or reuse a value read before it, and the compiled function then returns a different answer from the eager one; \cref{exo:hw:inside-an-ml-framework:6} finds 6$x$ compiled where eager gives 5$x$. \texttt{opcheck} runs the operator under test modes that compare the schema with what the \omterm{def:hw:gpu-architecture:kernel}{kernel} does and reports \texttt{Argument x is not defined as mutable but was mutated}. PyTorch's tutorial asks that every \omterm{def:hw:inside-an-ml-framework:custom}{custom operator} pass it; the fix is to list \texttt{x} in \texttt{mutates\_args}.
+\end{failure}
+
+\section{A dispatcher of our own}\label{sec:hw:inside-an-ml-framework:own}
+
+The mechanism fits in a page. The next step builds it on lab.micro, Book~3's NumPy autograd, with three keys: logging, autograd and CPU, highest first.
+
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s11_tiny_dispatch.py}{1}{34}{A new file: the registry, the dispatch of a call to its highest key, and a \omterm{def:hw:graphs-and-tracing:guard}{guard} that excludes a key while a \omterm{def:hw:gpu-architecture:kernel}{kernel} redispatches.}\label{lst:hw:inside-an-ml-framework:tiny}
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s11_tiny_dispatch.py}{36}{70}{The file continued: tensors with keys, CPU \omterm{def:hw:gpu-architecture:kernel}{kernels} for add and mul, and for each operator an autograd \omterm{def:hw:gpu-architecture:kernel}{kernel} that attaches lab.micro's backward and a logging \omterm{def:hw:gpu-architecture:kernel}{kernel}.}\label{lst:hw:inside-an-ml-framework:tinykernels}
+\omcode{code/hardware/19-inside-an-ml-framework/steps/s11_tiny_dispatch.py}{73}{82}{The end of the file: two calls with logging included, the path they took, and the gradients against lab.micro's own.}\label{lst:hw:inside-an-ml-framework:tinyrun}
+\omoutput{code/hardware/19-inside-an-ml-framework/outputs/s11_tiny_dispatch.txt}{Exact: each call passes Logging, Autograd and CPU; the gradients match lab.micro's.}
+
+Each call went down the three keys in order. The logging \omterm{def:hw:gpu-architecture:kernel}{kernel} printed and handed on; autograd's let the CPU \omterm{def:hw:gpu-architecture:kernel}{kernel} compute the value, then attached the parents and the vector-Jacobian product that lab.micro's \texttt{backward()} follows; the CPU \omterm{def:hw:gpu-architecture:kernel}{kernel} computed. The gradient is the one lab.micro computes without a \omterm{def:hw:inside-an-ml-framework:dispatcher}{dispatcher}. Adding \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} or a tracer is adding a key and its \omterm{def:hw:gpu-architecture:kernel}{kernels}, without touching the add or the mul (\cref{exo:hw:inside-an-ml-framework:8}); that independence is the reason for the design, and its price is that every call passes every key it carries.
+
+\section{What the chapter measured}
+
+\textbf{Exact.} s01, s02 and s05 to s11: the operators a call reaches, its keys, the FLOPs counted by three methods, the \omterm{def:hw:inside-an-ml-framework:custom}{custom operator}'s registrations and errors, our \omterm{def:hw:inside-an-ml-framework:dispatcher}{dispatcher}. PyTorch~2.14 on the laptop's CPU.
+
+\textbf{Measured.} s03 and s04: the time of an add under three modes, on the laptop, one core, loops of up to 1,000 calls timed as one. The fixed cost depends on the CPU, the Python version and the build of PyTorch.
+
+\textbf{Published.} The \omterm{def:hw:inside-an-ml-framework:dispatcher}{dispatcher}'s design from Yang's account, and the rules for \omterm{def:hw:inside-an-ml-framework:custom}{custom operators} from PyTorch's documentation.
+
+\textbf{Not measured.} A \omterm{def:hw:gpu-architecture:gpu}{GPU}: there each call also launches a \omterm{def:hw:gpu-architecture:kernel}{kernel}, which adds its own fixed cost, and the device runs while Python moves on, which hides the \omterm{def:hw:inside-an-ml-framework:dispatcher}{dispatcher}'s time until the \omterm{def:hw:gpu-architecture:kernel}{kernels} are shorter than the path to them.
+
+\begin{omsources}
+\item A. Paszke and others, PyTorch: An Imperative Style, High-Performance Deep Learning Library, NeurIPS 2019, arXiv 1912.01703, abstract, read, accessed 2026-11-27.
+\item E. Z. Yang, Let's talk about the PyTorch dispatcher, blog (2020), read, accessed 2026-11-27.
+\item PyTorch tutorial, Python custom operators, read, accessed 2026-11-27.
+\item PyTorch documentation, torch.autograd.grad\_mode.inference\_mode (version 2.15), read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:inside-an-ml-framework:1}
+\texttt{exercises/ex1\_calls.py} counts the ATen calls of one forward pass and one training step of the SMALL model. Run it. How many calls are there, which operators are called most, and what does that say about where a small model's time goes?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:inside-an-ml-framework:2}
+\texttt{exercises/ex2\_leaf\_inplace.py} adds to a tensor that requires a gradient, in place, with autograd on and under \texttt{no\_grad}, then to a non-leaf. Run it. Which \omterm{def:hw:gpu-architecture:kernel}{kernel} refuses the first, and why is the third allowed?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:inside-an-ml-framework:3}
+\texttt{exercises/ex3\_fixed\_costs.py} times six operators on one element. Run it. Are their fixed costs alike, and which one stands out?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:inside-an-ml-framework:4}
+\texttt{exercises/ex4\_entry\_points.py} enters one add three ways: the Python operator, the ATen operator object, and \texttt{out=} into an existing tensor. Run it. What does each skip, and what is left?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:inside-an-ml-framework:5}
+\texttt{exercises/ex5\_flops\_length.py} runs \cref{lst:hw:inside-an-ml-framework:count}'s counter on BASE's training step at lengths 32 to 128. Run it. Does it still agree with lab.accounting, and why does attention's share grow?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:inside-an-ml-framework:6}
+\texttt{exercises/ex6\_lying\_schema.py} compiles a function that reads its input, calls \cref{lst:hw:inside-an-ml-framework:mutation}'s operator, and reads the input again, once with the lying schema and once with an honest one. Run it. Explain eager's $5x$ and the compiled $6x$.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:inside-an-ml-framework:7}
+\texttt{exercises/ex7\_custom\_op\_cost.py} times the \omterm{def:hw:inside-an-ml-framework:custom}{custom operator} against the same computation in torch operators on 8 and on a million elements. Run it. Is it faster anywhere, and why?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:inside-an-ml-framework:8}
+\texttt{exercises/ex8\_autocast\_key.py} adds an \omterm{def:hw:number-formats-and-mixed-precision:autocast}{Autocast} key to \cref{lst:hw:inside-an-ml-framework:tiny}'s \omterm{def:hw:inside-an-ml-framework:dispatcher}{dispatcher}, which rounds the inputs of \texttt{mul} to \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}. Run it. Which keys did the call pass, why not Autograd, and what had to change in the add and mul \omterm{def:hw:gpu-architecture:kernel}{kernels}?
+\end{exercise}
+
+\section{Problem: The cost of a call}
+
+\begin{problem}[{Weekend problem --- The cost of a call}]\label{pb:hw:inside-an-ml-framework:1}
+For an add under each of the three modes, what is the fixed cost of a call, and from which size is it under 10\,\% of the call? \texttt{exercises/pb\_call\_cost.py} repeats \cref{lst:hw:inside-an-ml-framework:cost}'s measurement in 5 rounds, fits $a + bn$ in each, and reports the medians with the range of the rounds.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Order the three modes by fixed cost.
+\item Will the per-element cost $b$ differ between modes?
+\item Guess the size from which the fixed cost is under 10\,\% of the call.
+\item How much will the 5 rounds disagree, as a share?
+\item Which of $a$ and $b$ will a busy machine disturb more?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run the script and record $a$ for each mode with its range.
+\item Record the size where $a$ falls under 10\,\%, with its range.
+\item Compare the modes' $a$ as differences, in microseconds.
+\item Compare the rounds' spread with the differences between modes.
+\item Which result is the least certain?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The fit weights each point by $1/t$. What would an unweighted fit do to $a$?
+\item A loop of up to 1,000 calls is timed as one. What does that hide?
+\item The output tensor is allocated in every call. How much of $a$ might that be (\cref{exo:hw:inside-an-ml-framework:4})?
+\item On a \omterm{def:hw:gpu-architecture:gpu}{GPU}, which part of the call would move to the device, and which would stay?
+\item What would \texttt{torch.compile} do to $a$ for a chain of adds?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the fixed cost per call in each mode, with its range.
+\item State the size from which it is under 10\,\% of the call.
+\item What does it cost a model of a million small operator calls per step?
+\item Which mode would you benchmark a server in, and why?
+\item Write the report's one sentence.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:inside-an-ml-framework:1}
+What does PyTorch's \omterm{def:hw:inside-an-ml-framework:dispatcher}{dispatcher} do?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, inference}]\label{iq:hw:inside-an-ml-framework:2}
+Why is an operation on a tiny tensor slow in PyTorch, and what can you do about it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference}]\label{iq:hw:inside-an-ml-framework:3}
+What is the difference between \texttt{torch.no\_grad} and \texttt{torch.inference\_mode}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:inside-an-ml-framework:4}
+You write a \omterm{def:hw:inside-an-ml-framework:custom}{custom operator}. What must you register for it to work with \texttt{torch.compile} and with training?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:inside-an-ml-framework:5}
+What is a \omterm{def:hw:inside-an-ml-framework:fake}{fake tensor}, and why do compilers need them?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:hw:inside-an-ml-framework:6}
+A \omterm{def:hw:inside-an-ml-framework:custom}{custom operator} gives correct results in eager mode and wrong ones under \texttt{torch.compile}. What do you suspect first, and how do you check?
+\end{interviewq}

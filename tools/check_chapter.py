@@ -18,6 +18,7 @@ OPERATION = re.compile(r"\b(new file|add|insert|replac\w*|delet\w*|chang\w*|in p
 OUTLINE = {"mathematics": ("foundations.md", 1), "classical-ml": ("foundations.md", 2),
            "deep-learning": ("foundations.md", 3), "reinforcement-learning": ("foundations.md", 4),
            "language-models": ("llm-training.md", 5), "pretraining": ("llm-training.md", 6),
+           "hardware": ("llm-training.md", 7),
            "distributed": ("llm-training.md", 8), "post-training": ("post-training-inference-evals.md", 9),
            "inference": ("post-training-inference-evals.md", 10),
            "evaluation": ("post-training-inference-evals.md", 11), "agents": ("around-the-models.md", 16),
@@ -75,7 +76,7 @@ def check_instructions(ch: str, src: str) -> list[str]:
             m = re.match(r"(\S+) <- (\S+)", line)
             if m:
                 parents[m.group(1)] = m.group(2)
-    names = sorted(p.name for p in steps.glob("s[0-9]*.*") if p.suffix in (".py", ".sh", ".cpp", ".rs"))
+    names = sorted(p.name for p in steps.glob("s[0-9]*.*") if p.suffix in (".py", ".sh", ".cpp", ".rs", ".cu"))
     captions = step_captions(src)
     for i, name in enumerate(names):
         text = " ".join(captions.get(name, []))

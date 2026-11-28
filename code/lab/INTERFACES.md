@@ -276,3 +276,14 @@ Signatures, data formats and an example call for each module are in its owner's 
 Known defects, to be fixed only after the run:
 - `lab/stepruns.py` fingerprints only the code from `def train(` down to its mark. A helper defined above `train` can change without a retrain, and one defined below the mark raises a NameError in the worker. Its import regex does not read `from lab import x as y`, so such a module is left out of the cache key (Book 13).
 - `lab/shopworld.py`: 95 good orders have a negative account or card age (down to −0.903 days), because `_genuine` makes a user eligible from the start of their sign-up day. Book 15 ch. 4 teaches it as a finding (Book 15).
+
+## Reserved at the sync of Books 7, 21 and 22 (2026-11-27)
+
+Reserved before their files exist, as above. Each is frozen in `sources/hardware/LAB_INTERFACE.md` under `FROZEN <date> <time>: lab/<name>.py`.
+
+| Owner | When | Modules |
+|---|---|---|
+| Book 7 | lab stint, before ch. 1 | `lab/gpusim.py` (a SIMT simulator that counts, never times: warps, shared memory, sectors, bank conflicts, races) |
+| Book 7 | with ch. 1, 2, 5, 21 and 24 | `lab/timing.py` (not `bench`, an exercise name in Book 11 ch. 4 and 5), `lab/cachesim.py`, `lab/roofline.py`, `lab/netsim.py`, `lab/perfmodel.py` |
+| Books 21, 22 | none | their scripts are `code/interviews-N/NN-*/python/iv_*.py` (Book 22 also `bug_*.py`, `fix_*.py`, `cpp/`, `rust/`) |
+

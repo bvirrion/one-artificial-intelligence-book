@@ -15,6 +15,11 @@ export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}" OMP_NUM_THREADS="${OMP_
 export OPENBLAS_CORETYPE="${OPENBLAS_CORETYPE:-Haswell}" ATEN_CPU_CAPABILITY="${ATEN_CPU_CAPABILITY:-avx2}" \
   ONEDNN_MAX_CPU_ISA="${ONEDNN_MAX_CPU_ISA:-AVX2}" \
   NPY_DISABLE_CPU_FEATURES="${NPY_DISABLE_CPU_FEATURES-AVX512F AVX512CD AVX512_KNL AVX512_KNM AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL}"
+# Book 7: Triton kernels run on the CPU through Triton's interpreter (no GPU here or in CI), as in capture_output.py.
+# A CUDA test needs nvcc and skips itself without it (CI has none).
+export TRITON_INTERPRET=1
+# Book 7: torch.compile would start one compile worker per core.
+export TORCHINDUCTOR_COMPILE_THREADS=1
 PY=.venv/bin/python
 sel="${1:-}"
 roots=()

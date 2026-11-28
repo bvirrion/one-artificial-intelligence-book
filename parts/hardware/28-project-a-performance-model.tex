@@ -1,0 +1,292 @@
+\chapter{Project: A Performance Model}\label{ch:hw:project-a-performance-model}
+
+Chapter~24 built a \omterm{def:hw:performance-modelling:model}{performance model} and checked it on this laptop, where every step could be timed. This project points the same kind of model at machines the book cannot run: published training runs of thousands of A100s and H100s. It predicts the throughput of sixteen configurations from three papers, from their model shapes, parallel \omnolink{layouts} and the published specifications of their parts, and compares each prediction with the number the paper reports. Two parameters are set on five of the points; the other eleven judge the model. On the five held-out rows of the table it was developed on, its worst error is 9.9\,\%. On another paper's runs of the same model on the same hardware it is 13 to 19\,\% too optimistic, and on a newer generation, with a pipeline schedule it does not model, it is 21 to 35\,\% too pessimistic. The chapter is about telling those three results apart, and about the two ways of making the number look better that the acceptance test must refuse.
+
+The evidence is of one tier: a model checked against \emph{published} throughputs. Nothing runs on an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}; the scripts run in a second on one core, and their output is exact arithmetic on typed numbers.
+
+\section{The goal and the acceptance test}\label{sec:hw:project-a-performance-model:goal}
+
+The acceptance test is written before any prediction is compared, and it lives in the code (\cref{lst:hw:project-a-performance-model:acceptance}). The model is accepted when:
+\begin{enumerate}
+\item no point it is judged on helped to set its parameters;
+\item every held-out row of the table it was developed on is predicted within 15\,\%;
+\item the points from other papers and parts are reported, median and worst, with no threshold: they say how far the model travels, not whether it is right where it claims to be.
+\end{enumerate}
+The tolerance is the size of the decisions the model is for. The throughputs in the development paper's own table differ by up to a fifth, 135 to 163 teraFLOP/s, so a model that misses by more than 15\,\% cannot choose between such configurations. The third clause is a choice: the model claims the software and the generation it was developed on, and the other points test that claim's edge.
+
+\section{The published points}\label{sec:hw:project-a-performance-model:points}
+
+Three papers give a throughput together with everything a model needs: the model's shape, the batch, the sequence length, the degrees of tensor, pipeline and data parallelism, and the number of \omterm{def:hw:gpu-architecture:gpu}{GPUs}.
+
+\begin{dated}{2026-11}{Megatron-LM's weak-scaling table}\label{dat:hw:project-a-performance-model:megatron}
+Narayanan and colleagues (SC21) trained GPT models of 1.7 billion to 1 trillion parameters on 32 to 3,072 A100s, with a vocabulary of 51,200 and sequences of 2,048 tokens, at 135 to 163 teraFLOP/s a \omterm{def:hw:gpu-architecture:gpu}{GPU}, 43 to 52\,\% of the A100's 312. Their FLOP count, equation~(3), ``assumes activation recomputation''. The paper does not say which pipeline schedule or microbatch size each row used.
+\end{dated}
+
+\begin{dated}{2026-11}{Megatron-Turing NLG 530B}\label{dat:hw:project-a-performance-model:mtnlg}
+Smith and colleagues (2022) trained a 530-billion-parameter model of 105 layers, hidden size 20,480 and 128 heads, with a batch of 1,920 sequences of 2,048 tokens, 8-way tensor and 35-way pipeline parallelism, on 280, 350 and 420 DGX A100 servers. They report iteration times of 60.1, 50.2 and 44.4 seconds, ``126, 121, and 113 teraFLOP/s per \omterm{def:hw:gpu-architecture:gpu}{GPU}''. Each server has eight 200~Gb/s \omterm{def:hw:interconnects:infiniband}{InfiniBand} adapters for application traffic.
+\end{dated}
+
+\begin{dated}{2026-11}{Llama 3 405B}\label{dat:hw:project-a-performance-model:llama}
+Meta's Llama~3 paper (2024) lists three configurations of its 405B pre-training on H100s: 8,192 \omterm{def:hw:gpu-architecture:gpu}{GPUs} at 430 teraFLOP/s a \omterm{def:hw:gpu-architecture:gpu}{GPU}, 43\,\% of peak; 16,384 at 400, 41\,\%; and 16,384 with 16-way context parallelism for sequences of 131,072 tokens at 380, 38\,\%. Tensor parallelism is 8 and pipeline parallelism 16 throughout, with 32, 16 and 16 sequences per data-parallel group. It trains on 8K-token sequences without activation checkpointing, uses an interleaved pipeline schedule whose bubble is $(PP-1)/(V M)$, and connects \omterm{def:hw:gpu-architecture:gpu}{GPUs} at 400~Gb/s.
+\end{dated}
+
+\Cref{lst:hw:project-a-performance-model:points1,lst:hw:project-a-performance-model:points2} type the sixteen points. Each carries its paper's ledger row, and whether the paper's FLOPs include the recomputed forward pass. The split is chosen before any prediction: every other row of Narayanan's table goes to development, and the two other papers go whole to the test set, so that the test set holds the same software at new sizes, another software stack on the same hardware, and a new generation.
+
+\omcode{code/hardware/28-project-a-performance-model/steps/points.py}{1}{27}{A new helper: a published point, with its \omnolink{layout} and how its paper counts FLOPs.}\label{lst:hw:project-a-performance-model:points1}
+
+\omcode{code/hardware/28-project-a-performance-model/steps/points.py}{28}{51}{The rest of the helper: the sixteen points, typed from the three papers, and the split.}\label{lst:hw:project-a-performance-model:points2}
+
+Llama's shape is not quite Narayanan's: it has grouped-query attention and a feed-forward width of 53,248 rather than $4h$. Equation~(2) still gives its parameter count to 0.1\,\%, $12 \times 126 \times 16{,}384^2 = 406$ billion, so equation~(3), less its recomputation pass, counts its matrix products closely enough.
+
+\omcode{code/hardware/28-project-a-performance-model/steps/s01_points.py}{1}{9}{A new file: the points and the split, printed before anything is predicted.}\label{lst:hw:project-a-performance-model:s01}
+\omoutput{code/hardware/28-project-a-performance-model/outputs/s01_points.txt}{Published configurations: five development points from one table; eleven test points from three papers, two parts and two ways of counting.}
+
+\section{The model}\label{sec:hw:project-a-performance-model:model}
+
+The model is chapter~24's, on \texttt{lab.perfmodel}, with nothing the published points cannot feed. The matrix products run at a share $f$ of the part's peak. The pipeline idles for $(p-1)/m$ of its work, with $m$ microbatches of one sequence each, an assumption since the papers do not give the microbatch. Tensor parallelism all-reduces each layer's activations over \omterm{def:hw:interconnects:nvlink}{NVLink}, four times a layer, six with recomputation, on the \omnolink{critical path}. The data-parallel all-reduce of the gradients crosses the network, overlapped with compute by a fraction $o$. The parts' specifications, the network's rates and two latencies stated without a source are the only other inputs.
+
+\begin{dated}{2026-11}{The two parts}\label{dat:hw:project-a-performance-model:parts}
+NVIDIA lists the A100 80GB SXM at 312 dense \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} teraFLOPS, 2,039~GB/s of \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}{memory bandwidth} and 600~GB/s of \omterm{def:hw:interconnects:nvlink}{NVLink}; the H100 SXM at 1,979 ``with sparsity'', about 989 dense, 3.35~TB/s and 900~GB/s. \omterm{def:hw:interconnects:nvlink}{NVLink}'s figures count both directions.
+\end{dated}
+
+\omcode{code/hardware/28-project-a-performance-model/steps/throughput.py}{1}{19}{A new helper: the parts, the links, and the FLOPs of an iteration as each paper counts them.}\label{lst:hw:project-a-performance-model:model1}
+
+\omcode{code/hardware/28-project-a-performance-model/steps/throughput.py}{20}{41}{The rest of the helper: the seconds of an iteration in three parts, and the predicted throughput.}\label{lst:hw:project-a-performance-model:model2}
+
+A flat $f$ treats every matrix product as \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:compute-bound}{compute-bound}. \Cref{lst:hw:project-a-performance-model:s02} checks that on each part's roofline, and checks the ring all-reduce's formula against a flow simulation in \texttt{lab.netsim}.
+
+\omcode{code/hardware/28-project-a-performance-model/steps/s02_hardware.py}{1}{27}{A new file: the parts as records, the smallest matrix product of any point on its part's roofline, and the ring all-reduce checked by \texttt{lab.netsim}.}\label{lst:hw:project-a-performance-model:s02}
+\omoutput{code/hardware/28-project-a-performance-model/outputs/s02_hardware.txt}{Published specifications: the smallest product sits five times above the ridge on both parts; the formula and the simulation agree.}
+
+The smallest product of any point, one attention projection of the 1.7B model, does 737 FLOPs a byte against the A100's ridge of 153; on the H100, 1,489 against 295. The roofline puts every product on the flat roof, so if $f$ varies with size, the reason is not \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}{memory bandwidth}. The ring all-reduce of MT-NLG's gradients over eight data-parallel ranks takes 0.2644~s both ways: on one switch with equal links, the formula is the simulation.
+
+\section{Fitting nothing on the test set}\label{sec:hw:project-a-performance-model:fit}
+
+First guesses for the free parameters, half the peak and half the overlap, give errors of $-18.5$ to $+9.7\,\%$ on the development points (\cref{lst:hw:project-a-performance-model:s03}).
+
+\omcode{code/hardware/28-project-a-performance-model/steps/s03_predict_dev.py}{1}{11}{A new file: the development points predicted with first guesses, with the three parts of each iteration.}\label{lst:hw:project-a-performance-model:s03}
+\omoutput{code/hardware/28-project-a-performance-model/outputs/s03_predict_dev.txt}{A model on published inputs: compute dominates every iteration; tensor parallelism costs up to a seventh of it.}
+
+The fit and the acceptance test are one small file, written before the test points were scored.
+
+\omcode{code/hardware/28-project-a-performance-model/steps/acceptance.py}{1}{28}{A new helper: the \omnolink{grid} fit of $f$ and $o$, and the acceptance test.}\label{lst:hw:project-a-performance-model:acceptance}
+
+\omcode{code/hardware/28-project-a-performance-model/steps/s04_adjust.py}{1}{11}{A new file: $f$ and $o$ set on the development set, and nothing else.}\label{lst:hw:project-a-performance-model:s04}
+\omoutput{code/hardware/28-project-a-performance-model/outputs/s04_adjust.txt}{A model fitted on five published points: 55\,\% of the A100's peak and no overlap.}
+
+The fit wants 55\,\% of the peak and no overlap at all. The overlap is not really measured here: the data-parallel all-reduce is a few per cent of every development iteration, so $o$ barely moves the predictions, and overlapping it makes the 1.7B row, already 15.5\,\% too fast, faster still. A parameter the data cannot see should be reported as such rather than read as a finding: these points say nothing about how well the runs overlapped their gradients.
+
+\section{The predictions}\label{sec:hw:project-a-performance-model:predictions}
+
+\omcode{code/hardware/28-project-a-performance-model/steps/s05_predict_test.py}{1}{15}{A new file: the test points with $f$ and $o$ frozen from the development set, and the verdict.}\label{lst:hw:project-a-performance-model:s05}
+\omoutput{code/hardware/28-project-a-performance-model/outputs/s05_predict_test.txt}{A model against eleven published points it was not fitted on: accepted on its own table, wrong by 13 to 35\,\% on the other two papers.}
+
+The five held-out rows of Narayanan's table land within 9.9\,\%, so the model is accepted on its own ground. The other six points are a different story, in two directions. MT-NLG's runs come out 13 to 19\,\% faster than reported, and Llama's 21 to 35\,\% slower. \Cref{fig:hw:project-a-performance-model:predicted} shows all sixteen.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=8.5cm,height=7cm,xmin=100,xmax=500,ymin=100,ymax=500,xlabel={published TFLOP/s a GPU},
+  ylabel={predicted TFLOP/s a GPU},xtick={100,200,300,400,500},xticklabels={100,200,300,400,500},
+  ytick={100,200,300,400,500},yticklabels={100,200,300,400,500},tick label style={font=\small},
+  label style={font=\small},legend pos=north west,legend style={font=\small,draw=none,fill=none},
+  legend cell align=left,table/col sep=comma,
+  discard if not/.style 2 args={x filter/.append code={\edef\tempa{\thisrow{#1}}\edef\tempb{#2}%
+    \ifx\tempa\tempb\else\def\pgfmathresult{inf}\fi}}]
+\addplot[only marks,mark=o,mark size=2.2pt,black,discard if not={group}{dev}] table[x=published,y=predicted]{figdata/hardware/28-project-a-performance-model/predicted.csv};
+\addlegendentry{development (Narayanan)}
+\addplot[only marks,mark=*,mark size=1.8pt,ocBlue,discard if not={group}{F1}] table[x=published,y=predicted]{figdata/hardware/28-project-a-performance-model/predicted.csv};
+\addlegendentry{test, Narayanan}
+\addplot[only marks,mark=square*,mark size=1.8pt,ocRed,discard if not={group}{F2}] table[x=published,y=predicted]{figdata/hardware/28-project-a-performance-model/predicted.csv};
+\addlegendentry{test, MT-NLG}
+\addplot[only marks,mark=triangle*,mark size=2.4pt,ocMint,discard if not={group}{F3}] table[x=published,y=predicted]{figdata/hardware/28-project-a-performance-model/predicted.csv};
+\addlegendentry{test, Llama 3 (H100)}
+\addplot[black!60,domain=100:500,samples=2] {x};
+\addplot[black!40,dashed,domain=100:500,samples=2,forget plot] {1.15*x};
+\addplot[black!40,dashed,domain=100:500,samples=2,forget plot] {x/1.15};
+\end{loglogaxis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot each point's predicted throughput against the published one, with $y = x$ and a 15\,\% band dashed. Narayanan's rows sit in the band but for the smallest; MT-NLG's sit at the top of the band or above it, Llama's well below. A model fitted on the five open circles, against published figures (\texttt{fig\_predicted.py}).}\label{fig:hw:project-a-performance-model:predicted}
+\end{omfigure}
+
+\section{Two ways to a better number}\label{sec:hw:project-a-performance-model:mutants}
+
+The acceptance test exists to refuse models that look better than they are. Two such models are worth building on purpose.
+
+\begin{failure}{wrong}{No communication term}\label{brk:hw:project-a-performance-model:nocomm}
+\omcode{code/hardware/28-project-a-performance-model/steps/s06_no_comm.py}{1}{16}{A new file: the model without communication, fitted the same way, beside the model.}\label{lst:hw:project-a-performance-model:s06}
+\omoutput{code/hardware/28-project-a-performance-model/outputs/s06_no_comm.txt}{A model on published points: the mutant's median is lower, and it fails its own table.}
+Remove the communication and fit again: $f$ drops from 0.55 to 0.49, because the fit hides the missing communication inside a lower share of the peak. On the median of the test set the mutant looks better, 11.6\,\% against 13.3\,\%, helped by MT-NLG's slow runs. But the hidden communication is now charged to every point in proportion to its compute, so the mutant is wrong wherever communication's share differs from the development average: the 18B row, whose eight-way tensor parallelism takes a fifth of its time, comes out 13.2\,\% too fast, and the 1T row, where communication is 4\,\%, 16.5\,\% too slow. The second fails the acceptance test. The textbook expects a missing communication term to be fine on one server and wrong at scale. Here it is wrong at both ends, because these runs were laid out to keep communication small at scale, and their biggest communication cost is the tensor-parallel traffic inside each server.
+\end{failure}
+
+\begin{failure}{wrong}{The parameters fitted on the test points}\label{brk:hw:project-a-performance-model:leak}
+\omcode{code/hardware/28-project-a-performance-model/steps/s07_leak.py}{1}{20}{A new file: $f$ and $o$ fitted on the test set, the errors it gets, and the verdict.}\label{lst:hw:project-a-performance-model:s07}
+\omoutput{code/hardware/28-project-a-performance-model/outputs/s07_leak.txt}{A model on published points: fitted on the test set, its test error falls and its error elsewhere rises.}
+Fit $f$ on the eleven test points and the test error falls, from 0.202 to 0.193 in root-mean-square log error, as it must: the test set has become the development set. The cost shows on the points the leaked model has not seen. The development rows, which now play the part of new configurations, get worse, 0.084 to 0.107, and the 1.7B row is predicted 23.2\,\% too fast. The leaked $f$, 0.59, is pulled up by Llama's H100 points and no longer describes an A100. The acceptance test refuses it before looking at any error, because its first clause is about where the parameters came from.
+\end{failure}
+
+\section{Where it is wrong}\label{sec:hw:project-a-performance-model:residuals}
+
+A model's errors are only useful if each has a reason that can be checked. \Cref{lst:hw:project-a-performance-model:s08} lines the test errors up against scale, \omnolink{layout}, part and communication's share, then runs one ablation for each family of misses.
+
+\omcode{code/hardware/28-project-a-performance-model/steps/s08_residuals.py}{1}{35}{A new file: the errors beside each point's scale, \omnolink{layout}, part and communication share, and an ablation for each family of misses.}\label{lst:hw:project-a-performance-model:s08}
+\omoutput{code/hardware/28-project-a-performance-model/outputs/s08_residuals.txt}{A model on published points: the errors follow the model size, the software and the schedule, not the \omterm{def:hw:gpu-architecture:gpu}{GPU} count.}
+
+\textbf{Size.} Across Narayanan's table, the error falls steadily with the hidden size, from $+16\,\%$ at 2,304 to $-11\,\%$ at 20,480. Larger models reach a larger share of the peak, as the paper itself says (``\omterm{def:hw:gpu-architecture:gpu}{GPU} utilization improves as the models get larger''). The roofline check of \cref{lst:hw:project-a-performance-model:s02} rules out \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}{memory bandwidth} as the reason, since even the smallest product is far above the ridge. What is left is outside the model: \omterm{def:hw:triton:tile}{tile} and wave quantisation on small matrices, the fixed costs of each \omterm{def:hw:gpu-architecture:kernel}{kernel}, and the elementwise work equation~(3) does not count, all of which weigh more when there is less arithmetic to hide them. One $f$ cannot follow that trend, and the 1.7B row is the point the model will always miss.
+
+\textbf{Software.} Narayanan's 530B row and MT-NLG's 2,240-GPU run have the same model, the same \omnolink{layout} and the same A100s. The model predicts them 1.8\,\% apart, and they are 29\,\% apart. Nothing in the model's inputs explains that gap: the training framework, the production run's data loading and checkpointing, and the measured period all differ, and none is published as a number. The model does capture the shape of MT-NLG's own scaling: it predicts 1.062 times the throughput a \omterm{def:hw:gpu-architecture:gpu}{GPU} at 2,240 \omterm{def:hw:gpu-architecture:gpu}{GPUs} as at 3,360, from the growing bubble, against 1.115 reported, so the bubble accounts for about half of the published slowdown.
+
+\textbf{Schedule.} Llama's 16,384-GPU configuration has 16 sequences for each of its 16-stage pipelines. With the plain schedule the model's bubble is 94\,\% of the work, which cannot be squared with 400 teraFLOP/s. The paper says it uses an interleaved schedule, with $V$ pipeline stages on each rank, but does not give $V$. With $V = 4$ the three Llama points fall to $+1$, $-3$ and $+9\,\%$. That is an \emph{explanation}, not a validation: $V$ was chosen after the errors were seen. \Cref{exo:hw:project-a-performance-model:6} shows the other way round: with the plain schedule, Llama's points need 77\,\% of the H100's peak, more than any A100 reached, and with $V = 4$ they need 52\,\%, close to the 55\,\% the A100 rows gave.
+
+\begin{failure}{wrong}{Two throughputs counted differently, compared as one}\label{brk:hw:project-a-performance-model:counted}
+\omcode{code/hardware/28-project-a-performance-model/steps/s08_residuals.py}{28}{35}{From \cref{lst:hw:project-a-performance-model:s08}: the share of peak of the 1T row and of Llama, as published and recounted.}\label{lst:hw:project-a-performance-model:counted}
+Narayanan's 1T run reports 52.2\,\% of the A100's peak and Llama's 8,192-GPU run 43.5\,\% of the H100's, so the older run looks the more efficient. It is not a fair comparison. Narayanan counts the recomputed forward pass among the FLOPs, and Llama, which does not recompute, does not. Counted as Llama counts, the 1T run does 39.2\,\% of its peak in useful arithmetic. The model avoids the trap only because each point carries its paper's convention, and predicts throughput in that paper's units. The same holds for attention at long context: counting the context-parallel run's attention at half, as for a causal mask, moves its error from $+9$ to $-22\,\%$. The published number fits the full count better, but the paper does not say which it used.
+\end{failure}
+
+\Cref{fig:hw:project-a-performance-model:comm} puts the two models' errors against the number of \omterm{def:hw:gpu-architecture:gpu}{GPUs}. Neither model's error grows with the cluster size as such. The pattern follows the paper each point comes from.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=9cm,height=5.6cm,xmin=40,xmax=25000,ymin=-45,ymax=30,xlabel={GPUs},ylabel={error, \%},
+  tick label style={font=\small},label style={font=\small},legend pos=south west,
+  legend style={font=\small,draw=none,fill=none},legend cell align=left,table/col sep=comma]
+\fill[black!6] (axis cs:40,-15) rectangle (axis cs:25000,15);
+\addplot[only marks,mark=*,mark size=1.8pt,ocBlue] table[x=gpus,y=with]{figdata/hardware/28-project-a-performance-model/comm.csv};
+\addlegendentry{with communication}
+\addplot[only marks,mark=o,mark size=2.2pt,ocRed] table[x=gpus,y=without]{figdata/hardware/28-project-a-performance-model/comm.csv};
+\addlegendentry{without}
+\addplot[black!60,domain=40:25000,samples=2] {0};
+\node[font=\scriptsize,anchor=south] at (axis cs:2800,20.5) {MT-NLG};
+\node[font=\scriptsize,anchor=east] at (axis cs:7000,-33) {Llama 3};
+\node[font=\scriptsize,anchor=south] at (axis cs:300,14) {Narayanan};
+\end{semilogxaxis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot each test point's error against its number of \omterm{def:hw:gpu-architecture:gpu}{GPUs}, for the model and for the mutant without communication, with the 15\,\% band shaded. The errors group by paper, not by scale. A model fitted on the development set, against published figures (\texttt{fig\_comm.py}).}\label{fig:hw:project-a-performance-model:comm}
+\end{omfigure}
+
+\section{The report}\label{sec:hw:project-a-performance-model:report}
+
+\omcode{code/hardware/28-project-a-performance-model/steps/s09_report.py}{1}{23}{A new file: the acceptance table, the summary, the worst point with its ablation, and what the model cannot predict.}\label{lst:hw:project-a-performance-model:s09}
+\omoutput{code/hardware/28-project-a-performance-model/outputs/s09_report.txt}{A model against published points: the report.}
+
+The report states its result in one line: accepted on the table it was developed on, worst 9.9\,\%; median 13.3\,\% and worst 35.2\,\% over all eleven held-out points; the worst is Llama's 16,384-GPU run, and the schedule explains it. Two results qualify it. \Cref{exo:hw:project-a-performance-model:3} swaps the halves of Narayanan's table, and the verdict flips: with the other half as development set, the 1.7B row is held out and missed by 17.4\,\%. Leaving one row out at a time (the weekend problem) gives a median of 5.4\,\% and a worst of 17.4\,\%, on the same row. An acceptance test on one split is one draw. The honest statement is the leave-one-out one: about 5\,\% typically, and up to 17\,\% for the smallest model.
+
+\section{What it is good for}\label{sec:hw:project-a-performance-model:good}
+
+The model can rank \omnolink{layouts} and cluster sizes on the stack and generation it was fitted on. It reproduces Narayanan's quoted 140 teraFLOP/s for GPT-3 on 1,024 A100s within 4\,\% for any of three plausible \omnolink{layouts} (\cref{exo:hw:project-a-performance-model:7}). It shows where adding \omterm{def:hw:gpu-architecture:gpu}{GPUs} to a fixed batch stops paying (\cref{exo:hw:project-a-performance-model:8}). It also says which published number is surprising, and that is often the most useful thing it does: MT-NLG's gap is real and not explained by \omnolink{layout}, and Llama's throughput is impossible without an interleaved schedule. It cannot carry an $f$ from one generation or one software stack to another, and it cannot see what papers do not publish: the microbatch, the schedule's $V$, how the FLOPs were counted. On a new machine, the first measurement to make is the one this model guesses: the share of peak of one layer's matrix products at the real shapes. A single run of one layer would replace the 15\,\% band with a number.
+
+\section{What the chapter measured}\label{sec:hw:project-a-performance-model:measured}
+
+\textbf{Published.} Sixteen throughputs and their configurations from three papers; the parts' specifications from NVIDIA's pages. Each is a ledger row.
+
+\textbf{Model.} Every prediction, fit, error and ablation, from \texttt{lab.perfmodel}, \texttt{lab.roofline} and \texttt{lab.netsim}, exact on any machine. The microbatch of one sequence, the plain pipeline schedule, the two latencies and the use of one \omterm{def:hw:interconnects:nvlink}{NVLink} direction are stated assumptions; \cref{exo:hw:project-a-performance-model:4,exo:hw:project-a-performance-model:5} move them.
+
+\textbf{Not measured.} Any \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}: nothing in this chapter ran on one, and no number in it is a speed this book measured.
+
+\begin{omsources}
+\item D. Narayanan and others, Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM, SC21, arXiv 2104.04473, read, accessed 2026-11-28.
+\item S. Smith and others, Using DeepSpeed and Megatron to Train Megatron-Turing NLG 530B, arXiv 2201.11990 (2022), read, accessed 2026-11-28.
+\item Llama Team, AI at Meta, The Llama 3 Herd of Models, arXiv 2407.21783 (2024), read, accessed 2026-11-28.
+\item NVIDIA, A100 and H100 product pages, read, accessed 2026-11-28.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-a-performance-model:1}
+By hand, from \cref{dat:hw:project-a-performance-model:mtnlg}: MT-NLG's run on 2,240 \omterm{def:hw:gpu-architecture:gpu}{GPUs} has 35 pipeline stages and 8 data-parallel groups sharing a batch of 1,920. How many microbatches does each pipeline get, if each is one sequence, and what share of its work is the bubble $(p-1)/m$? What happens to both at 3,360 \omterm{def:hw:gpu-architecture:gpu}{GPUs}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-a-performance-model:2}
+By hand: Narayanan's 1T row reports 163 teraFLOP/s a \omterm{def:hw:gpu-architecture:gpu}{GPU} on 3,072 \omterm{def:hw:gpu-architecture:gpu}{GPUs}. Using equation~(3) as \texttt{lab.perfmodel.megatron\_flops} codes it, how long is one iteration? What throughput would the same seconds report if the recomputation pass were not counted?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-a-performance-model:3}
+Swap the halves of Narayanan's table: develop on the rows the chapter held out (3.6B, 18B, 76B, 310B and 1T) and hold out the other five (\texttt{ex3\_split.py}). What $f$ does the fit give, which row is now worst, and what is the verdict? What does that say about an acceptance test run on one split?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-a-performance-model:4}
+The model takes one direction of \omterm{def:hw:interconnects:nvlink}{NVLink} and latencies of 5 and 10~$\mu$s, none of them published as such. Rerun the fit and the held-out rows with \omterm{def:hw:interconnects:nvlink}{NVLink} at its quoted total, and with the latencies ten times larger (\texttt{ex4\_links.py}). Which assumption matters, and for which rows?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-a-performance-model:5}
+The microbatch is assumed to be one sequence. Make it two, which doubles the bubble (\texttt{ex5\_microbatch.py}). How do $f$ and the held-out rows change, and does the model still pass?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-a-performance-model:6}
+Fit $f$ on the three Llama points alone, as a diagnosis, with the plain schedule and with $V = 4$ (\texttt{ex6\_h100.py}). Which value of $f$ is plausible for an H100 next to the A100's 0.55, and what does that say about the schedule?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:project-a-performance-model:7}
+Narayanan et al. quote 140 teraFLOP/s a \omterm{def:hw:gpu-architecture:gpu}{GPU} for GPT-3 175B on 1,024 A100s with a batch of 1,536, without its \omnolink{layout}. Predict it for tensor parallelism 8 and pipelines of 8, 16 and 32 stages (\texttt{ex7\_gpt3.py}). Does the unknown \omnolink{layout} matter to the prediction, and why?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:project-a-performance-model:8}
+Spread MT-NLG's batch of 1,920 over 4 to 24 data-parallel groups (\texttt{ex8\_scale.py}). How do the seconds of an iteration and the throughput a \omterm{def:hw:gpu-architecture:gpu}{GPU} change, and where would you stop adding \omterm{def:hw:gpu-architecture:gpu}{GPUs}? What would you change instead of the \omterm{def:hw:gpu-architecture:gpu}{GPU} count?
+\end{exercise}
+
+\section{Problem: The model's report}
+
+\begin{problem}[{Weekend problem --- The model's report}]\label{pb:hw:project-a-performance-model:1}
+Write the model's report: the median and worst absolute error on held-out published configurations, the configuration it misses most, and the ablation that explains it. \texttt{exercises/pb\_report.py} adds a stricter test than one split: leave each row of Narayanan's table out in turn, fit $f$ and $o$ on the other nine, and predict the row left out.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Will the leave-one-out median be above or below the chapter split's median, 6.6\,\%?
+\item Which row will be worst?
+\item Will $f$ move much from one fit to the next?
+\item Will any row fail the 15\,\% tolerance?
+\item Will the large models be predicted too fast or too slow?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Record each row's error and its $f$.
+\item Record the median and the worst.
+\item Record the worst row and its error.
+\item Compare it with the chapter's split.
+\item Record the error of the 1T row.
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The ten rows come from one paper and one cluster. What does leave-one-out not test?
+\item Which ablation of the chapter explains the worst row?
+\item Would a size-dependent $f$, such as $f(h)$, pass the leave-one-out test? What would it cost?
+\item What one measurement would reduce the worst error?
+\item Should the report include MT-NLG and Llama, and how?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the median and worst error on held-out configurations.
+\item State the worst configuration and its explanation.
+\item State where the model may be used.
+\item State what it cannot predict.
+\item Write the report's one sentence.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:project-a-performance-model:1}
+How would you validate a \omterm{def:hw:performance-modelling:model}{performance model} of distributed training?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:project-a-performance-model:2}
+Two papers report 52\,\% and 43\,\% of peak. Which run was more efficient?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:project-a-performance-model:3}
+You get access to a new \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} for a day. What do you measure first, to feed a \omterm{def:hw:performance-modelling:model}{performance model} of training on a thousand of them?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:project-a-performance-model:4}
+Your model fits a published run to 2\,\% after you tuned one parameter on it. What can you claim?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:project-a-performance-model:5}
+Throughput a \omterm{def:hw:gpu-architecture:gpu}{GPU} falls by 10\,\% when you add half again as many \omterm{def:hw:gpu-architecture:gpu}{GPUs} at a fixed batch. What are the likely reasons, and how do you tell them apart?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:hw:project-a-performance-model:6}
+A model with no communication term predicts your published runs as well as one with it. Is communication irrelevant?
+\end{interviewq}

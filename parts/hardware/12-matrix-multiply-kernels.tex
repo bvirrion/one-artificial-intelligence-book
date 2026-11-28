@@ -1,0 +1,352 @@
+\chapter{Matrix-Multiply Kernels}\label{ch:hw:matrix-multiply-kernels}
+
+A triple loop in C++, compiled at \texttt{-O2}, multiplies two $1{,}024 \times 1{,}024$ matrices of floats at 0.9~GFLOP/s on one core of this laptop. NumPy's \texttt{@}, on the same core and the same matrices, runs at 134.4~GFLOP/s (\cref{lst:hw:matrix-multiply-kernels:ladder2}). The arithmetic is the same, $2n^3$ FLOPs in both cases; the 150-fold difference is in where the numbers wait while the arithmetic happens, and in how many of them the processor can work on at once. This chapter climbs from the triple loop to within a few per cent of the library, one change at a time, and each rung of the ladder is one idea that every fast matrix product uses, on a CPU and on a \omterm{def:hw:gpu-architecture:gpu}{GPU}.
+
+The CPU is the one of chapter 2, a Core Ultra 7 155H, with 48~KiB of L1 data cache and 2~MiB of L2 per core and 24~MiB of L3 shared; chapter 5 measured its single-core peak at 151.1~GFLOP/s with AVX2 \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-adds}. Every program runs on one thread. Times are \textbf{measured} on this laptop, as medians or as the best of a few runs, as each listing says; cache misses are \textbf{counted} on \texttt{lab.cachesim}; the \omterm{def:hw:gpu-architecture:gpu}{GPU}'s hierarchy at the end is \textbf{counted} by formula against \textbf{published} rates. No \omterm{def:hw:gpu-architecture:gpu}{GPU} time is measured.
+
+\section{The triple loop and its orders}\label{sec:hw:matrix-multiply-kernels:orders}
+
+\begin{definition}[GEMM]\label{def:hw:matrix-multiply-kernels:gemm}
+\emph{GEMM}\index{GEMM}, for general matrix multiply, is the operation $C \leftarrow \alpha A B + \beta C$ on dense matrices $A$ of size $m \times k$, $B$ of size $k \times n$ and $C$ of size $m \times n$, with scalars $\alpha$ and $\beta$, and optionally $A$ or $B$ transposed. It costs $2mnk$ FLOPs, one multiply and one add for each of the $mnk$ terms, on $mk + kn + mn$ numbers.
+\end{definition}
+
+The product has $n^3$ multiply-adds on $3n^2$ numbers: at $n = 1{,}024$, about 340 multiply-adds for each number. That ratio is why a product can run near the peak at all, and the whole chapter is about cashing it in. The first version does not.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s01_naive.cpp}{1}{34}{A new file: the textbook triple loop, with $C = AB$ for small integers, so that the checksum is exact.}\label{lst:hw:matrix-multiply-kernels:naive}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s01_naive.txt}{Measured on the laptop, one thread, the best of three runs: 3.19~GFLOP/s at $n = 512$.}
+
+The innermost loop runs over $k$: it walks a row of $A$, one float after the next, and a column of $B$, one float every $n$, that is, a new \omterm{def:hw:cpus-caches-and-simd:line}{cache line} at every step. The three loops can be nested in any of six orders, all computing the same sums in the same order for each element when $C$ starts at zero, and the only difference is which index varies fastest.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s02_orders.cpp}{1}{40}{A new file: the six loop orders, each written as one macro, timed at $n = 512$.}\label{lst:hw:matrix-multiply-kernels:orders}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s02_orders.txt}{Measured on the laptop, one thread: from 0.92 to 7.78~GFLOP/s, a factor of 8.5, with the same checksum.}
+
+The orders fall into three pairs. With $j$ innermost (\texttt{ikj}, \texttt{kij}), $B$ and $C$ are walked along rows and $A$'s element is a constant of the loop: the fastest pair. With $k$ innermost, $B$ is walked down a column: the middle pair. With $i$ innermost, both $A$ and $C$ are walked down columns: the slowest. A cache simulator counts what the timings suggest.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s03_orders_counted.py}{1}{26}{A new file: the loads and stores of \texttt{ijk} and \texttt{ikj} at $n = 128$, in program order, on \texttt{lab.cachesim}'s model of this laptop.}\label{lst:hw:matrix-multiply-kernels:counted}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s03_orders_counted.txt}{Counted: \texttt{ijk} misses L1 about once per multiply-add, \texttt{ikj} once every sixteen.}
+
+The \texttt{ikj} order does twice as many memory accesses, since it loads and stores $C[i][j]$ at every step, and misses L1 sixteen times less: a 64-byte line holds sixteen floats, and walking a row uses all of them. That is the first rule of every fast \omterm{def:hw:gpu-architecture:kernel}{kernel}: the innermost loop must walk memory contiguously. It is not enough. At $n = 512$, the best order reaches 7.78~GFLOP/s, 5\,\% of the peak.
+
+\section{Blocking for the cache}\label{sec:hw:matrix-multiply-kernels:blocking}
+
+In the \texttt{ikj} order, each row of $B$ is used once for each row of $A$: $B$ is read $n$ times in full. At $n = 1{,}024$, $B$ takes 4~MiB, more than L2, so each pass over it comes from L3. The remedy is to reorder the work so that a piece of $B$ is reused while it is still in a fast cache.
+
+\begin{definition}[Blocking (for a cache)]\label{def:hw:matrix-multiply-kernels:blocking}
+\emph{Blocking}\index{blocking (for a cache)}, or loop tiling, is the reordering of a loop nest so that it works on blocks of its arrays small enough to stay in a given level of the \omterm{def:hw:cpus-caches-and-simd:hierarchy}{memory hierarchy}, and finishes all the work that uses a block before moving to the next. Each element is then loaded from the slower level once per block rather than once per use. The block sizes are chosen from the sizes of the caches.
+\end{definition}
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s04_blocked.cpp}{1}{21}{A new file: \texttt{ikj} on $T \times T$ blocks of $C$, $A$ and $B$, three outer loops over blocks and three inner loops within one.}\label{lst:hw:matrix-multiply-kernels:blocked}
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s04_blocked.cpp}{22}{41}{The end of the file: \omterm{def:hw:triton:tile}{tile} sizes from 16 to 512 at $n = 1{,}024$, with \omterm{def:hw:triton:tile}{tile} 0 the unblocked loop.}\label{lst:hw:matrix-multiply-kernels:blocked2}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s04_blocked.txt}{Measured on the laptop, one thread: no \omterm{def:hw:triton:tile}{tile} size beats the unblocked loop.}
+
+\omterm{def:hw:matrix-multiply-kernels:blocking}{Blocking}, here, makes things slower. The loop at \texttt{-O2} is limited by its arithmetic, not by memory: GCC 11 at \texttt{-O2} does not vectorise, so each multiply-add is two scalar instructions, a \texttt{mulss} and an \texttt{addss} on one float each, and at about 9~GFLOP/s the core spends its time issuing them; the \omterm{def:hw:cpus-caches-and-simd:prefetcher}{hardware prefetcher} of chapter 2 keeps up with three rows walked in order. \omterm{def:hw:matrix-multiply-kernels:blocking}{Blocking} only adds loop overhead and shorter inner loops. To see what blocking is for, the arithmetic must first be fast enough for memory to matter.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s05_vectorised.sh}{1}{9}{A new file: \cref{lst:hw:matrix-multiply-kernels:blocked}'s program compiled at \texttt{-O3} with AVX2 and \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-adds}, run at $n = 1{,}024$ and $2{,}048$.}\label{lst:hw:matrix-multiply-kernels:vectorised}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s05_vectorised.txt}{Measured on the laptop, one thread: vectorised, the unblocked loop reaches 29.52~GFLOP/s at $n = 1{,}024$, and \omterm{def:hw:triton:tile}{tile} 256 beats it at both sizes.}
+
+Vectorised, the unblocked loop is three times faster at $n = 1{,}024$, and loses 40\,\% of that at $2{,}048$, where $B$ takes 16~MiB and each pass over it comes from L3 or memory. Now the \omterm{def:hw:triton:tile}{tile} size matters (\cref{fig:hw:matrix-multiply-kernels:tiles}): \omterm{def:hw:triton:tile}{tiles} of 16 are slower than no blocking, because each inner loop runs only 16 iterations, two vectors; \omterm{def:hw:triton:tile}{tiles} of 256, whose three blocks take 768~KiB and fit in L2, are the fastest, by 11\,\% at $n = 1{,}024$ and by 85\,\% at $2{,}048$. \Cref{exo:hw:matrix-multiply-kernels:2} sizes the \omterm{def:hw:triton:tile}{tiles} against each cache. A measurement on smaller matrices would have said something else.
+
+\begin{failure}{wrong}{A \omterm{def:hw:triton:tile}{tile} size tuned on matrices that fit in L2}\label{brk:hw:matrix-multiply-kernels:l2}
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s06_fits_in_l2.sh}{1}{7}{In the file of \cref{lst:hw:matrix-multiply-kernels:vectorised}, replace the comment and run the program at $n = 256$.}\label{lst:hw:matrix-multiply-kernels:fitsl2}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s06_fits_in_l2.txt}{Measured on the laptop, one thread: at $n = 256$, blocking buys nothing.}
+
+At $n = 256$ the three matrices take 768~KiB and stay in L2 whatever the loop order, so blocking for L2 has nothing to save, and the best \omterm{def:hw:triton:tile}{tile} is no \omterm{def:hw:triton:tile}{tile}. Someone who tuned the \omterm{def:hw:gpu-architecture:kernel}{kernel} on this size, because it runs in milliseconds, would ship the unblocked loop, or would report a speedup that vanishes at the sizes that matter. A \omterm{def:hw:gpu-architecture:kernel}{kernel}'s tuning holds for the sizes it was measured on: benchmark at the sizes the workload has, and above the size of each cache whose blocking you are testing.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.9\textwidth,height=5.6cm,xmode=log,log basis x=2,xtick={8,16,32,64,128,256,512},
+  xticklabels={none,16,32,64,128,256,512},xlabel={tile size $T$},ylabel={GFLOP/s},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,ymin=0,
+  legend style={font=\small,at={(0.5,1.03)},anchor=south,legend columns=3,fill=white},legend cell align=left]
+\addplot[ocBlue,thick,mark=*,mark size=1.3pt] table[x expr={ifthenelse(\thisrow{tile}==0,8,\thisrow{tile})},y=n256]{figdata/hardware/12-matrix-multiply-kernels/measured_tiles.csv};
+\addlegendentry{$n = 256$}
+\addplot[ocMint!70!black,thick,mark=square*,mark size=1.3pt] table[x expr={ifthenelse(\thisrow{tile}==0,8,\thisrow{tile})},y=n1024]{figdata/hardware/12-matrix-multiply-kernels/measured_tiles.csv};
+\addlegendentry{$n = 1{,}024$}
+\addplot[ocRed,thick,mark=triangle*,mark size=1.6pt] table[x expr={ifthenelse(\thisrow{tile}==0,8,\thisrow{tile})},y=n2048]{figdata/hardware/12-matrix-multiply-kernels/measured_tiles.csv};
+\addlegendentry{$n = 2{,}048$}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the GFLOP/s of the vectorised blocked \omterm{def:hw:gpu-architecture:kernel}{kernel} (\cref{lst:hw:matrix-multiply-kernels:vectorised}) against the \omterm{def:hw:triton:tile}{tile} size, at three sizes, the median of three runs; ``none'' is the unblocked loop. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_ladder.py}).}\label{fig:hw:matrix-multiply-kernels:tiles}
+\end{omfigure}
+
+\omterm{def:hw:matrix-multiply-kernels:blocking}{Blocking} moved the bottleneck but left the \omterm{def:hw:gpu-architecture:kernel}{kernel} at a fifth of the peak. What remains is the way the inner loop feeds the arithmetic units: GCC's vectorised loop loads and stores a vector of $C$ for every vector multiply-add, and the rows it walks are scattered in memory. The next two ideas are the ones Kazushige Goto built his library on.
+
+\section{Packing}\label{sec:hw:matrix-multiply-kernels:packing}
+
+\begin{definition}[Packing (of a matrix)]\label{def:hw:matrix-multiply-kernels:packing}
+\emph{Packing}\index{packing (of a matrix)} is the copy of a block of a matrix operand into a contiguous buffer, in the exact order in which the inner \omterm{def:hw:gpu-architecture:kernel}{kernel} will read it, before the \omterm{def:hw:gpu-architecture:kernel}{kernel} runs. The \omterm{def:hw:gpu-architecture:kernel}{kernel} then reads its operands at unit stride from a buffer that fits in the intended cache, with no conflicts between rows and no translation of distant pages; the copy costs $O(n^2)$ work, against $O(n^3)$ for the product that reuses it.
+\end{definition}
+
+In a block of a row-major matrix, consecutive rows are $n$ floats apart. At $n = 1{,}024$ that is 4~KiB, and in an L1 of 48~KiB with 12 ways and 64 sets of 64-byte lines, addresses 4~KiB apart all fall into the same set: twelve of them fill it, and the thirteenth evicts the first. A block of 256 rows of $B$ used in place competes for one set out of 64. \Cref{exo:hw:matrix-multiply-kernels:5} counts it on the cache simulator: the same \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} call misses L1 more than three times as often reading in place as reading packed panels, at $n = 1{,}024$, and not at $n = 1{,}000$. \omterm{def:hw:matrix-multiply-kernels:packing}{Packing} removes the dependence on $n$ altogether: the \omterm{def:hw:gpu-architecture:kernel}{kernel} always reads the same contiguous panels.
+
+\section{A micro-kernel}\label{sec:hw:matrix-multiply-kernels:micro}
+
+\begin{definition}[Micro-kernel]\label{def:hw:matrix-multiply-kernels:microkernel}
+A \emph{micro-kernel}\index{micro-kernel} is the innermost routine of a blocked matrix product: it multiplies a packed panel of $A$ of $m_r$ rows by a packed panel of $B$ of $n_r$ columns, both $k_c$ deep, and adds the $m_r \times n_r$ result to a \omterm{def:hw:triton:tile}{tile} of $C$. It is the only code that depends on the instruction set, it is written by hand or with intrinsics, and its speed bounds the speed of the whole product.
+\end{definition}
+
+\begin{definition}[Register blocking]\label{def:hw:matrix-multiply-kernels:regblock}
+\emph{Register blocking}\index{register blocking} is blocking at the level of the processor's registers: a \omterm{def:hw:triton:tile}{tile} of $C$ of $m_r \times n_r$ elements is held in \omterm{def:hw:cpus-caches-and-simd:vector-register}{vector registers} for the whole of a $k$ loop, and each step loads $m_r + n_r$ elements of $A$ and $B$ to perform $m_r n_r$ multiply-adds. The \omterm{def:hw:triton:tile}{tile} is sized to fill the register file and to give enough independent accumulators to hide the latency of the multiply-add.
+\end{definition}
+
+AVX2 has 16 \omterm{def:hw:cpus-caches-and-simd:vector-register}{vector registers} of 8 floats. A \omterm{def:hw:triton:tile}{tile} of $6 \times 16$ takes 12 of them as accumulators, two hold the 16 floats of $B$ for the current $k$, and one holds the broadcast element of $A$: 15 in all. Each step issues 12 \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-adds} for 8 loads. Chapter 5 found that the peak needs at least 8 independent multiply-adds in flight, two per cycle with a latency of four; 12 accumulators are enough. \Cref{exo:hw:matrix-multiply-kernels:3} lists the other shapes that fit.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s07_microkernel.cpp}{1}{37}{A new file: the $6 \times 16$ \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} in AVX2 intrinsics, compiled for AVX2 and FMA by its attribute, with the edge \omterm{def:hw:triton:tile}{tiles} written through a scratch \omterm{def:hw:triton:tile}{tile}.}\label{lst:hw:matrix-multiply-kernels:micro}
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s07_microkernel.cpp}{38}{60}{The loops around the \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel}: blocks of $B$ 256 deep packed into panels of 16 columns, blocks of $A$ of 120 rows packed into panels of 6.}\label{lst:hw:matrix-multiply-kernels:micro2}
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s07_microkernel.cpp}{61}{81}{The end of the file: the sizes from the command line, the best of five runs each.}\label{lst:hw:matrix-multiply-kernels:micro3}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s07_microkernel.txt}{Measured on the laptop, one thread: 128.76~GFLOP/s at $n = 1{,}024$, 85\,\% of the peak, with the exact checksum.}
+
+Four times the vectorised blocked loop, from code that still compiles at \texttt{-O2}. The three \texttt{\#pragma GCC unroll} lines matter: without them, GCC keeps the array \texttt{acc} in memory instead of in registers, and the \omterm{def:hw:gpu-architecture:kernel}{kernel} runs at half the speed (\cref{exo:hw:matrix-multiply-kernels:6}). The structure is the one Goto and van de Geijn described in 2008, drawn in \cref{fig:hw:matrix-multiply-kernels:goto}. A $k_c \times n$ block of $B$ is packed once and stays in L2 or L3; for each $m_c \times k_c$ block of $A$, packed into L2, the \omterm{def:hw:gpu-architecture:kernel}{kernel} sweeps all the panels of $B$; each $k_c \times 16$ panel of $B$, 16~KiB, stays in L1 while the panels of $A$ stream past it; and the $6 \times 16$ \omterm{def:hw:triton:tile}{tile} of $C$ never leaves the registers until the end of the $k$ loop.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.42cm,y=0.42cm,font=\scriptsize]
+\draw[thick] (0,0) rectangle (8,8); \node at (4,8.6) {$C$, $n \times n$};
+\fill[ocMint!35] (0,5) rectangle (8,8);
+\fill[ocRed!55] (2,7) rectangle (4,8);
+\draw[thick] (0,0) rectangle (8,8);
+\node[align=center] at (4,3) {$m_c = 120$ rows of $C$\\ updated by one block};
+\node[anchor=west] at (4.1,7.5) {$6 \times 16$};
+\node at (9.2,4) {\large $+\!=$};
+\fill[ocMint!35] (10.5,5) rectangle (15.5,8);
+\fill[ocMint!80!black] (10.5,7) rectangle (15.5,8);
+\draw[thick] (10.5,0) rectangle (15.5,8); \node at (13,8.6) {$A$, rows by $k_c$};
+\node[align=center] at (13,3) {$k_c = 256$\\ columns};
+\node at (16.7,4) {\large $\times$};
+\fill[ocYellow!45] (18,4.5) rectangle (28,7.5);
+\fill[ocBlue!60] (20.5,4.5) rectangle (21.75,7.5);
+\draw[thick] (18,4.5) rectangle (28,7.5); \node at (23,8.1) {$B$ block, $k_c \times n$};
+\node[anchor=west] at (0,-1.2) {\textcolor{ocRed!55}{$\blacksquare$} registers: the $6 \times 16$ tile of $C$ \quad \textcolor{ocBlue!60}{$\blacksquare$} L1: a $256 \times 16$ panel of $B$ \quad \textcolor{ocMint!80!black}{$\blacksquare$} a $6 \times 256$ panel of $A$, from L2};
+\node[anchor=west] at (0,-2.1) {\textcolor{ocMint!35}{$\blacksquare$} L2: the packed $120 \times 256$ block of $A$ \quad \textcolor{ocYellow!45}{$\blacksquare$} L2 or L3: the packed $256 \times n$ block of $B$};
+\node[anchor=west] at (0,-3.0) {loops, outer to inner: $k$ by 256 (pack $B$), $i$ by 120 (pack $A$), $j$ by 16, $i$ by 6, then $k$ by 1 inside the micro-kernel};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the loops of \cref{lst:hw:matrix-multiply-kernels:micro2} around the \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel}: one packed block of $B$, one packed block of $A$, the panel of $B$ that stays in L1 and the \omterm{def:hw:triton:tile}{tile} of $C$ that stays in registers. A schematic, not to scale.}\label{fig:hw:matrix-multiply-kernels:goto}
+\end{omfigure}
+
+\section{The edges}\label{sec:hw:matrix-multiply-kernels:edges}
+
+A \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} computes whole $6 \times 16$ \omterm{def:hw:triton:tile}{tiles}. Sizes that are not multiples of the \omterm{def:hw:triton:tile}{tile} leave partial \omterm{def:hw:triton:tile}{tiles} at the bottom and the right, and every row block of 120 leaves one at its own bottom when the rows run out. \Cref{lst:hw:matrix-multiply-kernels:micro} pads the packed panels with zeros, so the \omterm{def:hw:gpu-architecture:kernel}{kernel} can always compute a whole \omterm{def:hw:triton:tile}{tile}, and adds only the valid part to $C$. The version that skips this step looks finished on the first sizes one tries.
+
+\begin{failure}{wrong}{A \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} that ignores the edge \omterm{def:hw:triton:tile}{tiles}}\label{brk:hw:matrix-multiply-kernels:edges}
+\omcodes{code/hardware/12-matrix-multiply-kernels/steps/s08_no_edges.cpp}{1-3,53-71}{In the file of \cref{lst:hw:matrix-multiply-kernels:micro}, call the \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} on whole \omterm{def:hw:triton:tile}{tiles} only, and replace the timing by a check of the checksum at three sizes.}\label{lst:hw:matrix-multiply-kernels:noedges}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s08_no_edges.txt}{Exact: right at $n = 960$, wrong at 1,000 and 1,024.}
+
+At 960, which is a multiple of 6, of 16 and of 120, every \omterm{def:hw:triton:tile}{tile} is whole and the result is exact. At 1,000, the last 8 columns are never computed, and neither are the last 4 rows, since the last row block has 40 rows and its \omterm{def:hw:triton:tile}{tiles} of 6 cover 36; at 1,024, a power of two that looks as safe as a size can be, the last row block has 64 rows, and the last 4 of them are never computed, 0.4\,\% of $C$. No error is raised; the missing elements keep the zeros they started with. A test on 960, or on any multiple of 48, passes this \omterm{def:hw:gpu-architecture:kernel}{kernel} (\cref{exo:hw:matrix-multiply-kernels:4}). Differential testing, which Book 3 set up, applies with the sizes chosen against the \omterm{def:hw:gpu-architecture:kernel}{kernel}: test sizes of 1 to a few \omterm{def:hw:triton:tile}{tiles}, one more and one less than each block size, and a prime.
+\end{failure}
+
+\section{How close to the peak}\label{sec:hw:matrix-multiply-kernels:peak}
+
+The ladder puts every version side by side, at two sizes, against chapter 5's measured peak.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s11_ladder.py}{1}{32}{A new file: the C++ steps compiled again and the \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} calls timed, to build one table.}\label{lst:hw:matrix-multiply-kernels:ladder}
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s11_ladder.py}{33}{50}{The end of the file: seven rungs at $n = 512$ and $1{,}024$, as GFLOP/s and as a share of 151.1~GFLOP/s.}\label{lst:hw:matrix-multiply-kernels:ladder2}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s11_ladder.txt}{Measured on the laptop, one thread: from 0.6\,\% of the peak to 97.5\,\%.}
+
+\Cref{fig:hw:matrix-multiply-kernels:ladder} draws the same rungs against $n$. Two things stand out. The slow versions get slower as $n$ grows, because their \omterm{def:hw:cpus-caches-and-simd:working-set}{working sets} leave one cache after the other; the packed \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} and the libraries stay flat, because their blocks are sized for the caches, not for the matrix. And the \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel}, about 60 lines, stays 7 to 16 points of the peak below the libraries: the libraries' \omterm{def:hw:gpu-architecture:kernel}{kernels} are written in assembly, schedule their loads ahead of use, prefetch the next panels and pick block sizes for each processor. \Cref{pb:hw:matrix-multiply-kernels:1} measures that gap with three runs and asks which rung bought the most.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.9\textwidth,height=6.4cm,xmode=log,log basis x=2,xtick={128,256,512,1024,2048},
+  xticklabels={128,256,512,1024,2048},ymode=log,xlabel={$n$},ylabel={GFLOP/s},ymin=0.3,ymax=300,
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,unbounded coords=jump,
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,legend columns=3,fill=white},legend cell align=left]
+\addplot[gray!70!black,thick,mark=*,mark size=1.2pt] table[x=n,y=naive]{figdata/hardware/12-matrix-multiply-kernels/measured_ladder.csv};
+\addlegendentry{naive \texttt{ijk}}
+\addplot[ocBlue,thick,mark=square*,mark size=1.2pt] table[x=n,y=ikj]{figdata/hardware/12-matrix-multiply-kernels/measured_ladder.csv};
+\addlegendentry{\texttt{ikj}, \texttt{-O2}}
+\addplot[ocBlue,thick,dashed,mark=square,mark size=1.4pt] table[x=n,y=vectorised]{figdata/hardware/12-matrix-multiply-kernels/measured_ladder.csv};
+\addlegendentry{\texttt{ikj}, vectorised}
+\addplot[ocMint!70!black,thick,mark=diamond*,mark size=1.6pt] table[x=n,y=blocked]{figdata/hardware/12-matrix-multiply-kernels/measured_ladder.csv};
+\addlegendentry{blocked 256, vectorised}
+\addplot[ocRed,thick,mark=triangle*,mark size=1.6pt] table[x=n,y=micro]{figdata/hardware/12-matrix-multiply-kernels/measured_ladder.csv};
+\addlegendentry{packed micro-kernel}
+\addplot[black,thick,mark=x,mark size=2pt] table[x=n,y=blas]{figdata/hardware/12-matrix-multiply-kernels/measured_ladder.csv};
+\addlegendentry{NumPy (OpenBLAS)}
+\addplot[ocRed,dashed,domain=128:2048,samples=2,forget plot] {151.1};
+\node[font=\scriptsize,ocRed,anchor=south west] at (axis cs:128,151.1) {measured peak, 151.1};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the GFLOP/s of each rung of the ladder against $n$, on a log scale, the median of three runs, with chapter 5's measured single-core peak as a dashed line; the naive loop stops at $n = 1{,}024$. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_ladder.py}).}\label{fig:hw:matrix-multiply-kernels:ladder}
+\end{omfigure}
+
+The peak itself is a published fact checked by a measurement. Each P-core of this processor issues two 8-float \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-adds} per cycle (\cref{dat:hw:matrix-multiply-kernels:fma}), 32 FLOPs a cycle, so 151.1~GFLOP/s corresponds to a clock of 4.7~GHz, close to the processor's highest boost.
+
+\begin{dated}{2026-11}{The throughput of an AVX2 \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-add} (as published)}\label{dat:hw:matrix-multiply-kernels:fma}
+uops.info lists, for \texttt{VFMADD231PS} on 256-bit registers, a latency of 4 cycles and a reciprocal throughput of 0.5 cycle, on ports 0 and 1, for Alder Lake-P, Meteor Lake-P, Ice Lake and Skylake; Haswell has a latency of 5 and the same throughput. Two instructions a cycle of 8 multiply-adds each make 32 FLOPs a cycle per core.
+\end{dated}
+
+\section{BLAS}\label{sec:hw:matrix-multiply-kernels:blas}
+
+\begin{definition}[BLAS]\label{def:hw:matrix-multiply-kernels:blas}
+The \emph{BLAS}\index{BLAS} (Basic Linear Algebra Subprograms) are a standard interface for dense linear algebra in three levels: level 1 for vector operations such as $y \leftarrow \alpha x + y$ and dot products, level 2 for matrix-vector operations such as GEMV, and level 3 for matrix-matrix operations such as \omterm{def:hw:matrix-multiply-kernels:gemm}{GEMM}. The reference implementation on netlib is plain Fortran; optimised implementations (OpenBLAS, BLIS, Intel's MKL, Apple's Accelerate) keep the interface and replace the code, so a program that calls the BLAS runs faster on each machine without changes.
+\end{definition}
+
+Level 3 is where the time goes, and where an implementation can get near the peak, because its operations do $O(n^3)$ work on $O(n^2)$ data; levels 1 and 2 do $O(n)$ and $O(n^2)$ work on as much data, and are bound by \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}{memory bandwidth}. Which \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} a Python environment uses is a fact to look up, not to guess.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s10_blas.py}{1}{18}{A new file: which \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} numpy and torch were built with, and \texttt{@} at three sizes in each.}\label{lst:hw:matrix-multiply-kernels:blas}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s10_blas.txt}{Measured on the laptop, one thread: OpenBLAS 0.3.29 in numpy, MKL in torch, both at 131 to 146~GFLOP/s.}
+
+Two libraries, built by different teams, land within about 10\,\% of each other and of the peak. That is the usual state of single-core \omterm{def:hw:matrix-multiply-kernels:gemm}{GEMM} on a mainstream CPU: a solved problem for square, large, contiguous operands. The interesting cases are the ones that are not.
+
+\section{Small and odd shapes}\label{sec:hw:matrix-multiply-kernels:shapes}
+
+A \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} call has a fixed cost: checking arguments, choosing a \omterm{def:hw:gpu-architecture:kernel}{kernel}, packing. For a large product it disappears into $2n^3$ FLOPs; for a small one it is the whole cost.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s12_small_shapes.py}{1}{19}{A new file: \texttt{@} from $4 \times 4$ to $128 \times 128$, then 4,096 products of $16 \times 16$, one call each and one batched call.}\label{lst:hw:matrix-multiply-kernels:small}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s12_small_shapes.txt}{Measured on the laptop, one thread: a $4 \times 4$ product takes 0.62 microseconds, at 0.21~GFLOP/s.}
+
+From $4 \times 4$ to $16 \times 16$ the arithmetic grows 64 times and the time per call by a third: the call costs more than the arithmetic, and the same framework overhead that Book 10 measured for a model's small operations sets the speed. A batched call pays it once for 4,096 products, and runs five times faster. Layout matters as well.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s13_transposed.py}{1}{16}{A new file: $B$ contiguous, transposed as a view, transposed as a copy, and as every other column of a wider matrix.}\label{lst:hw:matrix-multiply-kernels:transposed}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s13_transposed.txt}{Measured on the laptop, one thread: the transposed view costs nothing; the strided view costs more than a hundred times as much.}
+
+A transposed view is a matrix whose rows are columns, which the \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} interface describes with a flag, and the library packs it in its own order anyway: no cost. The view \texttt{wide[:, ::2]} has a stride of two floats along its rows, which no \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} argument can describe, and the timing says that numpy did not hand it to the \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} but ran its own loop. A \texttt{np.ascontiguousarray} before the call would cost a copy of 4~MiB and save two seconds.
+
+\section{The first call}\label{sec:hw:matrix-multiply-kernels:first}
+
+A benchmark that times one call times everything that happens only once.
+
+\begin{failure}{wrong}{A timing that includes the first call}\label{brk:hw:matrix-multiply-kernels:first}
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s09_first_call.py}{1}{26}{A new file: in a fresh process for each size, the first \texttt{a @ b} against the median of the calls after it, and the page faults of the first.}\label{lst:hw:matrix-multiply-kernels:first}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s09_first_call.txt}{Measured on the laptop, one thread: the first call is up to 1.84 times slower, and faults in hundreds of pages.}
+
+The first call allocates the output and, inside the library, its packing buffers; their pages come from the operating system untouched, and each is mapped at its first write, a minor page fault of the kind chapter 23 measures in detail. At $n = 2{,}048$ it adds 10\,\% to 119~ms of arithmetic; at $n = 256$ it adds 84\,\% to a quarter of a millisecond. A benchmark that runs once, or that reports the mean of a few calls starting with the first, measures the allocator. \texttt{lab.timing.measure} discards warm-up calls for this reason; a real workload that allocates a fresh output at every step pays a smaller version of the same cost every time, which is one reason frameworks reuse buffers.
+\end{failure}
+
+\section{What a GPU matmul does the same way}\label{sec:hw:matrix-multiply-kernels:gpu}
+
+A \omterm{def:hw:gpu-architecture:gpu}{GPU}'s matrix product is the same hierarchy with other names. The whole product is cut into \omterm{def:hw:triton:tile}{tiles} of $C$, one per \omterm{def:hw:gpu-architecture:block}{thread block}, whose operands are staged from global memory into shared memory; each \omterm{def:hw:gpu-architecture:warp}{warp} of the block computes a smaller \omterm{def:hw:triton:tile}{tile} from shared memory into registers; and each tensor-core instruction computes a fragment such as $16 \times 8 \times 16$ from registers, as chapter 4 counted. NVIDIA's CUTLASS library documents this decomposition (\cref{dat:hw:matrix-multiply-kernels:cutlass}). At each level the same count holds: a \omterm{def:hw:triton:tile}{tile} of $m \times n$ outputs fed a $k$-deep slice of $A$ and $B$ performs $2mnk$ FLOPs for $(m + n)k$ elements loaded, and its intensity, $mn/(m + n)$ FLOPs per element, grows with the \omterm{def:hw:triton:tile}{tile} and does not depend on $k$.
+
+\omcode{code/hardware/12-matrix-multiply-kernels/steps/s14_gpu_view.py}{1}{19}{A new file: the intensity of each level's \omterm{def:hw:triton:tile}{tile} for a $4{,}096^3$ product in 2-byte floats, against the A100's published ridges.}\label{lst:hw:matrix-multiply-kernels:gpu}
+\omoutput{code/hardware/12-matrix-multiply-kernels/outputs/s14_gpu_view.txt}{Counted: 64 FLOPs per byte for a $128 \times 128$ block \omterm{def:hw:triton:tile}{tile}, against a ridge of 200 for HBM.}
+
+A $128 \times 128$ block \omterm{def:hw:triton:tile}{tile} alone does 64 FLOPs per byte read from global memory, a third of the A100's ridge; the product still runs near the peak because blocks that run at the same time read the same \omterm{def:hw:triton:tile}{tiles} of $A$ and $B$, which the L2 cache serves once, and because over the whole product each matrix needs to cross HBM only a few times: 1,365 FLOPs per byte if each crossed once. The $16 \times 8$ instruction fragment reads its operands from registers, where bandwidth is not the limit. The same reasoning set the CPU \omterm{def:hw:gpu-architecture:kernel}{kernel}'s shape: a $6 \times 16$ register \omterm{def:hw:triton:tile}{tile} does 2.18 FLOPs per byte loaded from L1, which L1 can supply. Only the sizes differ, set by the memory each level reads from. Chapter 14 writes such a \omterm{def:hw:gpu-architecture:kernel}{kernel} in \omterm{def:hw:triton:triton}{Triton}.
+
+\begin{dated}{2026-11}{CUTLASS's \omterm{def:hw:matrix-multiply-kernels:gemm}{GEMM} hierarchy and the A100's rates (as published)}\label{dat:hw:matrix-multiply-kernels:cutlass}
+NVIDIA's CUTLASS documentation (\emph{Efficient \omterm{def:hw:matrix-multiply-kernels:gemm}{GEMM} in \omterm{def:hw:cuda-basics:cuda}{CUDA}}) describes a threadblock \omterm{def:hw:triton:tile}{tile} whose dimensions are set by \texttt{ThreadblockShape::\{kM, kN, kK\}}, whose operands are loaded from global memory, with ``a larger threadblock means fewer fetches from global memory''; \omterm{def:hw:gpu-architecture:warp}{warps} that ``fetch data from shared memory into registers and perform computations''; and a ``2D tiled structure within a thread''. The \omterm{def:hw:cuda-basics:ptx}{PTX} ISA lists \texttt{mma.m16n8k16} among the warp-level shapes (chapter 4). The A100 offers 312~TFLOP/s of dense \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} tensor-core arithmetic and 1,555~GB/s of HBM2 bandwidth in its 40~GB version (chapter 3); the \omterm{def:hw:flashattention:flash}{FlashAttention} paper estimates its shared-memory bandwidth at about 19~TB/s (chapter 11).
+\end{dated}
+
+\section{What the chapter measured}
+
+\textbf{Measured} on the laptop's Core Ultra 7 155H, one thread: s01, s02, s04 to s07 and s09 to s13, as the best of three or five runs for the C++ programs and medians of \texttt{lab.timing} for Python, with \texttt{bench\_ladder.py}'s medians of three runs for the figures. Their digits change from run to run; the orderings and ratios the text draws from them held across reruns.
+
+\textbf{Counted.} The cache misses of s03 and \cref{exo:hw:matrix-multiply-kernels:5} on \texttt{lab.cachesim}; the coverage of s08's \omterm{def:hw:triton:tile}{tiles} (\cref{exo:hw:matrix-multiply-kernels:4}); the intensities of s14.
+
+\textbf{Exact.} The checksums of every C++ \omterm{def:hw:gpu-architecture:kernel}{kernel}, integers in floats.
+
+\textbf{Published.} The FMA throughput (\cref{dat:hw:matrix-multiply-kernels:fma}), CUTLASS's hierarchy and the A100's rates (\cref{dat:hw:matrix-multiply-kernels:cutlass}).
+
+\textbf{Not measured.} Any \omterm{def:hw:gpu-architecture:gpu}{GPU}, and any multithreaded product.
+
+\begin{omsources}
+\item K. Goto and R. A. van de Geijn, Anatomy of High-Performance Matrix Multiplication, ACM Transactions on Mathematical Software 34(3), 2008, record read.
+\item F. G. Van Zee and R. A. van de Geijn, BLIS: A Framework for Rapidly Instantiating BLAS Functionality, ACM Transactions on Mathematical Software 41(3), 2015, record read.
+\item Netlib, \emph{BLAS (Basic Linear Algebra Subprograms)}, read, accessed 2026-11-27.
+\item NumPy 2 documentation, \emph{numpy.show\_config}, and the printed configuration of this environment.
+\item uops.info, \emph{VFMADD231PS (YMM, YMM, YMM)}, read, accessed 2026-11-27.
+\item NVIDIA, CUTLASS documentation, \emph{Efficient GEMM in CUDA}, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:matrix-multiply-kernels:1}
+\texttt{exercises/ex1\_strides.py} gives, for each loop order, the stride of $A$, $B$ and $C$ in the innermost loop and the L1 misses per multiply-add those strides predict. Run it. Does the prediction rank the orders as \cref{lst:hw:matrix-multiply-kernels:orders} measured them, and why does it overstate the miss rate of \texttt{ijk}, against \cref{lst:hw:matrix-multiply-kernels:counted}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:matrix-multiply-kernels:2}
+\texttt{exercises/ex2\_working\_set.py} gives the \omterm{def:hw:cpus-caches-and-simd:working-set}{working set} of one block of \cref{lst:hw:matrix-multiply-kernels:blocked}, three $T \times T$ \omterm{def:hw:triton:tile}{tiles}, against this laptop's caches. Run it. Which \omterm{def:hw:triton:tile}{tile} sizes fit in L1 and in L2, and which of them were fastest in \cref{fig:hw:matrix-multiply-kernels:tiles}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:matrix-multiply-kernels:3}
+\texttt{exercises/ex3\_registers.py} lists the \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} shapes that fit in AVX2's 16 \omterm{def:hw:cpus-caches-and-simd:vector-register}{vector registers}, with their multiply-adds per load. Run it. Why is $6 \times 16$ a good choice even though it is not first, and why does a shape with only 4 accumulators fall short of the peak whatever its loads?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:matrix-multiply-kernels:4}
+\texttt{exercises/ex4\_covered.py} counts the share of $C$ that \cref{lst:hw:matrix-multiply-kernels:noedges} computes, for $n$ from 16 to 1,100. Run it. Prove that it is right exactly on the multiples of 48, and design the smallest list of sizes that would catch it and any similar bug in the column edges.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:matrix-multiply-kernels:5}
+\texttt{exercises/ex5\_packing\_counted.py} runs one \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} call four times on \texttt{lab.cachesim}, reading $A$ and $B$ in place or from packed panels, at $n = 1{,}000$, 1,024 and 2,048. Run it. Where does the number 352 come from, and why are the in-place reads so much worse at 1,024 than at 1,000?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:matrix-multiply-kernels:6}
+\texttt{exercises/ex6\_kc\_sweep.py} compiles \cref{lst:hw:matrix-multiply-kernels:micro} again with other block sizes $k_c$ and $m_c$, and once without its unroll pragmas, and runs each at $n = 1{,}024$. Run it. Which sizes lose, and which cache does each loss point to?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:matrix-multiply-kernels:7}
+\texttt{exercises/ex7\_rounding.py} measures the float32 error of three summation orders against float64, for random normal matrices. Run it. Derive why summing in blocks of 256 is more accurate than a single running sum, and say what the result means for a test that compares a new \omterm{def:hw:gpu-architecture:kernel}{kernel} with the \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS}.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:matrix-multiply-kernels:8}
+\texttt{exercises/ex8\_skinny.py} times $(m \times 4{,}096) \cdot (4{,}096 \times 4{,}096)$ for $m$ from 1 to 1,024 against a roof built from chapter 5's measured peak and bandwidth. Run it. Below which $m$ is the product bound by memory, and what does it say about decoding one token at a time on a CPU? Why do some rows run above the roof?
+\end{exercise}
+
+\section{Problem: How close to the peak}
+
+\begin{problem}[{Weekend problem --- How close to the peak}]\label{pb:hw:matrix-multiply-kernels:1}
+How close does this chapter's best \omterm{def:hw:gpu-architecture:kernel}{kernel} get to the measured single-core peak, how far is it from the \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} in use, and which step of the ladder bought the most? \texttt{exercises/pb\_peak.py} runs \cref{lst:hw:matrix-multiply-kernels:ladder} three times and reports the median of each rung at $n = 512$ and $1{,}024$, its share of 151.1~GFLOP/s, the factor each rung gained over the one before, and the gap to the faster library.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Rank the six steps of the ladder by the factor you expect each to buy.
+\item Which rungs should lose speed between $n = 512$ and $1{,}024$, and why?
+\item What share of the peak do you expect from the \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel}?
+\item What do the libraries do that the \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} does not?
+\item Will the gap to the libraries be larger at 512 or at 1,024?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run the script and record each rung's share of the peak at both sizes.
+\item Which step bought the largest factor, at each size?
+\item Which step bought the least, and was it ever below 1?
+\item What is the gap from the \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} to the faster library?
+\item How much did the three runs differ for the slowest and the fastest rungs?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The peak was measured by chapter 5 with ten independent accumulators and no loads. Is it the right ceiling for a \omterm{def:hw:gpu-architecture:kernel}{kernel} that must also load its operands?
+\item The C++ steps report the best of three or five runs and the libraries a median of 15. Does the comparison favour one side?
+\item The order of the rungs is a choice. Vectorise the naive \texttt{ijk} loop instead (\texttt{-O3 -mavx2 -mfma} on \cref{lst:hw:matrix-multiply-kernels:naive}): does \omterm{def:hw:cpus-caches-and-simd:vectorisation}{vectorisation} still buy the same factor?
+\item The processor has P-cores and E-cores. What would the table look like if the scheduler moved the process to an E-core mid-run, and how would you notice?
+\item The ladder uses square matrices. Which rungs would change their order for $m = 16$, the shape of \cref{exo:hw:matrix-multiply-kernels:8}?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the best \omterm{def:hw:gpu-architecture:kernel}{kernel}'s share of the peak at both sizes, and the gap to the \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS}.
+\item Which single idea of the chapter would you implement first in a new \omterm{def:hw:gpu-architecture:kernel}{kernel}, and why?
+\item When would you write your own \omterm{def:hw:matrix-multiply-kernels:gemm}{GEMM} instead of calling the \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS}?
+\item What would you need to measure to extend this table to all the cores of the laptop?
+\item Write one sentence on why a matrix product can reach the peak and a matrix-vector product cannot.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, inference}]\label{iq:hw:matrix-multiply-kernels:1}
+Why does loop order change the speed of a triple-loop matrix multiply by a factor of ten, when the arithmetic is the same?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:matrix-multiply-kernels:2}
+What is blocking, and why does it work? How do you choose the block size?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:matrix-multiply-kernels:3}
+What is a \omterm{def:hw:matrix-multiply-kernels:microkernel}{micro-kernel} in a \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} library, and how would you choose its shape for a new CPU?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:hw:matrix-multiply-kernels:4}
+Why do \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} libraries pack their operands before multiplying, when packing is a pure copy?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, pretraining}]\label{iq:hw:matrix-multiply-kernels:5}
+When would you not call the \omterm{def:hw:matrix-multiply-kernels:blas}{BLAS} for a matrix product? Give cases from a real model.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:matrix-multiply-kernels:6}
+Map the levels of a CPU \omterm{def:hw:matrix-multiply-kernels:gemm}{GEMM} onto a \omterm{def:hw:gpu-architecture:gpu}{GPU} \omterm{def:hw:matrix-multiply-kernels:gemm}{GEMM}. What is the same, and what is different?
+\end{interviewq}

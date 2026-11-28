@@ -196,6 +196,66 @@ Run file `sources/BATCH_BOOKS_12-15_20.md`. Four lesson books came in 31 %, 44 %
 - Batch all readers' findings into one writer stint. Readers took 5–15 minutes each.
 - Interview chapters about books not yet written need their originality and box check rerun once those books land.
 
+## What Books 7, 21 and 22 taught (2026-11-27 to 11-28)
+
+Run file `sources/BATCH_BOOKS_7_21-22.md`. Book 7 came in 40 % over its outline (637 pp against ~453); Book 21 at
+327 pp against 339 after deepening; Book 22 at 347 against ~378.
+
+**A hardware book without a GPU.**
+
+- **Compile, count, publish; never time a GPU.**
+  - A `.cu` step is compiled only (`nvcc -arch=sm_80 --resource-usage`), and its printed output is the `ptxas info` register
+    and shared-memory lines, with ptxas's "Compile time" line stripped so the output reruns byte for byte.
+  - A kernel's behaviour is shown on `lab/gpusim.py`, which counts warps, sectors, bank conflicts and races.
+  - GPU speeds appear only as published figures in `dated` boxes, each with its ledger row. Both of Book 7's readers
+    found no break of this rule.
+- **Every tool that runs code needs the same environment.** `TRITON_INTERPRET=1` was set in `capture_output.py` and
+  `test_code.sh` but not in `figdata.sh`. A figure script then crashed after writing its CSV header, and the chart was left
+  empty. `check_figdata.py` caught it. Set a variable like this in every runner at once.
+- **Reserve lab names against step files too.** `lab/bench.py` collided with Book 11's `steps/bench.py`, so the module was
+  renamed `lab/timing.py`. `check_module_names.py` finds these collisions.
+
+**Cost and performance arithmetic: count every term.** The commonest real defect across the three books was a cost that
+left out one term, and each one changed the conclusion:
+- the KV-cache read in a decode step (three answers in Book 21);
+- the n² attention term in a DiT step, which made a step 0.4 PF when it is 3.3 PF;
+- the attention scores against the projections;
+- a GPU-only power cap applied to a whole server, though the host draws 45 % of the server's power.
+
+Write the sum term by term, name what each omitted term is worth, and test the total.
+
+**Tests that cannot fail.** Book 22's readers found tests whose mutant passed:
+- an MCTS sign mutant;
+- a `data_ptr` check that a temporary-allocating update passes;
+- a length check no test reached;
+- an `atol` that hid a 77 % error.
+
+Run every test once against its mutant and see it fail. Keep the mutant in the test.
+
+**Readers.**
+
+- **This run's readers were right every time.** All 321 findings were confirmed (74, 116 and 131), against about half
+  in earlier runs. The likely reason: readers re-derived each number and ran a probe before reporting.
+- **One reader for about 300 pages** halves the wait for the same cost, which is why Book 7 had two readers.
+- **A reader can judge depth as well as correctness.** Book 21's design answers were correct but stopped after three
+  rounds. Its reader proposed rounds 4 and 5 (the bottleneck sized with a number; then the failures and the first
+  version to build), and the user had all 44 answers deepened.
+
+**Interview books.**
+
+- **Answer listings restart after `\appendix`:** add `\setcounter{lstlisting}{0}`.
+- **Each interview book's originality test runs against every earlier one.** Book 22 is also checked against One Quant
+  Book 20's code questions.
+- **A chapter that leans on a book still being written** (Book 21 ch. 12, Book 22 ch. 8, both about hardware) reruns its
+  originality check once that book lands.
+
+**Agents.**
+
+- **A writer refused an edit by the permission system may ask the main session to make it.** That request goes to the
+  user, not into the edit.
+- **Book 7's pace was about 25–40 minutes a chapter,** faster than Books 12–15. Interview books with no steps finish
+  sooner, and so take their readers earlier.
+
 ## Still open
 
 See "Open points" in `OUTLINE.md`.

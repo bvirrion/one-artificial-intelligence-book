@@ -1,0 +1,297 @@
+\chapter{What a Training Step Costs}\label{ch:hw:what-a-training-step-costs}
+
+Book~5, chapter~12 counted the arithmetic of a forward pass and found that matrix products are almost all of it. Counted here for a whole training step of SMALL, at a batch of 16 windows of 64 tokens, with the loss and the optimiser, they are 97.6\,\% of the FLOPs. The profiler on this laptop says that the same matrix products take about half of the step's time. The other half goes to the loss, the optimiser, the GELU, the softmax, copies, and the bookkeeping of a framework that calls more than two thousand small functions a step. Both numbers are right, and the distance between them is what this book is about: a machine does not charge by the FLOP.
+
+This chapter times one step of the running project's model, first with a stopwatch and then with a profiler, and gives every millisecond an owner. Every time in it is \textbf{measured on this laptop's CPU}, an Intel Core Ultra 7 155H, on one thread; its captions say so. Nothing here runs on a graphics processor, and nothing here says how fast one would be. The methods are the ones a GPU needs too, and the last section says what changes there.
+
+\section{A step, timed by hand}\label{sec:hw:what-a-training-step-costs:stopwatch}
+
+A training step of Book~5's GPT does four things: a forward pass and its loss, a backward pass, a clip of the gradient's norm, and an AdamW update. PyTorch carries out each of them as a sequence of calls to small compiled functions.
+
+\begin{definition}[Operator]\label{def:hw:what-a-training-step-costs:operator}
+An \emph{operator (of a framework)}\index{operator (of a framework)} is one of the named primitive functions a deep-learning framework dispatches to compiled code, such as a matrix product, a softmax or an in-place addition; PyTorch's are named \texttt{aten::mm}, \texttt{aten::\_softmax}, \texttt{aten::add\_}. A model's forward pass, its backward pass and its optimiser are each a sequence of operator calls.
+\end{definition}
+
+\begin{definition}[Step time]\label{def:hw:what-a-training-step-costs:step-time}
+The \emph{step time}\index{step time} of a training run is the wall-clock time of one optimiser step: the forward pass and loss on one batch, the backward pass, and the update, from the first operator to the last.
+\end{definition}
+
+\Cref{lst:hw:what-a-training-step-costs:stopwatch} builds SMALL untrained, since a step's time does not depend on the values of the weights, draws one fixed batch from the frozen sample corpus, and times one step between two readings of \texttt{time.perf\_counter}:
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s01_stopwatch.py}{1}{29}{A new file: SMALL, its AdamW, one fixed batch of 16 windows of 64 tokens, the step as Book 5 trains it, and one step between two readings of the clock.}\label{lst:hw:what-a-training-step-costs:stopwatch}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s01_stopwatch.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: one step, timed once.}
+
+The step took about 27\,ms. That is one number from one call, and the next listing shows that it is not the \omterm{def:hw:what-a-training-step-costs:step-time}{step time}.
+
+\section{Warm-up and repetition}\label{sec:hw:what-a-training-step-costs:repeat}
+
+A first call does work that later calls do not: the optimiser creates its two moving averages, the allocator obtains memory from the operating system, libraries load code and choose kernels the first time a shape appears. \texttt{lab.timing}, written with this chapter, separates that call from the rest. Its \texttt{measure} runs a few untimed calls, timing the very first one alone, then times each of the next \texttt{repeat} calls and keeps the times, so that a run reports a median and its spread rather than one draw:
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s02_repeat.py}{1}{6}{In the file of \cref{lst:hw:what-a-training-step-costs:stopwatch}, delete the import of time and add the import of measure.}\label{lst:hw:what-a-training-step-costs:repeat1}
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s02_repeat.py}{25}{29}{Replace the last four lines: five warm-up steps, the first timed alone, then 30 timed steps, their median and their 10th and 90th percentiles.}\label{lst:hw:what-a-training-step-costs:repeat2}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s02_repeat.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the first step is slower than the median of the next 30.}
+
+\begin{definition}[Benchmark warm-up]\label{def:hw:what-a-training-step-costs:warmup}
+A \emph{benchmark warm-up}\index{benchmark warm-up} is a number of untimed calls made before a measurement starts, so that the work done only once (allocating memory and state, loading and choosing code, filling caches) is not charged to the calls that are timed.
+\end{definition}
+
+The median of 30 steps is about 14\,ms, with four steps in five between about 13 and 15\,ms. The first step took 1.4 to 2 times as long in our runs. Book~1, chapter~26 called the spread of repeated measurements a noise floor; here it is about a tenth of the step, so a change that saves less than a millisecond cannot be seen from one median of 30 steps on this machine. Chapter~7 meets that limit head on.
+
+\begin{failure}{wrong}{One step timed alone}\label{brk:hw:what-a-training-step-costs:cold}
+\Cref{lst:hw:what-a-training-step-costs:stopwatch} printed about 27\,ms for the step that \cref{lst:hw:what-a-training-step-costs:repeat2} times at about 14\,ms. Nothing failed, and the number looked plausible; it was the time of a cold step, nearly twice the steady one, and a speedup measured from it would credit the change with the warm-up it happened to follow. The first step of a run is real: a job that runs one step and exits pays it every time. But it is a cost of starting, and it belongs in its own column, as \texttt{measure} keeps it. The fix is to time many steps after a warm-up and report a median with its spread, never one call.
+\end{failure}
+
+A step has phases, and the stopwatch can time each of them inside the same loop. \Cref{lst:hw:what-a-training-step-costs:phases} reads the clock five times a step:
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s03_phases.py}{1}{16}{In the file of \cref{lst:hw:what-a-training-step-costs:repeat1}, add the imports of statistics and time, and a list of times for each phase.}\label{lst:hw:what-a-training-step-costs:phases}
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s03_phases.py}{19}{40}{Replace the step and the end: a reading of the clock between the phases, each interval appended to its list, and the median of each phase over the 30 timed steps.}\label{lst:hw:what-a-training-step-costs:phases2}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s03_phases.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the backward pass is more than half of the step.}
+
+The backward pass takes about one and a half times the forward pass, and the two together about three times the forward pass without gradients of \cref{lst:hw:what-a-training-step-costs:modules} below, as Book~5, chapter~12 found; the clip and AdamW together take about a tenth. The phases' medians add up to about the whole step's median. So far this is a stopwatch, and it can say which phase is slow but not why. For that, every operator needs its own clock.
+
+\section{The profiler's table}\label{sec:hw:what-a-training-step-costs:profiler}
+
+\texttt{torch.profiler} records the start and the end of every operator call. \texttt{lab.timing.profile\_table} runs a function a few times under it and returns one row per operator, with its number of calls and two times. PyTorch's profiler recipe says that self CPU time excludes time spent in children operator calls, while total CPU time includes it: \texttt{aten::linear} calls \texttt{aten::addmm}, so its total includes the product and its \omterm{def:hw:what-a-training-step-costs:self-time}{self time} is the few microseconds of the call itself.
+
+\begin{definition}[Self time]\label{def:hw:what-a-training-step-costs:self-time}
+The \emph{self time}\index{self time} of a function or operator in a profile is the time spent in its own code, excluding the time of the functions it calls; its \emph{total time} includes them. Self times of all the operators of a program add up to the time spent in operators, with nothing counted twice.
+\end{definition}
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s04_profiler.py}{1}{6}{In the file of \cref{lst:hw:what-a-training-step-costs:repeat1}, change the last import to profile\_table.}\label{lst:hw:what-a-training-step-costs:profiler1}
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s04_profiler.py}{25}{38}{Replace the last five lines: ten steps under the profiler after five warm-up steps, then ten operators the text discusses, each with its rank by \omterm{def:hw:what-a-training-step-costs:self-time}{self time}, its calls and its \omterm{def:hw:what-a-training-step-costs:self-time}{self time}, a step.}\label{lst:hw:what-a-training-step-costs:profiler2}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s04_profiler.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: 114 operators, 2,378 calls a step; the three matrix products rank first, second and third.}
+
+A step of a model with two blocks makes 2\,378 operator calls, of 114 different operators. The three that multiply matrices rank first, second and third by \omterm{def:hw:what-a-training-step-costs:self-time}{self time}: \texttt{aten::mm}, called 35 times a step, a plain product; \texttt{aten::addmm}, a product plus a bias, for the feed-forward's linears; and \texttt{aten::bmm}, a batch of products, for attention's scores and their mix of values. Together they take about half of the operators' time. The next seven ranks hold the other operators of the table, a few per cent each: \texttt{aten::copy\_}, called 175 times; the loss's \texttt{aten::\_log\_softmax} and its backward; the GELU and its backward; the attention mask's \texttt{masked\_fill\_}; and AdamW's own Python, which the profiler shows as one labelled range, \texttt{Optimizer.step\#AdamW.step}. The table's last line, the sum of every \omterm{def:hw:what-a-training-step-costs:self-time}{self time}, is more than the \omterm{def:hw:what-a-training-step-costs:step-time}{step time} of \cref{lst:hw:what-a-training-step-costs:repeat2}. The profiler's own work is charged to the operators it records; \cref{sec:hw:what-a-training-step-costs:overhead} measures how much.
+
+\section{Every millisecond attributed}\label{sec:hw:what-a-training-step-costs:attribute}
+
+A table of 114 rows is a list, not an answer. The answer groups the operators by the kind of work they do, so that each group can be compared with what it computes.
+
+\begin{definition}[Time attribution]\label{def:hw:what-a-training-step-costs:attribution}
+A \emph{time attribution}\index{time attribution} of a program divides its measured time among a small set of named classes of work, such that every unit of time is charged to exactly one class and the classes add up to the whole.
+\end{definition}
+
+\Cref{lst:hw:what-a-training-step-costs:classes} names seven classes by their operators; everything else, the views, transposes, autograd's own functions and the calls that only pass work on, falls in an eighth. The optimiser's operators are ordinary in-place arithmetic, \texttt{mul\_}, \texttt{sqrt}, \texttt{lerp\_}, so \cref{lst:hw:what-a-training-step-costs:split} profiles the update apart from the forward and backward passes and charges all of it to a ninth class:
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s05_attribute.py}{13}{24}{In the file of \cref{lst:hw:what-a-training-step-costs:profiler1}, add after the batch: the classes, each a set of operator names.}\label{lst:hw:what-a-training-step-costs:classes}
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s05_attribute.py}{27}{42}{Replace the step by two functions, the gradients and the update, and add a function that gives an operator's class.}\label{lst:hw:what-a-training-step-costs:split}
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s05_attribute.py}{45}{54}{Replace the end: both parts profiled, each operator's \omterm{def:hw:what-a-training-step-costs:self-time}{self time} added to its class, and the classes printed.}\label{lst:hw:what-a-training-step-costs:attribute}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s05_attribute.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: half the operators' time in matrix products.}
+
+Matrix products take about half. The loss, the GELU and elementwise work, the optimiser, the copies and the eighth class, the operators that compute nothing, take between a twentieth and a tenth each, and the layer norms and the embeddings take little. These shares move by a point or two from one run to the next, and the loss's by more, from about 8 to 14\,\% in our captures: the median of five runs is drawn in \cref{fig:hw:what-a-training-step-costs:share}.
+
+\section{FLOPs against time}\label{sec:hw:what-a-training-step-costs:flops}
+
+Book~5, chapter~12's \texttt{lab.accounting.flops} counts the forward pass by component. \Cref{lst:hw:what-a-training-step-costs:class-flops} regroups the same terms into the classes of time, checks with an \texttt{assert} that they add up to the same total, triples them for the forward and the backward pass, and adds two rules of ours for what \texttt{lab.accounting} does not count, the loss and the optimiser:
+
+\omcodes{code/hardware/01-what-a-training-step-costs/steps/s06_flops.py}{1-6,46-58}{In the file of \cref{lst:hw:what-a-training-step-costs:attribute}, add the import of lab.accounting, and add before the end a function that counts a step's FLOPs by class.}\label{lst:hw:what-a-training-step-costs:class-flops}
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s06_flops.py}{67}{73}{Replace the printing: each class's time and its FLOPs, with the share of each.}\label{lst:hw:what-a-training-step-costs:flops}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s06_flops.txt}{Measured on the laptop's Core Ultra 7 155H, one thread (the FLOPs are counted, and exact): 97.6\,\% of the FLOPs take about half the time.}
+
+The factor of three is Book~5's: a backward pass does about twice the multiply-adds of the forward, one product for the gradient of the input and one for the gradient of the weight, as \cref{exo:hw:what-a-training-step-costs:1} checks for the matrices. Matrix products are 97.6\,\% of the FLOPs and about half of the time. The loss is 0.5\,\% of the FLOPs and, in this run, about a tenth of the time; copies, views and autograd's own functions do no arithmetic at all and take about one step in seven. Dividing each class's FLOPs by its time gives the rate at which the machine did that work:
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s07_rates.py}{69}{75}{In the file of \cref{lst:hw:what-a-training-step-costs:flops}, replace the printing: each class's share of the time and its rate in GFLOP/s, and what the step would gain if matrix products took no time.}\label{lst:hw:what-a-training-step-costs:rates}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s07_rates.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: matrix products run at over a hundred GFLOP/s, the loss and the GELU at a few.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=6.6cm,xbar,bar width=0.2cm,xlabel={share of the step (\%)},xmin=0,xmax=118,xtick={0,20,40,60,80,100},
+  symbolic y coords={matrix products,loss,GELU and elementwise,clip and AdamW,views autograd dispatch,copies and fills,attention softmax mask scale,layer norms,embeddings},
+  ytick=data,y dir=reverse,enlarge y limits=0.07,tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  nodes near coords={\pgfmathprintnumber[fixed,precision=1,fixed zerofill]{\pgfplotspointmeta}},
+  every node near coord/.append style={font=\scriptsize,anchor=west},
+  legend style={font=\small,at={(0.97,0.03)},anchor=south east,fill=white},legend cell align=left]
+\addplot[fill=ocBlue!50,draw=ocBlue] table[x=time,y=class]{figdata/hardware/01-what-a-training-step-costs/measured_share.csv};
+\addlegendentry{share of time}
+\addplot[fill=ocRed!45,draw=ocRed] table[x=flops,y=class]{figdata/hardware/01-what-a-training-step-costs/measured_share.csv};
+\addlegendentry{share of FLOPs}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Compare, for each class of \cref{lst:hw:what-a-training-step-costs:classes}, its share of the operators' time in a step of SMALL at $B = 16$, $T = 64$, with its share of the step's FLOPs, the median of five runs of \cref{lst:hw:what-a-training-step-costs:flops}. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_step.py}); the FLOPs are counted.}\label{fig:hw:what-a-training-step-costs:share}
+\end{omfigure}
+
+The matrix products ran at over a hundred billion FLOPs a second on one core. The loss, the GELU, the softmax and the optimiser ran at two to five, about thirty to fifty times slower per FLOP; the layer norms at about twenty. These are not slow implementations. A matrix product of $n$ by $n$ matrices does about $2n^3$ FLOPs on $3n^2$ numbers, so each number fetched from memory feeds many operations; a GELU does a few operations on each number it reads and writes. Book~5, chapter~12 called the ratio of FLOPs to bytes the arithmetic intensity; chapter~5 measures how fast this laptop's memory and arithmetic are, and shows that the GELU's rate is set by the first and the product's by the second. For now the consequence matters more than the cause.
+
+\begin{failure}{wrong}{FLOP share read as time share}\label{brk:hw:what-a-training-step-costs:amdahl}
+A plan that reads \cref{lst:hw:what-a-training-step-costs:flops} by its FLOPs column says: the step is matrix products, so a matrix product twice as fast makes the step twice as fast. \Cref{lst:hw:what-a-training-step-costs:rates} prints what the time column allows: if the matrix products took no time at all, the step would be about two times faster, never more. A product twice as fast would make the step about a third faster (\cref{exo:hw:what-a-training-step-costs:5}). This is Amdahl's law, which Book~8, chapter~1 applies to parallel work, applied to a single core: the part a change does not touch sets its limit, and the part a change does not touch here is the half of the time that does 2.4\,\% of the arithmetic. The fix is to plan from the time column, which is measured, not from the FLOPs column, which is counted.
+\end{failure}
+
+\section{By module}\label{sec:hw:what-a-training-step-costs:modules}
+
+The profiler names operators; a reader of the model thinks in modules. Book~3, chapter~5's forward hooks give the other view. \Cref{lst:hw:what-a-training-step-costs:hooks} registers a pre-hook and a hook on each block's attention and feed-forward and on the head, reads the clock in both, and times the forward pass without gradients:
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s08_modules.py}{1}{27}{A new file: SMALL and its batch as in \cref{lst:hw:what-a-training-step-costs:stopwatch}, a dictionary of times, and hooks that time a module's forward pass.}\label{lst:hw:what-a-training-step-costs:hooks}
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s08_modules.py}{29}{41}{The rest of the file: hooks on each block's attention and feed-forward, the head and the whole model, then 35 forward passes without gradients and the medians of the last 30.}\label{lst:hw:what-a-training-step-costs:modules}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s08_modules.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: attention takes as long as the feed-forward, which does more FLOPs.}
+
+Each attention takes as long as the feed-forward beside it, about a fifth of the forward pass, although its matrix products are three quarters of the feed-forward's (\cref{exo:hw:what-a-training-step-costs:1}): attention also splits heads, transposes, scales, masks and takes a softmax over a $64 \times 64$ matrix for each head, all at a few GFLOP/s. The head does more multiply-adds than either, and takes less time than both, since it is one large product. The two views agree where they overlap: the forward's matrix products are a minority of its operators' time, and the rest is in the work around them.
+
+\section{What size changes}\label{sec:hw:what-a-training-step-costs:size}
+
+The shares belong to one shape. \Cref{lst:hw:what-a-training-step-costs:sweep} times the step at seven batch sizes and fits a straight line, a fixed cost $a$ plus a cost $b$ per window:
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s09_sweep.py}{1}{35}{A new file: the step at batches of 1 to 64 windows of 64 tokens, its median time and the time a token, and a least-squares fit of a + bB.}\label{lst:hw:what-a-training-step-costs:sweep}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s09_sweep.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the time a token falls from about 41 to about 12 microseconds, and the fixed part is most of a step at B = 1.}
+
+A step of one window takes about 2.6\,ms, and one of 64 windows about 48\,ms, 18 times as long for 64 times the tokens. The fitted fixed part, about 2\,ms, is the cost of a step that does almost nothing: about 2\,400 operator calls, each with its dispatch, its checks and its allocation, and AdamW's loop over 29 tensors. At $B = 1$ it is most of the step, at $B = 16$ a sixth, at $B = 64$ under a twentieth, and the time a token levels off near 12\,microseconds as the arithmetic takes over (\cref{fig:hw:what-a-training-step-costs:batch}). Book~10, chapter~8 will call that fixed cost framework overhead and measure it at inference.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xmode=log,log basis x=2,xtick={1,2,4,8,16,32,64},xticklabels={1,2,4,8,16,32,64},
+  xlabel={batch size $B$ (windows of 64 tokens)},ylabel={ms a step},xmin=0.8,xmax=80,ymin=0,ymax=55,
+  axis y line*=left,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma]
+\addplot[ocBlue,thick,mark=*,mark size=1.4pt] table[x=B,y=ms]{figdata/hardware/01-what-a-training-step-costs/measured_batch.csv};
+\label{plot:hw:what-a-training-step-costs:ms}
+\end{axis}
+\begin{axis}[width=10.5cm,height=5.4cm,xmode=log,log basis x=2,xmin=0.8,xmax=80,ymin=0,ymax=50,
+  axis y line*=right,axis x line=none,ylabel={$\mu$s a token},tick label style={font=\small},label style={font=\small},
+  table/col sep=comma,legend style={font=\small,at={(0.5,0.97)},anchor=north,fill=white},legend cell align=left]
+\addlegendimage{/pgfplots/refstyle=plot:hw:what-a-training-step-costs:ms}\addlegendentry{ms a step (left)}
+\addplot[ocRed,thick,mark=square*,mark size=1.4pt] table[x=B,y=us_token]{figdata/hardware/01-what-a-training-step-costs/measured_batch.csv};
+\addlegendentry{$\mu$s a token (right)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the time of a step of SMALL against the batch size, and the time a token, from \cref{lst:hw:what-a-training-step-costs:sweep}, the median of five runs. The step grows nearly in proportion to $B$ from about 8 windows on; below, its fixed part dominates. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_step.py}).}\label{fig:hw:what-a-training-step-costs:batch}
+\end{omfigure}
+
+A smaller model shows the fixed cost alone. \Cref{lst:hw:what-a-training-step-costs:tiny} profiles TINY, one block of width 16, on batches of 8 windows of 16 tokens, beside SMALL:
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s10_tiny.py}{1}{37}{A new file: a function that builds a model, its optimiser and a batch, then TINY and SMALL each timed and profiled: operator calls a step, time a call, the matrix products' share, and the first step.}\label{lst:hw:what-a-training-step-costs:tiny}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s10_tiny.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: TINY's step is about one microsecond an operator call, and its matrix products a tenth of it.}
+
+TINY's step takes about 1.4\,ms for 1\,366 operator calls, about one microsecond each, and its matrix products are a tenth of the operators' time: at this size a step is the cost of calling operators, and the arithmetic hardly shows. A model this small is not a model anyone trains for its own sake, but a GPU running a model of any size at a small batch is in the same regime, for a reason chapter~3 gives. The first step is again a few times the median.
+
+\section{The profiler's own cost}\label{sec:hw:what-a-training-step-costs:overhead}
+
+A profiler that records two events for every operator call cannot be free. \Cref{lst:hw:what-a-training-step-costs:cost} times the same steps with the profiler off and on:
+
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s11_profiler_cost.py}{1}{7}{In the file of \cref{lst:hw:what-a-training-step-costs:tiny}, change the imports: quiet\_stderr from lab.timing and the profiler itself.}\label{lst:hw:what-a-training-step-costs:cost1}
+\omcode{code/hardware/01-what-a-training-step-costs/steps/s11_profiler_cost.py}{28}{40}{Replace the loop: the calls of one step, the median step with the profiler off, then the same with it recording, and the difference a call.}\label{lst:hw:what-a-training-step-costs:cost}
+
+\begin{failure}{wrong}{A step timed with the profiler on}\label{brk:hw:what-a-training-step-costs:observer}
+\omoutput{code/hardware/01-what-a-training-step-costs/outputs/s11_profiler_cost.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the profiler adds about half a microsecond to each operator call.}
+The profiler made SMALL's step about a tenth slower, and TINY's four tenths or more slower. Its cost is close to a fixed amount per call, about half a microsecond here, so it falls on operators in proportion to how often they are called, not to how long they run: \texttt{aten::copy\_}, called 175 times a step at a few microseconds each, is inflated far more, in proportion, than \texttt{aten::mm}. A profile of a step with many small operators overstates their share, and a speedup measured with the profiler on credits a change that removes calls with time the profiler itself was spending. The fix is to use the profiler to attribute and the stopwatch to measure: every \omterm{def:hw:what-a-training-step-costs:step-time}{step time} in this book is taken with the profiler off, and the attributions are read as shares of a profiled step, slightly biased towards small operators. Chapter~8 builds a profiler whose cost does not grow with the number of calls.
+\end{failure}
+
+\section{What this laptop cannot tell you}\label{sec:hw:what-a-training-step-costs:gpu}
+
+On this CPU, PyTorch runs each operator to completion before returning to Python, so a stopwatch around a step measures the step. A GPU is driven differently: Python asks the GPU to run an operator, and the call returns as soon as the request is queued, while the GPU works through its queue on its own. PyTorch's notes on CUDA say that by default, GPU operations are asynchronous, that a consequence of the asynchronous computation is that time measurements without synchronizations are not accurate, and that a measurement should call \texttt{torch.cuda.synchronize()} before reading the clock, or use \texttt{torch.cuda.Event} to record times. \Cref{exo:hw:what-a-training-step-costs:8} builds a stand-in for such a queue with a thread and shows what an unsynchronised stopwatch reads. Chapter~3 explains why GPUs work this way, and chapter~8 reads their timelines. This book never times a GPU: there is none on this machine.
+
+\section{What the chapter measured}
+
+\textbf{Measured on the laptop.} The \omterm{def:hw:what-a-training-step-costs:step-time}{step time} of SMALL and its spread; the cold first step; the four phases; the 114 operators and the classes of time; the rates by class; the forward pass by module; the step against the batch size; TINY's step; the profiler's own cost a call.
+
+\textbf{Counted, and exact.} The FLOPs by class, from \texttt{lab.accounting}'s rules and two of ours, and the bound on the speedup that the measured shares imply.
+
+\textbf{Not measured here.} Any graphics processor; time on more than one thread; the cause of each class's rate, which chapters~2 and~5 measure.
+
+\begin{omsources}
+\item PyTorch, \emph{Profiling your PyTorch module} (profiler recipe), read, accessed 2026-11-27.
+\item PyTorch 2.15 documentation, \emph{CUDA semantics}, section \emph{Asynchronous execution}, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:what-a-training-step-costs:1}
+\texttt{exercises/ex1\_flops\_by\_hand.py} counts the forward FLOPs of one window of SMALL product by product and compares them with \texttt{lab.accounting}. Run it. What share of the forward is matrix products, which product is the largest in a block, and why does a backward pass do about twice a forward's matrix work?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:what-a-training-step-costs:2}
+\texttt{exercises/ex2\_percentiles.py} times 200 steps of SMALL. Run it. Why is the mean above the median, what are the slowest steps, and which of the two would you report for a \omterm{def:hw:what-a-training-step-costs:step-time}{step time}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:what-a-training-step-costs:3}
+\texttt{exercises/ex3\_no\_grad.py} times SMALL's forward pass with gradients recorded, under \texttt{torch.no\_grad} and under \texttt{torch.inference\_mode}, interleaved. Run it. What does recording cost, and why could \cref{lst:hw:what-a-training-step-costs:modules} time its modules without gradients?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:what-a-training-step-costs:4}
+\texttt{exercises/ex4\_loss\_cost.py} times the loss on 1\,024 positions against the vocabulary size, beside the matrix product that makes the logits. Run it. Why does the loss cost about as much as the product while doing tens of times fewer FLOPs, and what would a vocabulary of 50\,000 do to SMALL's step?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:what-a-training-step-costs:5}
+\texttt{exercises/ex5\_amdahl.py} reads the shares of \cref{lst:hw:what-a-training-step-costs:rates} from its captured output and prints the step's speedup if one class became 2, 10 or 1\,000 times faster. Run it. Which single change would you try first, and what does making everything but the products ten times faster buy?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:what-a-training-step-costs:6}
+\texttt{exercises/ex6\_record\_function.py} labels the four phases with \texttt{record\_function} and reads their self and total times from the profiler. Run it. Compare with \cref{lst:hw:what-a-training-step-costs:phases2}: why are the phases' \omterm{def:hw:what-a-training-step-costs:self-time}{self times} so small, and why is the profiled step longer than the stopwatch's?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:what-a-training-step-costs:7}
+\texttt{exercises/ex7\_attribution\_check.py} tests the attribution itself: it computes the GELU four times where once would do, without changing the result, and compares the step's growth with the growth of the profiler's GELU class. Run it. Do they agree, and what would a mismatch tell you about the attribution?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:what-a-training-step-costs:8}
+\texttt{exercises/ex8\_async.py} stands in for an asynchronous device: a thread runs 50 queued ``kernels'' of 2\,ms each while the host only enqueues them. Run it. What does the host's stopwatch read with and without waiting, and where would the missing time appear in a step that calls \texttt{loss.item()} at its end?
+\end{exercise}
+
+\section{Problem: The step budget}
+
+\begin{problem}[{Weekend problem --- The step budget}]\label{pb:hw:what-a-training-step-costs:1}
+Predict the \omterm{def:hw:what-a-training-step-costs:step-time}{step time} of BASE, four blocks of width 128, at $B = 8$ windows of $T = 128$ tokens, from what this chapter measured on SMALL, then measure it. \texttt{exercises/pb\_budget.py} does both; reason through each part before you run it.
+
+\textbf{Part I --- The work.}
+\begin{enumerate}
+\item Count BASE's forward FLOPs at $B = 8$, $T = 128$ with \texttt{lab.accounting.flops}, and the training FLOPs by class with the chapter's rules.
+\item Which product is now the largest in a block, and has attention's share of the FLOPs grown or shrunk against SMALL's? Why?
+\item How many parameters does BASE have, and how many FLOPs do the clip and AdamW cost by our rule?
+\item How many operator calls would you expect a step to make, from SMALL's 2\,378 for two blocks?
+\item By which factor does each class's FLOPs grow from SMALL at $B = 16$, $T = 64$ to BASE at $B = 8$, $T = 128$?
+\end{enumerate}
+
+\textbf{Part II --- The prediction.}
+\begin{enumerate}[resume]
+\item Predict each class with FLOPs by its FLOPs at SMALL's rate.
+\item Predict each class without FLOPs by its operator calls at SMALL's time a call. Why calls and not bytes?
+\item Add the classes. Which three dominate the prediction?
+\item Which class's prediction do you trust least, and why?
+\item What does Amdahl's bound say for BASE, from your predicted shares, if the matrix products became free?
+\end{enumerate}
+
+\textbf{Part III --- The measurement.}
+\begin{enumerate}[resume]
+\item Run \texttt{pb\_budget.py}. By how much does the measured step differ from the prediction?
+\item Which class was over-predicted most, and what does its measured growth say about where its time goes at SMALL?
+\item Which was under-predicted most, and why might copies grow faster than operator calls?
+\item Did the matrix products' rate rise or fall from SMALL to BASE? Give a reason in terms of the size of each product.
+\item Would the same prediction have worked with SMALL at $B = 1$ as the base? Use \cref{lst:hw:what-a-training-step-costs:sweep}.
+\end{enumerate}
+
+\textbf{Part IV --- The budget.}
+\begin{enumerate}[resume]
+\item Book~5 trains BASE for 11\,000 steps at $B = 8$. How long is that on this laptop by your measurement?
+\item Which single class would you attack first to shorten it, and what is the most it could save?
+\item What would change in this whole exercise on a GPU, where launches are asynchronous?
+\item State the named result: the predicted and measured \omterm{def:hw:what-a-training-step-costs:step-time}{step time} of BASE, and the class whose rate moved most.
+\item Write in two sentences why a FLOP count alone is not a step-time budget.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, pretraining}]\label{iq:hw:what-a-training-step-costs:1}
+Ninety-eight per cent of your model's FLOPs are matrix products. A colleague says a twice-faster matrix multiply will halve the \omterm{def:hw:what-a-training-step-costs:step-time}{step time}. What do you ask?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:what-a-training-step-costs:2}
+How do you time a training step so that the number means something?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:hw:what-a-training-step-costs:3}
+Your profiler shows a quarter of the step in tiny elementwise operators. Is that real?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:hw:what-a-training-step-costs:4}
+On a GPU, \texttt{loss.item()} takes most of your step in the profile. What is going on?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, infra}]\label{iq:hw:what-a-training-step-costs:5}
+Doubling the batch size less than doubles your \omterm{def:hw:what-a-training-step-costs:step-time}{step time}. Why, and when does that stop?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research, infra}]\label{iq:hw:what-a-training-step-costs:6}
+The loss is half a per cent of your FLOPs and a tenth of your time. Explain, and say what happens with a vocabulary of 200\,000.
+\end{interviewq}

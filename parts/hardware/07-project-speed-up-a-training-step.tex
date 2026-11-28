@@ -1,0 +1,329 @@
+\chapter{Project: Speed Up a Training Step and Prove It}\label{ch:hw:project-speed-up-a-training-step}
+
+Time SMALL's training step once, switch AdamW to its foreach implementation, and time it once more. Done five times on the laptop, the five ratios came out as 1.072, 0.950, 0.927, 0.952 and 1.050. Two of those runs would have reported foreach as 5 to 7\,\% slower, and three as 5 to 7\,\% faster. The change does the same arithmetic: its losses equal the baseline's bit for bit, and measured properly its time does too. A single before-and-after comparison on this machine cannot see an effect smaller than about 7\,\%, and most real speedups are smaller.
+
+This chapter is a project. It takes the step that chapter 1 timed and makes it faster, one change at a time, under a rule written down before the first change: a change is kept only if its step-time ratio to the baseline is shown below 1 by more than the machine's noise, and if its first 200 training losses equal the baseline's. Seven changes are tried. One is clearly faster and keeps the answer. One is faster because it computes a different model, and only the second half of the rule catches it. One is eight times slower. Two, foreach AdamW and preparing the batch in advance, make no difference that can be seen. One, fused AdamW, is probably about 5\,\% faster, but not by enough to prove it here. The last, compiling the model, saves at most a few per cent a step, and its compile costs more than a 200-step run. Every timing is \textbf{measured} on the laptop's CPU, one core, one thread; the loss comparisons are \textbf{exact} on this CPU, since every run is deterministic. Nothing here measures or implies a \omterm{def:hw:gpu-architecture:gpu}{GPU}'s speed. Each change stands for one that matters on a \omterm{def:hw:gpu-architecture:gpu}{GPU}, and the chapter says which, from documentation only.
+
+\section{The goal and the acceptance test}\label{sec:hw:project-speed-up-a-training-step:goal}
+
+The object is chapter 1's training step: SMALL, 171,264 parameters, a batch of 16 sequences of 64 tokens, the cross-entropy loss, a gradient clip at norm 1 and an AdamW update. Every variant in the chapter is built by one class, so that two variants differ only in what the chapter changes.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/project.py}{1}{37}{A new file, project.py: the training step as a class, built from the same weights and the same fixed batch every time, with options for another model, other AdamW flags or \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast}.}\label{lst:hw:project-speed-up-a-training-step:project}
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/project.py}{40}{43}{The end of the file: 200 training steps on fresh batches, the same batches for every variant, returning the losses.}\label{lst:hw:project-speed-up-a-training-step:losses}
+
+A speedup is a ratio: the new \omterm{def:hw:what-a-training-step-costs:step-time}{step time} over the old, where a value below 1 means faster. A ratio is a measurement, and a measurement has an error. The project never accepts a ratio without its interval, and never accepts an interval without knowing how wide it is when nothing has changed.
+
+\begin{definition}[Interleaved benchmark]\label{def:hw:project-speed-up-a-training-step:interleaved}
+An \emph{interleaved benchmark}\index{interleaved benchmark} times two or more variants in one process, in alternating blocks: a block of the first, a block of the second, and again, for a fixed number of rounds. Each round gives one median per variant, and the comparison uses the ratio within each round. Whatever drifts during the run, the clock frequency, the other processes, the temperature, falls on both variants alike, and cancels in the ratio.
+\end{definition}
+
+Chapter 1's timing helper already provides both halves: \texttt{interleave} runs the blocks, and \texttt{ratio\_interval} turns the paired rounds into a median ratio with a bootstrap 95\,\% interval.
+
+\omcode{code/lab/timing.py}{98}{124}{Read the two functions of lab.timing that the project leans on: rounds of blocks run in turn, and the median of the per-round ratios with its bootstrap interval.}\label{lst:hw:project-speed-up-a-training-step:timing}
+
+The rule, called the acceptance test from now on, has two halves. First, the 95\,\% interval of the step-time ratio must lie entirely below $1 - f$, where $f$ is the noise floor: the distance from 1 of the interval measured between two identical copies of the baseline. Second, the first 200 losses of a 200-step run must equal the baseline's: bit-identical for a change that should not touch the arithmetic, and within an equivalence margin stated before the run for a change that reorders floating-point sums. A change that fails the first half is not shown faster; a change that fails the second is a different program.
+
+\section{A baseline you cannot argue with}\label{sec:hw:project-speed-up-a-training-step:baseline}
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s01_baseline.py}{1}{10}{A new file: the baseline step after a warm-up of 5 steps, in 5 blocks of 10, with each block's median.}\label{lst:hw:project-speed-up-a-training-step:baseline}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s01_baseline.txt}{Run on the laptop: the median step is 14.8 ms, and the block medians range from 13.9 to 15.6 ms.}
+
+Five blocks of the same step disagree by 12\,\%, from 13.9 to 15.6 ms. That spread is the machine's, not the step's: the code is the same and so is the data. The noise floor needs a sharper question: how far from 1 can the ratio of two identical setups land when they are measured the way every change will be?
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s02_noise.py}{1}{10}{A new file: two identical setups in an \omterm{def:hw:project-speed-up-a-training-step:interleaved}{interleaved benchmark} of 25 rounds, and the 95\,\% interval of their ratio.}\label{lst:hw:project-speed-up-a-training-step:noise}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s02_noise.txt}{Run on the laptop: the ratio of the baseline to itself is 0.999, with an interval from 0.959 to 1.029.}
+
+The interval reaches 0.041 below 1. That is the noise floor $f$, and every change from now on must have its whole interval below $1 - f = 0.959$: a gain of more than 4.1\,\%, shown with 95\,\% confidence. This is a high bar, deliberately. It is the price of the machine: a laptop under WSL, with other programs on the other cores and a clock that moves with temperature. A quieter machine would have a lower floor and the same rule.
+
+\section{Find the bottleneck}\label{sec:hw:project-speed-up-a-training-step:profile}
+
+Before changing anything, chapter 1's \omterm{def:hw:what-a-training-step-costs:attribution}{time attribution} says where the step's time goes, so that the changes are chosen by evidence and not by habit.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s03_profile.py}{1}{40}{A new file: the \omterm{def:hw:what-a-training-step-costs:self-time}{self time} of every operator over 10 steps, grouped into classes, with the clip and AdamW profiled separately.}\label{lst:hw:project-speed-up-a-training-step:profile}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s03_profile.txt}{Run on the laptop: matrix products take 49.9\,\% of the profiled step; the attention's softmax, mask and scale 5.4\,\%; the clip and AdamW 7.6\,\%.}
+
+Half the step is matrix products, which no change of this chapter makes cheaper on this CPU: they already run in a tuned BLAS library's \omterm{def:hw:gpu-architecture:kernel}{kernels}. The other half is spread over many small operators: elementwise work, the loss, the attention's softmax and mask, the optimiser, and 9.6\,\% of views, autograd bookkeeping and dispatch, the framework overhead of every small call. That half is where fusing operators can help: fewer calls, fewer passes over memory. Three candidates follow from the table. The optimiser loops over 29 parameter tensors with several operations each, and has implementations that do it in fewer calls. The attention does its mask, scale, softmax and two products as separate operators, and PyTorch has a single function for all of them. A compiler can fuse the elementwise work it finds anywhere. Two more candidates are tried because they are often suggested: \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast}, and the data loading.
+
+\section{One change at a time}\label{sec:hw:project-speed-up-a-training-step:changes}
+
+The acceptance test as code: the noise floor read from s02's captured output, the ratio from an \omterm{def:hw:project-speed-up-a-training-step:interleaved}{interleaved benchmark} of 25 rounds, the losses from \cref{lst:hw:project-speed-up-a-training-step:losses}.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/acceptance.py}{1}{27}{A new file, acceptance.py: the noise floor from s02's output, where an interval lies against it, and the ratio of a new setup to a fresh baseline.}\label{lst:hw:project-speed-up-a-training-step:acceptance}
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/acceptance.py}{29}{46}{The end of the file: the largest loss difference over 200 steps, and the two printed lines of a verdict.}\label{lst:hw:project-speed-up-a-training-step:accept}
+
+The script prints a verdict word for each half of the test and does not print a decision. The decision is taken in s12, from the captured outputs, so that a change whose interval sits close to the floor gets one decision on paper and not a different one on each run. A test needs testing too: a change that changes nothing must come out ``no difference shown'' and ``bit-identical''.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s04_acceptance.py}{1}{7}{A new file: the acceptance test on a second, identical setup.}\label{lst:hw:project-speed-up-a-training-step:acceptance-test}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s04_acceptance.txt}{Run on the laptop: no change is not shown faster and its losses are bit-identical.}
+
+Its median, 0.978, is a 2.2\,\% ``speedup'' of nothing at all. The interval, up to 1.022, is what stops anyone from believing it.
+
+\subsection*{The optimiser}
+
+PyTorch's AdamW has three implementations of the same update. The default on CPU loops over the parameters and applies each operation to one tensor at a time. The foreach implementation applies each operation to the whole list of tensors in one call. The fused implementation does the whole update in one \omterm{def:hw:gpu-architecture:kernel}{kernel}. The documentation calls the last two ``typically faster'', with fused ``theoretically fastest'', and makes foreach the default only when every tensor is on a \omterm{def:hw:gpu-architecture:gpu}{GPU}. On this CPU, the update is 7.6\,\% of the step: even a perfect optimiser could not save more.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s05_fused_adamw.py}{1}{15}{A new file: one-shot comparisons of the baseline and foreach AdamW, five times, then foreach and fused AdamW through the acceptance test.}\label{lst:hw:project-speed-up-a-training-step:adamw}
+
+\begin{failure}{wrong}{One run before, one run after}\label{brk:hw:project-speed-up-a-training-step:oneshot}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s05_fused_adamw.txt}{Run on the laptop: five one-shot ratios range from 0.927 to 1.072; interleaved, foreach is 0.997 and fused 0.950, neither shown faster; both are bit-identical.}
+
+The first line is how most speedups are reported: time the old version, time the new one, divide. Five such comparisons of the same change give two slowdowns and three speedups, from 7\,\% slower to 7\,\% faster, and any one of them could have been written up as a result. The \omterm{def:hw:project-speed-up-a-training-step:interleaved}{interleaved benchmark} puts foreach at 0.997, inside $[0.958, 1.014]$: no difference. A one-shot comparison measures the machine's drift between two moments as much as it measures the change. The fix is the \omterm{def:hw:project-speed-up-a-training-step:interleaved}{interleaved benchmark}, with the noise floor measured beforehand.
+\end{failure}
+
+Fused AdamW is the interesting case. Its median, 0.950, is a 5\,\% gain, close to the 7.6\,\% the whole update takes, and \cref{exo:hw:project-speed-up-a-training-step:5} repeats the test three times with 60 rounds, getting medians from 0.940 to 0.953 each time. The gain is probably real. But its interval reaches 1.006, above the floor's 0.959, and the rule rejects it: not shown faster. The acceptance test is conservative by design. It must reject every change that is not faster, at the price of rejecting some that are slightly faster, and a 5\,\% change is not easy to show on a machine whose noise is 4\,\%. Both implementations are bit-identical to the default: they do the same operations, in the same order, on the same values.
+
+\subsection*{The attention}
+
+SMALL's attention, in the frozen \texttt{lab.gpt}, computes the scores with one product, scales them, fills the future positions with $-\infty$, applies a softmax and multiplies by the values: five operators forward, more backward, each a pass over a tensor of $16 \times 2 \times 64 \times 64$ scores, two heads per block. \texttt{torch.nn.functional.scaled\_dot\_product\_attention} (SDPA) does all of this in one call, with \texttt{is\_causal=True} in place of the explicit mask. Since \texttt{lab.gpt} is frozen, the chapter writes its own attention class with the same weights and swaps it into each block.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s06_attention.py}{1}{28}{A new file: an attention class that calls SDPA with a causal mask, swapped into SMALL's two blocks, through the acceptance test with a margin of 1e-3.}\label{lst:hw:project-speed-up-a-training-step:sdpa}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s06_attention.txt}{Run on the laptop: SDPA attention is 0.937, interval up to 0.950, below the floor; the largest loss difference over 200 steps is 9.5e-7.}
+
+This change passes both halves: a 6.3\,\% gain, with its whole interval below 0.959, and losses within the margin. The losses are not bit-identical: SDPA computes the same softmax in another order, and the sums round differently. The largest difference over 200 steps, $9.5 \times 10^{-7}$, is two units in the last place of a float32 loss near 4, and \cref{exo:hw:project-speed-up-a-training-step:8} shows that a harmless reordering of the baseline's own arithmetic, applying the scale before the product, makes the same difference. The margin of $10^{-3}$ was set before the run, from what a reordering can do; it is a thousand times wider than what the change did.
+
+\section{A speedup that changes the answer}\label{sec:hw:project-speed-up-a-training-step:mask}
+
+One more line makes attention faster still: drop \texttt{is\_causal}. Without the mask, the \omterm{def:hw:gpu-architecture:kernel}{kernel} has nothing to check.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s07_wrong_mask.py}{1}{15}{A new file: the SDPA attention without its causal mask, through the acceptance test, and the mean loss of its last 20 steps against the baseline's.}\label{lst:hw:project-speed-up-a-training-step:nomask}
+
+\begin{failure}{wrong}{Faster because it reads the future}\label{brk:hw:project-speed-up-a-training-step:nomask}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s07_wrong_mask.txt}{Run on the laptop: the change is faster, 0.923, and its loss is lower, 4.131 against 4.204; its losses differ from the baseline's by up to 0.10.}
+
+Everything a quick look checks says this is the best change of the chapter: it is the fastest, it trains, and its loss is lower than the baseline's. It is a bug. Without the mask, every position sees the whole sequence, including the token it is supposed to predict. The model learns to read the next token from the input instead of predicting it; the lower loss is the leak, not learning. At generation time there is no future to read, and this model would fail. The timing half of the acceptance test passes it; the equality half rejects it, with a difference of 0.10, a hundred times the margin. \Cref{exo:hw:project-speed-up-a-training-step:2} gives a check that needs no training: change the second half of every sequence and see whether the logits of the first half move.
+\end{failure}
+
+The lesson generalises. A change that makes training faster and the loss lower at once deserves more suspicion, not less: the cheapest way to lower a loss is to let the model see the answer. This is why the acceptance test compares losses step by step against the baseline, not just the final loss, and not just ``it still trains''.
+
+\section{A speedup that pays only later}\label{sec:hw:project-speed-up-a-training-step:compile}
+
+\texttt{torch.compile} traces the model the first time it runs, generates code for its operators, fusing the elementwise ones, and compiles that code; later calls run the compiled version. Chapters 15 and 16 take it apart. The first call is slow, and to compare it honestly the chapter clears the compile cache before the run.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s08_compile.py}{1}{40}{A new file: torch.compile on SMALL with an empty cache: the first step, the steady step in an \omterm{def:hw:project-speed-up-a-training-step:interleaved}{interleaved benchmark}, the compile cost in eager steps, and the losses.}\label{lst:hw:project-speed-up-a-training-step:compile}
+
+\begin{definition}[Break-even step count]\label{def:hw:project-speed-up-a-training-step:break-even}
+For a change with a one-off cost $C$ (compiling, autotuning, building a cache) and a saving of $t_{\mathrm{old}} - t_{\mathrm{new}}$ on every later step, the \emph{break-even step count}\index{break-even step count} is the number of steps $n^{*} = C / (t_{\mathrm{old}} - t_{\mathrm{new}})$ after which the run with the change has taken less time in total. A run shorter than $n^{*}$ steps is slower with the change; if the saving is not above zero, there is no break-even.
+\end{definition}
+
+\begin{failure}{wrong}{A compiled step judged on its steady state}\label{brk:hw:project-speed-up-a-training-step:compile}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s08_compile.txt}{Run on the laptop: the first compiled step takes 13.6 s; the steady step is 0.952 of eager, not shown faster; the compile costs the time of 909 eager steps.}
+
+Judged on its steady state, compile is a 5\,\% speedup. A 200-step run pays 13.6 s of compiling for a saving of under a millisecond a step: \cref{exo:hw:project-speed-up-a-training-step:3} puts the whole run at 16.4 s compiled against 3.0 s eager, more than five times slower. The break-even count, $n^{*} = 13.6~\mathrm{s} / (0.048 \times 15.0~\mathrm{ms})$, is about 19,000 steps at the median ratio, about 11,600 at the best end of the interval, and about 70,000 at the worst. And even the steady state is uncertain: its interval reaches 0.987, above the floor, and three earlier draft runs of this step gave medians of 1.013, 0.982 and 0.969. On this CPU, compiling a model this small saves too little to measure well.
+\end{failure}
+
+The losses differ by $9.5 \times 10^{-7}$ at most, the same reordering signature as SDPA: the compiler fuses the arithmetic and rounds in another order.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11.5cm,height=6cm,xmode=log,ymode=log,xmin=1,xmax=100000,ymin=0.01,ymax=4000,
+  xlabel={steps in the run},ylabel={total time (s)},tick label style={font=\small},
+  label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.98,0.03)},anchor=south east,fill=white},legend cell align=left]
+\addplot[ocInk,thick] table[x=steps,y=eager]{figdata/hardware/07-project-speed-up-a-training-step/cumulative.csv};
+\addlegendentry{eager}
+\addplot[ocRed,thick] table[x=steps,y=compiled]{figdata/hardware/07-project-speed-up-a-training-step/cumulative.csv};
+\addlegendentry{compiled, median ratio}
+\addplot[ocBlue,thick,dashed] table[x=steps,y=compiled_best]{figdata/hardware/07-project-speed-up-a-training-step/cumulative.csv};
+\addlegendentry{compiled, best end of the interval}
+\draw[ocInk,dotted] (axis cs:200,0.01) -- (axis cs:200,4000);
+\node[font=\scriptsize,anchor=north west] at (axis cs:210,2000) {200 steps};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the total time of a run of $n$ steps, eager and compiled, from s08's first step, steady step and ratio: the compiled curves start 13.6 s up and cross the eager line near 11,600 steps at the interval's best end and near 19,000 at the median. Both axes are logarithmic. Run on the laptop (\texttt{fig\_speed.py}, from the output of \cref{lst:hw:project-speed-up-a-training-step:compile}).}\label{fig:hw:project-speed-up-a-training-step:cumulative}
+\end{omfigure}
+
+\section{The changes nobody should have tried}\label{sec:hw:project-speed-up-a-training-step:others}
+
+Two more changes are often suggested for any slow step. The first is chapter 6's \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast}: half the bits, so, the reasoning goes, half the time. That reasoning holds on hardware with \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units}. This CPU has AVX2 and no \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} arithmetic, so the products must convert their inputs and compute in another way.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s09_bf16.py}{1}{6}{A new file: \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} through the acceptance test, with a margin of 0.05.}\label{lst:hw:project-speed-up-a-training-step:bf16}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s09_bf16.txt}{Run on the laptop: under \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} the step takes 7.946 times as long; the losses stay within 0.006 of float32's.}
+
+Eight times slower, with the answer intact: chapter 6 already showed that \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} trains as well as float32, and the 0.006 difference is that result. \Cref{exo:hw:project-speed-up-a-training-step:7} times one $512 \times 512$ product in each format and finds the \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} product about 50 times slower, while the casts around it are cheap. Whether a lower precision is faster depends entirely on whether the hardware has units for it, which is chapter 4's subject.
+
+The second suggestion is the data. On a \omterm{def:hw:gpu-architecture:gpu}{GPU}, an input pipeline that cannot keep up leaves the \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} idle. Here the batch is drawn from the corpus in memory, and the question is how much of the step that takes.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s10_batch_build.py}{1}{28}{A new file: the time of one batch draw, and the step with the batch drawn inside it against the step with a batch prepared beforehand.}\label{lst:hw:project-speed-up-a-training-step:batch}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s10_batch_build.txt}{Run on the laptop: one draw takes 33 microseconds, 0.2\,\% of a step; the two steps cannot be told apart.}
+
+At 0.2\,\% of a step, the data is not worth an optimisation here, and the \omterm{def:hw:project-speed-up-a-training-step:interleaved}{interleaved benchmark} agrees: the interval, from 0.955 to 1.069, contains 1. The profile said as much before any code was written.
+
+\section{All together}\label{sec:hw:project-speed-up-a-training-step:together}
+
+The combination of changes is a change of its own, and goes through the same test. If the changes were independent, the combined ratio would be the product of the single ratios; when two changes save the same time twice, the product promises more than the combination delivers.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s11_together.py}{1}{36}{A new file: the single ratios read from the captured outputs of s05, s06 and s08, and the two combinations built from the chapter's classes.}\label{lst:hw:project-speed-up-a-training-step:together}
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s11_together.py}{39}{56}{The end of the file: each combination's ratio, its losses and its first step, against the product of the single ratios.}\label{lst:hw:project-speed-up-a-training-step:together2}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s11_together.txt}{Run on the laptop: SDPA with fused AdamW is 0.880; with compile as well, 0.865, whose first step takes 9.93 s.}
+
+SDPA with fused AdamW passes the test at 0.880, its interval from 0.868 to 0.906 well below the floor. This is the strongest evidence of the chapter that fused AdamW saves time, but not a test of fused AdamW alone: the combination's interval only just clears SDPA's, 0.906 against 0.908, and the two come from different runs on a shared machine. Each product of single ratios, 0.890 and 0.847, lies inside its combination's interval: nothing here shows two changes saving the same time twice. Adding compile takes the ratio only from 0.880 to 0.865, a 1.5-point gain against a first step of almost 10 seconds.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11.5cm,height=6.5cm,xmin=0.82,xmax=1.10,ymin=-0.7,ymax=6.7,y dir=reverse,
+  xlabel={step time / baseline},ytick={0,1,2,3,4,5,6},
+  yticklabels={AdamW foreach,AdamW fused,SDPA attention,no causal mask,torch.compile,SDPA + fused,all three},
+  tick label style={font=\small},label style={font=\small},xmajorgrids,grid style={gray!25},
+  table/col sep=comma]
+\fill[gray!18] (axis cs:0.959,-0.7) rectangle (axis cs:1.041,6.7);
+\addplot[only marks,mark=*,ocBlue,error bars/.cd,x dir=both,x explicit]
+  table[x=ratio,y=index,x error plus=plus,x error minus=minus]{figdata/hardware/07-project-speed-up-a-training-step/ratios.csv};
+\draw[ocInk,dashed] (axis cs:1,-0.7) -- (axis cs:1,6.7);
+\node[font=\scriptsize,fill=gray!18,inner sep=1pt] at (axis cs:1.0,6.45) {noise floor};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot each change's step-time ratio with its 95\,\% interval, against the noise floor of s02, shaded: a change is shown faster only if its whole interval lies left of the band. \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast}, at 7.946, is off the scale. The no-mask change passes this half of the test and fails the other. Run on the laptop (\texttt{fig\_speed.py}, from the outputs of s02 and s05 to s11).}\label{fig:hw:project-speed-up-a-training-step:ratios}
+\end{omfigure}
+
+The loss half of the test has three distinct outcomes, and \cref{fig:hw:project-speed-up-a-training-step:lossdiff} shows all three over the 200 steps: fused AdamW is exactly zero at every step; SDPA differs at the level of one or two units in the last place on some steps and returns to zero on others, never growing; the no-mask change starts at $2 \times 10^{-4}$ on the first step and drifts away, because it is training a different model.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11.5cm,height=6cm,ymode=log,xmin=0,xmax=201,ymin=5e-9,ymax=0.5,
+  xlabel={step},ylabel={$|$loss $-$ baseline loss$|$},ytick={1e-8,1e-6,1e-4,1e-2},
+  yticklabels={exact 0,$10^{-6}$,$10^{-4}$,$10^{-2}$},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.98,0.47)},anchor=east,fill=white},
+  legend cell align=left]
+\addplot[ocRed,thick] table[x=step,y=nomask_plot]{figdata/hardware/07-project-speed-up-a-training-step/lossdiff.csv};
+\addlegendentry{no causal mask}
+\addplot[ocBlue,only marks,mark=*,mark size=0.9pt] table[x=step,y=sdpa_plot]{figdata/hardware/07-project-speed-up-a-training-step/lossdiff.csv};
+\addlegendentry{SDPA attention}
+\addplot[ocInk,thick,dashed] table[x=step,y=fused_plot]{figdata/hardware/07-project-speed-up-a-training-step/lossdiff.csv};
+\addlegendentry{fused AdamW}
+\draw[ocMint!70!black,dotted,thick] (axis cs:0,1e-3) -- (axis cs:201,1e-3);
+\node[font=\scriptsize,anchor=south west] at (axis cs:60,1.1e-3) {margin $10^{-3}$};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the absolute difference between each change's loss and the baseline's at each of 200 steps, on a log scale with exact zeros drawn on the bottom line: fused AdamW is bit-identical; SDPA differs by a unit or two in the last place on 48 steps; the mask-free model leaves the margin by the second step. Exact on this CPU (\texttt{fig\_speed.py}, the losses of \cref{lst:hw:project-speed-up-a-training-step:losses}).}\label{fig:hw:project-speed-up-a-training-step:lossdiff}
+\end{omfigure}
+
+The report takes every decision from the captured outputs alone.
+
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s12_report.py}{1}{32}{A new file: each single change's interval, loss verdict and decision, read from the captured outputs, with the change it stands for on a \omterm{def:hw:gpu-architecture:gpu}{GPU}.}\label{lst:hw:project-speed-up-a-training-step:report}
+\omcode{code/hardware/07-project-speed-up-a-training-step/steps/s12_report.py}{33}{61}{The end of the file: compile's decision and its break-even at both ends of its interval, then the two combinations and compile's payback on top of the first.}\label{lst:hw:project-speed-up-a-training-step:report2}
+\omoutput{code/hardware/07-project-speed-up-a-training-step/outputs/s12_report.txt}{Exact, from the captured outputs: SDPA attention and the SDPA plus fused AdamW combination are kept; compile on top of it pays back after 44,076 steps.}
+
+The speed report, then: SMALL's step is 0.880 of the baseline with SDPA attention and fused AdamW, a speedup of 1.136 with an interval from 1.104 to 1.152, and the same losses up to reordering. Compile adds little and is kept only for runs of tens of thousands of steps: on top of the combination it pays back after about 44,000. Foreach AdamW, the mask-free attention and \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} are rejected, each for its own reason.
+
+\begin{dated}{2026-11}{The same project on a \omterm{def:hw:gpu-architecture:gpu}{GPU}, from PyTorch's documentation (not reproduced here)}\label{dat:hw:project-speed-up-a-training-step:gpu}
+None of the changes above was run on a \omterm{def:hw:gpu-architecture:gpu}{GPU}, and nothing here says how fast any of them would be on one. What the documentation of PyTorch 2.15 says each one becomes there: SDPA ``may call optimized \omterm{def:hw:gpu-architecture:kernel}{kernels} for improved performance when using the CUDA backend'', among them FlashAttention-2 and a memory-efficient attention, and ``for all other backends, the PyTorch implementation will be used''; the installed CPU build dispatched to an operator named \texttt{\_scaled\_dot\_product\_flash\_attention\_for\_cpu}, which the page does not describe. AdamW defaults to foreach ``when the tensors are all on CUDA'', and fused is not the default because it ``is relatively new''. \texttt{torch.compile}'s mode \texttt{reduce-overhead} ``reduces the overhead of python with CUDA graphs, useful for small batches'', and works ``for CUDA only graphs''. Chapters 9 to 16 build the \omterm{def:hw:gpu-architecture:gpu}{GPU} side of each.
+\end{dated}
+
+\section{What this proves, and what it does not}\label{sec:hw:project-speed-up-a-training-step:proves}
+
+\textbf{Measured on the laptop, one core, one thread.} Every \omterm{def:hw:what-a-training-step-costs:step-time}{step time} and ratio of s01 to s11, every interval and the noise floor. The ratios and their intervals are the result, not the milliseconds; on another machine the floor would be different, and so might the verdicts on fused AdamW and compile, whose medians sit close to it.
+
+\textbf{Exact on this CPU.} The loss comparisons: every run is deterministic on this machine, so ``bit-identical'' and the differences of $9.5 \times 10^{-7}$ and 0.10 are facts about these programs on this processor. On another processor the reordering differences may be different digits; bit-identity of fused AdamW and the no-mask change's failure should not change.
+
+\textbf{Exact, from the outputs.} The decisions and break-even counts of s12, which are arithmetic on the measured numbers.
+
+\textbf{Not shown here.} That fused AdamW alone is faster on this machine; that compile is faster in its steady state; anything about a \omterm{def:hw:gpu-architecture:gpu}{GPU}. The project proves one speedup, SDPA attention's, and one combined speedup of about 1.14, each with its interval, and it proves that the mask-free attention is a different model. It does not prove that the rejected changes are useless: it proves that this machine cannot show them to be useful at this size.
+
+\begin{omsources}
+\item PyTorch 2.15 documentation, torch.nn.functional.scaled\_dot\_product\_attention, \url{https://docs.pytorch.org/docs/2.15/generated/torch.nn.functional.scaled_dot_product_attention.html}, read, accessed 2026-11-27.
+\item PyTorch 2.15 documentation, torch.optim.AdamW, \url{https://docs.pytorch.org/docs/2.15/generated/torch.optim.AdamW.html}, read, accessed 2026-11-27.
+\item PyTorch 2.15 documentation, torch.compile, \url{https://docs.pytorch.org/docs/2.15/generated/torch.compile.html}, read, accessed 2026-11-27. The installed PyTorch is 2.14.0 (CPU build); every behaviour quoted was also run on it.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-speed-up-a-training-step:1}
+\texttt{exercises/ex1\_rounds.py} repeats s02's comparison of the baseline with itself with 5, 15 and 45 rounds. Before running it, say how the interval's width should scale with the number of rounds if every round's noise were independent. Run it, and compare.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-speed-up-a-training-step:2}
+\texttt{exercises/ex2\_causality.py} replaces the last 32 tokens of every sequence with random ones and measures how much the logits of the first 32 positions move, for the baseline, SDPA attention and the mask-free attention. Run it. Why is this check stronger than the loss comparison, and why does it need no training?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-speed-up-a-training-step:3}
+\texttt{exercises/ex3\_break\_even.py} computes, from s08's output, the total time of runs of 200, 10,000 and 100,000 steps with and without compile, and the break-even for savings of 1, 3, 10 and 30\,\% a step. Run it. Which runs should be compiled on this machine, and what saving would make compiling worth it for a 1,000-step run?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-speed-up-a-training-step:4}
+\texttt{exercises/ex4\_batch.py} times the baseline step at 4, 8, 16, 32 and 64 sequences and fits $t = a + bB$. Run it. What does the intercept $a$ stand for, and what share of the project's step is it? Which of the chapter's changes attack $a$ and which attack $b$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-speed-up-a-training-step:5}
+\texttt{exercises/ex5\_fused\_rounds.py} runs fused AdamW's acceptance test three times with 60 rounds. Run it. Does more measuring decide what s05 left open? What would?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-speed-up-a-training-step:6}
+\texttt{exercises/ex6\_profile\_sdpa.py} profiles the attention's operators for the baseline and for SDPA. Run it. How much of SDPA's saving do the attention operators themselves account for, and where must the rest come from?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:project-speed-up-a-training-step:7}
+\texttt{exercises/ex7\_bf16\_matmul.py} times one $512 \times 512$ product in float32 and in \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} on this CPU, and the two casts that \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} adds. Run it, and explain s09's factor of eight from these numbers and s03's profile. What would have to be true of a CPU for \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:number-formats-and-mixed-precision:autocast}{autocast} to make this step faster?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:project-speed-up-a-training-step:8}
+\texttt{exercises/ex8\_margin.py} trains the baseline with its attention scale applied to the queries before the product instead of to the scores after it: the same mathematics, rounded differently. Run it. Use the result to justify the margin of $10^{-3}$ used for SDPA, and say what margin you would set for a change that moves the softmax to \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}.
+\end{exercise}
+
+\section{Problem: The speed report}
+
+\begin{problem}[{Weekend problem --- The speed report}]\label{pb:hw:project-speed-up-a-training-step:1}
+Write the speed report of SMALL's training step: the final speedup with its 95\,\% interval, the \omterm{def:hw:project-speed-up-a-training-step:break-even}{break-even step count} of compiling it, and every rejected change with its reason. \texttt{exercises/pb\_speed\_report.py} turns s12's captured output into the report's numbers, the speedups as baseline time over new time.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item From \cref{lst:hw:project-speed-up-a-training-step:profile}'s output, what is the largest saving any change to the optimiser could make, and to the attention's softmax, mask and scale?
+\item With a noise floor of 0.041, what is the smallest gain the acceptance test can accept? Can it ever accept a change to the optimiser on this machine?
+\item Before reading s11: if SDPA saves 6.3\,\% and fused AdamW 5\,\%, what combined ratio do you expect, and why could it be higher than the product?
+\item What does a speedup of $1/r$ become at each end of an interval $[r_{\mathrm{lo}}, r_{\mathrm{hi}}]$?
+\item From the definition of the \omterm{def:hw:project-speed-up-a-training-step:break-even}{break-even step count}, how does $n^{*}$ change when the saving is halved?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run \texttt{pb\_speed\_report.py}. Which changes are kept, and with what speedups?
+\item Which changes are rejected, and for which of the three reasons?
+\item What is compile's break-even at each end of its interval, and why is the worst end so much larger than the best?
+\item After how many steps does compile pay back on top of SDPA and fused AdamW?
+\item Compare the kept combination's speedup with the noise floor: how many times the floor is the gain?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item Rerun s02 and s04 with \texttt{tools/capture\_output.py}. Does the floor move, and does any decision in s12 change when you rerun s12 after them?
+\item The noise floor is measured once, on 25 rounds. What would a too-narrow floor do to the report, and what would a too-wide one do?
+\item The acceptance test uses the same 200 losses for every change. Name a bug that would pass the equality half of the test with exactly zero difference over 200 steps.
+\item s11 times each combination against a fresh baseline. Why is it not enough to multiply the single ratios, even if they agree here?
+\item The break-even uses s08's eager \omterm{def:hw:what-a-training-step-costs:step-time}{step time}. How much does $n^{*}$ change if the eager step is 14 ms instead of 15 ms?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the final speedup of SMALL's step with its interval in one sentence a reviewer could check.
+\item State when the step should be compiled.
+\item List the rejected changes, each with its reason in one line.
+\item Which of the rejected changes would you try again on a quieter machine, and which on a \omterm{def:hw:gpu-architecture:gpu}{GPU}?
+\item Which change would you never accept, on any machine, and why?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:project-speed-up-a-training-step:1}
+Someone reports that their change makes training 5\,\% faster. What do you ask before you believe it?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:project-speed-up-a-training-step:2}
+Why should two variants be timed in alternating blocks, rather than one after the other?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:project-speed-up-a-training-step:3}
+A change to the attention makes training both faster and the loss lower. What do you check first?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:project-speed-up-a-training-step:4}
+When is it worth compiling a model, and how do you decide for a given run?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:project-speed-up-a-training-step:5}
+A \omterm{def:hw:gpu-architecture:kernel}{kernel} change gives losses that differ from the old ones in the seventh significant digit. Is that a bug? How do you decide?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:hw:project-speed-up-a-training-step:6}
+Switching to \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} made a training step eight times slower on one machine. What explains it, and what would you check before switching on another?
+\end{interviewq}

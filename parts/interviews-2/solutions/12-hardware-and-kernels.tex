@@ -1,0 +1,304 @@
+\section*{Chapter \ref{ch:iv2:hardware-and-kernels} --- Hardware and Kernels}
+\markboth{\protect\omTocMark{}{Answers: Hardware and Kernels}}{\protect\omTocMark{}{Answers: Hardware and Kernels}}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:1}
+Memory-bound, by far. Each bf16 element is read once (2 bytes) and written once (2 bytes) for about 8 FLOPs, an intensity of 2 FLOPs per byte against a ridge of $10^{15}/(3.2 \times 10^{12}) = 312.5$. The best time is the traffic over the bandwidth: $8\,192 \times 4\,096 \times 4 = 134$\,MB, so about 42\,$\mu$s.
+
+The compute would take\index{rooflines: normalisation layers} $2.7 \times 10^{8}/10^{15} = 0.27\,\mu$s, a hundred and fifty times less, so making the arithmetic cheaper changes nothing. What changes the time is the number of passes over memory: a LayerNorm written as separate kernels for the mean, the variance and the normalisation reads the tensor three or four times; a single kernel that keeps a row in registers or shared memory reads it once.
+
+That is the first question to ask of any elementwise or normalisation operator: how many times does it touch memory, against the floor of reading it once and writing it once? The roofline time is the floor; a measured time far above it points to extra passes, not to slow arithmetic.
+
+Practice: for one normalisation in your model, compute its roofline time and compare it with the profiler's.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:2}
+With $K = N = 4\,096$ and 2 bytes per value, the layer does $2MKN$ FLOPs and moves $2(MK + KN + MN)$ bytes, so its intensity is $MKN/(MK + KN + MN) = 4\,096M/(2M + 4\,096)$. That is 1.0 at $M = 1$, 15.9 at $M = 16$, and it reaches the ridge of 312.5 at about $M = 369$ rows.
+
+The shape of the curve:\index{rooflines: linear layers and batch size} for small $M$ the weight matrix dominates the traffic, and intensity grows almost linearly with the number of rows that share each weight; for large $M$ it approaches $K/2 = 2\,048$, the limit when activations dominate. Below about 369 rows, the layer is waiting on its weights.
+
+What follows in practice: a training step with thousands of tokens per matrix product is compute-bound, a decode step with a few dozen sequences is memory-bound, and batching is the lever that moves one to the other. Storing weights in fewer bytes shifts the crossing to fewer rows.
+
+Practice: redo the calculation with weights in 1 byte and activations in 2, and find the new crossing.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:3}
+The softmax takes about twice as long as the product that made its input, and the two together take seven and a half times the product's arithmetic time, moving scores. The scores are $32 \times 4\,096^2 \times 2 = 1.07$\,GB; the softmax reads them and writes the probabilities, 2.15\,GB, or 0.67\,ms. The $QK^\top$ product does $2 \times 32 \times 4\,096^2 \times 128 = 1.37 \times 10^{11}$ FLOPs, 0.14\,ms at peak, but must write the 1.07\,GB of scores, 1.14\,GB with its inputs, so at best it takes 0.36\,ms, memory-bound (question \ref{iq:iv2:hardware-and-kernels:6}). The score traffic costs about 1.0\,ms in all.
+
+The reason:\index{attention: the cost of materialised scores} the product's output is far larger than its inputs when the head dimension is small against the sequence length. Each score needs 256 FLOPs to compute, then costs 4 bytes to read and write again, which at a ridge of 312 means the softmax is the bottleneck, not the matrix product.
+
+This is the argument for fused attention: never write the scores to memory, compute the softmax on tiles held on chip, and apply it to $V$ before anything leaves. It is also why the memory traffic of unfused attention, and not only its FLOPs, is quadratic in the sequence length.
+
+Practice: compute the same comparison at head dimension 64 and at 256, and see how the ratio moves.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:4}
+The two kernels add about 0.34\,ms to a product of 1.10\,ms, a third more; fused into the product's epilogue, they cost almost nothing. The output is $8\,192 \times 16\,384 \times 2 = 268$\,MB; the bias add reads and writes it (537\,MB), the GELU does the same again, so 1.07\,GB of extra traffic at 3.2\,TB/s.
+
+The product\index{fusion: epilogues} does $2 \times 8\,192 \times 4\,096 \times 16\,384 = 1.1 \times 10^{12}$ FLOPs, 1.10\,ms at peak. In the epilogue, the bias and the GELU are applied to each output tile while it is still in registers, before the single write; their arithmetic is a few FLOPs per element against the product's 8\,192, so it adds nothing measurable.
+
+This is the most common fusion a compiler performs, and the most profitable per line of code: every elementwise operation after a product costs a full read and write if it runs alone. The same applies to a residual add, a dropout mask or a cast to a lower precision.
+
+Practice: list the elementwise operations that follow each matrix product in your model, and count the passes they cost unfused.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:5}
+About 61\,ms: $7 \times 10^9 \times 28 = 196$\,GB of traffic at 3.2\,TB/s. Its intensity is $15/28 = 0.54$ FLOPs per byte, nearly six hundred times below the ridge, so the arithmetic is irrelevant; only the bytes count.
+
+Where the 28 bytes come from,\index{optimisers: memory traffic of an update} for one common layout: the float32 master weight, the two float32 moments and the bf16 gradient are read (14 bytes), and the master weight, the moments and the bf16 copy of the weight are written (14 bytes).
+
+What reduces it: fusing the whole update into one kernel, so that each value is read and written once (unfused, each of Adam's dozen elementwise operations is a pass of its own and the step takes several times longer); storing the moments in fewer bytes; and sharding the optimiser state across data-parallel ranks, which divides the 196\,GB among them. For a step of a few seconds, 61\,ms is small; for small models with short steps, it can be a tenth of the step.
+
+Practice: count the bytes per parameter of your optimiser's update, and compare its measured time with the traffic over the bandwidth.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:6}
+From lowest to highest: the embedding lookup (essentially zero FLOPs per byte, a pure gather), the RMSNorm (about 1.5), the $QK^\top$ product with its scores written (about 120), the MLP up-projection (about 2\,340) and the vocabulary projection (about 2\,670). The first three are memory-bound at a ridge of 312; the two large matrix products are compute-bound.
+
+The surprise is the attention product:\index{rooflines: ranking the operations of a layer} a matrix product, yet memory-bound when its scores are written out. Per head it does $2T^2d$ FLOPs and moves $2(2Td + T^2)$ bytes, giving $T^2d/(2Td + T^2) = 120$ at $T = 4\,096$ and $d = 128$. The output dominates the traffic; writing it is the problem.
+
+For the two large products, the intensity is $MKN/(MK + KN + MN)$ with $M = 8\,192$, large enough that the weights are reused across many rows.
+
+The ranking says where effort pays: fusion for the first three, kernel quality (tiling, utilisation of the matrix units) for the last two.
+
+Practice: place every operation of one layer of your model on a roofline, with its share of the step's time.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:7}
+About 58\,\% of the step goes outside the matrix products. At 35\,\% utilisation, the step takes $1/0.35 = 2.86$ units of time per unit of ideal time; the products, 95\,\% of FLOPs at 80\,\% of peak, take $0.95/0.8 = 1.19$ units, which is 42\,\% of the step. The rest, 1.67 units, is spent on 5\,\% of the FLOPs.
+
+That rest is the target:\index{utilisation: where the time goes} normalisations, elementwise operations, attention if it is not fused, the loss, the optimiser, communication that is not overlapped, data loading and launch gaps. Speeding up the matrix products from 80 to 90\,\% of peak would gain about 5\,\% of the step; halving the time outside them would gain 29\,\%.
+
+The calculation assumes the shares quoted are right; check them in a profile, attributing time by operator. The general lesson: model FLOP utilisation measures the whole step, and when it is low with efficient matrix products, the problem is in the operations that do few FLOPs.
+
+Practice: from your own run's utilisation and profile, compute the share of time outside the matrix products.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:8}
+The loads move 512 sectors and the stores 4\,096. Each warp reads 32 consecutive floats of a row, 128 bytes, which is 4 sectors per request; 128 requests make 512 sectors, all of them used. Each warp writes 32 floats down a column, 256 bytes apart, so each store touches 32 sectors to write 4 bytes in each: 4\,096 sectors for 16\,KiB of data.
+
+Counted on the simulator,\index{memory coalescing: a transpose} the kernel moves 4.5 times the bytes it needs, and the stores alone move eight times more than necessary: a global efficiency of 0.22. The reads are coalesced and the writes are not, because a transpose cannot make both directions contiguous for the same thread mapping.
+
+The fix is to stage the data so that both global accesses are contiguous: read a tile by rows into shared memory, synchronise, and write it out by rows of the transposed matrix. The transposition then happens in shared memory, where scattered access costs far less, as long as it avoids bank conflicts.
+
+Practice: count the sectors per request for a stride of 2, 4 and 32 floats, and find where efficiency stops falling.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:9}
+From reading the tile by columns. Shared memory has 32 banks of 4-byte words; in a $32 \times 32$ float tile, the elements of one column are 32 words apart, so they all sit in the same bank. A warp reading a column needs 32 passes instead of one: 31 conflicts per request, times 128 requests, makes 3\,968.
+
+The fix:\index{bank conflicts: padding a tile} declare the tile $32 \times 33$. The extra column shifts each row by one bank, so the 32 elements of a column fall in 32 different banks; the simulator's count drops to zero, and the shared-memory passes from 4\,224 to 256, one per request. The cost is 128 bytes of shared memory per tile, which rarely matters.
+
+The same reasoning applies to any shared-memory tile accessed along its second dimension: a row length that is a multiple of 32 words puts a column in one bank. Padding, or a swizzled layout that permutes where each element goes, are the two standard remedies.
+
+Practice: compute the conflicts for a tile of bf16 values, 2 bytes each, read by columns, with and without padding.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:10}
+Occupancy is 25\,\%, limited by registers: each block needs $256 \times 128 = 32\,768$ registers, so only 2 blocks fit in 65\,536, 16 warps of the 64. Shared memory would allow 3 blocks ($164/49$) and the thread limit 8. At 64 registers, registers allow 4 blocks, shared memory still 3, so occupancy rises to 37.5\,\%, now limited by shared memory.
+
+These are the numbers\index{occupancy: the binding limit} the simulator's occupancy calculation returns for those limits. The reasoning is to compute the blocks each resource allows and take the smallest; the binding resource tells you what to reduce.
+
+Whether higher occupancy helps is a separate question. More resident warps hide memory latency better, which matters for a memory-bound kernel; a compute-bound kernel with enough independent work per thread may run as fast at 25\,\%. Cutting registers can also force spills to memory, which costs more than the occupancy gains. So measure: try the lower register count, check for spills, and keep the faster version.
+
+Practice: find the smallest shared-memory size per block at which shared memory stops being the limit at 64 registers.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:11}
+Launch overhead bounds it. The step launches $30 \times 48 = 1\,440$ kernels, which at 4\,$\mu$s each is 5.8\,ms; reading the 2\,GB of weights at 3.2\,TB/s takes 0.625\,ms. The step is about nine times slower than its bandwidth floor because the host cannot issue kernels fast enough.
+
+The options,\index{kernel launch overhead: decoding} from cheapest: capture the whole step's sequence of launches once and replay it as a single graph, which removes most of the per-kernel host cost; fuse kernels (normalisation with the following product, the attention sub-steps, the sampling), which cuts the count; and batch more sequences per step, which does not reduce launches but spreads their cost over more tokens.
+
+Small models are the most exposed: their kernels do little work, so the fixed cost per launch dominates. The check is in a timeline: if the device sits idle between short kernels, the host is the bottleneck. For a 70-billion-parameter model with the same launches, they would be about 13\,\% of the time spent reading its weights.
+
+Practice: compute the model size at which launch overhead equals the bandwidth floor, for your kernel count per layer.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:12}
+One atomic per thread issues 1\,048\,576 atomics, all to one address, which serialise; one per warp issues 32\,768 after five shuffle steps per warp; one per block issues 4\,096 after the shuffles, one shared-memory write per warp, a barrier and a short serial sum by one thread. On the simulator, with 4\,096 values, the counts are 4\,096, 128 and 16 atomics, and the block version adds 16 barriers.
+
+What each costs besides atomics:\index{reductions: atomics, shuffles and blocks} the per-thread version costs nothing else but contends on one address; the warp version uses register-to-register shuffles, which are cheap; the block version adds a barrier and shared memory, also cheap. Contention on a single address is what makes the first version slow.
+
+Two further points interviewers raise: atomics in floating point make the result depend on the order of arrival, so the sum is not reproducible run to run; and the standard alternative avoids atomics entirely with a second kernel that sums the per-block results, which is deterministic.
+
+Practice: write down the order of additions in the block version, and say which parts of it are deterministic.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:13}
+It runs in two waves: 200 blocks fill the device's 200 slots, then the remaining 20 run while 180 slots sit idle. Averaged over the launch, it uses 55\,\% of the slots, so it takes about as long as a launch of 400 blocks would.
+
+What to change:\index{waves: tail effects in a grid} make the grid fit the device, either 200 blocks of slightly more work each (one full wave) or many more, smaller blocks so that the last partial wave is a small share of the total (at 2\,000 blocks, ten full waves). A persistent kernel, launched with exactly as many blocks as slots, each looping over work items, removes the problem altogether.
+
+The effect matters most for kernels whose grid is a small multiple of the device's capacity, which happens with matrix products whose tile count is just above a round number. Changing the tile size can move a product from 2.2 to 1.9 waves, which is a real gain at no cost in arithmetic.
+
+Practice: for one matrix product of your model, compute the number of output tiles and the waves it makes on your device.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:14}
+In this traffic model, the fused kernel moves about half as much: 273\,MB against 537\,MB. Materialised attention writes and reads the scores and the probabilities, $4 \times 8\,192^2 \times 2 = 537$\,MB per head. The fused kernel reads $K$ and $V$ once per query tile, 64 times, which is $64 \times 2 \times 8\,192 \times 128 \times 2 = 268$\,MB, plus $Q$ and the output.
+
+So traffic falls\index{FlashAttention: traffic and memory} by a factor of about $d/(2B_r) = 0.5$ at $B_r = 128$, and by four at $B_r = 256$; on real hardware, the repeated reads of $K$ and $V$ mostly hit the cache, so the saving is larger.
+
+But memory is the larger gain. The scores of 32 heads at 8\,192 tokens are 4.3\,GB per sequence per layer, and training must keep the probabilities for the backward pass; the fused kernel keeps one number per query row instead. That is what makes long contexts trainable at all; the speed-up is the second benefit.
+
+Practice: compute the materialised scores' size for your model's context and head count, per layer and per sequence.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:15}
+The $128 \times 128$ tiles need 160\,KiB and do not fit; $128 \times 64$ needs 96\,KiB and $64 \times 64$ needs 64\,KiB, and both fit. The bytes: the query tile is $B_r \times 128 \times 2$, the key and value tiles $2 \times B_c \times 128 \times 2$, and the float32 score tile $B_r \times B_c \times 4$.
+
+Among those that fit,\index{FlashAttention: choosing tile sizes} prefer the larger query tile: each $K$ and $V$ tile loaded serves $B_r$ queries, so $B_r = 128$ halves the reloads against $B_r = 64$. Against that, a larger tile uses more shared memory and registers, so fewer blocks fit on each SM (one block of 96\,KiB against two of 64\,KiB in 164\,KiB), which hides latency less well.
+
+In practice, the choice is measured, not derived: kernels are autotuned over a handful of tile shapes per head dimension and device, and the best shape changes with the sequence length (short sequences need small tiles to fill the device with blocks). The arithmetic narrows the candidates; the measurement chooses.
+
+Practice: redo the table for head dimension 64 and 256, and see which tiles fit.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:16}
+It adds about 17\,\% to attention's FLOPs and saves almost all of its memory. Forward attention does $4T^2d$ FLOPs and the backward $8T^2d$; recomputing $QK^\top$ adds $2T^2d$, so the total goes from $12T^2d$ to $14T^2d$. In memory, storing the probabilities would take $8\,192^2 \times 2 \times 32 \times 48 = 206$\,GB per sequence; one float32 per row takes 50\,MB.
+
+The stored number\index{recomputation: attention's backward pass} is each row's log-sum-exp, which is enough to rebuild the probabilities exactly from recomputed scores, tile by tile, during the backward pass.
+
+The trade is lopsided in favour of recomputing: 206\,GB per sequence would not fit on any accelerator, and the extra FLOPs are on attention only, a fraction of the layer's total. More generally, recomputation pays when the stored tensor is large and cheap to recompute, which describes attention probabilities exactly. Elsewhere in a layer, whether to recompute is a closer call, decided by memory pressure.
+
+Practice: compute the share of a whole layer's FLOPs that this recomputation adds, for your model's width and context.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:17}
+One block per head is 32 blocks for 100 SMs: 68 SMs idle, and each busy one streams a 32\,768-token slice of the cache alone, so the kernel uses about a third of the device's bandwidth. Splitting each head's cache into 8 chunks makes 256 blocks, enough to keep every SM busy.
+
+How the split works:\index{decoding: splitting attention over the cache} each block computes attention of the single query over its chunk, keeping the chunk's maximum score, the sum of its exponentials and its weighted sum of values; a second, small kernel merges the chunks' results by rescaling each to a common maximum. The merge is exact, and its cost is small against reading the cache.
+
+The number of chunks is a tuning choice: enough to fill the device (here at least 4 per head) but not so many that the merge and the partial results become significant. At large batch sizes, the problem disappears because there are already many blocks; it is a small-batch, long-context problem, which is exactly the shape of interactive serving.
+
+Practice: compute the chunks per head needed to give every SM two blocks for your model's heads and batch.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:18}
+The logits are $8\,192 \times 128\,000 \times 4 = 4.2$\,GB, and their gradient is as large again. A fused cross-entropy kernel computes the output projection and the loss together, block of tokens by block of tokens, and never holds the whole tensor.
+
+How:\index{fusion: cross-entropy with a large vocabulary} for a block of 1\,024 tokens, the logits are 524\,MB; the kernel computes them, takes the log-sum-exp of each row and the logit of the correct token, writes the loss, and can compute the gradient of the logits for that block immediately (the softmax minus the one-hot target), multiply it back through the projection, and discard it. Peak memory falls by the ratio of the block to the batch, here eight times; with blocks over the vocabulary as well, by more.
+
+The cost is recomputation or a more complex kernel, not FLOPs: the same products are done in a different order. With vocabularies above 100\,000, the logits are often the single largest activation of the model, which is why this fusion is worth its complexity.
+
+Practice: compare your model's logit tensor with its largest other activation, at your training batch.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:19}
+An intensity of $B_r$ FLOPs per byte. Loading a $K$ tile and a $V$ tile of $B_c$ rows costs $4B_cd$ bytes in bf16; using them for $B_r$ queries costs $2B_rB_cd$ FLOPs for the scores and as many for the weighted sum, $4B_rB_cd$ in all. The ratio is $B_r$, so a query tile of 128 gives 128, below a ridge of 312: against memory alone, the kernel would be bandwidth-bound.
+
+What changes it:\index{FlashAttention: arithmetic intensity} a larger $B_r$ raises the intensity proportionally, within the limits of on-chip memory; grouped-query attention, where $g$ query heads share one key-value head, lets one $K$ and $V$ tile serve $g$ query tiles, so the intensity becomes $gB_r$: with $g = 4$ and $B_r = 128$, 512, above the ridge.
+
+On real devices, the cache absorbs many reloads, so the effective intensity is higher than this model says. But the arithmetic explains why kernels for grouped-query attention process all the query heads of a group together, and why decoding, with one query, is always memory-bound.
+
+Practice: compute the intensity of your model's attention kernel for its query tile and group size.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:20}
+Largest finite and smallest normal values, read from the formats' parameters in torch: float16 65\,504 and $6.1 \times 10^{-5}$; bfloat16 $3.4 \times 10^{38}$ and $1.2 \times 10^{-38}$; float8 E4M3 448 and $2^{-6} = 0.0156$; float8 E5M2 57\,344 and $6.1 \times 10^{-5}$. Near 1\,000, the spacing is 0.5 in float16, 4 in bfloat16 and 128 in E5M2; E4M3 cannot reach 1\,000 at all.
+
+So 1\,000 is exact\index{number formats: range and spacing} in float16 and bfloat16 (its binary form needs only 7 significant bits), becomes 1\,024 in E5M2, and saturates or overflows in E4M3. The pattern: exponent bits buy range, mantissa bits buy spacing, and every format spends 16 or 8 bits differently between them.
+
+What interviewers look for: knowing that bfloat16 has float32's range with coarse spacing, float16 the reverse, and that the two float8 formats split the same way, which is why E4M3 is used for weights and activations and E5M2 for gradients, both with scaling.
+
+Practice: compute the spacing at 1.0 in each format, and the relative spacing it implies.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:21}
+On average 2.0, the correct answer; in 2\,000 simulated runs, the mean is 2.00 with a standard deviation of 0.083. Round to nearest loses every update because $10^{-3}$ is less than half the spacing of bfloat16 at 1.0, $2^{-8} = 0.0039$, so $1.0 + 10^{-3}$ rounds back to 1.0.
+
+Stochastic rounding\index{stochastic rounding: small updates} rounds up with probability equal to the distance to the lower neighbour divided by the spacing: here $10^{-3}/2^{-7} = 0.128$. Each step is unbiased, so the expected weight follows the true sum; the cost is noise, a random walk whose spread after a thousand steps is about 0.08, small against the weight's change of 1.0.
+
+This is why stochastic rounding allows weights to be kept in bfloat16 without a float32 master copy in some recipes: the bias of round-to-nearest, which silently discards small updates, becomes zero-mean noise. Whether that noise is acceptable for a given schedule is tested, not assumed.
+
+Practice: find the smallest update that round to nearest keeps at a weight of 4.0 in bfloat16.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:22}
+In bfloat16, $\beta_2 = 0.999$ rounds to exactly 1.0, so the second moment never decays: it only accumulates squared gradients, and the effective step size shrinks for the rest of training. $\beta_1 = 0.9$ becomes 0.898, a small change. Both values can be checked by casting them in the framework.
+
+Two further losses\index{optimisers: moments in bfloat16} follow from bfloat16's 8 bits of precision. The new term added each step, $(1 - \beta_2)g^2$, is a thousandth of a typical squared gradient, so once the moment is a few hundred times larger than it, the addition rounds away; and if the bias correction is computed from the stored $\beta_2$, then $1 - \beta_2^t$ is zero and the corrected moment is infinite. None of these raise an error: the run trains, slowly and wrongly, and the symptom appears late, as a loss that stalls.
+
+How to store them instead: in float32, the usual answer at 8 bytes per parameter; or in 8 or 16 bits with a scale per block of values, with the decay and the update computed in float32 and only the stored result rounded, preferably stochastically. Any such scheme is checked against a float32 run over many steps, since decay errors accumulate.
+
+Practice: cast $\beta_2$ values of 0.99, 0.995 and 0.999 to bfloat16 and see which survive.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:23}
+The scale is $448/20 = 22.4$. E4M3's smallest subnormal is $2^{-9} = 0.00195$, so after scaling, values below half of it flush to zero: in the original units, magnitudes below $0.00098/22.4 = 4.4 \times 10^{-5}$. When the largest magnitude jumps to 60, it scales to 1\,344, three times the format's maximum, and saturates at 448 (or becomes NaN in a cast that does not saturate).
+
+The trade-off\index{float8: scaling from a history of maxima} is built into delayed scaling: the scale comes from past steps, so it is cheap and does not need a pass over the current tensor first, but it cannot see a sudden outlier. Saturating clips the outlier by a factor of three, which may be harmless for one value and harmful if outliers carry signal.
+
+Remedies: a margin (map the historical maximum to a power of two below 448), scaling from the current tensor's maximum where the extra pass is affordable, finer scaling granularity (per row or per block), and E5M2 for gradients, whose range reaches 57\,344. Monitoring the share of saturated values per tensor tells you which of these you need.
+
+Practice: compute the dynamic range E4M3 covers with a given scale, from the smallest subnormal to the maximum.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:24}
+They overflow: float16's largest finite value is 65\,504, so $1.2 \times 10^5$ becomes infinity, and the next normalisation or softmax turns it into NaN. The model's output is then garbage for any input that produces such an activation.
+
+To find every place,\index{float16: serving a bfloat16 model} run a representative set of inputs through the model in bfloat16 with hooks that record each tensor's largest magnitude, and flag every tensor above a margin, say 30\,000. The large values usually sit in the residual stream or at the input of a few projections, and on a few channels.
+
+Without retraining: keep the flagged layers in float32 or bfloat16 where the hardware allows a slower path; or rescale. In a pre-norm transformer, each normalisation removes the scale of its input, so dividing the embeddings and every residual branch's output projection by the same constant shrinks the residual stream without changing what the norms produce, apart from their small epsilon. Verify any such change by comparing outputs with the bfloat16 model on a held-out set.
+
+Practice: write the hook that records every tensor's maximum, and run it on a hundred inputs.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:25}
+Probably not. Rounding each input to 10 mantissa bits gives a relative error of up to $2^{-11}$ per input; in a dot product of length 4\,096, the errors partly cancel. Simulated on random matrices, the median error relative to the size of the terms is about $2 \times 10^{-4}$, against $2 \times 10^{-7}$ for float32 arithmetic: exactly the gap you see.
+
+So the tolerance\index{numerical tests: tolerances for reduced precision} should follow the arithmetic the device performs, not the type of the tensors. Two clean options: compare against float64 with a bound proportional to the unit rounding of the input precision times the norms of the rows and columns involved (growing with the square root of the length for random errors); or run the test with the reduced-precision mode turned off, then separately test that the fast mode stays within its expected bound.
+
+The failure mode to avoid is loosening the tolerance until the test passes: it then misses real bugs, such as a wrong index that perturbs results by $10^{-3}$. A tolerance derived from the precision catches those.
+
+Practice: derive the expected error bound for your kernel's length and input precision, and compare it with the measured error.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:26}
+It moves 17.3\,GB, which takes 5.4\,ms at 3.2\,TB/s, against 1.1\,ms for its $1.1 \times 10^{12}$ FLOPs: memory-bound by a factor of five. Each of the 64 column tiles of the output rereads all of $A$ and each of the 64 row tiles all of $B$: $2 \times 64 \times 134$\,MB, plus the output.
+
+The intensity\index{matrix multiplication: tile size and traffic} of such a kernel is $B_mB_n/(B_m + B_n)$: 64 for $128 \times 128$ tiles, 85 for $256 \times 128$. To reach the ridge of 312 with square tiles, they would need to be about $625 \times 625$, far beyond on-chip memory.
+
+What saves it on real hardware is the cache between on-chip memory and the device memory: tiles of $A$ and $B$ loaded by one block are reused by neighbouring blocks if those run at the same time. Kernels therefore order their blocks so that those running together share inputs (a swizzled launch order), and the traffic to device memory approaches the compulsory 0.4\,GB. A model with no cache is the worst case, and it shows why that ordering matters.
+
+Practice: compute the compulsory traffic of the product, and the cache size that would let a row of output tiles share its inputs.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:27}
+About 39\,\% of the tensor-core time. Each weight costs three vector operations, $3/(6 \times 10^{13}) = 5 \times 10^{-14}$\,s, once per tile of 64 rows, during which the tensor cores spend $2 \times 64/10^{15} = 1.3 \times 10^{-13}$\,s on it; the ratio is 0.39.
+
+Ways to reduce it:\index{quantised kernels: dequantisation cost} use a taller tile, so each dequantised weight serves more rows (at 128 rows, the share halves to 20\,\%); overlap the dequantisation of the next tile with the matrix products of the current one, so its cost is hidden rather than added; cheaper unpacking (converting several packed values with one instruction, or a lookup table); and applying the scale to partial sums rather than to each weight when the scale is shared by a group along the reduction dimension.
+
+When does it not matter? At decode with few rows, the kernel waits on memory, and the dequantisation fits in that wait. The cost appears at large batches, which is why weight-only quantisation helps decoding more than prefill.
+
+Practice: compute the number of rows at which dequantisation falls below 10\,\% of tensor-core time, for your format's operation count.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:28}
+Powers of two give 13 shapes and make 25\,\% of the processed tokens padding, a third more tokens than the real ones; multiples of 256 give 16 shapes and make 5.9\,\% padding, 6\,\% more. For equally likely lengths from 1 to 4\,096, a length just above a power of two is padded to nearly twice its size, which is where the third goes; multiples of 256 waste half a bucket on average, 128 tokens against an average length of 2\,048.
+
+The trade-off:\index{compilers: padding against recompilation} each compiled shape costs compilation time once and memory for its code; each padded token costs computation on every step, and more than its share in attention, which is quadratic in length. With 16 shapes against 13, multiples of 256 cost three more compilations and save a fifth of the computation, which is almost always the better deal.
+
+Alternatives: compile with the sequence dimension marked dynamic, so one compiled program serves all lengths (at some loss of specialisation); or pack several short sequences into one fixed-length row, which removes padding altogether at the cost of an attention mask between sequences.
+
+Practice: compute the waste for your real length distribution under both rules, not for a uniform one.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:29}
+Unfused, about 25.8\,ms, a utilisation of at most 55\,\%; fused, about 14.6\,ms, at most 98\,\%. The four matrix products take 13.2\,ms at peak in both (QKV 3.3, output projection 1.1, MLP 4.4 each way). Materialised causal attention moves $8 \times 32 \times 4\,096^2 \times 2 \times 4 = 34$\,GB of scores, 35\,GB with its inputs and output, 11.1\,ms, which hides its 1.1\,ms of FLOPs; fused, it costs its 1.1\,ms.
+
+The elementwise operations\index{performance models: one transformer layer} (two normalisations, two residual adds, a GELU on the wide activation) move about 4.8\,GB unfused, 1.5\,ms; fused into neighbouring kernels, about 1.1\,GB, 0.34\,ms. Attention is the largest single difference: materialised, it alone takes 43\,\% of the layer's time.
+
+These are roofline bounds: they assume every kernel runs at peak compute or peak bandwidth. Real products reach perhaps 70 to 85\,\% of peak, so a realistic fused layer would be nearer 17 to 20\,ms. The value of the model is in the ranking: it says that fusing attention matters most, then the products' efficiency, then the elementwise operations.
+
+Practice: build the same table for your model's layer, and compare each row with the profiler's time.
+\end{solution}
+
+\begin{solution}{iq:iv2:hardware-and-kernels:30}
+Probably yes. The operation's time scales with its traffic over achieved bandwidth: $18\,\% \times (0.6/0.9) \times (2/3) = 8\,\%$ of the old step, so the step falls from 100 to 90\,\%, an 11\,\% speed-up. Over a quarter of 2 million dollars of compute, that is worth about 200\,000 dollars, against three weeks of an engineer.
+
+The checks before committing:\index{custom kernels: when to write one} that the 18\,\% is real (measured with synchronisation, not attributed by a profiler to the wrong operation); that 90\,\% of peak bandwidth is achievable (it is a high target; at 80\,\%, the saving is still about 9\,\%); that a compiler or library update will not deliver the same fusion soon; and the cost of maintaining a custom kernel across model changes and hardware generations.
+
+The general method is Amdahl's law with honest inputs: the saving is the operation's share times the fraction of it removed, and the value is that saving times the compute it applies to. Put that next to the engineering cost, including maintenance, and the decision is usually clear.
+
+Practice: compute the break-even share of the step below which this kernel would not pay for three weeks of work.
+\end{solution}

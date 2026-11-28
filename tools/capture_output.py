@@ -9,7 +9,9 @@ The first line of the file is the command, then stdout and stderr merged, as a r
 The chapter directory and the virtual environment are replaced in paths, so a traceback does not depend
 on where the repository is checked out. tools/check_outputs.py reuses run_step() and compares bytes.
 
-A step is one file: sNN_name.py, .sh, .cpp (g++ -std=c++20 -O2 -Wall -Wextra) or .rs (rustc --edition 2021 -O).
+A step is one file: sNN_name.py, .sh, .cpp (g++ -std=c++20 -O2 -Wall -Wextra), .rs (rustc --edition 2021 -O)
+or .cu (Book 7). A .cu step is compiled and NOT run: the machine that writes the book has the CUDA toolkit and no GPU.
+Its output is what nvcc prints with --resource-usage (registers and shared memory per kernel), or the compile error.
 A compiler's error is the step's output, so a staged compile failure can be printed. A project with several files
 or crates is driven from a .sh step.
 
@@ -33,6 +35,8 @@ PINNED = {
     "OPENBLAS_CORETYPE": "Haswell", "ATEN_CPU_CAPABILITY": "avx2", "ONEDNN_MAX_CPU_ISA": "AVX2",
     "NPY_DISABLE_CPU_FEATURES": "AVX512F AVX512CD AVX512_KNL AVX512_KNM AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL",
     "PYTHONHASHSEED": "0", "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1", "JAX_PLATFORMS": "cpu",
+    "TRITON_INTERPRET": "1",  # Book 7: Triton kernels run on the CPU through its interpreter (no GPU)
+    "TORCHINDUCTOR_COMPILE_THREADS": "1",  # Book 7: torch.compile's default is one compile worker per core
 }
 TIMEOUT = 900
 # A step that runs away (a staged hang that was not bounded reached 16.5 GB on a 20 GB laptop) dies here, not in the machine.
@@ -40,7 +44,24 @@ TIMEOUT = 900
 CAP = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0"]
 
 
-STEP_SUFFIXES = (".py", ".sh", ".cpp", ".rs")
+STEP_SUFFIXES = (".py", ".sh", ".cpp", ".rs", ".cu")
+# Book 7: nvcc is found on PATH or in the toolkit's default place. Without it a .cu step is not rerun (CI).
+NVCC = shutil.which("nvcc") or next((p for p in ["/usr/local/cuda/bin/nvcc"] if Path(p).exists()), None)
+NVCC_FLAGS = ["-arch=sm_80", "-std=c++20", "-O2", "--resource-usage"]
+
+
+def missing_tools(step: Path) -> list[str]:
+    """The tools a step needs that this machine lacks (CI has no nvcc, iverilog or verilator).
+
+    A .cu step needs nvcc. A .sh step names what it needs in a comment line near its top: `# needs: nvcc iverilog`.
+    check_outputs.py does not rerun such a step where a tool is missing; tests skip themselves the same way."""
+    need = ["nvcc"] if step.suffix == ".cu" else []
+    if step.suffix == ".sh":
+        for line in step.read_text(encoding="utf8").splitlines()[:10]:
+            m = re.match(r"#\s*needs:\s*(.+)", line)
+            if m:
+                need += m.group(1).split()
+    return [t for t in need if (NVCC is None if t == "nvcc" else shutil.which(t) is None)]
 
 
 def find_steps(chapter: Path) -> list[Path]:
@@ -106,6 +127,16 @@ def run_step(chapter: Path, step: Path) -> str:
     elif step.suffix == ".sh":
         env["PATH"] = f"{ROOT / '.venv/bin'}{os.pathsep}{env['PATH']}"  # `python` in a shell step is the pinned one
         command, text = f"bash {rel}", _run(["bash", str(rel)], chapter, env).stdout
+    elif step.suffix == ".cu":
+        if NVCC is None:
+            raise RuntimeError(f"{step}: no nvcc on this machine, a .cu step cannot be captured")
+        with tempfile.TemporaryDirectory(prefix="oai-step-") as tmp:
+            obj = Path(tmp) / f"{step.stem}.o"
+            command = f"nvcc {' '.join(NVCC_FLAGS)} -c -o {step.stem}.o {rel}"
+            text = _run([NVCC, *NVCC_FLAGS, "-c", "-o", str(obj), str(rel)], chapter, {**env, "LC_ALL": "C"}).stdout
+            text = text.replace(str(obj), f"{step.stem}.o").replace(tmp + "/", "")
+            # ptxas's own compile time changes from run to run; it is the one line not kept.
+            text = re.sub(r"(?m)^ptxas info\s*: Compile time = .*\n", "", text)
     else:
         with tempfile.TemporaryDirectory(prefix="oai-step-") as tmp:
             exe = Path(tmp) / step.stem
@@ -121,6 +152,9 @@ def run_step(chapter: Path, step: Path) -> str:
                 text += _run([str(exe)], chapter, env).stdout
             text = text.replace(str(exe), f"./{step.stem}")
     text = text.replace(str(chapter.resolve()) + "/", "")
+    # Book 7: torch's Kineto profiler writes `USDT:<timestamp> <pid> ... profiler_start/stop` on stderr, and no
+    # setting silences it. Those lines change on every run and say nothing to a reader.
+    text = re.sub(r"(?m)^USDT:.*\n?", "", text)
     text = re.sub(r"[^\s\"]*/site-packages/", "site-packages/", text)
     text = text.replace(str(ROOT) + "/", "")
     return f"$ {command}\n{text}"

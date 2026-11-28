@@ -1,0 +1,44 @@
+# 16. XLA and JAX --- brief and source ledger
+
+## Brief
+
+- **Kind.** lesson, 16 pp
+- **Hook.** A GELU followed by a sum is ten operations in JAX's StableHLO. After XLA has compiled it for this CPU it is one fused loop, and the compiler's own cost analysis says how many bytes that saved. Read what the compiler did before guessing.
+- **Sections.** From jaxpr to StableHLO; What XLA does with it; Fusion; Measuring a fusion; Reading the dumps; Recompilation traps; Donating buffers; What differs on an accelerator.
+- **Defines.** XLA; HLO; StableHLO; fusion; static argument; compilation cache; buffer donation.
+- **Uses (defined elsewhere).** jit compilation, pure function, function transformation (B3 ch. 3); device mesh, sharding propagation (B8 ch. 5: recalled, not redone); computation capture, tracing (of programs), intermediate representation, recompilation, compiler pass (ch. 15); memory traffic, memory-bound (ch. 5); TPU (ch. 4); lab.bench.
+- **Listing arc.** s01_jaxpr: jax.make_jaxpr of GELU-then-sum: one line per primitive (new file); s02_stablehlo: jax.jit(f).lower(x).as_text(): the same program as StableHLO; s03_hlo: .compile().as_text(): optimised HLO; the fusion and its kind; s04_cost: .cost_analysis(): flops and bytes accessed, fused against the sum over unfused primitives; s05_chain: a chain of eight elementwise ops: fusions counted in HLO; time jitted against op by op (MEASURED); s06_unfusable: what XLA did not fuse on CPU (a dot with its epilogue, a reduction feeding a broadcast): read from the HLO; s07_dump: XLA_FLAGS=--xla_dump_to: the files written; before and after optimisation; the buffer assignment report; s08_recompile: a jitted function called with 20 shapes and with a Python float that changes: compiles counted (MEASURED); s09_static: static_argnums for a mode flag; a non-hashable static argument: the error; s10_weak_types: a Python scalar against a jnp.float32 scalar: a new compilation and a dtype that changes; s11_donate: donate_argnums on an update step: the buffer reused, the old array deleted, the error on reading it again; s12_tpu_view: precision on dot_general (DEFAULT, HIGHEST) and layouts: what the HLO says and what differs on a TPU, from the docs (PUBLISHED)
+- **Staged failures.** wrong: a jitted function recompiled on every call because a Python float or a shape changes: slower than eager; crashes: a non-hashable static argument: JAX's error; crashes: reading an array after donating it: JAX's error
+- **Paper files.** Frostig, Johnson and Leary 2018, Compiling machine learning programs via high-level tracing (reproduction: trace a Python function to a jaxpr and compile it; the paper's tracing and staging rule shown on our step)
+- **Figures.** schematic: Python, jaxpr, StableHLO, optimised HLO, machine code, with the fusion boundary; chart: bytes accessed (cost analysis) and measured time for the chain, unfused against fused (laptop)
+- **Lab components.** calls lab.bench; JAX steps are pinned to one core by capture_output.py
+- **Data.** no dataset; generated tensors and the running project's untrained or cached models. Evidence tier: EXACT for the compiler's IR and cost analysis on CPU, MEASURED timings; accelerator behaviour PUBLISHED
+- **Weekend problem.** What the compiler fused: for a chain of operations, the named result is the predicted number of fusions and bytes accessed, then XLA's own numbers from the compiled HLO and cost analysis, and the operation that broke a fusion. Interview angles: what fusion saves, why a jitted function can be slower than eager, how to read HLO.
+- **Facts to verify.** OpenXLA documentation: XLA architecture, HLO operation semantics, fusion (loop, input, output fusion), XLA_FLAGS dump options; StableHLO specification (openxla/stablehlo); JAX documentation: jit, ahead-of-time lowering (lower, compile, cost_analysis), static_argnums, donate_argnums, weak types, compilation cache; Frostig, Johnson and Leary 2018, Compiling machine learning programs via high-level tracing, SysML; dated: what XLA targets (CPU, GPU, TPU) and its default dot precision on TPU, from the docs
+
+## Ledger
+
+| id | claim | source | URL | accessed | evidence | used in |
+|---|---|---|---|---|---|---|
+| F1 | XLA architecture (OpenXLA; the page's navigation lists a TPU backend, for Google's TPUs): XLA "takes model graphs from ML frameworks defined in StableHLO"; target-independent passes, then target-dependent HLO optimisation, then target-specific code generation; "The CPU and GPU backends included with XLA use LLVM"; "The CPU backend supports multiple CPU ISAs"; "The GPU backend currently supports NVIDIA GPUs via the LLVM NVPTX backend"; goal to "fuse pipelined operations to reduce memory overhead" | OpenXLA documentation, XLA architecture | https://openxla.org/xla/architecture | 2026-11-27 | read | def:hw:xla-and-jax:xla; dat:hw:xla-and-jax:precision |
+| F2 | `--xla_dump_to` dumps HLO "at the very beginning and end of the optimization pipeline"; `--xla_dump_hlo_pass_re=.*` dumps "the result after every XLA pass"; files `before_optimizations`, `after_optimizations`, buffer assignment asked for in bug reports | OpenXLA documentation, HLO dumps | https://openxla.org/xla/hlo_dumps | 2026-11-27 | read | sec:hw:xla-and-jax:dumps; exo 7 |
+| F3 | jax.jit: static arguments "should be hashable ... and immutable"; "Calling the jitted function with different values for these constants will trigger recompilation"; donated buffers "can be overwritten by the computation and marked deleted in the caller"; "JAX will raise an error if you try to" reuse them | JAX documentation, jax.jit | https://docs.jax.dev/en/latest/_autosummary/jax.jit.html | 2026-11-27 | read | def:hw:xla-and-jax:static; def:hw:xla-and-jax:donation |
+| F4 | jax.lax.Precision: "Has no impact on CPU backends"; only float32; TPU DEFAULT "performs float32 computations in bfloat16", HIGH "in 3 bfloat16 passes", HIGHEST "in 6 bfloat16"; GPU DEFAULT "uses tensorfloat32 if available (e.g. on A100 and H100 GPUs)", HIGHEST float32 (same text in the installed JAX 0.6.2 docstring) | JAX documentation, jax.lax module | https://docs.jax.dev/en/latest/jax.lax.html | 2026-11-27 | read | dat:hw:xla-and-jax:precision; iq 6 |
+| F5 | Weak types: Python scalars are weakly typed; weak float with bf16 gives bf16 (promotion table); purpose: write code "without having to explicitly cast scalars", and "avoid inadvertent promotion to wider types" | JAX design note 9407, type promotion | https://docs.jax.dev/en/latest/jep/9407-type-promotion.html | 2026-11-27 | read | sec:hw:xla-and-jax:recompile (s10) |
+| F6 | Frostig, Johnson and Leary (Google Brain and Google), "Compiling machine learning programs via high-level tracing", SysML 2018: PSC subroutines; "just after execution"; "newly encountered array element types, array dimensions, or tuple members trigger a re-compilation"; Table 1 (CPU, single thread, truncated Newton-CG): convex quadratic 4.12 s vs 0.036 s (114x), HMM 7.79 s vs 0.057 s (153x, as printed; the two times give 137x, an inconsistency in the paper's own table, rechecked 2026-11-28), logistic regression 3.62 s vs 1.19 s (3x); Figure 1: SeLU layer, "all ops are fused into the GEMM" | the paper (PDF) | https://cs.stanford.edu/~rfrostig/pubs/jax-mlsys2018.pdf | 2026-11-27 | read | pap:hw:xla-and-jax:frostig |
+
+## Deviations from the brief
+
+- **lab.bench is not used**: timing is lab.timing (the sync).
+- **s03 finds a two-stage sum** (reduce-window 32 x 32, then reduce), made by the CPU backend's tree_reduction_rewriter (ex7); the GELU's array is written and read back, so the fused program moves 12.01 MiB, not 8.
+- **s05 times three sizes** (1,000, 1 million, 16 million floats) so that the chart shows where fusion pays; the bytes ratio comes from XLA's cost analysis at each size.
+- **s06**: on CPU no kInput or kOutput fusion appears (only kLoop); the dot and every reduction over a big array stay alone. The definition names the other kinds from XLA's vocabulary.
+- **s08 counts compilations** from JAX's monitoring events (`/jax/core/compile/backend_compile_duration`) and times a stream of never-repeating floats; the "slower than eager" failure is the static float.
+- **s10 finds four programs**, not two: a Python float, a Python int, a weak JAX array and a strong float32 array are four cache keys.
+- **Local facts, not ledger rows:** the jaxpr, HLO, cost and memory analyses, dump file names and errors printed by JAX 0.6.2 / its XLA at run time.
+
+## Findings
+
+- XLA's CPU backend does not fuse reductions over a big array with their producers, nor the bias/activation into a dot: the fused GELU-sum still writes and re-reads its 4 MiB array.
+- Donating an SGD step's parameters (ex4) aliases all 3.00 MiB but grows temporaries from 0.56 to 2.26 MiB: the saving is 1.31 MiB.
+- A Python int, a Python float and a weakly typed JAX scalar are three different cache keys for one jitted function.

@@ -1,0 +1,902 @@
+\section*{Chapter \ref{ch:iv3:debug-ml-code} --- Debug Machine-Learning Code}
+\mbox{}
+
+\begin{solution}{iq:iv3:debug-ml-code:1}
+The loss averages $(\hat y_i - y_j)^2$ over all $B^2$ pairs of rows, not over the $B$ matched pairs. The model returns $(B, 1)$, the target is $(B,)$, and broadcasting turns their difference into a $(B, B)$ matrix. The fix squeezes the last axis and asserts that the two shapes agree, as in \cref{lst:iv3:dbg:fixmseshape}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_mse_shape.py}{3}{7}{Mean squared error with the shapes made equal.}\label{lst:iv3:dbg:fixmseshape}
+
+That explains the stall, not only the wrong number. The loss over all pairs is minimised when every prediction equals the mean of the targets, since each $\hat y_i$ is pulled towards every $y_j$ at once. Indeed the all-pairs loss is the mean of $(\hat y_i - \bar y)^2$ plus the variance of the targets: the model learns to predict the mean and stops there, where both numbers equal that variance. The $1.859$ and $1.772$ of the stem are those of the untrained model on the batch, the first sign that the loss is not the per-row error.
+
+The test compares the function with \texttt{F.mse\_loss} on the squeezed predictions, on 8 rows of a small linear model. The bug fails it, and the fix passes.
+
+\texttt{F.mse\_loss} itself warns when the input and target sizes differ, so the bug is most common in hand-written losses like this one. The assertion is the cheap protection. It costs nothing at run time, and it turns a silent wrong number into an error on the first batch.
+
+The same trap appears wherever a $(B, 1)$ column meets a $(B,)$ vector: in accuracy (\cref{iq:iv3:debug-ml-code:4}), in a weighted loss, in a mask. One rule removes most of these bugs: squeeze at the model's output, once, and keep every per-row quantity one-dimensional from then on.
+
+\iqwrong{Fixing it with \texttt{y[:, None]}. That also works, but the next per-row tensor will be $(B,)$ again; one convention for the whole codebase is the actual fix.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:2}
+The sum runs over axis 0, the batch, so each class's column sums to one and the rows do not. The maximum is taken over the whole array instead of per row: that line is harmless on this batch but wrong in general. Both are fixed in \cref{lst:iv3:dbg:fixsoftmaxaxis}, where every reduction is per row with \texttt{keepdims=True}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_softmax_axis.py}{1}{8}{Softmax with every reduction taken per row.}\label{lst:iv3:dbg:fixsoftmaxaxis}
+
+Subtracting a constant from a row leaves its softmax unchanged, so a global maximum is mathematically correct. Numerically it is not. A row whose logits all sit far below the batch's maximum underflows to zeros, and the row becomes $0/0$.
+
+One test catches both bugs: two rows that are far apart, $(0, 1)$ and $(1000, 1001)$. The right answer is $(0.269, 0.731)$ for both rows. The function as given returns $(0, 0)$ and $(1, 1)$, because each column is normalised. With only the axis fixed, the first row is NaN, because $e^{-1001}$ is zero in double precision. The chapter's test asserts all three facts, then compares the fix with \texttt{torch.softmax} on a random batch.
+
+The general lesson for reductions in a batched function is to name the axis on every one of them and to keep the dimension. A reduction without an axis is a reduction over the batch, and that is almost never what a per-example function means. A test with rows that differ widely, rather than rows drawn from one distribution, is what exposes it.
+
+\iqfollow{Why does the rows' sum come out above 2 for one of them?}{Each column sums to one over four rows. A row holding the largest logit of several columns collects most of each of them: here the second row holds $2.179$.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:3}
+It standardised each row across its three features instead of each feature across the rows. \texttt{axis=1} averages a 5, a $-2$ and a 100 together, which mixes units. The fix in \cref{lst:iv3:dbg:fixstandardise} reduces over axis 0, giving one mean and one standard deviation per column.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_standardise.py}{3}{7}{Standardisation per column, over the rows.}\label{lst:iv3:dbg:fixstandardise}
+
+The numbers in the stem show the mechanism. In every row, the third feature, near 100, dominates the row's mean and spread. After standardising the row, the third entry lands near $+1.41$ and the other two near $-0.63$ and $-0.78$ in every row. So the columns come out nearly constant, with tiny standard deviations and means far from zero. A column with a spread of $0.04$ carries almost no information, which is exactly what a model downstream would see.
+
+The test builds 50 rows with means $(5, -2, 100)$ and spreads $(1, 3, 10)$, and asserts that every column of the output has mean 0 and standard deviation 1. The bug fails, and the fix passes.
+
+Row-wise normalisation is a real operation: layer normalisation does it inside a network, on features that share a scale. On a table of raw features with different units it is wrong. A docstring that says \emph{feature (column)} and a test of the columns' statistics settle which one the code means.
+
+In a real pipeline the mean and spread also have to come from the training rows only, then be applied to the test rows; \cref{iq:iv3:debug-ml-code:32} is that bug.
+
+\iqwrong{Fixing only the mean's axis and leaving \texttt{std(axis=1)}. Every row is then divided by its own spread, so the columns are neither centred nor of unit spread, and the test's per-feature means of 0 and standard deviations of 1 fail.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:4}
+The comparison \texttt{pred == labels} broadcasts $(4,)$ against $(4, 1)$ into a $4 \times 4$ table that compares every prediction with every label, and $0.4375$ is $7/16$, the share of equal cells. The fix in \cref{lst:iv3:dbg:fixaccuracy} flattens the labels to $(B,)$ so that row is compared with row.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_accuracy.py}{3}{7}{Accuracy with the labels flattened.}\label{lst:iv3:dbg:fixaccuracy}
+
+Counting the cells confirms it. The predictions are $(0, 1, 2, 0)$ and the labels $(0, 1, 0, 0)$. Each predicted 0 matches three labels, which gives 6 cells, and the predicted 1 matches one, which gives 7 of 16. The right accuracy is $3/4$.
+
+The number this bug produces is not random. It is the overlap between the distribution of predictions and the distribution of labels, so it moves when the model improves, and a training curve built on it looks plausible. That is what makes it dangerous: it is a metric that responds to training and measures the wrong thing.
+
+The test uses those four rows and asserts exactly $0.75$. A test on a perfect model catches it only if it asserts exactly 1: the table still has off-diagonal matches, so the bug's value stays below 1, about $1/C$, and a loose assertion such as \emph{greater than 0.4} could pass.
+
+Labels arrive as $(B, 1)$ from many loaders, and from \texttt{pandas} columns converted to arrays. The safest metrics flatten at the entrance, or assert \texttt{pred.shape == labels.shape} before comparing.
+
+\iqfollow{What does the bug give for a perfect model on balanced labels with $C$ classes?}{About $1/C$: each prediction matches the labels of its own class, which make up a share $1/C$ of the batch.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:5}
+Broadcasting aligns shapes from the right, so a bias of shape $(3,)$ is added along the last axis, the width, not along the channels. The code runs because the width happens to be 3 as well. The output shape is $(2, 3, 4, 3)$ either way, so a shape check passes. The fix in \cref{lst:iv3:dbg:fixchannelbias} views the bias as $(1, C, 1, 1)$.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_channel_bias.py}{3}{5}{A per-channel bias aligned with axis 1.}\label{lst:iv3:dbg:fixchannelbias}
+
+With a zero input, every value of the output is the bias that reached it, which makes the bug visible at once. In channel 1, the value along the width runs 1, 2, 3, because the width index chose the bias. With a width other than 3, PyTorch would raise a shape error, so the bug survives only on inputs where it is invisible to shapes, such as the small, nearly square tensors of a quick test.
+
+The test uses exactly that shape, $W = C = 3$, and asserts that every cell of channel $c$ equals $b_c$. The bug fails and the fix passes. The general point is that a test written on shapes chosen to be distinct ($C = 3$, $W = 5$) would have caught the bug as an error, and a test on values catches it whatever the shapes.
+
+So two habits help. Pick distinct sizes for every axis in tests, so that broadcasting along the wrong axis raises. And when an axis matters, make the alignment explicit, with \texttt{view} or \texttt{bias[:, None, None]}, rather than relying on the right-alignment rule.
+
+\iqwrong{Testing with $W = C$ because the example is small. Equal sizes are the inputs on which wrong broadcasting runs silently.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:6}
+The NaN rows are the first token of each sequence. \texttt{diagonal=0} hides the diagonal as well as the future, so token 0 has no visible key: its scores are all $-\infty$, and softmax of that row is $0/0$. Changing the diagonal to 1, as in \cref{lst:iv3:dbg:fixcausalmask}, lets every token see itself and removes the NaN.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_causal_mask.py}{1}{13}{Causal attention that hides only the strict future.}\label{lst:iv3:dbg:fixcausalmask}
+
+The other ten rows are finite and still wrong. Each token from position 1 on attends only to the tokens strictly before it, so the model never sees the token it is sitting on. In a language model that is an off-by-one in the information flow. If someone silences the NaN with \texttt{nan\_to\_num}, training runs and learns worse, and nothing points at the mask.
+
+The test compares the function with PyTorch's fused attention, its causal flag set, on two random sequences of six tokens. That oracle is independent of the code under test, and it catches both symptoms: the NaN rows and the shifted rows.
+
+Two quick checks to do by hand with any mask: print the mask for $T = 4$ and read it, and look at row 0, which must have exactly one visible key. The convention also matters: here \texttt{True} means hidden, which is how \texttt{masked\_fill} reads it. \Cref{iq:iv3:debug-ml-code:22} shows what happens when a mask meant the other way round is used without saying so.
+
+\iqfollow{Why not replace the NaN with zeros and move on?}{It hides the symptom and leaves the shifted attention in every other row.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:7}
+The scores are not divided by $\sqrt{d}$. For queries and keys with unit-variance entries, $q \cdot k$ has variance $d$, so the spread of the scores grows as $\sqrt{d}$ and the gap from the correct attention grows with the head size. \Cref{lst:iv3:dbg:fixattnscale} restores the division.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_attn_scale.py}{1}{7}{Scaled dot-product attention.}\label{lst:iv3:dbg:fixattnscale}
+
+At $d = 8$ the scores' standard deviation is about $2.8$ instead of 1, and the outputs differ from PyTorch's by up to $0.88$. At $d = 128$ the spread would be about 11: the softmax is then close to one-hot, so each query copies one value, and the gradient through the softmax nearly vanishes for every other key. The model can still train, since the weights can shrink to compensate, but the early phase is slower and less stable.
+
+The test compares with \texttt{F.scaled\_dot\_product\_attention} on random inputs. A test written with $d = 1$ or $d = 2$ would barely see the bug, which is a reason to test with realistic head sizes, or with two different ones.
+
+The scale is per head. In a multi-head layer, $d$ is the head size, not the model width; \cref{iq:iv3:debug-ml-code:44} is the version of this bug that divides by the wrong one.
+
+Some architectures fold the scale into the query projection's initialisation, or normalise queries and keys, and then drop the explicit division. In a code review, that choice should be visible in a comment, because it looks exactly like this bug.
+
+\iqwrong{Saying the scale only matters for numerical overflow. It changes the softmax's temperature, and so what the layer computes.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:8}
+\texttt{backward()} adds into \texttt{.grad}, and nothing clears it, so step $t$ applies the sum of the gradients of all $t$ steps so far. The fix calls \texttt{opt.zero\_grad()} at the top of every iteration, as in \cref{lst:iv3:dbg:fixzerograd}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_zero_grad.py}{1}{12}{Full-batch gradient descent, with the gradients cleared at every step.}\label{lst:iv3:dbg:fixzerograd}
+
+The summed gradients make the step grow over time, and they keep pointing where the model was a few steps ago. The loop then behaves like a badly tuned momentum method with an increasing learning rate. After 20 steps it overshoots and oscillates around the solution, ending at a mean squared error of $4.468$, while the correct loop reaches $0.029$.
+
+The test is an independent route to the same answer. It writes plain gradient descent for the linear model by hand, $w \leftarrow w - \eta \cdot 2 X^\top r / n$, and runs it for the same 20 steps from the same starting weights, in float64. The weights must match the function's weights to round-off. The bug's weights are wrong by more than 1.
+
+Accumulating on purpose is a real technique, used for gradient accumulation over micro-batches (\cref{iq:iv3:debug-ml-code:11}). There, the clearing happens once per optimiser step, not once per backward pass. So the question to ask of any loop is how many backward calls happen between two clears, and whether that number is intended.
+
+\texttt{zero\_grad(set\_to\_none=True)}, the default in recent PyTorch, frees the buffers, which costs nothing and saves memory.
+
+\iqfollow{Where else can a stale gradient come from?}{A second loss's backward into shared parameters, or a frozen module whose \texttt{.grad} was never cleared before unfreezing.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:9}
+\texttt{evaluate} switches the model to evaluation mode and nothing switches it back, because training mode is set only once, before the first epoch. From the second epoch on, the model trains in evaluation mode: dropout is off, and batch normalisation normalises with its running statistics and stops updating them. The fix calls \texttt{model.train()} at the top of every epoch (\cref{lst:iv3:dbg:fixevalmode}).
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_eval_mode.py}{1}{21}{Training mode restored at every epoch.}\label{lst:iv3:dbg:fixevalmode}
+
+The spy in the test is a module that records \texttt{self.training} on every forward pass that builds a graph, which picks out the training passes and skips the evaluation ones under \texttt{no\_grad}. Three epochs of two batches must give six \texttt{True}; the bug gives two \texttt{True} and four \texttt{False}.
+
+With dropout, the regularisation silently disappears after one epoch, so the model overfits more than its configuration says. With batch normalisation it is worse. The layers keep normalising with statistics frozen after the first epoch while the features drift, and the training loss and the validation loss start to disagree for no visible reason.
+
+Two designs avoid the bug. The evaluation function can save the mode and restore it on return, so that calling it never changes the caller's state. Or the training loop can set the mode it needs at the start of each phase, which is what the fix does, so that it does not depend on what any helper left behind.
+
+A model without dropout or normalisation is unaffected, which is why this bug often survives a first test on a small linear model.
+
+\iqwrong{Fixing it by removing \texttt{model.eval()} from \texttt{evaluate}. Evaluation must run in evaluation mode, or its numbers carry dropout noise and change the running statistics.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:10}
+\texttt{.detach()} cuts the prediction from the graph, so the error contributes no gradient at all. The only term that reaches the weights is the L2 penalty, which pulls them towards zero. Backward runs without an error because the penalty does need gradients. The fix in \cref{lst:iv3:dbg:fixdetached} keeps the graph and takes the float with \texttt{err.item()} at the end.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_detached.py}{3}{11}{A training step that detaches only the reported number.}\label{lst:iv3:dbg:fixdetached}
+
+After 200 steps the batch error is still $6.144$ with the bug and $0.000$ with the fix. The bug's error is not just stuck: as the penalty shrinks the weights, the predictions approach zero, and the error drifts towards that of a model that always predicts zero.
+
+Without the penalty, the same bug would raise an error, because \texttt{err.backward()} on a tensor that does not require gradients fails. Adding a regulariser is what made the bug silent. This is a general pattern: a loss made of several terms trains on whichever terms still have a graph, and reports the others.
+
+The test runs 200 steps on a linear problem and asserts that the error falls below $0.01$. A stricter test would check that the gradient of the error term is not zero on the first step. A check that every parameter receives a non-zero gradient after the first backward pass catches many bugs of this family at once.
+
+\texttt{detach()} belongs only on the reporting path: \texttt{.item()} for a float, or \texttt{.detach()} when the value is kept as a tensor for later aggregation without a host synchronisation.
+
+\iqfollow{How would you find this bug in a model with twenty loss terms?}{Backward each term alone on one batch and print the gradient norm it gives each parameter group; a term with a zero norm everywhere is disconnected.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:11}
+Each micro-batch's loss is already a mean over its rows, so summing $k$ of them gives $k$ times the mean over the large batch. Here $k = 4$, and the gradient is exactly $4.0$ times too large: the direction is right and the effective learning rate is four times the configured one. The fix divides each loss by $k$ before backward (\cref{lst:iv3:dbg:fixaccumulate}).
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_accumulate.py}{1}{7}{Gradient accumulation as the mean of the micro-batch means.}\label{lst:iv3:dbg:fixaccumulate}
+
+With plain SGD a four-times learning rate can diverge where the configured rate was stable. It also makes the results depend on $k$, which is a memory setting, not a training choice. Halving the micro-batch size to fit on a smaller device would double the step and change the run.
+
+With Adam the effect is smaller: each update is normalised by the square root of a running second-moment estimate, which makes it nearly invariant to a constant scale of the gradient. But gradient clipping is not: a clipping threshold tuned for the true gradient now fires whenever the true norm exceeds a quarter of it. Weight decay applied by the optimiser keeps its own scale, so the ratio between the data term and the decay changes too.
+
+The test compares the accumulated gradients with the gradients of the 32 rows in a single batch, parameter by parameter, in float64. That is the definition of correct accumulation, so it is the right oracle.
+
+Dividing by $k$ is exact only when the micro-batches have equal sizes. With unequal sizes, or with token-level losses where sequences have different lengths, weight each loss by its number of rows or tokens and divide by the total once.
+
+\iqwrong{Calling the bug harmless because Adam is scale-invariant. Clipping thresholds, loss scaling and comparisons across runs all see the factor.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:12}
+The targets are the inputs themselves, not the inputs shifted by one position: all 24 targets of the three windows equal their inputs. Under causal attention each position sees its own token, so the model learns to copy its input, which drives the loss to zero and teaches nothing about the next token. The fix in \cref{lst:iv3:dbg:fixlmpairs} takes the targets one position ahead.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_lm_pairs.py}{1}{8}{Inputs and next-token targets, one position apart.}\label{lst:iv3:dbg:fixlmpairs}
+
+Copying is the easiest function a transformer can learn: the residual stream already carries the input token to the output layer. So the training loss falls faster than any real run would, which is itself the warning sign. A loss near zero on next-token prediction of natural text means a leak.
+
+At generation time the model predicts that the next token equals the current one, so it repeats the prompt's last token forever, or produces whatever its weights do when the copy is not useful.
+
+The test builds a stream of 100 token ids and three windows, at starts 0, 5 and 50, and asserts that row $r$ of the targets equals the stream from start $+ 1$ to start $+ T + 1$. The bug's targets equal its inputs everywhere.
+
+Two related checks belong in the same test file. Each start must satisfy start $+ T + 1 \le$ the stream's length, or the last window is short. And when the stream is built from documents joined with separators, a window may cross a boundary, which is usually acceptable but should be a decision rather than an accident.
+
+\iqfollow{Why does a masked-token encoder not have this bug?}{Its input at a target position is replaced by a mask token, so it cannot copy; forgetting that replacement is the encoder's version of the same bug.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:13}
+The features and the labels are shuffled with two independent permutations, so the pairing between a row and its label is destroyed: here none of the ten rows keeps its own label. A model can then learn only the label distribution, not any relation between inputs and labels. The fix applies one permutation to both arrays (\cref{lst:iv3:dbg:fixshuffle}).
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_shuffle.py}{3}{6}{One permutation for the features and the labels.}\label{lst:iv3:dbg:fixshuffle}
+
+A model trained on the shuffled rows sees labels that are independent of the inputs. Its best strategy is to predict the most frequent label, or the mean, whatever the input. It can also memorise the random pairs if it is large enough, so the training loss may fall while held-out accuracy stays at the level of the majority class.
+
+The test builds a toy dataset where the label is a known function of the first feature, $y = 10 x_0$. After shuffling it asserts that the relation still holds row by row, and that the order changed, so a function that returns its input unchanged would also fail.
+
+The same bug hides in augmentation code that transforms inputs and targets separately, in samplers that shuffle two lists, and in data frames joined after a sort. A single index array, applied everywhere, is the safe pattern; storing features and labels in one structure is safer still.
+
+\iqwrong{Seeding both permutations with the same seed. It works with one generator reset between the calls, and breaks as soon as someone draws a number in between.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:14}
+\texttt{torch.log(torch.softmax(logits))} computes the probability first, and $e^{-200}$ underflows to zero in float32, so the log is $-\infty$ and the loss is infinite. \texttt{torch.log\_softmax} computes $z - \operatorname{logsumexp}(z)$ directly and never takes the log of zero; \cref{lst:iv3:dbg:fixlogsoftmax} uses it.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_log_softmax.py}{1}{7}{Negative log-likelihood from \texttt{log\_softmax}.}\label{lst:iv3:dbg:fixlogsoftmax}
+
+The right value is $100.157$: the first row's loss is $\operatorname{logsumexp}(0, 200) - 0 = 200$, the second row's is $\log(e + e^2) - 2 = 0.313$, and the mean of the two is $100.157$. A logit gap of 200 is unusual, but gaps of 100 appear in confident models and with low temperatures, and float32 underflows to zero below about $e^{-103.3}$, its smallest subnormal; normal numbers stop at $e^{-87.3}$.
+
+The test asserts a finite value equal to \texttt{F.cross\_entropy} on the same two rows. \texttt{F.cross\_entropy} fuses the two steps for that reason and is the function to call in practice; this listing is the fix that keeps the code's shape.
+
+The infinite loss is the visible case. The more common damage is a gradient: differentiating $\log p$ in $p$ gives $1/p$, which is infinite once $p$ underflows to 0 (and huge just before), so the gradient through the softmax becomes $\infty \cdot 0$, NaN, while the fused form's gradient is $\text{softmax}(z) - \text{onehot}$, which is bounded by 1 in every entry.
+
+The same rule applies to sigmoids. Use \texttt{F.binary\_cross\_entropy\_with\_logits} on logits, never \texttt{log(sigmoid(x))} or a binary cross-entropy on probabilities.
+
+\iqwrong{Clamping the probabilities to $10^{-8}$ before the log. It removes the infinity and leaves a row loss of $18.4$ instead of 200, with a zero gradient for that row.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:15}
+Subtracting two \texttt{uint8} arrays wraps around modulo 256: $10 - 20$ is 246, not $-10$, and the absolute value of an unsigned number changes nothing. The mean of 246 and 100 is 173. \Cref{lst:iv3:dbg:fixuint8} casts to a signed type wide enough for the difference before subtracting.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_uint8.py}{1}{6}{Frame difference computed in a signed type.}\label{lst:iv3:dbg:fixuint8}
+
+The second pixel, from 200 to 100, gives the right difference because it does not go below zero, which is why the bug passes any test where the second frame is darker everywhere. NumPy does not warn about wrap-around in array arithmetic, so nothing in the output marks the error.
+
+\texttt{int16} holds every difference of two bytes, from $-255$ to 255. Casting to float also works, and is the usual choice when the next step divides by 255 or feeds a network.
+
+The test uses exactly these two pixels and asserts 55. It needs at least one pixel that gets brighter and one that gets darker, so both signs of the difference occur; a test where every pixel gets darker passes on the bug.
+
+Images arrive as \texttt{uint8} from almost every decoder, and the same trap catches augmentation code that adds noise or brightness to the raw arrays. The habit that prevents all of them is converting to float32 at the entry of the pipeline and back to \texttt{uint8} only for display or storage.
+
+\iqfollow{And in PyTorch?}{\texttt{torch.uint8} also wraps silently in subtraction; the same cast applies.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:16}
+\texttt{reshape} reads the memory in its current order, $(B, h, T, d)$, so reshaping to $(B, T, h d)$ groups each head's consecutive tokens into one row instead of gathering the $h$ heads of one token. Every shape is right, and every row holds the wrong numbers. The fix in \cref{lst:iv3:dbg:fixmergeheads} transposes to $(B, T, h, d)$ first, then reshapes.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_merge_heads.py}{3}{6}{Merging heads after bringing the time axis next to the batch.}\label{lst:iv3:dbg:fixmergeheads}
+
+With $h = 3$, $T = 5$ and $d = 4$, the first output row should hold token 0's vectors from heads 0, 1 and 2. With the bug it holds head 0's vectors for tokens 0, 1 and 2. The difference from the correct concatenation reaches $3.79$ on random inputs.
+
+The test computes attention once per head with \texttt{F.scaled\_dot\_product\_attention}, concatenates the heads along the feature axis for each token, and compares. It is an independent route: it never reshapes the stacked heads.
+
+\texttt{transpose} returns a view with different strides, and \texttt{reshape} then makes a contiguous copy in the new order. \texttt{view} would raise an error on the non-contiguous tensor, which is one reason some code prefers \texttt{view}: the error forces the author to think about the memory order. Here \texttt{reshape} silently does the wrong thing when the transpose is missing.
+
+The split is the mirror image of the merge, and both must agree. The split views $(B, T, D)$ as $(B, T, h, d)$ and then transposes. A unit test that splits and merges a random tensor must return it unchanged, which catches an error in either direction.
+
+\iqwrong{Reshaping to $(B, T, h, d)$ directly from $(B, h, T, d)$. That has the right shape and the same bug.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:17}
+\texttt{targets.t()} transposes $(B, T)$ to $(T, B)$, so after flattening the target of row $b$, position $t$ sits where the target of row $t$, position $b$ should be. With $B = T = 3$ nothing complains, and the loss is $2.661$ instead of $2.431$. When $B \ne T$ it still runs: \texttt{reshape(-1)} of a $(T, B)$ tensor also has $BT$ elements. \Cref{lst:iv3:dbg:fixlmloss} flattens the targets in the same order as the logits.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_lm_loss.py}{1}{7}{Next-token loss with logits and targets flattened alike.}\label{lst:iv3:dbg:fixlmloss}
+
+So the bug never raises an error, for any shapes. The pairing of each logit with its target is wrong except on the diagonal $b = t$. The model learns to predict tokens from other sequences, and the loss stays high.
+
+The test computes the loss sequence by sequence, one cross-entropy call per row $b$ of the logits and targets, averages the three, and compares. That route never flattens anything, so it does not share the bug's mistake.
+
+The transpose usually enters for a reason that was once right: code written for a time-major layout $(T, B)$, as some recurrent networks used, then moved to a batch-major model. The fix is to pick one layout and assert it at the loss: \texttt{assert targets.shape == logits.shape[:2]}. A cheaper protection is to flatten both tensors with the same expression, so that they cannot be flattened differently.
+
+A test where $B \ne T$ would not have caught this, which is unusual for a shape bug. Only a test of the values does.
+
+\iqfollow{Would the bug lower or raise the loss of a trained model?}{Raise it: the logits predict their own sequence's next token, and most of the targets now come from other sequences.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:18}
+\texttt{torch.cat} along dimension 0 stacks the three user rows and then the three item rows into a $(6, 2)$ tensor. Reshaping it to $(3, 4)$ then pairs user 0 with user 1, user 2 with item 0, and item 1 with item 2. Item 0 went to row 1, next to user 2. \Cref{lst:iv3:dbg:fixpairfeatures} concatenates along dimension 1, so row $b$ holds pair $b$.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_pair_features.py}{1}{6}{Pair features concatenated along the feature axis.}\label{lst:iv3:dbg:fixpairfeatures}
+
+With users $(0, 1)$, $(2, 3)$, $(4, 5)$ and items from 100, the first row should be $(0, 1, 100, 101)$; the bug gives $(0, 1, 2, 3)$. A recommender trained on these rows sees features unrelated to the label of the pair, except by chance, and learns little.
+
+The test builds the expected row for each pair with \texttt{torch.cat([u[b], i[b]])} and compares row by row. Values that identify their origin, small numbers for users and numbers from 100 for items, make a wrong pairing obvious in a failure message as well as in the assertion.
+
+A shape check would pass: the output is $(B, 2D)$ either way. The reshape is the warning sign in review. A reshape that changes which axis an element belongs to, here moving item rows into user rows, is almost always a bug. A reshape should split or merge adjacent axes only.
+
+In a real model the same bug shows up as a model that does no better than a popularity baseline. Concatenating along the batch axis is legitimate when building a batch of positives and negatives, which is where this line was probably copied from.
+
+\iqwrong{Fixing the reshape to \texttt{(2, B, D)} and permuting. It works, but the one-line \texttt{cat} along dimension 1 says what is meant.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:19}
+Without \texttt{keepdim}, \texttt{x.max(dim=1).values} has shape $(B,)$, which broadcasts as a row, $(1, B)$, against $(B, C)$. So column $j$ is shifted by row $j$'s maximum, not each row by its own. It runs only because $B = C = 4$; a $3 \times 5$ batch would raise a shape error. \Cref{lst:iv3:dbg:fixstablesoftmax} keeps the dimension.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_stable_softmax.py}{3}{6}{A stable softmax shifted by each row's maximum.}\label{lst:iv3:dbg:fixstablesoftmax}
+
+Shifting a row by a constant leaves its softmax unchanged; shifting each column by a different constant does not, so the output is wrong, by up to $0.98$ here. It is also not stable: a row whose maximum is large can be shifted by a much smaller value, and overflow in exactly the case the shift was meant to prevent.
+
+The test uses a square batch on purpose, $4 \times 4$, the one shape on which the bug runs, and compares with \texttt{torch.softmax}. A test on a non-square batch would also catch it, as an error. A test suite benefits from both: a non-square case catches the bug loudly, and a square case catches it when the code is called with square inputs in production, such as attention scores of a sequence against itself.
+
+That last case is the dangerous one. Attention scores are $(T, T)$, square for self-attention, so a hand-written stable softmax over attention rows with this bug runs on every batch and never raises.
+
+The keep-the-dimension rule from \cref{iq:iv3:debug-ml-code:2} applies to every reduction whose result is broadcast back.
+
+\iqfollow{Why is shifting by any constant per row exact?}{Because $e^{z - c} / \sum e^{z - c} = e^{z} / \sum e^{z}$: the factor $e^{-c}$ cancels.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:20}
+The norm is taken along axis 0, so each feature column is scaled to unit length, not each row. The diagonal of a cosine-similarity matrix must be 1 for every non-zero vector; here it holds $0.08$, $1.42$, $0.73$, $0.49$ and $0.28$. \Cref{lst:iv3:dbg:fixcosine} normalises each row with \texttt{axis=1, keepdims=True}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_cosine.py}{1}{7}{Cosine similarities between rows of unit length.}\label{lst:iv3:dbg:fixcosine}
+
+The bug's output is not a similarity at all. Each entry is the dot product of two rows after a per-feature rescaling, so its values depend on the other vectors in the batch, and the diagonal measures each vector's length in the rescaled space.
+
+The test computes every entry from the definition, $a \cdot b / (\lVert a\rVert \lVert b\rVert)$, with a double loop in Python, and compares. Asserting that the diagonal is 1 and that every value lies in $[-1, 1]$ is a quick check that catches the bug on its own. The bug's diagonal contains $1.42$, above 1.
+
+\texttt{axis=0} works with no error here because \texttt{np.linalg.norm(A, axis=0)} has shape $(3,)$, which broadcasts along the last axis of a $(5, 3)$ array. With \texttt{keepdims=True} on the wrong axis, the shapes would still broadcast. So only a test of the values catches it, not a test of the shapes.
+
+A zero row makes the fixed version divide by zero. A retrieval system should add a small $\epsilon$ to the norm, or exclude zero vectors, and the test should include one zero row to pin down which choice the code makes.
+
+\iqwrong{Keeping \texttt{axis=0} and adding \texttt{keepdims=True}. It still broadcasts, and it still divides each column by its norm over the batch instead of each row by its own norm.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:21}
+The mask is applied after the softmax, so the future positions are set to zero but the remaining weights are not renormalised: each row sums to the share it had kept on the past and present, $0.22$ for the first token. The last row is right because nothing is in its future, so nothing is removed. \Cref{lst:iv3:dbg:fixmaskafter} masks the scores with $-\infty$ before the softmax.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_mask_after.py}{1}{12}{Causal attention masked before the softmax.}\label{lst:iv3:dbg:fixmaskafter}
+
+Passing the identity matrix as the values is the trick that makes the weights visible: the output is then the weight matrix itself. The rows sum to $0.22$, $0.37$, $0.59$, $0.53$, $0.91$ and $1.00$, rising towards the end because later tokens have less future to lose.
+
+The outputs are therefore shrunk towards zero, early tokens most. The model can partly compensate during training, but the information still leaks: the softmax's normaliser was computed with the future scores, so a token's output depends on tokens it should not see. Changing a future token changes every earlier row's weights. That is a leak, not just a scaling error.
+
+The test compares with PyTorch's causal attention, which catches both the scale and the leak. A dedicated leak test is stronger and cheap: change the last token's key and check that every earlier output is unchanged.
+
+Renormalising after the zeroing would remove the scaling error and the leak, since $p_j / \sum_{k \le i} p_k$ equals the softmax over the visible scores. It is mathematically the same as masking first, but it exponentiates scores that are thrown away and can overflow on them, so masking the scores is the standard form.
+
+\iqfollow{How would you test for the leak alone?}{Perturb a token at position $j$ and assert that the outputs at every position before $j$ are bit-identical.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:22}
+Adding a boolean tensor to float scores casts it to 0 and 1, so the allowed positions get $+1$ and the future gets 0: nothing is hidden, and the first token puts $0.57$ of its weight on the five tokens after it. A boolean mask must select, with \texttt{masked\_fill(\textasciitilde allowed, -inf)}, as in \cref{lst:iv3:dbg:fixboolmask}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_bool_mask.py}{1}{12}{A boolean mask used to select, not added.}\label{lst:iv3:dbg:fixboolmask}
+
+Adding $+1$ to every allowed score multiplies their weights by $e$ relative to the future, so the past is somewhat favoured; it is a tilt, not a mask. A model trained this way sees the future at training time and cannot at generation time, where the future does not exist yet. Its training loss looks excellent and its samples are poor, the classic signature of a leak.
+
+The convention of a mask is the real source of the bug. In this code, \texttt{allowed} is \texttt{True} where attention is permitted. \texttt{masked\_fill} fills where its mask is \texttt{True}, so it needs the negation. PyTorch's \texttt{F.scaled\_dot\_product\_attention} reads a boolean \texttt{attn\_mask} as \texttt{True} where attention is permitted, the same as \texttt{allowed}, while \texttt{nn.MultiheadAttention} reads a boolean mask as \texttt{True} where it is forbidden. Additive float masks, with 0 and $-\infty$, are a third convention. Every mask in a codebase should say which one it is, in its name: \texttt{allowed}, \texttt{hidden}, or \texttt{bias}.
+
+The test compares with PyTorch's causal attention. The identity-values trick from \cref{iq:iv3:debug-ml-code:21} gives the weights, and the sum of row 0's weights above the diagonal must be zero.
+
+\iqwrong{Adding \texttt{(~allowed) * -1e9}. That works with float scores, but it is a third convention to remember; selecting is clearer.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:23}
+The residual connection around attention is missing: the line replaces \texttt{x} by the attention output instead of adding it. The token's own representation is lost after the first sub-layer, and only the feed-forward path keeps a residual. \Cref{lst:iv3:dbg:fixresidual} adds the attention output back to \texttt{x}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_residual.py}{1}{5}{A pre-norm block with both residual paths.}\label{lst:iv3:dbg:fixresidual}
+
+On random inputs the hand-written block differs from the lab's by up to $2.65$. The test compares it with \texttt{block(x)} for both blocks of a small lab GPT, in float64, so the oracle is the real model, not a second hand-written copy.
+
+What a deep stack loses is the identity path. With residuals, the output of $L$ blocks is the input plus a sum of $L$ corrections, and the gradient reaches the first layers through the sum without passing through every sub-layer. Without the residual around attention, the signal and the gradient must pass through every attention layer in turn. Each one mixes tokens and multiplies by projections, so the token's identity and the gradient fade with depth. A deep model then trains slowly or not at all; a two-layer model may still train, which is why small tests miss it unless they compare values.
+
+The test of values against the reference block is the fast way to catch it. A second check helps in a code review: in a pre-norm block, the variable \texttt{x} should appear on the right of every assignment, as \texttt{x = x + f(norm(x))}.
+
+\iqfollow{What would a missing residual around the feed-forward path change?}{The same loss of the identity, after the second sub-layer instead of the first.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:24}
+The export normalises the residual stream after each addition, which is a post-norm block, and feeds the un-normalised stream into the sub-layers. The lab's block is pre-norm: it normalises the input of each branch and leaves the stream itself un-normalised. The fix in \cref{lst:iv3:dbg:fixnormplace} restores \texttt{x + f(norm(x))}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_norm_place.py}{1}{4}{The pre-norm block restored for export.}\label{lst:iv3:dbg:fixnormplace}
+
+The symptom follows from where the normalisation sits. The export's last operation is a layer normalisation with unit gain, so every token's output has a standard deviation near 1 across its features: $1.02$ here. The original adds small branch outputs to the stream and leaves its scale alone, so on inputs with a spread of $2.89$ its outputs keep a spread of $2.89$. A model exported this way gives different outputs from the first block on, and its logits are meaningless.
+
+Pre-norm and post-norm are both real architectures. Post-norm came first; pre-norm is the common choice in large language models today because it trains stably at depth without a delicate warm-up. The weights of one do not work in the other, so an export or a port must keep the placement exactly.
+
+The test compares the exported function with the lab block, on inputs of three times unit spread so the stream's scale is visible. Comparing the output's statistics, as in the stem, is a quick first check; comparing values with the original model is the real test.
+
+The pair of residual bugs, this one and \cref{iq:iv3:debug-ml-code:23}, are why every hand-written port of a model should start with a test of equality against the original, one block at a time.
+
+\iqwrong{Arguing that the outputs are close enough after training. The two forms compute different functions; nothing makes the trained weights of one fit the other.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:25}
+The probe skips the final layer normalisation, \texttt{model.norm}, between the last block and the output head. The head was trained on normalised vectors, so its logits from the raw stream are off: by up to $0.40$ even on a tiny untrained model. \Cref{lst:iv3:dbg:fixfinalnorm} applies the norm before the head.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_final_norm.py}{1}{9}{The forward pass with the final normalisation.}\label{lst:iv3:dbg:fixfinalnorm}
+
+In a trained model the gap is usually far larger. The residual stream grows in scale through the layers, and the final norm both rescales it and applies a learned gain per feature. Without it, logits are dominated by a few large features of the stream.
+
+The test compares the probe with \texttt{model(ids)}. That comparison is the first thing to write for any re-implementation of a forward pass, before using it for analysis. A probe that does not reproduce the model's own outputs to round-off measures something other than the model.
+
+The same choice matters in interpretability tools that read intermediate layers through the output head, such as a logit lens. Applying the final norm to the intermediate stream before the head is the usual convention, because the head expects normalised inputs. Skipping it produces confident but wrong readings.
+
+Reading the model's own forward method, rather than writing the probe from memory, avoids this class of bug. For the lab GPT that method is short: token and position embeddings, the blocks, \texttt{norm}, \texttt{head}. Weight tying, an embedding scale or a final soft-capping of the logits in other architectures are further steps a probe must copy.
+
+\iqfollow{How would you check a probe on a model whose forward method you cannot read?}{Compare its output with the model's at the last layer first, then trust it at intermediate layers.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:26}
+\texttt{dim=-2} normalises the scores $(B, T_q, T_k)$ over the queries, so each key's column sums to one, not each query's row. A query's output is then not a weighted average of the values: its weights sum to anything, here $1.05$, $1.07$, $0.95$, $1.17$ and $0.75$. \Cref{lst:iv3:dbg:fixqueryaxis} normalises over the last axis, the keys.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_query_axis.py}{1}{9}{Each query's weights normalised over the keys.}\label{lst:iv3:dbg:fixqueryaxis}
+
+Attention means each query distributes a total weight of one over the keys. With the bug, each key distributes a total weight of one over the queries instead. A key that no query cares about still hands out its full weight, and a query's output scales with how many keys happen to prefer it.
+
+The identity-values trick shows the weights directly. The test compares with PyTorch's fused attention on three queries against five keys. Making $T_q \ne T_k$ matters for a different reason here: the shapes still work with the bug, because the softmax axis does not change the shape, so only the values catch it.
+
+With causal masking the bug is more confusing, because masked columns have different numbers of visible entries. The rows near the start then sum to small values and the late rows to large ones, since the last row always holds the whole weight of the last key, which can look like a scaling problem.
+
+The safe habit is to write the score tensor's shape in a comment, $(B, T_q, T_k)$, at the line where it is computed, and to always normalise the axis named for the keys. Using \texttt{dim=-1} with a shape comment is easier to review than a positional axis computed from the rank.
+
+\iqwrong{Fixing it by transposing the scores before the softmax. That gives $(B, T_k, T_q)$ and requires a matching transpose before the product with the values; one axis change is simpler.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:27}
+\texttt{sched.step()} sits inside the batch loop, so the learning rate is multiplied by $\gamma = 0.5$ after every batch instead of every epoch. With two batches per epoch, each epoch divides the rate by 4: $0.1$, $0.025$, $0.00625$, $0.00156$. \Cref{lst:iv3:dbg:fixschedrate} steps the scheduler once per epoch, after the batches.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_sched_rate.py}{1}{17}{A per-epoch schedule stepped once per epoch.}\label{lst:iv3:dbg:fixschedrate}
+
+With a real dataset of, say, 1,000 batches per epoch, the rate after one epoch would be $0.1 \times 0.5^{1000}$, about $10^{-302}$: zero for every practical purpose (float64 underflows to 0 only after about 1,075 halvings). Training would then stop after the first few dozen batches, and the loss curve would show a fast start and a flat line, which looks like convergence.
+
+The function returns the rate used in each epoch, which makes the test direct: it asserts the four rates $0.1$, $0.05$, $0.025$ and $0.0125$. Logging the learning rate along with the loss is the habit that catches this bug in a real run, because a flat loss with a vanishing learning rate is a scheduling bug, not convergence.
+
+Schedulers have no single unit. Some are defined per epoch, like this exponential decay; others, such as warm-up and cosine schedules in language-model training, are defined per optimiser step. The scheduler does not know which loop it is in, so the code must match the unit used when the schedule was designed. A comment naming the unit next to \texttt{sched.step()} documents the choice.
+
+With gradient accumulation there is a third unit, the optimiser step, distinct from the batch; a per-step schedule stepped per micro-batch decays $k$ times too fast.
+
+\iqfollow{What does PyTorch warn about scheduler order?}{It warns when \texttt{sched.step()} is called before \texttt{opt.step()}, which skips the first value of the schedule.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:28}
+The optimiser is built before the head is replaced, so it holds the old head's parameters. The new head's weights are in the model but not in the optimiser, and they are never updated: their largest change is exactly 0. The body trains because its parameters are in both. \Cref{lst:iv3:dbg:fixnewhead} builds the optimiser after the swap.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_new_head.py}{1}{12}{Fine-tuning with the optimiser built after the head is replaced.}\label{lst:iv3:dbg:fixnewhead}
+
+The old head still receives updates from the optimiser, but it no longer takes part in the forward pass, so its gradients are \texttt{None} and those updates do nothing. The body adapts to a random, frozen classifier. Training still lowers the loss a little, which is what makes the bug easy to miss: the model learns features that suit a fixed random projection.
+
+The test re-creates the head's initial weights with the same seed, fine-tunes for three steps, and asserts that the head's weights have moved. A broader check, worth adding to any fine-tuning script, asserts that every parameter with \texttt{requires\_grad} appears in exactly one of the optimiser's parameter groups.
+
+The same bug appears with layers added for a new task after the optimiser exists, with a module re-created to change its size, and with parameter groups built from a list of names that misses a renamed module.
+
+The general rule: build the optimiser last, after every change to the model's structure, and rebuild it after any later change. Its state, moments for Adam, is keyed by the parameter objects themselves.
+
+\iqfollow{How would you find which parameters are missing from an optimiser?}{Compare \texttt{\{id(p) for p in model.parameters()\}} with the ids in \texttt{opt.param\_groups}; the difference is the list.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:29}
+\texttt{total += loss} adds the loss tensor, so the running total is a tensor whose graph links every batch's loss: one addition node per batch, each holding its loss and that loss's own graph node. Backward has already freed the saved activations, so here the growth is small, but the same pattern in a loop without backward, such as validation outside \texttt{no\_grad}, keeps every batch's activations. \Cref{lst:iv3:dbg:fixrunningloss} adds \texttt{loss.item()}, a float.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_running_loss.py}{1}{10}{An epoch whose running loss is a float.}\label{lst:iv3:dbg:fixrunningloss}
+
+The returned value, a tensor with a \texttt{grad\_fn}, is the symptom the test checks: the function must return a float. It is also what makes the bug spread. Code that stores the epoch's loss in a list for plotting keeps the whole chain of every epoch alive. Comparing it with a best value later can trigger a device synchronisation at an unexpected place.
+
+On an accelerator, \texttt{.item()} forces the host to wait for the device, once per batch. That cost is usually small next to a training step. Where it matters, accumulate \texttt{loss.detach()} on the device, which keeps no graph, and call \texttt{.item()} once at the end of the epoch.
+
+Memory growth during an epoch, which resets at the start of the next, points to this family of bugs: something holds a reference to tensors created during the epoch. Checking the type and \texttt{requires\_grad} of every value the loop returns or stores is a short test that catches all of them.
+
+\texttt{torch.no\_grad()} around validation and \texttt{.item()} or \texttt{.detach()} on every logged value are the two rules that prevent it.
+
+\iqwrong{Wrapping the whole training loop in \texttt{no\_grad} to stop the growth. Then backward has no graph and nothing trains.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:30}
+The clip runs before \texttt{backward()}, right after the gradients were cleared, so it clips nothing, and the step uses the full gradient. With a learning rate of 1, the weights move by the gradient's norm, $413.4$, instead of at most 1. \Cref{lst:iv3:dbg:fixclip} clips after backward and before the step.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_clip.py}{1}{9}{Gradient clipping between backward and the step.}\label{lst:iv3:dbg:fixclip}
+
+The order of a training step matters at every line: clear, forward, backward, then any operation on the gradients (unscaling, clipping, logging the norm), then the step. Clipping before backward acts on the cleared buffers, and \texttt{clip\_grad\_norm\_} returns the norm it measured, which here is zero. Logging that returned value is a cheap way to notice the bug in a real run: a gradient norm of exactly zero every step cannot be right.
+
+The test uses plain SGD with a learning rate of 1, for which the step equals the gradient. It then asserts that the parameters moved by at most \texttt{max\_norm}. The bug's step of $413.4$ fails by more than two orders of magnitude.
+
+With mixed precision and a gradient scaler, a third step joins the sequence: the gradients must be unscaled before clipping, or the threshold applies to the scaled gradients, which are thousands of times larger. With gradient accumulation, the clip belongs once per optimiser step, after the last micro-batch's backward.
+
+Clipping protects against rare spikes. Without it, one bad batch can move the weights far enough to cause a loss spike that takes many steps to recover from, or a divergence.
+
+\iqfollow{What does \texttt{clip\_grad\_norm\_} clip: each parameter or all together?}{All together: it computes one norm over every gradient and scales them all by the same factor.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:31}
+\texttt{LambdaLR} evaluates the lambda at step 0 when it is created, and $0 / 4$ is 0, so the first step uses a learning rate of 0 and changes nothing. The rates come out one step late: $0$, $0.25$, $0.5$, $0.75$, $1$, $1$. The first rate should be $1/4$; \cref{lst:iv3:dbg:fixwarmup} uses $(s + 1)/w$.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_warmup.py}{1}{7}{A linear warm-up whose first step is not wasted.}\label{lst:iv3:dbg:fixwarmup}
+
+One wasted step out of thousands is cheap, but the step is not neutral with every optimiser. With Adam, the first gradient still updates the first and second moment estimates, so the second step's update is computed from moments that include a gradient the weights never acted on. Code that logs \emph{steps} and \emph{updates} separately will also disagree by one, which confuses any comparison with another run.
+
+The test builds the schedule with a base rate of 1 and four warm-up steps, then records the rate before each of six steps in the order the loop runs them: read, \texttt{opt.step()}, \texttt{sched.step()}. It asserts $0.25$, $0.5$, $0.75$, 1, 1, 1.
+
+The off-by-one is a convention question, and both conventions appear in practice: some warm-ups count from 1, some from 0 with a non-zero floor. The right answer is the one the configuration's author meant, so the test should state it: \emph{the first step uses lr times $1/w$}, or whatever the specification says. The bug is that the code and its docstring disagree; the docstring says a linear warm-up to the base rate over $w$ steps, which reaches it at step $w$, not $w + 1$.
+
+\iqwrong{Calling \texttt{sched.step()} once before training to skip the zero. It works, and PyTorch warns about it, because the order looks like the common bug of stepping the scheduler before the optimiser.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:32}
+The mean and the standard deviation are fitted on the training and test rows stacked together, so the test set's statistics shape the training features. The training columns end with means of $-0.43$, $-0.43$ and $-0.41$, not 0, because the test rows, centred near 5, pulled the mean up. \Cref{lst:iv3:dbg:fixscaler} fits on the training rows only and applies those statistics to both sets.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_scaler.py}{3}{6}{A scaler fitted on the training rows only.}\label{lst:iv3:dbg:fixscaler}
+
+This is a leak, even though no label crosses the split. In deployment, the statistics of future inputs are not known when the model is trained, so a model that has seen the test inputs' mean and spread is evaluated in conditions it will not have later. On a shifted test set, as here, the leak makes the shift partly disappear from the features, and the test score overstates how the model will do on the next shift.
+
+The test states the leak as a property. Multiplying the test rows by 100 must not change the training features, and the training features must have mean zero. The fix satisfies both; the bug fails both.
+
+In scikit-learn the same rule is enforced by fitting a \texttt{Pipeline} inside each cross-validation fold, which refits the scaler on each fold's training part. Any statistic computed from data belongs to the fit: means, vocabularies, category lists (\cref{iq:iv3:debug-ml-code:35}), target encodings (\cref{iq:iv3:debug-ml-code:48}), imputation values, feature selection.
+
+The size of the damage depends on how different the sets are; with identically distributed sets the effect is small. That is why the bug survives tests on random splits and shows up on time-based ones.
+
+\iqfollow{Is it ever right to fit on all the data?}{For transductive settings, where the unlabelled test inputs are available at training time by design, and the evaluation says so.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:33}
+Duplicates are removed within each side after the split, not before it, so a text that appears several times can land on both sides: all 30 distinct test texts also appear in training. \Cref{lst:iv3:dbg:fixdedupsplit} deduplicates first, then shuffles and splits the unique texts, so each text lands on one side only.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_dedup_split.py}{3}{8}{Deduplication before the split.}\label{lst:iv3:dbg:fixdedupsplit}
+
+The bug's output looks clean: neither side has a duplicate inside it, which is what a quick check of each side would test. The leak is between the sides, and with 200 texts drawn from 60 distinct ones, repeated texts are common, so the overlap is total here. A model evaluated on that test set is being asked about texts it was trained on, and the score measures memorisation.
+
+The test asserts the property that matters: the two sides share no text, and together they contain every distinct text.
+
+Exact duplicates are the easy case. Real corpora contain near-duplicates: the same article with a different header, a template with different names, code files that differ in whitespace. Normalising before comparing (case, whitespace, punctuation) catches some. Hashing shingles with MinHash and grouping texts whose estimated overlap passes a threshold catches more. Either way, the groups must be formed before the split, and each group assigned to one side, which is the same rule as for users in \cref{iq:iv3:debug-ml-code:49}.
+
+For evaluation sets of language models, the same check runs against the pretraining corpus: an evaluation text found in training data is a contamination, the same bug at a larger scale.
+
+\iqwrong{Deduplicating only the test set against itself. The leak is between the sides.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:34}
+The batch is padded on the left, so in every sequence shorter than the longest, position 0 holds a padding token and \texttt{[CLS]} has moved to the right. The classifier then reads the padding position's output for short sequences. \Cref{lst:iv3:dbg:fixclspad} pads on the right, which keeps \texttt{[CLS]} at position 0 in every row.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_cls_pad.py}{1}{9}{Right padding for an encoder that reads position 0.}\label{lst:iv3:dbg:fixclspad}
+
+In the stem's batch, position 0 holds 101 and 0: the second sequence, of two tokens, starts with two pads. If the attention mask hides padding as keys, the padding position's output is still computed from the real tokens, so the classifier receives a plausible vector, just not the one it was trained on. Accuracy then depends on sequence length, which is a typical symptom: the model is good on the longest sequences in each batch and poor on the others.
+
+The test asserts that position 0 of every row is the \texttt{[CLS]} id, and that the mask counts the six real tokens.
+
+Left padding is right for a different model. A decoder that generates continues from the last position, so batched generation pads on the left to keep every row's last real token at the same index. Code copied between the two settings carries the wrong side with it.
+
+A more robust classifier reads the position of \texttt{[CLS]} explicitly, or pools over the real tokens with the mask. That removes the dependence on the padding side, at the cost of one gather or one masked mean.
+
+\iqfollow{And for a decoder used as a classifier, reading the last token?}{Then the position to read is the last real token of each row, found from the mask; with right padding it differs per row.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:35}
+Each split is encoded with its own mapping, fitted on its own names, so the same id means different classes on the two sides: \texttt{dog} is 1 in training and 0 in the test set, \texttt{emu} 2 and 1. A model's test predictions are compared with labels in a different code. \Cref{lst:iv3:dbg:fixlabelmap} fits one mapping on the training labels and applies it to both.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_label_map.py}{1}{9}{One label mapping, fitted on the training labels.}\label{lst:iv3:dbg:fixlabelmap}
+
+The bug is invisible whenever both splits contain every class, because sorting the same set of names gives the same mapping. It appears exactly when a class is missing from one split: rare classes, small test sets, or a time split where a class appears late. So the bug passes most tests and fails on the data where it matters.
+
+The test uses a test set without \texttt{cat}, which shifts the bug's mapping, and asserts the test ids $1, 2$.
+
+An unseen name in the test set raises a \texttt{KeyError} in the fixed code. That is a decision. The alternatives are to map unseen names to an \emph{unknown} class, or to drop those rows with a warning. Any of them is better than silently assigning them an id that means something else.
+
+The mapping is part of the model. It should be saved with the weights and loaded at inference, never recomputed from the data at hand, for the same reason the scaler in \cref{iq:iv3:debug-ml-code:32} is fitted once. The original version also used \texttt{names.index(x)} for each label, which costs $O(NC)$ for $N$ labels and $C$ classes; the dictionary is $O(N)$.
+
+\iqwrong{Sorting the union of the training and test names. That repairs this case and fits a statistic on the test set, the leak of \cref{iq:iv3:debug-ml-code:32}.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:36}
+The transform flips images at random whether or not \texttt{train} is set, so evaluation applies augmentation too, drawn from the same generator: two evaluations of the same 8 images differ in 3 of them. \Cref{lst:iv3:dbg:fixvalaug} returns the images unchanged when \texttt{train} is false.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_val_aug.py}{1}{11}{Augmentation applied in training only.}\label{lst:iv3:dbg:fixvalaug}
+
+The flag was passed and never read. Evaluation is then noisy, with a different score each time it runs, and it measures the model on a distribution that is not the test distribution. For horizontal flips on natural images the effect on accuracy is often small. For text in images, digits, or medical images with a side, a flip changes the meaning, and validation scores drop for no reason that the model can fix.
+
+The generator also matters. Because evaluation draws from the training generator, it shifts every later training draw, so adding an evaluation call changes the training run. A run that evaluates every 100 steps and one that evaluates every 200 then see different training batches.
+
+The test asserts two things. Evaluation returns the images unchanged, and training changes some of them, so a fix that disables augmentation everywhere also fails.
+
+Test-time augmentation, averaging predictions over several transformed copies, is a legitimate technique. It is deliberate, uses a fixed set of transforms or its own seeded generator, and averages the predictions rather than scoring one random draw. Code that wants it should have a separate function for it, so that it cannot be switched on by accident.
+
+\iqfollow{How would you catch the generator coupling in a test?}{Run training with and without an evaluation call in the middle and assert that the training batches after it are identical.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:37}
+The derivative of $\sqrt{s}$ is $1/(2\sqrt{s})$, infinite at $s = 0$. For a pair whose points coincide, the chain rule multiplies that infinity by the derivative of the squared distance, which is zero, and $0 \cdot \infty$ is NaN. Only the coincident pair has $s = 0$, so only its row gets NaN. \Cref{lst:iv3:dbg:fixdistgrad} uses the squared distance for the pulled pairs and clamps $s$ away from zero inside the root.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_dist_grad.py}{1}{8}{Contrastive loss with no square root at zero distance.}\label{lst:iv3:dbg:fixdistgrad}
+
+The pulled term is $d^2$, and $d^2 = s$ exactly, so computing it as \texttt{sqrt(s) ** 2} is both wasteful and the source of the NaN. The fix uses \texttt{sq} directly. The pushed term needs the distance itself, for $\max(0, m - d)^2$, so the root stays there, with \texttt{clamp\_min(1e-12)} to keep its derivative finite. A pushed pair at zero distance then gets a zero gradient, finite but useless, since the clamp passes nothing below its bound; elsewhere the pushed term's gradient is bounded by $2m$.
+
+Coincident points are common in practice. Embeddings start at zero in some initialisations, a collapsed model maps many inputs to one point, and duplicates in the data give identical inputs on both sides of a pair. One NaN gradient poisons every parameter at the next step, so the whole model becomes NaN after one batch.
+
+The test sets every embedding of the first side to zero. The first pair coincides, the second is at distance $0.5$, and the third, a pushed pair, at distance 2. It asserts that every gradient is finite. The bug gives NaN in exactly one row.
+
+The same trap hides in a hand-written norm: the gradient of \texttt{torch.sqrt((x ** 2).sum())} at $x = 0$ is NaN for the same reason, while \texttt{torch.linalg.norm} special-cases zero and returns 0. Normalisation layers guard it with an $\epsilon$ inside the root.
+
+\iqwrong{Adding $\epsilon$ outside the root, \texttt{sqrt(s) + 1e-12}. The derivative of the root at zero is still infinite.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:38}
+In float16, $e^{12} \approx 162{,}755$ is larger than the format's maximum, 65,504, so it becomes infinity. The sum is infinite too, and $\infty / \infty$ is NaN in the first entry; the other entries become $0$. The usual fix subtracts the row's maximum before the exponential, so every exponent is at most 0 and the sum is at least 1, as in \cref{lst:iv3:dbg:fixfp16softmax}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_fp16_softmax.py}{1}{7}{A float16 softmax shifted by the row maximum.}\label{lst:iv3:dbg:fixfp16softmax}
+
+The threshold is low: float16 overflows for any exponent above $\ln 65504 \approx 11.09$. Logits of 12 are ordinary in a trained classifier, and attention scores easily exceed it. $e^{11} \approx 59{,}874$ still fits, which is why the second entry is finite.
+
+After the shift, each exponential lies in $(0, 1]$ and the denominator in $[1, C]$, so neither can overflow. Small entries may underflow to zero, which is harmless for a probability.
+
+The test compares with \texttt{torch.softmax} computed in float32, within $10^{-3}$, which is about float16's precision for values near 1.
+
+In practice, mixed-precision code runs reductions like softmax and layer normalisation in float32 and casts the result. The shift is still needed in float32, because float32 overflows above $e^{88.7}$, but there the threshold is rarely reached. A softmax kept entirely in float16 also loses precision in the sum of many small terms; over a long attention row, accumulating in float32 matters as much as avoiding the overflow.
+
+The same reasoning explains why fused attention kernels keep a running maximum: they apply the shift block by block without ever forming the full row.
+
+\iqfollow{Why is $-\infty$ a safe mask value in this softmax but a whole row of it is not?}{One $-\infty$ gives $e^{-\infty} = 0$; a whole row gives a maximum of $-\infty$, and $-\infty - (-\infty)$ is NaN.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:39}
+\texttt{g *= 2} overwrites, in place, the output of \texttt{torch.sigmoid}, and sigmoid saves its output for backward, since $\sigma'(z) = \sigma(z)(1 - \sigma(z))$. Autograd's version counter sees that the saved tensor changed and refuses to compute a wrong gradient. \Cref{lst:iv3:dbg:fixinplace} builds a new tensor, \texttt{2 * torch.sigmoid(x @ w)}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_inplace.py}{1}{7}{A gate computed out of place.}\label{lst:iv3:dbg:fixinplace}
+
+The error is the good outcome. Every tensor carries a version counter, incremented by each in-place operation, and every saved tensor records the version it had when saved. A mismatch at backward time raises an error, so in-place changes of saved values cannot silently corrupt gradients. The message names the operation and the expected version, which identifies the line.
+
+Functions that save their input instead of their output, such as a multiplication, are hurt by in-place changes of the input. Sigmoid, tanh and exponential save the output. Knowing which one a function saves explains which in-place edit breaks it.
+
+The test uses \texttt{torch.autograd.gradcheck} in float64. It compares the analytic gradient with finite differences, which is the independent oracle for any custom computation of gradients. The bug fails it with the error; the fix passes.
+
+In-place operations save memory, which is why they appear in code that is tuned for memory. The rule is to apply them only to tensors that nothing has saved: a fresh buffer, or an activation after its last use. \texttt{nn.ReLU(inplace=True)} is safe in most models because ReLU's backward needs only the sign of its output, which the in-place write preserves.
+
+\iqwrong{Calling \texttt{g.clone()} after the in-place multiply. The saved tensor has already been changed; the clone must come before, or the operation must not be in place.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:40}
+A constant column has a standard deviation of 0, so standardising divides $0$ by $0$ and gives NaN in all 5 of its rows. A constant column carries no information and should become 0 everywhere. \Cref{lst:iv3:dbg:fixconstcol} divides by 1 where the standard deviation is 0.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_const_col.py}{1}{7}{Standardisation that leaves constant columns at zero.}\label{lst:iv3:dbg:fixconstcol}
+
+The NaN spreads at the next step: any linear model multiplies the column by a weight, and NaN times anything is NaN, so every prediction becomes NaN, and the training loss becomes NaN at the first batch. The error message, if any, points at the loss, far from the cause.
+
+Constant columns are common. A feature can be constant in a small training set or in one cross-validation fold, a sensor can be stuck, and one-hot columns of rare categories are often constant in a split. So the code has to handle the case, not assume it away.
+
+Dividing by 1 keeps the column at exactly 0 after centring, which a model ignores, and preserves the table's shape for code that indexes columns. scikit-learn's \texttt{StandardScaler} makes the same choice for zero-variance columns. Dropping the column is the alternative, and then the list of dropped columns must be saved with the model, so that inference drops the same ones.
+
+The test uses a table with one varying and one constant column, and asserts a finite output with the constant column at 0.
+
+A near-constant column, with a tiny but non-zero spread, is the subtler case. Dividing by a spread of $10^{-12}$ turns round-off into large values, so a threshold rather than an exact zero is often wiser.
+
+\iqfollow{Why does the test ignore NumPy's warnings?}{The bug emits a division warning; the test checks the output itself, so it passes or fails on values, not on warnings.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:41}
+The mask is built as \texttt{real[:, :, None]}, shape $(B, T, 1)$, which hides rows of the score matrix, the padded queries, instead of columns, the padded keys. The real tokens still attend to the padding, so their outputs change with the amount of padding, by up to $1.35$ here. \Cref{lst:iv3:dbg:fixpadmask} broadcasts the mask as $(B, 1, T)$, over the key axis.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_pad_mask.py}{1}{11}{Encoder attention that hides padded keys.}\label{lst:iv3:dbg:fixpadmask}
+
+The property that defines a correct padding mask is that padding changes nothing for the real tokens. The test states it directly. It attends a padded sequence of 3 real tokens out of 5, then the same 3 tokens alone, with no padding, and asserts that the real tokens' outputs agree. This is a metamorphic test: it needs no reference implementation, only the relation between two calls.
+
+Masking the padded queries, as the bug does, is not even useful. Their outputs are discarded later anyway, and filling a whole row with $-10^9$ makes that row's softmax uniform rather than undefined.
+
+The fill value matters too. With $-\infty$, a row whose every key is padding, as in an empty sequence, becomes NaN; $-10^9$ keeps it finite, at the cost of attending uniformly to padding in that degenerate case. Large finite values also need care in float16: \texttt{masked\_fill} with $-10^9$ raises an overflow error, and an additive $-10^9$ becomes $-\infty$; the minimum of the dtype is the safe choice there.
+
+The two broadcast shapes differ by one index, so a reviewer should read every mask against the score tensor's layout, $(B, T_q, T_k)$: a key mask must have a 1 in the query position.
+
+\iqfollow{How do you combine this mask with a causal one?}{Take the logical and of the allowed sets, the $(T, T)$ lower triangle and the $(B, 1, T)$ key mask, before filling the scores.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:42}
+The values are rotated as well as the queries and keys. Rotary embeddings work because the score $q_i \cdot k_j$ of rotated vectors depends only on $i - j$; rotating the values adds absolute positions to the outputs, so shifting every position by 10 changes them, by up to $1.37$. \Cref{lst:iv3:dbg:fixropevalues} rotates only $q$ and $k$.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_rope_values.py}{1}{16}{Rotary attention that rotates queries and keys only.}\label{lst:iv3:dbg:fixropevalues}
+
+A rotation by angle $\theta i$ applied to $q_i$ and by $\theta j$ to $k_j$ gives $R_{\theta i} q \cdot R_{\theta j} k = q \cdot R_{\theta (j - i)} k$, because rotations are orthogonal and compose by adding angles. The positions enter through the scores only, as distances. The values are what attention averages, and nothing in the method rotates them.
+
+The test is the invariance itself, a metamorphic relation: attend with positions $0, \dots, 5$, then with $10, \dots, 15$, and require the same output to round-off, in float64. It does not need a reference implementation, and it catches any bug that breaks the relative-position property, such as rotating the values, using different frequencies for $q$ and $k$, or rotating $q$ and $k$ with different pairings.
+
+A related mismatch is not caught. Implementations differ in how they pair the dimensions to rotate: adjacent pairs $(0, 1), (2, 3), \dots$, or the two halves as here. A checkpoint trained with one layout gives wrong outputs with the other, and the invariance test does not catch it, since both layouts are invariant. A comparison with the original implementation on the same weights does.
+
+\iqwrong{Testing only the output shape, and that \texttt{rotate} leaves a vector at position 0 unchanged. At position 0 every rotation is the identity, so both versions agree there.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:43}
+\texttt{x.var} uses the unbiased estimator, dividing by $n - 1$, while \texttt{nn.LayerNorm} divides by $n$. With $n = 8$ features the hand-written normalisation is too small by a factor $\sqrt{7/8} \approx 0.935$, which gives differences up to $0.143$ after the gain and bias. \Cref{lst:iv3:dbg:fixlayernorm} passes \texttt{unbiased=False}.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_layernorm.py}{1}{8}{Layer normalisation with the population variance.}\label{lst:iv3:dbg:fixlayernorm}
+
+The factor is $\sqrt{(n-1)/n} \approx 1 - 1/(2n)$, so the relative error is about $1/(2n)$: $6\%$ at 8 features, $0.01\%$ at 4,096. That is why the bug survives in wide models. A test with a tolerance of $10^{-3}$ on a model of width 4,096 passes, and the exported model is slightly off at every layer, an error that compounds through a deep stack and shows up as a small, unexplained gap in evaluation scores.
+
+The test compares with \texttt{nn.LayerNorm} on 8 features, with random gain and bias, in float64 and with a tolerance of $10^{-10}$. Testing at a small width makes the bug large, which is the right choice for a test: pick the input that maximises the effect of the bug you suspect.
+
+The two libraries disagree by default. NumPy's \texttt{var} divides by $n$, and PyTorch's \texttt{var} divides by $n - 1$, so code ported from one to the other changes meaning silently. Passing the argument explicitly (\texttt{ddof} in NumPy, \texttt{unbiased} or \texttt{correction} in PyTorch) on every call removes the ambiguity.
+
+The same care applies to $\epsilon$. It sits inside the square root in \texttt{nn.LayerNorm}; putting it outside is another small, width-dependent mismatch.
+
+\iqfollow{Would the bug matter if the model were trained with it?}{Much less: the gain absorbs a constant factor. It matters when weights trained with one formula are run with the other.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:44}
+The scores are divided by $\sqrt{D} = \sqrt{12}$, the model width, instead of $\sqrt{d} = \sqrt{4}$, the head size. Each head's scores are then $\sqrt{3}$ times too small, which flattens every head's attention, and the outputs differ from the separate heads by up to $0.43$. \Cref{lst:iv3:dbg:fixheadscale} divides by $\sqrt{D / h}$.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_head_scale.py}{1}{15}{Multi-head attention scaled by the head size.}\label{lst:iv3:dbg:fixheadscale}
+
+The scale exists to keep each head's scores near unit variance, and each head's dot product has $d$ terms, not $D$. Dividing by $\sqrt{D}$ multiplies the softmax temperature by $\sqrt{h}$: with 32 heads, the attention is about 5.7 times flatter than intended. A model can learn to compensate by scaling up its query and key projections, so a model trained with the bug works; one trained correctly and run with the bug does not.
+
+The test computes the three heads separately with \texttt{F.scaled\_dot\_product\_attention}, which uses the scale of its own inputs' last dimension, here 4, and compares with the multi-head function. The comparison is independent of the reshapes, which the test performs in its own code.
+
+A test with one head would not catch this: with $h = 1$, $D = d$. Many first tests of multi-head code use one head because it is easier to reason about, which is how this bug ships. Testing with $h \ge 2$ and $d \ne D$ is the minimum for any multi-head function.
+
+Grouped-query attention adds a third size, the number of key and value heads. The scale still uses the per-head size of queries and keys.
+
+\iqwrong{Arguing that the scale is a hyperparameter. It is a convention fixed when the weights were trained; changing it at inference changes the model.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:45}
+\texttt{model.state\_dict()} returns references to the live parameter tensors, not copies, so the saved \emph{best} state keeps changing as training continues and ends equal to the final weights. The function reports the best loss, 1, and restores a model that scores 5. \Cref{lst:iv3:dbg:fixbeststate} clones every tensor when it saves.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_best_state.py}{1}{11}{Keeping the best weights with a real copy.}\label{lst:iv3:dbg:fixbeststate}
+
+A state dictionary maps names to the parameter and buffer tensors themselves, detached but sharing their storage. In-place updates by the optimiser, or the test's \texttt{fill\_}, change those tensors, and therefore the dictionary's values. The bug is invisible in the loss curve and appears only when the restored model is evaluated, which is often never done.
+
+The test replaces training with a scripted sequence of weights, 3, 1, 2 and 5, and uses the weight itself as the validation loss. It then asserts that the restored weight is 1, matching the reported best. Scripting the training makes the test fast and its expected answer obvious.
+
+\texttt{copy.deepcopy(model.state\_dict())} also works. Saving to disk with \texttt{torch.save} works too and survives a crash, which is the usual choice for long runs; the in-memory copy suits short ones. On an accelerator, a copy kept on the device doubles the parameter memory, so moving the clone to the host is common.
+
+The same aliasing trap appears with \texttt{optimizer.state\_dict()}, with lists of tensors appended for later analysis, and with NumPy arrays obtained from tensors with \texttt{.numpy()}, which share memory.
+
+\iqfollow{What should the function also restore for exact resumption?}{The optimiser's state and the schedulers' and generators' states; restoring the weights alone is enough only for evaluation.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:46}
+The function averages the batch means, so the last batch of 2 examples weighs as much as each batch of 12. The report gives the last batch a weight of $1/3$ instead of $2/26$, and returns $7.018$ where the mean over the 26 examples is $5.72$. \Cref{lst:iv3:dbg:fixepochmean} weights each batch's mean by its size and divides by the total.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_epoch_mean.py}{1}{8}{A dataset loss weighted by batch sizes.}\label{lst:iv3:dbg:fixepochmean}
+
+The size of the error depends on how the last batch differs from the others, so it is random: here the two last examples happen to have large losses. With batches of 256 and a last batch of 3, the bias is small but different between runs that shuffle differently, and comparisons between models evaluated with different batch sizes become unfair.
+
+The test computes the loss over the 26 examples at once and compares with a relative tolerance of $10^{-12}$. That reference is the definition: the mean loss per example.
+
+The same bug appears in accuracy computed as the mean of batch accuracies, in distributed evaluation where ranks hold different numbers of examples and the result is averaged over ranks, and in token-level losses averaged per sequence. For the last case, the right unit is a modelling choice (the mean over tokens or over sequences give different numbers), but the code must compute the one it reports.
+
+An equivalent fix sets the loss's \texttt{reduction} to \texttt{sum} and divides by the number of examples once, at the end, which avoids multiplying a mean back by its size.
+
+\iqwrong{Dropping the last batch in evaluation. It removes the bias by ignoring data, so every model is evaluated on a slightly different set from the one reported.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:47}
+The weights of the average are swapped: the code computes $\text{decay} \cdot p + (1 - \text{decay}) \cdot e$, so the average is almost entirely the current weights, with $0.001$ of its own past. After a jump of 1 in the weights, one update leaves the average within $0.001$ of them. \Cref{lst:iv3:dbg:fixema} keeps mostly the old average and adds a little of the new weights.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_ema.py}{1}{8}{An exponential moving average of the weights.}\label{lst:iv3:dbg:fixema}
+
+With the formula right, each update moves the average a fraction $1 - \text{decay}$ of the way towards the current weights, so it follows them with a time constant of about $1/(1 - \text{decay})$ steps, here 1,000. With the formula swapped, it follows with a time constant of about one step, and the averaged model is simply a copy of the current one. Evaluating it shows no gain from averaging, which can be mistaken for evidence that averaging does not help this model.
+
+The test sets a fixed target, the current weights shifted by 1, applies 10 updates with a decay of $0.9$, and asserts that the remaining gap is exactly $0.9^{10}$ of the initial gap. That closed form is the definition of the average, so it is an independent oracle.
+
+Two other details matter in practice. Buffers, such as batch normalisation's running statistics, are not parameters, so an average over \texttt{parameters()} leaves them at their initial values; they should be copied or averaged too. And the update must run under \texttt{no\_grad}, as here, or every update extends a graph.
+
+Libraries name the coefficient differently, as a decay close to 1 or as a momentum close to 0. Reading the formula, not the name, is the check.
+
+\iqfollow{Why does the averaged model often score better?}{It averages weights over the last stretch of noisy optimisation, which lands closer to the centre of a flat region than any single iterate.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:48}
+Each row's feature is the mean label of its category including its own label, so the feature contains the target. With about 8 rows per category, a row's own label moves its category's mean by about $1/8$, and on pure noise the feature correlates $0.35$ with the label. The model learns that shift, which does not exist for new rows. \Cref{lst:iv3:dbg:fixtargetenc} leaves the row's own label out and adds a smoothing prior.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_target_enc.py}{1}{9}{Target encoding with the row's own label left out.}\label{lst:iv3:dbg:fixtargetenc}
+
+The test is a falsification test with labels that are pure coin flips, so any correlation between the feature and the label is a leak by construction. The bug gives $0.35$; the fixed encoding gives $-0.00$. The test asserts an absolute correlation below $0.15$.
+
+Leaving one out removes the overall leak and creates a subtler one. Within a category, the encoded value is $(S - y + \alpha p)/(n - 1 + \alpha)$, a decreasing function of the row's own label $y$. Rows with label 1 get a slightly lower value than rows with label 0 of the same category. A flexible model, such as a deep tree, can learn that pattern inside each category, so the leave-one-out version is safe for the correlation but not for every model.
+
+The robust form is out-of-fold encoding: split the training rows into $K$ folds, encode each fold with statistics from the other folds, and encode new rows with the statistics of all the training rows. The prior with strength $\alpha$ shrinks rare categories towards the global rate, which limits their noise either way.
+
+The same principle covers every feature derived from labels: the label of a row must never be an input to its own features.
+
+\iqwrong{Testing the encoding on real labels and seeing a good validation score. A leak looks like a good feature until data without the leak arrives.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:49}
+The split shuffles rows, so each user's five rows scatter across both sides: all 24 users who have rows in the test set also have rows in training. A model can recognise users it has seen and reuse what it memorised about them, which a new user does not offer. \Cref{lst:iv3:dbg:fixgroupsplit} splits the users, then assigns every row to its user's side.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_group_split.py}{1}{9}{A split by users, not by rows.}\label{lst:iv3:dbg:fixgroupsplit}
+
+The test score with the bug measures how well the model predicts more rows of known users, which is a real task, for example recommending to existing customers. It is not the task the evaluation claims if the product serves new users. The split must mirror the deployment question, and the question decides the grouping: by user, by patient, by device, by document source or by time.
+
+The test asserts the two properties of a group split: no user has rows on both sides, and every row is assigned. With 30 users of 5 rows and a test share of $0.2$, the fixed split puts 6 users and their 30 rows on the test side.
+
+The size of the leak depends on how much a user's rows resemble each other. For medical images of the same patient, or recordings of the same speaker, it is large; models then look excellent in evaluation and fail on new patients.
+
+scikit-learn's \texttt{GroupShuffleSplit} and \texttt{GroupKFold} implement this split. Stratifying by label at the same time, as in \cref{iq:iv3:debug-ml-code:58}, needs a stratified group splitter, since the two constraints interact.
+
+\iqfollow{What if the deployment serves both known and new users?}{Evaluate both splits and report them separately; one number would average two different tasks.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:50}
+The window ends at day $t$ itself, so the feature used to predict \texttt{values[t]} contains \texttt{values[t]}. Adding 100 to day 20 moves day 20's own feature by $100/5 = 20$, exactly as the bug's window of 5 predicts. \Cref{lst:iv3:dbg:fixrolling} uses days $t - w$ to $t - 1$, so a feature sees only the past.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_rolling.py}{1}{9}{A rolling-mean feature from past days only.}\label{lst:iv3:dbg:fixrolling}
+
+The leak is one-fifth of the target here, which a model exploits immediately: it learns that the target is exactly five times the feature minus the sum of the four days before. Offline the forecasting error looks excellent; in production, where day $t$ is unknown when the forecast is made, the feature cannot even be computed.
+
+The test states the property in a form that covers every leak of this kind. Changing day $t$'s value must leave every feature up to and including day $t$ unchanged. The test changes day 20 and compares the first 21 features, NaN included. A shifted window, an off-by-one, or a centred window all fail it.
+
+In pandas the same bug is \texttt{s.rolling(5).mean()} used as a feature for \texttt{s}, without \texttt{.shift(1)}. The rolling mean is aligned to the window's last day, which is the current day.
+
+The forecast horizon matters as well. If the forecast for day $t$ is made at the end of day $t - 2$, the window must end at $t - 2$, and the test's perturbation must cover days $t - 1$ and $t$. The feature code should take the horizon as an argument rather than assume one day.
+
+\iqwrong{Fixing the leak by computing features after the train-test split. The split does not remove the target from its own window.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:51}
+The product $60{,}000 \times 40{,}000 = 2.4 \times 10^9$ exceeds the largest \texttt{int32}, $2^{31} - 1 \approx 2.147 \times 10^9$, and wraps around: $2{,}400{,}000{,}007 - 2^{32} = -1{,}894{,}967{,}289$. NumPy does not warn about overflow in array arithmetic. For small tables the product stays below $2^{31}$ and the result is right. \Cref{lst:iv3:dbg:fixflatindex} casts the rows to \texttt{int64} before multiplying.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_flat_index.py}{1}{6}{Flat indices computed in 64 bits.}\label{lst:iv3:dbg:fixflatindex}
+
+The index arrays are \texttt{int32} because the data came that way, from a file format, a GPU kernel's output, or a memory-saving cast. NumPy keeps the type of the operands, and multiplying an \texttt{int32} array by a Python integer that fits in \texttt{int32} keeps \texttt{int32}. The result is wrong without any warning.
+
+The test uses the two indices of the stem and one small one. It asserts the exact 64-bit values, so a fix that casts after the multiplication, too late, also fails.
+
+The threshold is reached sooner than intuition suggests: $2^{31}$ is about 2.1 billion elements, which a token stream of a language-model corpus, an embedding table of several million rows times a few hundred columns, or a large image batch all exceed. A negative index in NumPy or PyTorch is valid, counting from the end, so the wrapped value can even be used without an error, silently reading the wrong element.
+
+Casting early is the fix: \texttt{rows.astype(np.int64)}, before any product. In code that computes offsets for memory-mapped files or for GPU kernels, the same rule holds for the address arithmetic, and a test at the size limit, not only at small sizes, is the one that catches it.
+
+\iqwrong{Casting the result to \texttt{int64}. The overflow has already happened inside the product.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:52}
+Every loader worker gets a private replica of the dataset, and with it a copy of the generator in the same state. Both workers then draw the same sequence, so each of the 32 draws appears twice among the 64 items. \Cref{lst:iv3:dbg:fixworkerrng} keeps no generator state at all: each item builds its generator from the seed, the epoch and its own index.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_worker_rng.py}{1}{16}{Random draws derived from the seed, the epoch and the item.}\label{lst:iv3:dbg:fixworkerrng}
+
+PyTorch seeds each worker's own generators: its \texttt{torch} generator, and in the version used here NumPy's global generator as well, which is why a dataset that calls \texttt{np.random} directly gets distinct numbers per worker in this environment. A generator object stored on the dataset is not one of them. It is pickled or forked with the dataset and starts every worker from the same state. With 8 workers, every augmentation would be repeated 8 times, so the effective diversity of the data is an eighth of what the configuration suggests.
+
+The fix makes each draw a function of \texttt{(seed, epoch, index)}. The result no longer depends on the number of workers or on which worker serves which item, so a run is reproducible across machines with different loader settings. The training loop must set \texttt{dataset.epoch} at the start of each epoch, or every epoch repeats the same augmentations.
+
+The test loads 64 items with two workers and asserts 64 distinct draws. With one worker the bug would pass, which is why loader tests need at least two workers.
+
+The alternative is a \texttt{worker\_init\_fn} that reseeds the dataset's generator from the worker's id and its PyTorch-provided seed. It works, but the result then depends on the number of workers.
+
+\iqfollow{Why does the fix pass a list to \texttt{default\_rng}?}{NumPy hashes the whole sequence into the seed, so \texttt{(seed, epoch, index)} gives independent streams without any arithmetic that could collide.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:53}
+The one-pass formula $\overline{x^2} - \bar{x}^2$ subtracts two numbers near $10^8$ to get a result near 1. In float32 the spacing between representable numbers near $10^8$ is 8, so the difference is wrong by several units, here $-8.0$, one spacing below zero and about 9 below the true $1.025$. \Cref{lst:iv3:dbg:fixvariance} shifts the data by a value near its mean first; the variance does not change, and the cancellation disappears.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_variance.py}{1}{9}{One-pass variance with a shift.}\label{lst:iv3:dbg:fixvariance}
+
+This is catastrophic cancellation. The two terms are each computed with a relative error of about $10^{-7}$, which is an absolute error of about 10 near $10^8$, and their difference is about 1. The relative error of the result is then about 1,000\%, and the sign is wrong.
+
+After the shift by $x_0$, the data lie within a few units of 0, so the two terms are of order 1 and their difference is accurate to float32 precision. Any value near the data works; the first value is a convenient choice for a streaming computation.
+
+The test uses \num{10000} values around \num{10000} with unit spread and asserts an error below $0.01$ against NumPy's two-pass variance in float64.
+
+The two-pass formula, the mean first and then the mean of squared deviations, avoids the problem without a shift, and is what \texttt{np.var} does. When the data arrive as a stream, Welford's algorithm keeps a running mean and a running total of squared deviations from it, which is stable too. The one-pass formula is the one to avoid, even in float64, where the same failure appears with data around $10^8$ and unit spread.
+
+Variances appear inside batch and layer normalisation, where activations with a large common offset cause exactly this problem. Implementations compute the mean first for that reason.
+
+\iqwrong{Fixing it with \texttt{abs()} or a clamp at zero. That hides the negative value and keeps an error of several units.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:54}
+The true gradients are about $3 \times 10^{-8}$, $2.6 \times 10^{-8}$, $4 \times 10^{-10}$ and $6 \times 10^{-9}$. The smallest positive float16 number is $2^{-24} \approx 6.0 \times 10^{-8}$, so three of them flush to zero and the fourth rounds to $6.0 \times 10^{-8}$, twice its true value. \Cref{lst:iv3:dbg:fixlossscale} multiplies the loss by $2^{12}$ before backward, which lifts every gradient above zero, and divides the gradients by the same factor in float32.
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_loss_scale.py}{3}{8}{Loss scaling for float16 gradients.}\label{lst:iv3:dbg:fixlossscale}
+
+Scaling the loss scales every gradient by the same factor, because backward is linear, so dividing afterwards undoes it exactly. With a factor of $2^{12}$, the two largest are lifted to about $10^{-4}$, where float16 has its full 11 bits; the other two, $2.8 \times 10^{-6}$ and $2.7 \times 10^{-5}$, are still subnormal, below $6.1 \times 10^{-5}$, but non-zero, with about six and nine bits. Powers of two are used because multiplying and dividing by them is exact.
+
+The test compares the unscaled gradients, with no absolute tolerance, against the exact gradient of the same float16 forward pass computed in float64: they agree within 1\,\%, and none is zero. Against the float32 gradient, three entries agree within 5\,\% but the smallest stays off by about 77\,\% at any scale, which the test asserts: its value comes from residuals that cancel, and the float16 forward pass rounds them. Loss scaling repairs underflow in the backward pass, not rounding in the forward one.
+
+The factor has an upper limit. Here the loss itself is computed in float16, where it is 0: the true loss, $10^{-8}$, is below half of $2^{-24}$. The factor $2^{16} = 65{,}536$ is above float16's maximum, 65,504, so it is not representable: the seed of the backward pass, the derivative of the scaled loss by the loss, is infinite, and infinity times residuals of both signs gives every gradient NaN; the test asserts both. Dynamic loss scalers handle the trade-off automatically: they start high, halve the factor and skip the step whenever a gradient overflows, and raise it again after a run of clean steps.
+
+bfloat16 keeps float32's eight exponent bits, so it rarely needs loss scaling; its cost is fewer bits of precision. That is the main reason it replaced float16 for training on hardware that supports it.
+
+The unscaling has to happen before anything that reads the gradients' size: clipping, logging the norm, or an optimiser's epsilon.
+
+\iqfollow{Why not compute the whole backward pass in float32?}{That is what master weights in float32 and selected operations in float32 do; loss scaling keeps the rest in float16 for speed and memory.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:55}
+The test to write from the docstring is a reference that ranks each row's classes by hand, with Python's \texttt{sorted} on the negated scores, and a small case worked on paper. The paper case of \cref{lst:iv3:dbg:topktest}, two rows of three classes, expects $0$, $1/2$ and $1$ for $k = 1, 2, 3$. The code under test gives $0.5$, 1 and 1, because \texttt{argsort} sorts in ascending order and its first $k$ columns are the $k$ \emph{lowest} scores. \Cref{lst:iv3:dbg:fixtopk} uses \texttt{topk}.
+\omcode{code/interviews-3/06-debug-ml-code/python/dbg_topk_test.py}{1}{23}{The test written from the docstring: a reference and a case worked on paper.}\label{lst:iv3:dbg:topktest}
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_topk.py}{3}{6}{Top-$k$ accuracy with the $k$ largest scores.}\label{lst:iv3:dbg:fixtopk}
+
+The reference shares nothing with the code under test: no \texttt{argsort}, no tensor indexing, a different sort and the definition written out. That independence is what makes it an oracle. A reference written with \texttt{argsort(dim=1)[:, -k:]} would be right and would also share the code's assumptions about sort order, so a confusion in one could hide in the other.
+
+The paper case has a second virtue. It covers the extreme values of $k$: at $k = C$ the accuracy must be 1, whatever the model, and at $k = 1$ it must equal plain accuracy. The bug fails the case at $k = 1$, so the assertion catches it even before the random comparison runs.
+
+On random scores with some skill planted on the true class, the bug reports $0.025$ against $0.805$: it counts the rows where the true class is among the three worst, which is almost never for a good model. The tests compare the fixed function with the reference for $k = 1, 3, 10$ on 300 random rows.
+
+Ties need a decision. With continuous random scores they do not occur, but a model that outputs exact ties, after a softmax that saturates, for example, may rank them differently in \texttt{topk} and in \texttt{sorted}. A test that uses ties should state which tie rule the specification wants.
+
+\iqwrong{Reading the code first and writing the test to match it. The test then encodes the code's own assumptions, which is how the ascending sort passed review.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:56}
+The shrinker of \cref{lst:iv3:dbg:shrink} removes chunks of the failing list for as long as the property still fails, halving the chunk size down to single items. From 300 integers it reaches the two-item list $(38, 30)$ in 16 calls of the property. The minimal case shows the bug at once: the function returns $(30, 38)$, because it sorts the items and compares each with the previous one, which loses the original order. \Cref{lst:iv3:dbg:fixdedupekeep} keeps the input order and a set of the keys seen.
+\omcode{code/interviews-3/06-debug-ml-code/python/dbg_shrink.py}{1}{17}{A shrinker by delta debugging.}\label{lst:iv3:dbg:shrink}
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_dedupe_keep.py}{1}{8}{Deduplication that keeps first occurrences in their order.}\label{lst:iv3:dbg:fixdedupekeep}
+
+The property is the docstring made executable: the output must equal the list of first occurrences, in input order, computed by a slow reference. It fails on almost any random list, so the failing input is easy to find and useless to read; 300 numbers do not point at a cause. Shrinking turns it into the smallest input that still fails, from which the cause can be read.
+
+The algorithm is a simple form of delta debugging. Try removing each chunk of size $n$; keep any removal after which the property still fails; when no removal of size $n$ works, halve $n$; stop when no single item can be removed. The result cannot lose any single item and still fail: that is the sense in which it is minimal. It is not always the globally smallest failing input, but it usually is small enough to read.
+
+The minimal case also says what the bug is \emph{not}. With two distinct items in decreasing order it fails, so duplicates are not needed to trigger it; the bug is in the order, not in the deduplication.
+
+Property-based testing libraries, such as Hypothesis in Python, generate the inputs and shrink them automatically, with smarter strategies than this one. Writing a shrinker by hand is still worth knowing: it works for inputs those libraries do not model, such as a failing batch of training data.
+
+\iqfollow{How would you shrink a failing batch of 512 training examples?}{The same way: drop chunks of examples, rerun the step, keep the drop if the NaN or the wrong value persists; the minimal batch often isolates one bad example.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:57}
+The bisection of \cref{lst:iv3:dbg:bisect} keeps the invariant that version \texttt{lo} is good and version \texttt{hi} is bad, and tests the midpoint until they are adjacent. On 64 versions it finds the first bad commit, 37, in 6 checks, $\log_2 64$. The check clips $(-3, 2, 15, 9)$ to a $10 \times 8$ image and expects $(0, 2, 9, 7)$. The regression clips to the width and height instead of the last pixel, $(0, 2, 10, 8)$, wrong for boxes whose corners are inclusive. \Cref{lst:iv3:dbg:fixclipbox} clips to $w - 1$ and $h - 1$.
+\omcode{code/interviews-3/06-debug-ml-code/python/dbg_bisect.py}{1}{13}{Bisection over versions.}\label{lst:iv3:dbg:bisect}
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_clip_box.py}{1}{5}{Box clipping with inclusive corners.}\label{lst:iv3:dbg:fixclipbox}
+
+Bisection needs two things to be valid. First, a check that is deterministic and decides good or bad from the code alone. The test of one box is fast and exact, which is why it is the right check; a full training run used as a check would be slow and noisy. Second, monotonicity: once bad, every later version stays bad. When a bug is introduced, fixed and reintroduced, bisection finds one of the transitions, not necessarily the first.
+
+The test builds a list of 64 versions, the fix up to index 36 and the bug from 37, and counts the checks: 6, the minimum for 64 candidates. Linear search from the start would need 38.
+
+\texttt{git bisect run} automates exactly this: it checks out each midpoint and runs a script whose exit code says good or bad. The script should be the smallest reproduction, and it should exit with the code git reserves for skipping a version when that version cannot be built.
+
+The bug itself is a classic convention mismatch. Boxes with inclusive corners end at pixel $w - 1$; boxes with exclusive ends, as in most array slicing, end at $w$. Mixing the two between a dataset and a model shifts boxes by a pixel, which matters for small objects and for any metric based on overlap.
+
+\iqfollow{What if the check is flaky, passing one time in ten on bad versions?}{Run it several times per version and call the version good only if every run passes; otherwise bisection follows noise.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:58}
+The property test of \cref{lst:iv3:dbg:property} draws 100 random label arrays with four classes, one of them rare, and checks that the two parts are disjoint and complete and that every class has, within one row, its share in the test part. The split as given fails on all 100. It sorts the rows by class and takes the first rows as the test set, so the test part is filled from the first class: on 12, 6 and 2 rows of three classes, its 5 test rows are all from class 0. \Cref{lst:iv3:dbg:fixstratify} splits each class separately.
+\omcode{code/interviews-3/06-debug-ml-code/python/dbg_property.py}{1}{26}{A property test of a stratified split.}\label{lst:iv3:dbg:property}
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_stratify.py}{1}{12}{A stratified split, class by class.}\label{lst:iv3:dbg:fixstratify}
+
+The size test passed because the sizes are right: 5 test rows and 15 training rows out of 20. A test of sizes checks the only thing the bug gets right. The property states what \emph{stratified} means, so the bug fails it whenever a class other than the first has more than a few rows.
+
+Each part of the property guards against a different bug. Disjointness catches a row in both parts. Completeness catches a row in neither, such as one lost when rounding each class's share. The share per class, within one row, is stratification itself; the tolerance of one row allows for rounding within each class.
+
+Random label arrays of varied length and with a rare class are what make the test strong. A balanced dataset with a size divisible by every share hides rounding problems; a class of one or two rows exposes them. The fixed split rounds per class, so a class of 2 rows with a test share of $0.25$ gets 0 or 1 test rows, and the property allows both.
+
+The comparison with a reference is not needed here. The property is a complete specification, which is the case where property tests are strongest. When a property cannot specify the whole output, as for a model's predictions, the metamorphic test of the next question takes over.
+
+\iqwrong{Testing with \texttt{sklearn}'s stratified split as the reference and requiring identical output. Two correct splits can choose different rows; only the properties are specified.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:59}
+A metamorphic test checks a relation between two calls when the right output of either is unknown. Here the relation is that a row's prediction must not depend on the rows beside it. \Cref{lst:iv3:dbg:metamorphic} predicts 8 rows in pairs, then all 8 together, and compares the rows. The function as given fails: the network is left in training mode, so batch normalisation normalises with the batch's statistics, and a probability moves by $0.44$ when the batch changes. \Cref{lst:iv3:dbg:fixpredict} switches to evaluation mode, which uses the running statistics.
+\omcode{code/interviews-3/06-debug-ml-code/python/dbg_metamorphic.py}{1}{9}{A metamorphic test: predictions must not depend on the batch.}\label{lst:iv3:dbg:metamorphic}
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_predict.py}{1}{8}{Predictions in evaluation mode.}\label{lst:iv3:dbg:fixpredict}
+
+The test needs no labels and no reference model, only the network and some inputs. That makes it the right test for a prediction function, whose correct output nobody knows.
+
+The rows are predicted in pairs rather than one at a time for a practical reason. Batch normalisation in training mode refuses a batch of one row, raising an error, because the variance of a single value is undefined; a test of single rows would report that error instead of the property. Pairs keep the bug visible as a wrong value.
+
+Training mode does a second kind of damage: every prediction updates the running statistics with the batch's statistics, so calling the function changes the model. A test that predicts the same batch twice and asserts identical results would catch that too.
+
+Other metamorphic relations for models are worth knowing. The order of rows in a batch must not change any row's prediction. Padding a sequence must not change the real tokens' outputs, as in \cref{iq:iv3:debug-ml-code:41}. Shifting rotary positions must not change attention, as in \cref{iq:iv3:debug-ml-code:42}. Each is a property of the specification that holds without knowing the right answer.
+
+The fix leaves the model in evaluation mode. A caller that then trains must call \texttt{model.train()}, as in \cref{iq:iv3:debug-ml-code:9}; saving and restoring the mode is the cleaner design.
+
+\iqfollow{What about dropout in training mode?}{It also breaks the relation, since predictions become random; the same test catches it, with the tolerance tight enough to see the noise.}
+\end{solution}
+
+\begin{solution}{iq:iv3:debug-ml-code:60}
+The differential test of \cref{lst:iv3:dbg:differential} compares the fast function with a slow reference that sums each window directly, on 200 random arrays and window sizes. Every case it runs disagrees: 190 of 190. On $x = (3, 1, 4, 1, 5)$ with $w = 2$, the reference gives $(4, 5, 5, 6)$ and the fast version $(5, 5, 6)$: the first window is missing. The cumulative sum lacks a leading zero, so \texttt{c[w:] - c[:-w]} gives the windows that start at index 1 onwards. \Cref{lst:iv3:dbg:fixwindowsum} prepends the zero, so that \texttt{c[i]} is the sum of the first $i$ values.
+\omcode{code/interviews-3/06-debug-ml-code/python/dbg_differential.py}{1}{17}{A differential test against a slow reference.}\label{lst:iv3:dbg:differential}
+\omcode{code/interviews-3/06-debug-ml-code/python/fix_window_sum.py}{1}{7}{Window sums from a cumulative sum with a leading zero.}\label{lst:iv3:dbg:fixwindowsum}
+
+The hand-checked example passed because the caller checked the values that were there, and the missing first window is an absence. A differential test compares whole outputs, length included, so absences fail as clearly as wrong values.
+
+The reference is deliberately naive: a list of \texttt{x[i:i + w].sum()} over every start, $O(nw)$ and obviously right. Its slowness does not matter on arrays of 30 values. The fast version's job is to be fast on large inputs; its correctness is established on small ones, against the reference.
+
+Random inputs should cover the edges: windows of size 1, windows the size of the whole array, negative values and arrays of one element. Here windows up to 5 and arrays from 1 to 29 values cover them, and cases where the window is longer than the array are skipped, since the docstring does not define them. A specification that defined them, an empty result for example, would add those cases to the test.
+
+Differential testing is the standard tool for optimised code: a vectorised version against a loop, a fused kernel against the composition of its operations, a new implementation against the old one during a refactor. When the reference is the old code, its bugs are preserved, so the comparison proves equivalence, not correctness.
+
+\iqwrong{Comparing only the overlapping part of the two outputs. That removes the one difference that exposes the bug.}
+\end{solution}

@@ -1,0 +1,302 @@
+\chapter{Triton}\label{ch:hw:triton}
+
+A softmax \omterm{def:hw:gpu-architecture:kernel}{kernel} in \omterm{def:hw:triton:triton}{Triton} takes ten lines and equals PyTorch's to within $2.4 \times 10^{-7}$. Written in \omterm{def:hw:cuda-basics:cuda}{CUDA}, the same \omterm{def:hw:gpu-architecture:kernel}{kernel} would make each thread find its place in a row, cooperate through shared memory to find the row's maximum and its sum, and synchronise between the two, as the block sum of chapter 9 did. In \omterm{def:hw:triton:triton}{Triton}, one program takes a whole row as a single \omterm{def:hw:triton:tile}{tile}, calls \texttt{tl.max} and \texttt{tl.sum} on it, and the compiler decides how the threads of a block share the work.
+
+This chapter writes \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernels} and runs every one of them under \omterm{def:hw:triton:triton}{Triton}'s interpreter, which executes a \omterm{def:hw:gpu-architecture:kernel}{kernel} on the CPU with numpy: it shows what a \omterm{def:hw:gpu-architecture:kernel}{kernel} computes, exactly, and nothing about how fast. The book's tools set \texttt{TRITON\_INTERPRET=1} for every \omterm{def:hw:triton:triton}{Triton} listing, in this chapter and in chapter 14. Where the question is what the compiler makes of a \omterm{def:hw:gpu-architecture:kernel}{kernel}, the chapter compiles it with \omterm{def:hw:triton:triton}{Triton} for an A100-class target, \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0, and reads the registers and shared memory it claims, without running it. Results are \textbf{interpreted} or \textbf{compiled}; \omterm{def:hw:triton:tile}{tile} orders are \textbf{counted}; no time is measured.
+
+\section{Programs, not threads}\label{sec:hw:triton:programs}
+
+\begin{definition}[Triton]\label{def:hw:triton:triton}
+\emph{Triton}\index{Triton} is a language, embedded in Python, and a compiler for writing \omterm{def:hw:gpu-architecture:gpu}{GPU} \omterm{def:hw:gpu-architecture:kernel}{kernels} in terms of \omterm{def:hw:triton:tile}{tiles}: a \omterm{def:hw:gpu-architecture:kernel}{kernel} is a Python function decorated with \texttt{@triton.jit}, it loads, computes on and stores whole blocks of values at once, and the compiler maps that work onto the threads, \omterm{def:hw:gpu-architecture:warp}{warps} and shared memory of the device. It compiles through its own intermediate representations to \omterm{def:hw:cuda-basics:ptx}{PTX} for NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPUs}.
+\end{definition}
+
+\begin{definition}[Program instance (of a Triton kernel)]\label{def:hw:triton:program}
+A \emph{program instance}\index{program instance (of a Triton kernel)}, or program, is one execution of a \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernel} in a launch, identified by \texttt{tl.program\_id(axis)}. A launch runs a \omterm{def:hw:gpu-architecture:grid}{grid} of programs, as a \omterm{def:hw:cuda-basics:cuda}{CUDA} launch runs a \omterm{def:hw:gpu-architecture:grid}{grid} of blocks; each program works on whole \omterm{def:hw:triton:tile}{tiles}, and is carried out by a \omterm{def:hw:gpu-architecture:block}{thread block} of \texttt{num\_warps} \omterm{def:hw:gpu-architecture:warp}{warps} that the compiler organises.
+\end{definition}
+
+\begin{definition}[Tile]\label{def:hw:triton:tile}
+A \emph{tile}\index{tile} is a fixed-size block of values that a \omterm{def:hw:gpu-architecture:kernel}{kernel} handles as one: a vector of \texttt{BLOCK} elements, or a $\mathtt{BM} \times \mathtt{BK}$ piece of a matrix. In \omterm{def:hw:triton:triton}{Triton}, a tile's sizes are compile-time constants (\texttt{tl.constexpr}) and must be powers of two.
+\end{definition}
+
+\omcode{code/hardware/10-triton/steps/s01_add.py}{1}{33}{A new file: a \omterm{def:hw:triton:triton}{Triton} vector add, one program per \omterm{def:hw:triton:tile}{tile} of 256 elements, checked against torch.}\label{lst:hw:triton:add}
+\omoutput{code/hardware/10-triton/outputs/s01_add.txt}{Interpreted: 4 programs, and the sum equals torch's exactly.}
+
+The \omterm{def:hw:gpu-architecture:kernel}{kernel} reads like the \omterm{def:hw:cuda-basics:cuda}{CUDA} one of chapter 9 with one difference that changes everything: \texttt{offsets} is not a number but a vector of 256 indices, and \texttt{x}, \texttt{y} and \texttt{x + y} are vectors too. The \omterm{def:hw:gpu-architecture:grid}{grid} has 4 programs, not 1,024 threads. Inside a launch, each program can print what it holds.
+
+\omcode{code/hardware/10-triton/steps/s02_programs.py}{1}{30}{A new file: a launch of 3 programs with \omterm{def:hw:triton:tile}{tiles} of 4, each printing its id, its offsets and its mask; and the same \omterm{def:hw:gpu-architecture:grid}{grid} as \omterm{def:hw:cuda-basics:cuda}{CUDA} threads on lab.gpusim.}\label{lst:hw:triton:programs}
+\omoutput{code/hardware/10-triton/outputs/s02_programs.txt}{Interpreted and counted: each program holds 4 offsets; the last one's mask switches off 10 and 11.}
+
+\Cref{fig:hw:triton:grids} sets the two models side by side. In \omterm{def:hw:cuda-basics:cuda}{CUDA}, the programmer writes what one thread does and arranges the cooperation between threads; in \omterm{def:hw:triton:triton}{Triton}, the programmer writes what one program does with its \omterm{def:hw:triton:tile}{tiles}, and the compiler arranges the threads.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.5cm,y=0.5cm]
+\node[font=\small] at (6.7,4) {CUDA: 12 threads in 3 blocks};
+\foreach \b in {0,1,2} {
+  \draw[ocBlue,thick] (\b*4.6,0) rectangle ++(4.2,3);
+  \node[font=\scriptsize] at (\b*4.6+2.1,2.5) {block \b};
+  \foreach \t in {0,1,2,3} {
+    \pgfmathtruncatemacro{\i}{4*\b+\t}
+    \draw[fill=ocBlue!12] (\b*4.6+0.2+\t,0.4) rectangle ++(0.8,1.5);
+    \node[font=\scriptsize] at (\b*4.6+0.6+\t,1.15) {\i}; } }
+\node[font=\small] at (21.7,4) {Triton: 3 programs, one tile each};
+\foreach \p in {0,1,2} {
+  \draw[ocMint!70!black,thick] (15+\p*4.6,0) rectangle ++(4.2,3);
+  \node[font=\scriptsize] at (15+\p*4.6+2.1,2.5) {program \p};
+  \draw[fill=ocMint!30] (15+\p*4.6+0.2,0.4) rectangle ++(3.8,1.5);
+  \foreach \t in {0,1,2,3} {
+    \pgfmathtruncatemacro{\i}{4*\p+\t}
+    \node[font=\scriptsize] at (15+\p*4.6+0.675+0.95*\t,1.15) {\i}; }
+  \foreach \t in {1,2,3} { \draw[ocMint!70!black] (15+\p*4.6+0.2+0.95*\t,0.4) -- ++(0,1.5); } }
+\draw[ocRed,thick] (11.4,0.4) -- ++(1.8,1.5) (11.4,1.9) -- ++(1.8,-1.5);
+\draw[ocRed,thick] (26.3,0.4) -- ++(1.9,1.5) (26.3,1.9) -- ++(1.9,-1.5);
+\node[font=\scriptsize,ocRed,anchor=north] at (12.3,0.2) {if (i < n) fails};
+\node[font=\scriptsize,ocRed,anchor=north] at (27.25,0.2) {mask false};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the launch of \cref{lst:hw:triton:programs} for $n = 10$ both ways: on the left, \omterm{def:hw:cuda-basics:cuda}{CUDA}'s 12 threads, each with one index, the last two stopped by the bounds check; on the right, \omterm{def:hw:triton:triton}{Triton}'s 3 programs, each with a \omterm{def:hw:triton:tile}{tile} of 4 offsets, the last two switched off by the mask. A schematic.}\label{fig:hw:triton:grids}
+\end{omfigure}
+
+\section{Masks and boundaries}\label{sec:hw:triton:masks}
+
+\begin{definition}[Load mask]\label{def:hw:triton:mask}
+A \emph{load mask}\index{load mask} is a \omterm{def:hw:triton:tile}{tile} of booleans passed to \texttt{tl.load} or \texttt{tl.store}: where it is false, the load does not read memory and returns the value \texttt{other}, and the store does not write. It is \omterm{def:hw:triton:triton}{Triton}'s form of chapter 9's bounds check, applied to every element of a \omterm{def:hw:triton:tile}{tile} at once.
+\end{definition}
+
+The mask in \cref{lst:hw:triton:add} costs a comparison per element, and it is tempting to drop it when $n$ is known to be a multiple of the \omterm{def:hw:triton:tile}{tile}.
+
+\begin{failure}{wrong}{The last \omterm{def:hw:triton:tile}{tile} without a mask}\label{brk:hw:triton:mask}
+\omcode{code/hardware/10-triton/steps/s03_no_mask.py}{1}{24}{A new file: \cref{lst:hw:triton:add}'s \omterm{def:hw:gpu-architecture:kernel}{kernel} without its mask, run on views of larger buffers with sentinels after the end.}\label{lst:hw:triton:nomask}
+\omoutput{code/hardware/10-triton/outputs/s03_no_mask.txt}{Interpreted: the first 1,000 sums are right, and the 24 values after the end of \texttt{z} were overwritten.}
+
+The 1,000 sums are right, and nothing complains. The last program read 24 elements past the end of \texttt{x} and \texttt{y}, the $-1$ sentinels of whatever lies there, and wrote their sum, $-2$, over 24 values of \texttt{z}'s neighbour. Under the interpreter a pointer is a raw address, so the same happens to real neighbours: in a first probe without padded buffers, the process died later, at an unrelated free of memory, its heap corrupted. On a \omterm{def:hw:gpu-architecture:gpu}{GPU} nothing promises an error either, as chapter 9 found for \omterm{def:hw:cuda-basics:cuda}{CUDA}. A tensor in PyTorch is often a view into a larger buffer, so the elements past its end may well belong to another tensor.
+\end{failure}
+
+\section{A fused softmax}\label{sec:hw:triton:softmax}
+
+The softmax of a row subtracts the row's maximum, exponentiates, and divides by the sum. Written as separate PyTorch operations, it reads and writes the whole matrix several times; written as one \omterm{def:hw:gpu-architecture:kernel}{kernel}, each row is read once and written once, and the maximum and the sum never leave the program. That is fusion, one \omterm{def:hw:gpu-architecture:kernel}{kernel} instead of three, which chapter 16 makes a compiler do.
+
+\omcode{code/hardware/10-triton/steps/s04_softmax.py}{1}{34}{A new file: one program per row, the row padded to a \omterm{def:hw:triton:tile}{tile} of the next power of two with $-\infty$, checked against torch.softmax on 37 rows of 1,000.}\label{lst:hw:triton:softmax}
+\omoutput{code/hardware/10-triton/outputs/s04_softmax.txt}{Interpreted: a \omterm{def:hw:triton:tile}{tile} of 1,024 for 1,000 columns; equal to torch.softmax within $2.4 \times 10^{-7}$.}
+
+The padding value matters: $-\infty$ does not change the maximum, and $e^{-\infty} = 0$ adds nothing to the sum, so the 24 padding lanes take part in the arithmetic and change nothing. The shift by the maximum matters too.
+
+\begin{failure}{nolearn}{A softmax without its maximum}\label{brk:hw:triton:nomax}
+\omcodes{code/hardware/10-triton/steps/s05_no_max.py}{1-2,12-14,27-35}{In the file of \cref{lst:hw:triton:softmax}, delete the shift by the maximum, and replace the test by rows whose largest logit is 10, 80, 89 and 100.}\label{lst:hw:triton:nomax}
+\omoutput{code/hardware/10-triton/outputs/s05_no_max.txt}{Interpreted: from a logit of 89, the row's exp overflows, and the softmax is one NaN and 999 zeros.}
+
+Mathematically the shift changes nothing, since it cancels between numerator and denominator. Numerically, $e^{89}$ is above float32's largest finite value, so it becomes $+\infty$; the sum is $+\infty$; the largest element is $\infty / \infty$, NaN, and every other is a finite number over $\infty$, zero. A model with this \omterm{def:hw:gpu-architecture:kernel}{kernel} trains well until one logit passes 88.7, then its loss is NaN and it does not learn again. In \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}, the format of chapter 6, the same overflow comes at $\ln 65504 \approx 11.1$. With the shift, the largest exponent is $e^0 = 1$ and nothing can overflow.
+\end{failure}
+
+The \omterm{def:hw:triton:tile}{tile} was 1,024 for a row of 1,000 because \omterm{def:hw:triton:triton}{Triton} insists on powers of two.
+
+\begin{failure}{crashes}{A \omterm{def:hw:triton:tile}{tile} that is not a power of two}\label{brk:hw:triton:arange}
+\omcode{code/hardware/10-triton/steps/s06_arange_error.py}{1}{21}{A new file: \cref{lst:hw:triton:softmax}'s \omterm{def:hw:gpu-architecture:kernel}{kernel} with its \omterm{def:hw:triton:tile}{tile} written as the row's length.}\label{lst:hw:triton:arange}
+\omoutput{code/hardware/10-triton/outputs/s06_arange_error.txt}{Interpreted: the launch fails; \texttt{tl.arange}'s range must be a power of two.}
+
+The interpreter reports it when the \omterm{def:hw:gpu-architecture:kernel}{kernel} runs; compiled for the device, the same \omterm{def:hw:gpu-architecture:kernel}{kernel} stops with a \texttt{CompilationError} and the same message. The fix is \cref{lst:hw:triton:softmax}'s: a \omterm{def:hw:triton:tile}{tile} of \texttt{triton.next\_power\_of\_2(n)} and a mask for the rest. It costs work on padding, 2.3\,\% of the \omterm{def:hw:triton:tile}{tile} for 1,000 columns and almost half for 1,025 (\cref{exo:hw:triton:2}).
+\end{failure}
+
+\section{Matrix multiply in tiles}\label{sec:hw:triton:matmul}
+
+A matrix product is the \omterm{def:hw:gpu-architecture:kernel}{kernel} \omterm{def:hw:triton:tile}{tiles} were made for. Each program owns one $\mathtt{BM} \times \mathtt{BN}$ \omterm{def:hw:triton:tile}{tile} of $C$ and walks the shared dimension $K$ in steps of \texttt{BK}: at each step it loads a $\mathtt{BM} \times \mathtt{BK}$ \omterm{def:hw:triton:tile}{tile} of $A$ and a $\mathtt{BK} \times \mathtt{BN}$ \omterm{def:hw:triton:tile}{tile} of $B$, multiplies them with \texttt{tl.dot}, and adds the result into an accumulator kept in float32.
+
+\omcode{code/hardware/10-triton/steps/s07_matmul.py}{1}{26}{A new file: the tiled matmul \omterm{def:hw:gpu-architecture:kernel}{kernel}, with masks on all three edges.}\label{lst:hw:triton:matmul}
+\omcode{code/hardware/10-triton/steps/s07_matmul.py}{27}{42}{The end of the file: the launch over a 2-D \omterm{def:hw:gpu-architecture:grid}{grid} of programs, and a check against torch on $96 \times 80 \times 72$.}\label{lst:hw:triton:matmul2}
+\omoutput{code/hardware/10-triton/outputs/s07_matmul.txt}{Interpreted: 9 programs, 5 steps along $K$; equal to torch within $9.5 \times 10^{-6}$.}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.42cm,y=-0.42cm]
+\draw[gray] (0,0) rectangle (4,6); \node[font=\small] at (2,-0.6) {$A$ ($M \times K$)};
+\draw[gray] (5,-4.5) rectangle (11,-0.5); \node[font=\small] at (8,-5.1) {$B$ ($K \times N$)};
+\draw[gray] (5,0) rectangle (11,6); \node[font=\small,anchor=west] at (11.2,3) {$C$ ($M \times N$)};
+\fill[ocRed!40] (7,2) rectangle (9,4); \node[font=\scriptsize] at (8,3) {tile};
+\foreach \k in {0,1,2,3} {
+  \fill[ocBlue!25] (\k,2) rectangle ++(1,2); \draw[ocBlue] (\k,2) rectangle ++(1,2);
+  \fill[ocMint!40] (7,-4.5+\k) rectangle ++(2,1); \draw[ocMint!70!black] (7,-4.5+\k) rectangle ++(2,1); }
+\draw[->,ocBlue,thick] (0.2,4.4) -- (3.8,4.4) node[midway,below,font=\scriptsize] {$k$ loop};
+\draw[->,ocMint!70!black,thick] (9.4,-4.3) -- (9.4,-0.7) node[midway,right,font=\scriptsize] {$k$ loop};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw one program of \cref{lst:hw:triton:matmul}: to compute its \omterm{def:hw:triton:tile}{tile} of $C$ (red), it loads in turn the \omterm{def:hw:triton:tile}{tiles} of a band of rows of $A$ (blue) and of a band of columns of $B$ (green), one pair per step of its $K$ loop, and accumulates their products. A schematic.}\label{fig:hw:triton:tiles}
+\end{omfigure}
+
+The order in which programs run decides how much they share. Programs that run at the same time and need the same band of $A$ or of $B$ can be served by one read from memory into the device's L2 cache. \omterm{def:hw:triton:triton}{Triton}'s matrix-multiplication tutorial makes this point and reorders the programs in groups of rows; the count below says how much the order changes what a wave of programs needs at once.
+
+\omcode{code/hardware/10-triton/steps/s08_grouped.py}{1}{28}{A new file: the bands of $A$ and $B$ that a wave of 32 programs needs, in row-major order and grouped by 4 rows.}\label{lst:hw:triton:grouped}
+\omoutput{code/hardware/10-triton/outputs/s08_grouped.txt}{Counted: a wave of 32 programs needs 18 bands in row-major order, 12 grouped.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xlabel={programs running at once (a wave)},ylabel={bands of $A$ and $B$ needed},
+  xmin=0,xmax=136,ymin=0,ymax=28,legend columns=3,legend style={font=\small,at={(0.5,1.04)},anchor=south},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[ocRed,thick,mark=*] table[x=wave,y=row_major]{figdata/hardware/10-triton/panels.csv};
+\addplot[ocBlue,thick,mark=square*] table[x=wave,y=grouped4]{figdata/hardware/10-triton/panels.csv};
+\addplot[ocMint!70!black,thick,mark=triangle*] table[x=wave,y=grouped8]{figdata/hardware/10-triton/panels.csv};
+\legend{row-major,groups of 4 rows,groups of 8 rows}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the bands of $A$ and $B$ needed at once by a wave of programs on a $16 \times 16$ \omterm{def:hw:gpu-architecture:grid}{grid} of $C$ \omterm{def:hw:triton:tile}{tiles}, against the size of the wave, for three orders. Grouping helps most when a wave would otherwise span few rows; none of these orders helps a wave of 128: each needs 24 bands (a square of about $11 \times 12$ would need 23, \cref{exo:hw:triton:5}). Counted (\texttt{fig\_tiles.py}), never timed.}\label{fig:hw:triton:panels}
+\end{omfigure}
+
+\section{What the compiler makes of it}\label{sec:hw:triton:compiler}
+
+\omterm{def:hw:triton:triton}{Triton} compiles a \omterm{def:hw:gpu-architecture:kernel}{kernel} in stages: the Python source becomes \omterm{def:hw:triton:triton}{Triton}'s own IR, then a GPU-specific IR that assigns \omterm{def:hw:triton:tile}{tiles} to threads, then LLVM IR, then \omterm{def:hw:cuda-basics:ptx}{PTX}, then a cubin for the device. All of that runs without a \omterm{def:hw:gpu-architecture:gpu}{GPU}, given a target. The helper below turns the interpreter off for its process and compiles for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0.
+
+\omcode{code/hardware/10-triton/steps/compiled.py}{1}{38}{A new file, compiled.py: compile a \omterm{def:hw:gpu-architecture:kernel}{kernel} for an A100-class target, and read its registers and memory from the cubin with \omterm{def:hw:triton:triton}{Triton}'s bundled cuobjdump.}\label{lst:hw:triton:compiled}
+\omcode{code/hardware/10-triton/steps/s09_compile.py}{1}{21}{A new file: \cref{lst:hw:triton:add}'s add and \cref{lst:hw:triton:softmax}'s softmax compiled for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0.}\label{lst:hw:triton:compile}
+\omoutput{code/hardware/10-triton/outputs/s09_compile.txt}{Compiled by \omterm{def:hw:triton:triton}{Triton} 3.8.0 for sm\_80, not run: 4 \omterm{def:hw:gpu-architecture:warp}{warps} of 32 threads per program; 28 and 27 registers a thread.}
+
+A \omterm{def:hw:triton:tile}{tile} of 1,024 elements on 4 \omterm{def:hw:gpu-architecture:warp}{warps} is 8 elements per thread, and the add's \omterm{def:hw:cuda-basics:ptx}{PTX} shows it: 8 loads from each input and 8 stores, each guarded by its own predicate, one mask bit per element. The softmax needs 16 bytes of shared memory, where the 4 \omterm{def:hw:gpu-architecture:warp}{warps} exchange their partial maxima and sums: the cooperation chapter 9 wrote by hand, generated. Bigger \omterm{def:hw:triton:tile}{tiles} cost more of the device's resources.
+
+\omcode{code/hardware/10-triton/steps/s10_block_sizes.py}{1}{22}{A new file: \cref{lst:hw:triton:matmul}'s matmul compiled at four \omterm{def:hw:triton:tile}{tile} sizes and pipeline depths.}\label{lst:hw:triton:sizes}
+\omoutput{code/hardware/10-triton/outputs/s10_block_sizes.txt}{Compiled by \omterm{def:hw:triton:triton}{Triton} 3.8.0 for sm\_80, not run: from 64 to 255 registers, from 4 to 384 KiB of shared memory; the largest \omterm{def:hw:triton:tile}{tile} does not fit.}
+
+The shared memory is exactly $(\mathtt{stages} - 1)$ copies of one $A$ \omterm{def:hw:triton:tile}{tile} and one $B$ \omterm{def:hw:triton:tile}{tile} in float32: the pipeline keeps the next steps' \omterm{def:hw:triton:tile}{tiles} arriving while the current one computes. At $256 \times 256 \times 64$ with 4 stages that is 384~KiB, more than the 163~KiB a block may have on this target, and the launch would be refused. The register counts climb to the per-thread limit of 255, and at the largest \omterm{def:hw:triton:tile}{tile} what does not fit spills: 2,576 bytes a thread go to a stack in local memory, which \texttt{cuobjdump} reports as \texttt{STACK}, apart from its \texttt{LOCAL} field. The last line is a warning about correctness: on this target, \texttt{tl.dot} on float32 inputs defaults to TF32, chapter 6's format with \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}'s 10-bit fraction. The interpreter multiplied in float32. TF32 rounds each input to 10 bits of fraction, a relative error up to $2^{-11} \approx 4.9 \times 10^{-4}$, so a \omterm{def:hw:gpu-architecture:kernel}{kernel} that matches PyTorch within $10^{-5}$ under the interpreter would not on the device unless it asks for full precision, and a test written against the interpreter must allow for that.
+
+\begin{dated}{2026-11}{\omterm{def:hw:gpu-architecture:shared}{Shared memory} on \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 (from NVIDIA's Ampere tuning guide)}\label{dat:hw:triton:smem}
+NVIDIA's Ampere \omterm{def:hw:gpu-architecture:gpu}{GPU} Architecture Tuning Guide gives \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 (the A100) 164~KB of shared memory per SM and at most 163~KB per \omterm{def:hw:gpu-architecture:block}{thread block}, with opt-in; chapter 3 read it for its \omterm{def:hw:gpu-architecture:occupancy}{occupancy} arithmetic. The limit in \cref{lst:hw:triton:sizes} is that figure.
+\end{dated}
+
+\section{Autotuning}\label{sec:hw:triton:autotune}
+
+\begin{definition}[Autotuning]\label{def:hw:triton:autotune}
+\emph{Autotuning}\index{autotuning} chooses a \omterm{def:hw:gpu-architecture:kernel}{kernel}'s \omterm{def:hw:triton:tile}{tile} sizes and launch options by running each candidate configuration on the device and keeping the fastest. \texttt{triton.autotune} does it for a list of \texttt{triton.Config}s, again each time the values of its \emph{key} arguments change; since it runs the \omterm{def:hw:gpu-architecture:kernel}{kernel} several times, a \omterm{def:hw:gpu-architecture:kernel}{kernel} that updates its inputs needs them reset between runs.
+\end{definition}
+
+\omterm{def:hw:triton:autotune}{Autotuning} is a measurement, and this book has no device to measure on. What can be done without one is to count, and to say that it is a count. \omterm{def:hw:triton:triton}{Triton}'s own autotuner accepts such a model, a \texttt{perf\_model} ``for predicting running time'' to prune configurations before it times them.
+
+\omcode{code/hardware/10-triton/steps/s11_autotune.py}{1}{26}{A new file: six configurations of \cref{lst:hw:triton:matmul} for a $4096^3$ product, judged by a counted model instead of a clock.}\label{lst:hw:triton:autotune}
+\omoutput{code/hardware/10-triton/outputs/s11_autotune.txt}{Counted: bigger \omterm{def:hw:triton:tile}{tiles} load fewer bytes from global memory, until the shared memory runs out; the model picks $256 \times 128 \times 32$.}
+
+The model says what the \omterm{def:hw:triton:tile}{tiles} imply: a $32 \times 32$ \omterm{def:hw:triton:tile}{tile} streams 16~GiB through the loads for a product whose three matrices hold 192~MiB, because each band of $A$ is loaded once for every \omterm{def:hw:triton:tile}{tile} of $C$ in its row. Bigger \omterm{def:hw:triton:tile}{tiles} divide that traffic. What the model leaves out is just as plain: registers, which \cref{lst:hw:triton:sizes} showed near their limit for the large \omterm{def:hw:triton:tile}{tiles}; \omterm{def:hw:gpu-architecture:occupancy}{occupancy}; and the TF32 \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores}' own appetite for data. The model narrows six candidates to five, and a device would choose among them.
+
+\section{Testing a kernel}\label{sec:hw:triton:testing}
+
+A \omterm{def:hw:gpu-architecture:kernel}{kernel} that cannot be timed can still be tested, and tested more thoroughly than one usually is. The reference is PyTorch, and the method is the differential testing of Book~3: run both on many inputs and compare. The inputs are shapes chosen to be awkward, of one element, odd, prime, one past a power of two, tall, wide, because the bugs of \omterm{def:hw:triton:tile}{tile} programs live at the edges of \omterm{def:hw:triton:tile}{tiles}.
+
+\omcode{code/hardware/10-triton/steps/mutants.py}{13}{27}{From the file mutants.py: the add without a mask, run on padded buffers so that a stray store shows.}\label{lst:hw:triton:mutant1}
+\omcode{code/hardware/10-triton/steps/mutants.py}{63}{81}{The end of mutants.py: the matmul with a wrong stride or a \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} accumulator, and the four mutants.}\label{lst:hw:triton:mutant2}
+\omcode{code/hardware/10-triton/steps/s12_tests.py}{1}{39}{A new file: the three \omterm{def:hw:gpu-architecture:kernel}{kernels} against torch on 15 sizes and 15 shapes, then each mutant.}\label{lst:hw:triton:tests}
+\omoutput{code/hardware/10-triton/outputs/s12_tests.txt}{Interpreted: the \omterm{def:hw:gpu-architecture:kernel}{kernels} pass on all 30; each mutant fails the test of its own \omterm{def:hw:gpu-architecture:kernel}{kernel}.}
+
+A test that passes the \omterm{def:hw:gpu-architecture:kernel}{kernels} is only half a result: it might pass anything. The mutants are the other half. Each is a bug that a real \omterm{def:hw:gpu-architecture:kernel}{kernel} has had in some form: a missing mask, a missing shift, a stride that assumes a contiguous tensor, an accumulator in half precision. Each is caught, and by the property it should break. \Cref{exo:hw:triton:7} shows that the \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} accumulator's error grows with $K$, so a test with only small matrices could miss it; the weekend problem asks which shapes are worth keeping.
+
+\section{What the chapter measured}
+
+\textbf{Interpreted.} Every result of s01 to s07 and s12: values computed by \omterm{def:hw:triton:triton}{Triton}'s interpreter on the CPU, compared with PyTorch.
+
+\textbf{Compiled, not run.} s09 and s10: stages, \omterm{def:hw:gpu-architecture:warp}{warps}, registers, shared and local memory from \omterm{def:hw:triton:triton}{Triton} 3.8.0 for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0.
+
+\textbf{Counted.} The bands of s08, the traffic model of s11.
+
+\textbf{Published.} The shared-memory limit of \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 (\cref{dat:hw:triton:smem}).
+
+\textbf{Not measured.} Any time: no \omterm{def:hw:gpu-architecture:kernel}{kernel} in this chapter has run on a \omterm{def:hw:gpu-architecture:gpu}{GPU}, and the interpreter's speed says nothing about one.
+
+\begin{omsources}
+\item Triton documentation, tutorial \emph{Matrix Multiplication}, L2 cache optimisations and the accumulator, read, accessed 2026-11-27.
+\item Triton documentation, \emph{triton.autotune}, read, accessed 2026-11-27.
+\item NVIDIA, \emph{NVIDIA Ampere GPU Architecture Tuning Guide}, sections on shared memory and occupancy, read for chapter 3, accessed 2026-11-27.
+\item P. Tillet, H. T. Kung and D. Cox, Triton: an intermediate language and compiler for tiled neural network computations, MAPL 2019, cited for the idea of programming tiles, not read for this chapter.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:triton:1}
+\texttt{exercises/ex1\_blocks.py} runs the add on 1,000 floats at \omterm{def:hw:triton:tile}{tiles} of 64 to 1,024. Predict the number of programs and of masked lanes before running it. Why are the masked lanes the same at every \omterm{def:hw:triton:tile}{tile} size here, and when would they not be?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:triton:2}
+\texttt{exercises/ex2\_widths.py} runs the softmax on rows of 1, 7, 1,000, 1,024 and 1,025 columns. Run it. What share of the \omterm{def:hw:triton:tile}{tile} is padding in each case, and what would you do about the 1,025-column row in a \omterm{def:hw:gpu-architecture:kernel}{kernel} that must handle it often?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:triton:3}
+\texttt{exercises/ex3\_threshold.py} finds by bisection the largest float32 $x$ with a finite $e^x$. Run it and compare with $\ln$ of float32's largest value. What is the corresponding threshold in \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:triton:4}
+\texttt{exercises/ex4\_padding.py} runs the matmul on $96 \times 80 \times 72$ at four \omterm{def:hw:triton:tile}{tile} shapes and counts the multiply-adds done against those needed. Run it. Why is a large \omterm{def:hw:triton:tile}{tile} wasteful here and economical for a $4096^3$ product?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:triton:5}
+\texttt{exercises/ex5\_groups.py} counts the bands a wave needs for group sizes 1 to 16, with waves of 32 and 128. Run it. Which group size is best for each wave, and why does no group size help the wave of 128?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:triton:6}
+\texttt{exercises/ex6\_compiled\_add.py} compiles the add at \omterm{def:hw:triton:tile}{tiles} of 128 to 4,096 on 4 \omterm{def:hw:gpu-architecture:warp}{warps}. Run it. How do the registers grow with the elements per thread, and what would a \omterm{def:hw:triton:tile}{tile} of 16,384 risk?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:triton:7}
+\texttt{exercises/ex7\_f16\_accumulate.py} compares the float16-accumulator mutant with the float32 \omterm{def:hw:gpu-architecture:kernel}{kernel} for $K$ from 32 to 2,048. Run it. How does each error grow with $K$, and what tolerance would let the mutant pass a test that only used $K = 32$?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:triton:8}
+\texttt{exercises/ex8\_online\_softmax.py} computes a softmax over rows of 3,000 in \omterm{def:hw:triton:tile}{tiles} of 256, keeping a running maximum and a running sum. Run it. Prove that rescaling the sum by $e^{m_{\text{old}} - m_{\text{new}}}$ keeps it equal to $\sum_j e^{x_j - m}$ for the current maximum $m$. Why is this the step chapter 11 needs?
+\end{exercise}
+
+\section{Problem: A kernel you can trust}
+
+\begin{problem}[{Weekend problem --- A kernel you can trust}]\label{pb:hw:triton:1}
+A test suite for a \omterm{def:hw:gpu-architecture:kernel}{kernel} that cannot be timed should be small and should catch the bugs that matter. \texttt{exercises/pb\_shapes.py} runs the three \omterm{def:hw:gpu-architecture:kernel}{kernels} and the four mutants of \cref{lst:hw:triton:mutant2} on 11 candidate shapes, prints which mutants each shape catches, finds the smallest sets of shapes that catch all four, and lists the shapes that catch none. Which shapes are worth keeping?
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Which candidate shapes can never catch the missing mask, given that the add runs on $r \times c$ elements in \omterm{def:hw:triton:tile}{tiles} of 256?
+\item The softmax logits are standard normal times 30. Roughly how many logits does a row need before one is likely to pass 88.7?
+\item For which shapes can a wrong stride of $B$ give the right answer?
+\item Will the \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} accumulator be caught on shapes with $c = 1$? Why?
+\item Guess the size of the smallest set of shapes that catches all four mutants.
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run \texttt{pb\_shapes.py}. Record what each shape catches.
+\item Which single shapes catch all four? What do they have in common?
+\item Which mutants are caught by the fewest candidates, and by how many?
+\item Which shape catches only one mutant, and why that one?
+\item Do any shapes catch nothing?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item Scale the logits by 10 instead of 30. Which mutant becomes hard to catch, and what does that say about the test data, as opposed to the shapes?
+\item Change the add's \omterm{def:hw:triton:tile}{tile} to 1,024. Which candidates stop catching the missing mask?
+\item The \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} mutant is caught with \texttt{atol} $10^{-4}$. What tolerance would a test need to accept TF32 on a device, and would it still catch the mutant at $K = 32$?
+\item The seed of each shape's data depends on the shape. Would a different seed change which shapes catch the softmax mutant? Which mutants are immune to the seed?
+\item Name a fifth plausible mutant that none of the 11 candidates would catch.
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item Propose a suite of at most four shapes and say what each is for.
+\item Why is one large awkward shape not enough on its own, even though it catches all four?
+\item What else, besides shapes, must a \omterm{def:hw:gpu-architecture:kernel}{kernel} test vary?
+\item How would you check the suite itself, before trusting it on a new \omterm{def:hw:gpu-architecture:kernel}{kernel}?
+\item Write, in one sentence, the rule this problem suggests for testing a \omterm{def:hw:gpu-architecture:kernel}{kernel} you cannot time.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:triton:1}
+How does \omterm{def:hw:triton:triton}{Triton}'s programming model differ from \omterm{def:hw:cuda-basics:cuda}{CUDA}'s? What does the programmer write in each, and what does the compiler decide?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:triton:2}
+What is a mask in a \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernel} for, and what does the \texttt{other} argument of \texttt{tl.load} do?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:triton:3}
+Write the steps of a numerically safe softmax \omterm{def:hw:gpu-architecture:kernel}{kernel}, and say what goes wrong without each.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:triton:4}
+Your \omterm{def:hw:triton:triton}{Triton} matmul matches PyTorch to $10^{-6}$ in tests on the CPU interpreter and to $10^{-3}$ on an A100. Is that a bug?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:triton:5}
+How do you choose a tiled \omterm{def:hw:gpu-architecture:kernel}{kernel}'s block sizes, and what limits the largest you can use?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:triton:6}
+How would you test a new \omterm{def:hw:gpu-architecture:gpu}{GPU} \omterm{def:hw:gpu-architecture:kernel}{kernel} you cannot benchmark yet? What inputs, what reference, and how do you know your tests are good?
+\end{interviewq}

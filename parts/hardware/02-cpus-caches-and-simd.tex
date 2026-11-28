@@ -1,0 +1,356 @@
+\chapter{CPUs, Caches and SIMD}\label{ch:hw:cpus-caches-and-simd}
+
+Chapter~1 found that a matrix product on this laptop runs at over a hundred GFLOP/s and a GELU at four, on the same core. This chapter takes the machine apart far enough to say why. It starts from a smaller puzzle: a sum of 16.8 million floats, done twice over the same matrix, once row by row and once column by column. The additions are the same, the result is the same, and one order takes about fifteen times as long as the other.
+
+Two things explain it, and both carry over to every processor in this book. Memory is a hierarchy of caches, each smaller and faster than the one below, and data moves between them in lines of 64 bytes, so the order in which a program touches memory decides how much of it moves. And one instruction can act on eight floats at once, if the compiler can prove that doing so is allowed. Every time in this chapter is \textbf{measured on this laptop's CPU}, on one thread; the cache counts come from a simulator and are \textbf{counted}, and the compiler's listings and messages are \textbf{exact} for this compiler, GCC~11.4. No GPU is involved; chapter~3 starts there.
+
+\section{Summing in two orders}\label{sec:hw:cpus-caches-and-simd:orders}
+
+A matrix of $4\,096 \times 4\,096$ floats is stored as one array of 16.8 million floats, row after row, so that element $(i, j)$ is at index $iN + j$: a row is contiguous, and the elements of a column are $N$ floats, 16\,KiB, apart. Book~3, chapter~2 called this layout a contiguous tensor. \Cref{lst:hw:cpus-caches-and-simd:sums} sums it in both orders, into a double so that both sums are exact:
+
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s01_two_orders.cpp}{1}{22}{A new file: the matrix's size, and two sums of the same elements, row by row and column by column.}\label{lst:hw:cpus-caches-and-simd:sums}
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s01_two_orders.cpp}{24}{44}{The rest of the file: the fastest of five runs, and both sums timed on a matrix of small integers.}\label{lst:hw:cpus-caches-and-simd:time}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s01_two_orders.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the same sum, about fifteen times slower by columns.}
+
+The row sum takes about 10\,ms, 0.6\,ns an element; the column sum ten to sixteen times as long in our runs. The printed sums agree to the last digit, so both loops did all of their work. A C++ step in this book is compiled with \texttt{g++ -std=c++20 -O2}, the line printed at the top of its output, and prints a checksum of what it computed: a result nobody reads lets the compiler delete the loop that made it, which Book~10, chapter~23 stages.
+
+\section{Latency by working-set size}\label{sec:hw:cpus-caches-and-simd:latency}
+
+A processor does not read memory directly. It reads a small, fast memory next to its core, which holds copies of recently used parts of the large, slow one.
+
+\begin{definition}[Memory hierarchy]\label{def:hw:cpus-caches-and-simd:hierarchy}
+The \emph{memory hierarchy}\index{memory hierarchy} of a computer is the sequence of memories between a core and main memory, each larger and slower than the one before: registers, the level-1 cache (L1), level 2 (L2), level 3 (L3) and main memory (DRAM). A level holds copies of data from the levels beyond it.
+\end{definition}
+
+\begin{definition}[Cache hit and cache miss]\label{def:hw:cpus-caches-and-simd:hit}
+A \emph{cache hit}\index{cache hit} is an access whose data a cache already holds; a \emph{cache miss}\index{cache miss} is one whose data it does not hold, so that the access goes on to the next level, and the data, once fetched, is usually kept in the cache.
+\end{definition}
+
+\Cref{lst:hw:cpus-caches-and-simd:caches} asks the machine what it has:
+
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s02_caches.sh}{1}{9}{A new file: lscpu's summary of the caches, then each cache of the first core, from the files Linux keeps under /sys.}\label{lst:hw:cpus-caches-and-simd:caches}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s02_caches.txt}{What the laptop reports, under the hypervisor it runs in: 48 KiB of L1 data cache and 2 MiB of L2 per core, 24 MiB of L3 shared.}
+
+Each core has 48\,KiB of L1 for data and 2\,MiB of L2; all cores share 24\,MiB of L3. The other columns, ways, lines and sets, are the shape of each cache, and \cref{sec:hw:cpus-caches-and-simd:lines,sec:hw:cpus-caches-and-simd:simulator} explain them. This laptop runs Linux in a virtual machine, which reports 11 identical cores; the processor itself has cores of three kinds, so the counts of instances here describe the virtual machine, while the sizes of one core's caches are the real ones.
+
+How long a cache takes to answer can be measured by a program that cannot overlap its loads: each load's address is the value the previous load returned.
+
+\begin{definition}[Memory latency]\label{def:hw:cpus-caches-and-simd:latency}
+The \emph{memory latency}\index{memory latency} of a level of the hierarchy is the time from the issue of a load to the arrival of its data, for a load served by that level and not overlapped with any other.
+\end{definition}
+
+\begin{definition}[Working set]\label{def:hw:cpus-caches-and-simd:working-set}
+The \emph{working set}\index{working set} of a program over an interval is the set of memory locations it touches in that interval; its size, in bytes, is what is compared with the sizes of the caches.
+\end{definition}
+
+\Cref{lst:hw:cpus-caches-and-simd:cycle} builds a chain of nodes, one per 64-byte line, visited in a random cycle, and \cref{lst:hw:cpus-caches-and-simd:chase} follows it for 16.8 million loads at each working-set size from 4\,KiB to 256\,MiB:
+
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s03_chase.cpp}{1}{23}{A new file: a node that fills a \omterm{def:hw:cpus-caches-and-simd:line}{cache line}, and a random cycle through n nodes by Sattolo's shuffle.}\label{lst:hw:cpus-caches-and-simd:cycle}
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s03_chase.cpp}{25}{42}{The rest of the file: one lap to warm up, then the time a load along the cycle, for \omterm{def:hw:cpus-caches-and-simd:working-set}{working sets} of 4 KiB to 256 MiB.}\label{lst:hw:cpus-caches-and-simd:chase}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s03_chase.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: a dependent load takes about 1 ns from L1 and about 150 ns from DRAM.}
+
+The time a load climbs in steps, and the steps sit at the cache sizes of \cref{lst:hw:cpus-caches-and-simd:caches}: about 1.2\,ns up to 32\,KiB, which fits in L1; 3 to 5\,ns up to 1\,MiB, in L2; 8 to 60\,ns from 2 to 16\,MiB, in L3; and 130 to 155\,ns from 32\,MiB on, in DRAM. The edges are soft: a \omterm{def:hw:cpus-caches-and-simd:working-set}{working set} of 2\,MiB is all of L2, which also holds other data, and from 16\,MiB the cost of translating virtual addresses, a new page at almost every node of the random cycle, adds to the latency; that last effect is page translation, and chapter~5 measures it. Main memory is about 120 times slower than L1 to answer one load. \Cref{fig:hw:cpus-caches-and-simd:latency} draws the curve, and \cref{fig:hw:cpus-caches-and-simd:hierarchy} puts the sizes and the latencies together.
+
+\begin{omfigure}
+\begin{tikzpicture}[lvl/.style={draw=ocBlue,fill=ocBlue!8,minimum height=0.8cm,font=\small,align=center}]
+\node[lvl,minimum width=2.2cm] (r) at (0,0) {registers\\[-2pt]{\scriptsize under 1 KiB}};
+\node[lvl,minimum width=3.4cm] (l1) at (0,-1.0) {L1 data, 48 KiB, 12-way};
+\node[lvl,minimum width=5.0cm] (l2) at (0,-2.0) {L2, 2 MiB, 16-way};
+\node[lvl,minimum width=7.0cm] (l3) at (0,-3.0) {L3, 24 MiB, 12-way, shared by all cores};
+\node[lvl,minimum width=9.6cm,draw=ocRed,fill=ocRed!8] (m) at (0,-4.0) {DRAM, gigabytes};
+\foreach \n/\txt in {l1/about 1.2 ns, l2/3 to 5 ns, l3/8 to 60 ns, m/130 to 155 ns}
+  \node[font=\scriptsize,anchor=west] at ([xshift=0.15cm]\n.east) {\txt};
+\node[font=\scriptsize,anchor=east,align=right] at (-4.9,-0.5) {each a copy\\of part of\\the next};
+\draw[-{Latex},thick,gray] (-5.3,-1.0) -- (-5.3,-4.0) node[midway,left,font=\scriptsize] {larger, slower};
+\end{tikzpicture}
+
+\omcaption{Read the laptop's \omterm{def:hw:cpus-caches-and-simd:hierarchy}{memory hierarchy} from the top: each level's size and shape (\cref{lst:hw:cpus-caches-and-simd:caches}) and the latency of a dependent load it serves (\cref{lst:hw:cpus-caches-and-simd:chase}). Data moves between levels in lines of 64 bytes. Sizes reported by the machine; latencies measured on the laptop's Core Ultra 7 155H, one thread.}\label{fig:hw:cpus-caches-and-simd:hierarchy}
+\end{omfigure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=6.2cm,xmode=log,log basis x=2,ymode=log,xmin=3,xmax=360000,ymin=0.8,ymax=250,
+  xtick={4,32,256,2048,16384,262144},xticklabels={4 KiB,32 KiB,256 KiB,2 MiB,16 MiB,256 MiB},
+  xlabel={working set},ylabel={ns a load},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.97,0.03)},anchor=south east,fill=white},legend cell align=left]
+\addplot[ocRed,thick,mark=*,mark size=1.3pt] table[x=kib,y=random_ns]{figdata/hardware/02-cpus-caches-and-simd/measured_latency.csv};
+\addlegendentry{random order}
+\addplot[ocBlue,thick,mark=square*,mark size=1.3pt] table[x=kib,y=address_ns]{figdata/hardware/02-cpus-caches-and-simd/measured_latency.csv};
+\addlegendentry{address order}
+\draw[gray,dashed] (axis cs:48,0.8) -- (axis cs:48,250) node[pos=0.97,right,font=\scriptsize] {L1};
+\draw[gray,dashed] (axis cs:2048,0.8) -- (axis cs:2048,250) node[pos=0.97,right,font=\scriptsize] {L2};
+\draw[gray,dashed] (axis cs:24576,0.8) -- (axis cs:24576,250) node[pos=0.97,right,font=\scriptsize] {L3};
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the time of a dependent load against the \omterm{def:hw:cpus-caches-and-simd:working-set}{working set}, in a random cycle and in address order, the median of three runs of \cref{lst:hw:cpus-caches-and-simd:sequential}. The dashed lines are the sizes of L1, L2 and L3. In random order each level is a step; in address order the prefetcher hides most of them: the latency rises only from 1.2 to about 5\,ns. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_memory.py}).}\label{fig:hw:cpus-caches-and-simd:latency}
+\end{omfigure}
+
+The random order matters. \Cref{lst:hw:cpus-caches-and-simd:sequential} adds a cycle in which node $i$ points to node $i + 1$, and times both:
+
+\omcodes{code/hardware/02-cpus-caches-and-simd/steps/s04_sequential_chase.cpp}{25-29,44-47}{In the file of \cref{lst:hw:cpus-caches-and-simd:chase}, add a cycle in address order, and in place of the loop's body time both cycles at each size.}\label{lst:hw:cpus-caches-and-simd:sequential}
+
+\begin{failure}{wrong}{A latency measured in address order}\label{brk:hw:cpus-caches-and-simd:prefetch}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s04_sequential_chase.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: in address order, 256 MiB of nodes answer in about 5 ns a load.}
+The chase in address order is still a chain of dependent loads, one per line, through 256\,MiB, and it reports about 5\,ns a load, thirty times less than the random chase at the same size and close to L2's latency. Nothing failed, and a reader who wanted the latency of main memory has been given the wrong number. The processor watched the addresses arrive one line apart and fetched the next lines before they were asked for; the loads found their data already in a cache. The fix is to defeat the pattern: a chase whose order is random, as in \cref{lst:hw:cpus-caches-and-simd:cycle}, measures the memory, and a chase in order measures the memory together with the hardware that hides it, which is what most real loops get.
+\end{failure}
+
+\begin{definition}[Hardware prefetcher]\label{def:hw:cpus-caches-and-simd:prefetcher}
+A \emph{hardware prefetcher}\index{hardware prefetcher} is a unit of a processor that watches the addresses of recent misses, predicts the next ones, such as the following lines of a stream or the lines of a constant stride, and requests them from the next level before the program asks, so that the program's later loads hit.
+\end{definition}
+
+\section{Cache lines}\label{sec:hw:cpus-caches-and-simd:lines}
+
+A cache does not keep single floats. It keeps lines.
+
+\begin{definition}[Cache line]\label{def:hw:cpus-caches-and-simd:line}
+A \emph{cache line}\index{cache line} is the unit in which data moves between levels of the \omterm{def:hw:cpus-caches-and-simd:hierarchy}{memory hierarchy} and in which caches store it: an aligned block of consecutive bytes, 64 on this laptop, so that a miss on any byte brings in the whole block.
+\end{definition}
+
+A line rewards a program that uses its neighbours.
+
+\begin{definition}[Spatial locality]\label{def:hw:cpus-caches-and-simd:spatial}
+A program has \emph{spatial locality}\index{spatial locality} when, having touched an address, it soon touches nearby addresses, such as the rest of the same \omterm{def:hw:cpus-caches-and-simd:line}{cache line}.
+\end{definition}
+
+\begin{definition}[Temporal locality]\label{def:hw:cpus-caches-and-simd:temporal}
+A program has \emph{temporal locality}\index{temporal locality} when, having touched an address, it touches the same address again soon, while it is still in a cache.
+\end{definition}
+
+The line's size can be seen from the outside. \Cref{lst:hw:cpus-caches-and-simd:stride} reads one int every \texttt{stride} bytes of a 256\,MiB buffer and times a pass:
+
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s05_stride.cpp}{1}{33}{A new file: the fastest of three passes over 256 MiB, reading one int every stride bytes, for strides of 4 to 1,024 bytes.}\label{lst:hw:cpus-caches-and-simd:stride}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s05_stride.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: a pass costs about the same from a stride of 32 bytes to 256, though it reads eight times fewer ints.}
+
+From 4 to 32 bytes, fewer reads make a pass faster, until it reaches about 11\,ms, the time to bring 256\,MiB from memory at about 25\,GB/s; below that floor the pass was paying for its additions. From 32 to 256 bytes the pass stays near 11\,ms although it reads one int in eight: up to 64 bytes it still touches every line, so all 256\,MiB move, and past 64 the prefetcher still brings the lines in between, which the program skips. Only from 512 bytes on, when the reads are far enough apart, does a pass get cheaper. The time a touch, which \cref{fig:hw:cpus-caches-and-simd:stride} draws, doubles with the stride from 64 to 256 bytes: a read there costs a whole line or more. The line shows from outside, but blurred by the prefetcher, which is why \cref{lst:hw:cpus-caches-and-simd:caches}'s 64 bytes is the number to trust; the weekend problem measures the same thing from more sides.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10.5cm,height=5.4cm,xmode=log,log basis x=2,xtick={4,8,16,32,64,128,256,512,1024},
+  xticklabels={4,8,16,32,64,128,256,512,1024},xlabel={stride (bytes)},ylabel={ms a pass},xmin=3,xmax=1400,ymin=0,ymax=30,
+  axis y line*=left,tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma]
+\addplot[ocBlue,thick,mark=*,mark size=1.4pt] table[x=stride,y=ms_pass]{figdata/hardware/02-cpus-caches-and-simd/measured_stride.csv};
+\label{plot:hw:cpus-caches-and-simd:pass}
+\draw[gray,dashed] (axis cs:64,0) -- (axis cs:64,30) node[pos=0.06,right,font=\scriptsize] {64 B};
+\end{axis}
+\begin{axis}[width=10.5cm,height=5.4cm,xmode=log,log basis x=2,xmin=3,xmax=1400,ymin=0,ymax=20,axis y line*=right,
+  axis x line=none,ylabel={ns a touch},tick label style={font=\small},label style={font=\small},table/col sep=comma,
+  legend style={font=\small,at={(0.5,0.97)},anchor=north,fill=white},legend cell align=left]
+\addlegendimage{/pgfplots/refstyle=plot:hw:cpus-caches-and-simd:pass}\addlegendentry{ms a pass (left)}
+\addplot[ocRed,thick,mark=square*,mark size=1.4pt] table[x=stride,y=ns_touch]{figdata/hardware/02-cpus-caches-and-simd/measured_stride.csv};
+\addlegendentry{ns a touch (right)}
+\end{axis}
+\end{tikzpicture}
+
+\omcaption{Plot the time of a pass over 256 MiB and the time a touch against the stride, the median of three runs of \cref{lst:hw:cpus-caches-and-simd:stride}. The pass reaches the memory's floor near 64 bytes and stays there while the prefetcher still fetches the skipped lines. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_memory.py}).}\label{fig:hw:cpus-caches-and-simd:stride}
+\end{omfigure}
+
+The row sum of \cref{lst:hw:cpus-caches-and-simd:sums} uses all 16 floats of each line it brings in, one after another. The column sum uses one float of each line and moves on to a line 16\,KiB away; it comes back for the line's second float only after a whole column, 4\,096 lines later. Whether the line is still there then depends on how the cache decides what to keep.
+
+\section{A cache simulator}\label{sec:hw:cpus-caches-and-simd:simulator}
+
+A cache of 48\,KiB holds 768 lines, but it cannot put any line anywhere: looking a line up in 768 places at every load would be too slow.
+
+\begin{definition}[Set-associative cache]\label{def:hw:cpus-caches-and-simd:set-assoc}
+A \emph{set-associative cache}\index{set-associative cache} divides its lines into sets of $w$ lines, its ways; a line of memory may be held only in one set, chosen from its address (for a cache of $S$ sets, by the line's number modulo $S$), in any of that set's $w$ ways. When a set is full, a new line evicts one of its ways, commonly the least recently used.
+\end{definition}
+
+The laptop's L1 has 64 sets of 12 ways, its L2 2\,048 sets of 16, its L3 32\,768 sets of 12, all in lines of 64 bytes (\cref{lst:hw:cpus-caches-and-simd:caches}). \texttt{lab.cachesim}, written with this chapter, models exactly that much: \omterm{def:hw:cpus-caches-and-simd:set-assoc}{set-associative caches} with least-recently-used replacement, stacked into a hierarchy, fed a list of byte addresses, counting hits and misses at every level. It counts and never times, and its docstring lists what it leaves out, among them the real replacement policies, the real prefetchers, and the hashed indexing by which a real L3 spreads lines over its slices. \Cref{lst:hw:cpus-caches-and-simd:sim} gives it the two sums of \cref{lst:hw:cpus-caches-and-simd:sums} on a $1\,024 \times 1\,024$ matrix, with this machine's L1 and L2 read from \texttt{/sys}:
+
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s06_cachesim.py}{1}{15}{A new file: the addresses of both sums of a 1,024 by 1,024 matrix, in the order each reads them, counted on a simulated L1 and L2 of this machine's shapes.}\label{lst:hw:cpus-caches-and-simd:sim}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s06_cachesim.txt}{Counted by lab.cachesim (exact): the row order misses once a line in L1, the column order at every access and every level.}
+
+The row order misses once in 16 loads in L1, the first float of each line, and its misses go to memory, since the matrix has not been touched before: 65\,536 lines, the matrix's 4\,MiB once. The column order misses in L1 at every access, which was expected, since a column's 1\,024 lines are more than L1's 768. But it also misses in L2 at every access, and a column's 1\,024 lines, 64\,KiB, are a thirty-second of L2. The matrix crosses the memory bus 16 times.
+
+\section{Loop order, counted and timed}\label{sec:hw:cpus-caches-and-simd:counted}
+
+The set rule explains it. The rows of the $1\,024$ matrix are 4\,096 bytes apart, 64 lines, so the lines of one column have numbers $c, c + 64, c + 128, \dots$, and modulo L2's 2\,048 sets they fall in only 32 of them. Thirty-two sets of 16 ways hold 512 lines; a column has 1\,024. A cache with room to spare misses at every access because the program's addresses all ask for the same few sets. These are conflict misses, and a matrix whose rows are a power of two bytes long is their classic cause. \Cref{lst:hw:cpus-caches-and-simd:counted} counts the column order at several row lengths, the \emph{pitch}, some of them padded by one \omterm{def:hw:cpus-caches-and-simd:line}{cache line}:
+
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s07_orders_counted.py}{1}{21}{A new file: the column sum's addresses for square matrices whose rows are pitch floats apart, counted on the laptop's three levels.}\label{lst:hw:cpus-caches-and-simd:counted}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s07_orders_counted.txt}{Counted by lab.cachesim (exact): sixteen floats of padding a row turn a miss at every access into a miss every sixteen.}
+
+At $n = 256$, rows of 1\,KiB put a column in 4 of L1's 64 sets, 48 lines for 256: every access misses; rows of 1\,088 bytes spread it over all 64 sets, and L1 misses once in 16, the minimum. At $4\,096$, rows of 16\,KiB conflict at every level, L3 included, so every access of the column sum of \cref{lst:hw:cpus-caches-and-simd:sums} is predicted to go to memory, and with one line of padding only one in 16 does. L1 still misses at every access, since one column of 4\,096 lines is more than it can hold at any pitch. The simulator makes a prediction a stopwatch can check: pad the rows of \cref{lst:hw:cpus-caches-and-simd:sums} by 16 floats and the column sum should get faster, though not as fast as the rows.
+
+\omcodes{code/hardware/02-cpus-caches-and-simd/steps/s08_padded.cpp}{1-2,10-15}{In the file of \cref{lst:hw:cpus-caches-and-simd:sums}, change the comment, delete the row sum, and give the column sum a pitch: element (i, j) is at i x pitch + j.}\label{lst:hw:cpus-caches-and-simd:padded1}
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s08_padded.cpp}{28}{40}{Replace main: the column sum timed with rows 4,096 floats apart, then 4,112.}\label{lst:hw:cpus-caches-and-simd:padded}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s08_padded.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: sixteen floats of padding make the column sum about twice as fast.}
+
+Padding made the column sum about twice as fast in our runs, as predicted, and it is still several times slower than the row sum of \cref{lst:hw:cpus-caches-and-simd:time}, about 10\,ms, also as predicted: every one of its loads misses L1 and waits on L2. (A first version of this step also timed the row sum; with the same instructions, placed at another address in the program, it ran 2.7 times slower. Chapter~7 returns to such effects of code layout.) The simulator does not say how long a miss costs, and the stopwatch does not say how many there were; together they say which of the two changed. Real L2 and L3 caches differ from the model in their replacement policy and, for the L3, in a hash that spreads addresses over its slices, so the model's ``every access to memory'' at a pitch of 4\,096 is an upper bound the machine partly escapes; the direction and the cure were right.
+
+\section{SIMD: one instruction, eight floats}\label{sec:hw:cpus-caches-and-simd:simd}
+
+The row sum, at 0.6\,ns an element, is not limited by memory at all: 64\,MiB in 10\,ms is 6\,GB/s, a quarter of what \cref{lst:hw:cpus-caches-and-simd:stride} read. It is limited by its additions, one after another, each waiting for the last. A core can do better on arithmetic too, with wider instructions.
+
+\begin{definition}[SIMD]\label{def:hw:cpus-caches-and-simd:simd}
+\emph{SIMD}\index{SIMD} (single instruction, multiple data) is a kind of instruction that applies one operation to several values at once, held side by side in one wide register, each in its own \emph{lane}.
+\end{definition}
+
+\begin{definition}[Vector register]\label{def:hw:cpus-caches-and-simd:vector-register}
+A \emph{vector register}\index{vector register} is a processor register wide enough to hold several values for \omterm{def:hw:cpus-caches-and-simd:simd}{SIMD} instructions; on this laptop's AVX2 instruction set, a \texttt{ymm} register of 256 bits holds eight floats, and an \texttt{xmm} register, its lower half, four.
+\end{definition}
+
+\begin{definition}[Vectorisation]\label{def:hw:cpus-caches-and-simd:vectorisation}
+\emph{Vectorisation}\index{vectorisation} is the rewriting of a loop, by a compiler or by hand, so that each iteration of the machine code does the work of several iterations of the source with \omterm{def:hw:cpus-caches-and-simd:simd}{SIMD} instructions; it is allowed only when the result is the same as the original loop's.
+\end{definition}
+
+\begin{definition}[Fused multiply-add]\label{def:hw:cpus-caches-and-simd:fma}
+A \emph{fused multiply-add}\index{fused multiply-add} (FMA) is an instruction that computes $a \times b + c$ with a single rounding at the end, instead of one after the multiplication and one after the addition.
+\end{definition}
+
+\Cref{lst:hw:cpus-caches-and-simd:saxpy} compiles one loop, $y \leftarrow a x + y$ over 4\,096 floats, twice: without \omterm{def:hw:cpus-caches-and-simd:vectorisation}{vectorisation}, and at \texttt{-O3} for AVX2 and FMA. It times each, and prints the instructions of the loop that runs, found by a few lines of Python as the jump that goes backwards:
+
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s09_simd.sh}{1}{39}{A new file: a saxpy compiled two ways, the time of a call, and the hot loop's instructions read back from the binary with objdump.}\label{lst:hw:cpus-caches-and-simd:saxpy}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s09_simd.txt}{Measured on the laptop's Core Ultra 7 155H, one thread (the instructions are exact): one vfmadd on a ymm register does eight elements; the loop runs about six times faster.}
+
+The first loop does one element an iteration: \texttt{movss} loads one float, \texttt{mulss} and \texttt{addss} compute, \texttt{movss} stores, and \texttt{add \$0x1} moves on by one. The second does eight: \texttt{vmovups} loads 32 bytes into a \texttt{ymm} register, one \texttt{vfmadd213ps} multiplies and adds eight lanes with one rounding each, and the index moves on by \texttt{0x20}, 32 bytes. GCC~11 vectorises loops at \texttt{-O3}, not at \texttt{-O2}, and uses AVX2 only when told the processor has it, as \texttt{-mavx2} does. The loop ran about six times faster, not eight: the loads and stores, the loop's own bookkeeping and the cache's bandwidth take their share. The printed value of $y_0$ is the same in both, to the four digits printed.
+
+\section{When the compiler will not vectorise}\label{sec:hw:cpus-caches-and-simd:not}
+
+A compiler may vectorise only what it can prove gives the same result. \Cref{lst:hw:cpus-caches-and-simd:sum} compiles a float sum, the loop that adds into one accumulator, for AVX2 with and without \texttt{-ffast-math}:
+
+\omcodes{code/hardware/02-cpus-caches-and-simd/steps/s10_sum.sh}{1-28,43-43}{In the file of \cref{lst:hw:cpus-caches-and-simd:saxpy}, change the comment, in place of the saxpy write a float sum of a harmonic series, compile it with and without -ffast-math, and change the names in the last line.}\label{lst:hw:cpus-caches-and-simd:sum}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s10_sum.txt}{Measured on the laptop's Core Ultra 7 155H, one thread (the instructions are exact): without -ffast-math the additions stay in order, one vaddss at a time.}
+
+Without \texttt{-ffast-math} the compiler did use wide loads, 32 bytes at a time, and then added the eight floats to the sum one by one, with eight \texttt{vaddss}, in the order the source gives. Floating-point addition is not associative: $(a + b) + c$ and $a + (b + c)$ can round differently, and a vectorised sum adds eight partial sums in a different order. \texttt{-ffast-math} switches on, among other things, \texttt{-fassociative-math}, which the GCC manual says allows re-association of operands in series of floating-point operations; the loop becomes one \texttt{vaddps} of eight lanes an iteration, runs eight times faster, and its sum changes in the seventh digit. Book~10, chapter~23 calls this reordering a reduction reordering and weighs when it is acceptable; here the point is that the compiler will not make that choice for you. \Cref{exo:hw:cpus-caches-and-simd:8} gets most of the speed back by hand without the flag.
+
+The second obstacle is aliasing. A function that writes through one pointer and reads through another cannot know, when it is compiled, whether the two arrays overlap; if they do, vectorising changes the result. \Cref{lst:hw:cpus-caches-and-simd:alias} asks the compiler what it did with \cref{lst:hw:cpus-caches-and-simd:saxpy}'s loop, and calls it on overlapping arrays:
+
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s11_alias.sh}{1}{36}{In the file of \cref{lst:hw:cpus-caches-and-simd:saxpy}, in place of the program write the saxpy and a copy whose pointers are \_\_restrict, time each on separate and on overlapping arrays, and print the compiler's report of what it vectorised.}\label{lst:hw:cpus-caches-and-simd:alias}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s11_alias.txt}{Measured on the laptop's Core Ultra 7 155H, one thread (the compiler's report is exact): the overlapping call takes the scalar path, more than fifty times slower.}
+
+The compiler versioned the loop: it emitted the vector loop and the scalar one, and a check at the start that picks the vector loop only if the arrays are far enough apart. On separate arrays the check passes; with $y = x + 1$ it fails, and the call runs the scalar loop, in which every element waits for the one just written, more than fifty times slower. \texttt{\_\_restrict}, a promise by the programmer that the pointers do not overlap, removes the check, and the compiler takes the promise on trust: \cref{exo:hw:cpus-caches-and-simd:7} breaks it.
+
+\section{Reading the machine code}\label{sec:hw:cpus-caches-and-simd:intrinsics}
+
+A programmer can also write the \omterm{def:hw:cpus-caches-and-simd:simd}{SIMD} instructions directly, through \emph{intrinsics}: functions the compiler turns into one instruction each. \Cref{lst:hw:cpus-caches-and-simd:intr} writes the saxpy with them, compiled at the plain \texttt{-O2} of every C++ step, with a target attribute that lets this one function use AVX2 and FMA:
+
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s12_intrinsics.cpp}{1}{23}{A new file: the plain saxpy, and the same with intrinsics, eight floats a load and one \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-add} for eight elements.}\label{lst:hw:cpus-caches-and-simd:intr}
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s12_intrinsics.cpp}{25}{39}{The rest of the file: both timed on the same arrays.}\label{lst:hw:cpus-caches-and-simd:intr2}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s12_intrinsics.txt}{Measured on the laptop's Core Ultra 7 155H, one thread: the intrinsics are about four times faster than the plain loop at -O2, with the same result.}
+
+The intrinsics run about four times faster than the plain loop at \texttt{-O2}, and somewhat slower than the compiler's own vector loop of \cref{lst:hw:cpus-caches-and-simd:saxpy}, which arranges its loop better; the printed $y_0$ is the same to seven digits. \texttt{\_mm256\_loadu\_ps} loads eight floats from any address. Its sibling \texttt{\_mm256\_load\_ps}, the aligned load, compiles to \texttt{vmovaps}, which the instruction set's reference says requires a memory operand aligned on a 32-byte boundary, and otherwise raises a general-protection exception.
+
+\begin{failure}{crashes}{An aligned load on an address that is not aligned}\label{brk:hw:cpus-caches-and-simd:aligned}
+\omcode{code/hardware/02-cpus-caches-and-simd/steps/s13_aligned.sh}{1}{29}{A new file: an aligned load, on an array that starts at a multiple of 32 bytes and then one float further.}\label{lst:hw:cpus-caches-and-simd:aligned}
+\omoutput{code/hardware/02-cpus-caches-and-simd/outputs/s13_aligned.txt}{What the laptop prints (exact): the first call works, the second kills the program with SIGSEGV.}
+The first call reads eight floats from an address that is a multiple of 32 and prints their first and last added, 7. The second reads from four bytes further, and the program dies: the processor raised a general-protection exception, which Linux delivers as signal 11, SIGSEGV, the same signal as a bad pointer. Nothing about the pointer was wrong, and on another run the same code with an array that happens to be aligned would work. The fix is to use the unaligned load, which on this processor costs the same when the address happens to be aligned, or to allocate with an alignment and keep every offset a multiple of eight floats.
+\end{failure}
+
+The compiled kernels of the rest of this book are read the same way: find the hot loop, read what one iteration does, count elements per instruction. Chapter~5 turns the two limits met here, the memory's bandwidth and the core's arithmetic, into one picture, and chapter~12 tiles a matrix product so that each line brought into a cache is used many times.
+
+\section{What the chapter measured}
+
+\textbf{Measured on the laptop.} The two sums' times; the latency of a dependent load at every working-set size, in random and in address order; the time of a pass against the stride; the padded column sum; the vector and scalar loops of the saxpy, the float sum and the overlapping saxpy; the intrinsics.
+
+\textbf{Counted, and exact.} Every hit and miss of \texttt{lab.cachesim}, for this machine's cache shapes and the model's rules; the compiler's instructions and its report, for GCC~11.4 and these flags.
+
+\textbf{Not measured here.} Any graphics processor; the cost of page translation, which chapter~5 measures; more than one core sharing the L3.
+
+\begin{omsources}
+\item GCC 11 manual, \emph{Options That Control Optimization}, on loop vectorisation, fast math and associative math, read, accessed 2026-11-27.
+\item Intel 64 and IA-32 Architectures Software Developer's Manual, MOVAPS, through the unofficial HTML extract at felixcloutier.com, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:cpus-caches-and-simd:1}
+\texttt{exercises/ex1\_sets.py} works out, for the laptop's L1, how many sets a column of a matrix visits and how many of its lines L1 can hold at once, for rows of several lengths. Run it, and explain from the table why the padding of \cref{lst:hw:cpus-caches-and-simd:counted} is one line and not one float.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:cpus-caches-and-simd:2}
+\texttt{exercises/ex2\_littles\_law.py} reads the latency of \cref{lst:hw:cpus-caches-and-simd:chase} and the pass time of \cref{lst:hw:cpus-caches-and-simd:stride} from their captured outputs. Run it. How many lines must be on their way from memory at once to sustain that bandwidth, and what would one line at a time give?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:cpus-caches-and-simd:3}
+\texttt{exercises/ex3\_transpose.cpp} transposes a $4\,096 \times 4\,096$ matrix naively and in square tiles of 8, 16 and 32. Compile it with \texttt{g++ -std=c++20 -O2} and run it. Which tile is fastest, and why might the largest tile be slower than a smaller one?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:cpus-caches-and-simd:4}
+\texttt{exercises/ex4\_transpose\_counted.py} counts the same transposes on the laptop's L1 and L2 for a $512 \times 512$ matrix. Run it, and use \cref{exo:hw:cpus-caches-and-simd:1}'s reasoning to explain the tile of 32.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:cpus-caches-and-simd:5}
+\texttt{exercises/ex5\_prefetch.py} replays the two chases of \cref{lst:hw:cpus-caches-and-simd:sequential} at 1\,MiB on a simulated L1 with and without a next-line prefetcher. Run it. What does the model's prefetcher do for each order, and what does the real one of \cref{brk:hw:cpus-caches-and-simd:prefetch} do that this one does not?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:cpus-caches-and-simd:6}
+\texttt{exercises/ex6\_conflict.py} counts the first 64 columns of a $1\,024$ column sum on three caches: the laptop's L2, a fully associative cache of the same size, and a 16-way cache twice as large. Run it. Are the misses of \cref{lst:hw:cpus-caches-and-simd:sim} conflict misses or capacity misses, and what does doubling the cache do?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:cpus-caches-and-simd:7}
+\texttt{exercises/ex7\_restrict\_lie.sh} calls the plain saxpy and the \texttt{\_\_restrict} one on overlapping arrays. Run it. Explain the plain result, then the other one from the vector loop's eight lanes; whose fault is the second?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:cpus-caches-and-simd:8}
+\texttt{exercises/ex8\_accumulators.cpp} sums the harmonic series of \cref{lst:hw:cpus-caches-and-simd:sum} with 1, 2, 4, 8 and 16 independent partial sums, at \texttt{-O2}, without \omterm{def:hw:cpus-caches-and-simd:vectorisation}{vectorisation}. Compile and run it. Why does a second partial sum halve the time, why does the gain stop, and why do the sums differ in their last digits from one another but not from run to run?
+\end{exercise}
+
+\section{Problem: The memory mountain}
+
+\begin{problem}[{Weekend problem --- The memory mountain}]\label{pb:hw:cpus-caches-and-simd:1}
+Measure the read throughput of this laptop over a grid of \omterm{def:hw:cpus-caches-and-simd:working-set}{working sets} and strides, and read the hierarchy from it. \texttt{exercises/pb\_mountain.cpp} prints the grid: for \omterm{def:hw:cpus-caches-and-simd:working-set}{working sets} of 16\,KiB to 64\,MiB, by factors of 4, and strides of 4 to 256 bytes, the throughput in GB/s of the ints the program actually read.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item From \cref{lst:hw:cpus-caches-and-simd:caches}, which \omterm{def:hw:cpus-caches-and-simd:working-set}{working sets} of the grid fit in L1, in L2, in L3, in none?
+\item From \cref{lst:hw:cpus-caches-and-simd:stride}, what limits a pass at a stride of 4 bytes when the data is in L1: the cache or the additions?
+\item For a \omterm{def:hw:cpus-caches-and-simd:working-set}{working set} in DRAM, how should the throughput change from a stride of 4 to 64 bytes, and from 64 to 256?
+\item Why should a \omterm{def:hw:cpus-caches-and-simd:working-set}{working set} in L1 show almost no dependence on the stride?
+\item Sketch the surface you expect, with its ridges and slopes.
+\end{enumerate}
+
+\textbf{Part II --- Measure.}
+\begin{enumerate}[resume]
+\item Compile with \texttt{g++ -std=c++20 -O2} and run it twice. Which cells move by more than a tenth between runs?
+\item Read the throughput at stride 4 down the column of sizes. Where are the drops, and do they sit at the cache sizes?
+\item Read the row of 64\,MiB across the strides. By how much does the throughput fall from 4 to 64 bytes, and from 64 to 256?
+\item Find the smallest stride at which a \omterm{def:hw:cpus-caches-and-simd:working-set}{working set} in DRAM loses most of its throughput. What does it say about the line size?
+\item Why do the rows of 256\,KiB and 1\,MiB look alike?
+\end{enumerate}
+
+\textbf{Part III --- Check.}
+\begin{enumerate}[resume]
+\item From the 64\,MiB row at a stride of 64 bytes, how many bytes did the memory deliver a second, counting whole lines?
+\item Compare with the pass time of \cref{lst:hw:cpus-caches-and-simd:stride}. Do they agree?
+\item Use \texttt{lab.cachesim} to count the misses a lap of 4\,MiB at a stride of 64 bytes makes on the laptop's three levels. Which level serves it?
+\item Use the latencies of \cref{lst:hw:cpus-caches-and-simd:chase} to say why throughput at 4\,MiB is far above what one line at a time from L3 would allow.
+\item Which cells would change if the program used doubles instead of ints, and how?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item Give the measured latency of each level from \cref{lst:hw:cpus-caches-and-simd:chase} beside the throughput plateau of each level from your grid.
+\item Which is the larger ratio from L1 to DRAM: latency or throughput? Why?
+\item What layout rule would you give a programmer from this surface?
+\item Where on this surface would the column sum of \cref{lst:hw:cpus-caches-and-simd:sums} sit, and where the row sum?
+\item State the named result: each level's latency, and the smallest stride at which the line size shows, checked against \cref{lst:hw:cpus-caches-and-simd:caches} and the simulator.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, inference}]\label{iq:hw:cpus-caches-and-simd:1}
+Two loops do the same arithmetic over a matrix, by rows and by columns. Why can one be ten times slower?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:cpus-caches-and-simd:2}
+What is a \omterm{def:hw:cpus-caches-and-simd:line}{cache line}, and how would you measure its size on a machine you know nothing about?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:hw:cpus-caches-and-simd:3}
+Why does a float sum not vectorise at \texttt{-O3}, and what are your options?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:cpus-caches-and-simd:4}
+You benchmark \omterm{def:hw:cpus-caches-and-simd:latency}{memory latency} by walking an array in order and get 5 ns at 256 MiB. What went wrong?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:cpus-caches-and-simd:5}
+Your matrix code is fast at $1\,000 \times 1\,000$ and slow at $1\,024 \times 1\,024$. What do you suspect, and how do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, inference}]\label{iq:hw:cpus-caches-and-simd:6}
+What does \texttt{\_\_restrict} tell the compiler, what does it buy, and what happens when the promise is false?
+\end{interviewq}

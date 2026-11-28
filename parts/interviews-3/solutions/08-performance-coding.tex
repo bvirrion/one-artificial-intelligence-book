@@ -1,0 +1,456 @@
+\section*{Chapter \ref{ch:iv3:performance-coding} --- Performance Coding}
+\mbox{}
+
+\begin{solution}{iq:iv3:performance-coding:1}
+Turn each pair into one flat index, $d \cdot V + v$, and count with \texttt{np.bincount}, then reshape to $D \times V$. \texttt{np.add.at} on the two index arrays is the other correct answer. The colleague's line gives 1 for a token that occurs three times: \cref{lst:iv3:perf:scatter} and the test show it.
+\omcode{code/interviews-3/08-performance-coding/python/iv_scatter_count.py}{1}{15}{Counting tokens per document without a loop.}\label{lst:iv3:perf:scatter}
+
+\texttt{counts[d, t] += 1} is evaluated as a read, an add and a write: \texttt{counts[d, t]} gathers the current values into a temporary, one per pair, adds 1 to each, and scatters them back. Three equal pairs read the same 0, write three 1's to the same cell, and the cell ends at 1. NumPy documents this: augmented assignment with fancy indices is buffered. \texttt{np.add.at} is the unbuffered version and adds once per occurrence; \texttt{bincount} does the same in one pass over the flat indices, with no per-element dispatch.
+
+PyTorch has the same trap: \texttt{t[idx] += 1} loses repeats, and \texttt{index\_add\_} or \texttt{scatter\_add\_} are the correct operations. On a GPU the unbuffered versions use atomic adds, which is why their order of summation, and so the last bits of a float result, can vary between runs.
+
+The test compares both correct versions with a Python loop on 50 random cases, and shows the buffered line returning 1 where the count is 3.
+
+The flat index needs $D \times V$ to fit in the index type; for a large vocabulary and many documents, counting per document, or a sparse matrix built from the pairs, avoids the dense $D \times V$ result altogether.
+
+\iqfollow{Counts weighted by a per-token value?}{Pass the values as \texttt{weights} to \texttt{np.bincount}, or give them to \texttt{np.add.at}.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:2}
+Expand $\lVert x - y \rVert^2 = \lVert x \rVert^2 + \lVert y \rVert^2 - 2 x \cdot y$: two vectors of squared norms, broadcast against each other, minus twice one matrix product, then clamped at zero. \Cref{lst:iv3:perf:pairwise} costs one $n \times m \times d$ product. On the 200 embeddings, 83 diagonal entries come out negative without the clamp, down to $-48$, and the square root returns NaN for each of them.
+\omcode{code/interviews-3/08-performance-coding/python/iv_pairwise_dist.py}{1}{14}{Pairwise distances from one matrix product.}\label{lst:iv3:perf:pairwise}
+
+The formula subtracts two numbers of about $6.4 \times 10^7$ to get one that should be 0. Float32 keeps about seven significant digits, so the difference is noise of a few tens, of either sign. The clamp removes the negative noise; nothing removes the positive noise, which is why nearly identical vectors can come out a few units apart. The test checks the 83 negative entries, the NaNs they produce in \texttt{np.sqrt}, and that the clamped version has none.
+
+The direct broadcast, \texttt{((X[:, None] - Y[None]) ** 2).sum(-1)}, has no cancellation but builds an $n \times m \times d$ temporary, $d$ times the memory of the result; the expansion is the standard trade. When precision matters, centre the data first, which shrinks the norms, compute in float64, or recompute the few smallest distances directly.
+
+A small check of the test: on random float64 vectors of norm about 3, the expansion matches a double loop to rounding.
+
+\iqwrong{Taking \texttt{np.abs} of the result instead of clamping. A small negative noise becomes a small positive distance, which hides the problem rather than bounding it.}
+
+\iqfollow{Cosine similarity instead?}{Normalise the rows once, then one matrix product; there is no subtraction to cancel.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:3}
+Pair two index arrays: \texttt{logp[np.arange(N), targets]} picks one entry per row. \Cref{lst:iv3:perf:gather} is $O(N)$ time and memory. \texttt{logp[:, targets]} instead takes, for every row, the columns of all $N$ targets: a $64 \times 64$ matrix, \num{32768} bytes in float64, whose diagonal is the answer.
+\omcode{code/interviews-3/08-performance-coding/python/iv_gather_targets.py}{1}{11}{Gathering the target log-probabilities.}\label{lst:iv3:perf:gather}
+
+Advanced indexing pairs index arrays element by element when there are several, and a slice with one index array takes the cross product. The wrong version therefore costs $N^2$ memory, which at $N = \num{65536}$ tokens of a training batch is 32 GiB in float64; on a small test it just runs.
+
+Its loss can look plausible because the mean over the whole matrix averages the log-probability of random targets. On an untrained model, which spreads its probability almost evenly, that is close to the true loss, about $\log V$; the error appears only once the model learns, when the true loss falls and the wrong one stays near the average of all tokens. That is the worst kind of bug: right at step 0, wrong later. The test checks the shape, the bytes, that the diagonal equals the correct answer, and that the means differ.
+
+In PyTorch, \texttt{logp.gather(1, targets[:, None])} is the same operation, and \texttt{F.cross\_entropy} does the same gather inside, after its own \texttt{log\_softmax}: it saves writing it, not the $N \times V$ buffer, which fused kernels such as question 28's avoid.
+
+\iqfollow{Label smoothing?}{Mix the gathered value with the mean over the row: $(1 - \varepsilon)$ times the target's log-probability plus $\varepsilon$ times the row mean, no extra gather.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:4}
+Call the function once and record that first time apart, make the remaining warm-up calls untimed, then time \texttt{repeat} calls one by one and report the median and the 10th and 90th percentiles. \Cref{lst:iv3:perf:timer} takes the clock as an argument, so the test drives it with a fake one. On the sequence of the question it reports a first call of 0.5\,s and a median of 10\,ms; the mean of the timed calls is 29.5\,ms, and a mean over the first 20 calls, warm-up included, 78\,ms.
+\omcode{code/interviews-3/08-performance-coding/python/iv_median_timer.py}{1}{21}{Timing with warm-up, repeats and the median.}\label{lst:iv3:perf:timer}
+
+The first call pays for things that later calls do not: allocations that a caching allocator keeps, lazy initialisation of a library, compiled kernels, cold caches. Reporting it alone is useful, since it is what a user sees at start-up, but mixing it into the average is wrong for the steady state. One hiccup of 400\,ms, from another process or a garbage collection, triples the mean of the timed calls and leaves the median untouched: the median answers what a typical call costs, the spread says how much to trust it.
+
+The fake clock is the only honest way to test a timer: the workload advances it by fixed amounts, so the expected numbers are exact. A test that times real code with a real clock asserts nothing reliable.
+
+On a GPU, timing also needs a synchronisation before reading the clock, since kernel launches return before the work is done; on the CPU here none is needed.
+
+\iqwrong{\texttt{timeit} with its default of the total over many runs. It hides the spread and the first call, and the total includes every hiccup.}
+
+\iqfollow{How many repeats?}{Enough that the interval between the 10th and 90th percentiles is small compared with the difference you want to see.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:5}
+Use the in-place operations on the buffers and parameters that already exist: \texttt{buf.mul\_(mu).add\_(g)}, the weight decay as \texttt{buf.add\_(p, alpha=wd)}, then \texttt{p.add\_(buf, alpha=-lr)}, all under \texttt{no\_grad}. \Cref{lst:iv3:perf:momentum} allocates nothing, and it matches \texttt{torch.optim.SGD} with the same momentum and decay on every step.
+\omcode{code/interviews-3/08-performance-coding/python/iv_inplace_momentum.py}{1}{13}{SGD with momentum and weight decay, in place.}\label{lst:iv3:perf:momentum}
+
+Correctness is checked against an out-of-place reference written from the formulas, $b \leftarrow \mu b + g + \lambda p$ and $p \leftarrow p - \eta b$, over three steps. That the update is in place is checked by the storage addresses: every parameter and buffer keeps its \texttt{data\_ptr} across the steps. That nothing was allocated needs a count of allocations, which \texttt{torch.profiler} with \texttt{profile\_memory=True} gives: 12 bytes of bookkeeping for a step on a $500 \times 30$ parameter, against \num{60024} for the version below that keeps every \texttt{data\_ptr} and still allocates a temporary the size of the parameter. An out-of-place update such as \texttt{p = p - lr * b} would rebind the name to a new tensor; the model's parameter would not even change, which is a second bug hiding behind the first.
+
+The \texttt{alpha} argument matters: \texttt{p.add\_(b, alpha=-lr)} is one fused operation, while \texttt{p.sub\_(lr * b)} first allocates \texttt{lr * b}, a temporary the size of the parameter. Across a model that is a whole extra copy of the weights at the peak.
+
+The weight decay here goes into the buffer, as PyTorch's SGD does, so momentum also carries the decay. Decoupled decay, as in AdamW, would instead shrink $p$ directly by $\eta \lambda p$; the test pins which convention this one follows.
+
+PyTorch's own optimisers go further with \texttt{\_foreach} operations that update many tensors per call, which cuts the per-operator overhead of thousands of small parameters.
+
+\iqfollow{Nesterov momentum?}{Step with $g + \mu b$ instead of $b$: one more \texttt{add\_} into a temporary or a second buffer.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:6}
+Each program computes its 64 offsets, \texttt{pid * BLOCK + tl.arange(0, BLOCK)}, and masks every load and store with \texttt{offs < n}, since the last program runs past the end. \Cref{lst:iv3:perf:add} launches \texttt{cdiv(n, 64)} programs. Without the mask on the store, $n = 65$ writes 63 values past the end of \texttt{out}.
+\omcode{code/interviews-3/08-performance-coding/python/iv_masked_add.py}{1}{20}{A masked Triton vector add.}\label{lst:iv3:perf:add}
+
+For $n = 65$ there are two programs; the second covers offsets 64 to 127 and only offset 64 is real. Unmasked, its store writes 63 more values into whatever memory follows \texttt{out}. The test makes that memory visible: \texttt{out} is a view of the first 65 elements of a buffer filled with NaN, and after the launch the correct kernel leaves the 64 trailing NaNs alone while the mutant overwrites 63 of them. Without the larger buffer, the stray writes land in memory the test does not look at, and the mutant passes.
+
+On a GPU the same bug is an illegal-address fault if the writes leave the allocation, or silent corruption of a neighbouring tensor if they do not, which is worse. The interpreter, which runs the kernel on the CPU on real pointers, reproduces the corruption, not the fault.
+
+The loads need masks too: a masked load returns \texttt{other}, by default undefined, for the masked lanes, and the store mask keeps those lanes out of the result.
+
+The test covers $n$ of 1, 63, 64, 65 and 200: below, at and above a block boundary.
+
+\iqfollow{Non-contiguous inputs?}{Pass the strides and compute \texttt{x\_ptr + offs * stride}, or call \texttt{.contiguous()} first and say what it copies.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:7}
+Tag each value with its segment's index, repeating \texttt{arange(S)} by the lengths, and sum the values per index with \texttt{np.bincount}, its \texttt{weights} and \texttt{minlength=S}. \Cref{lst:iv3:perf:segment} gives empty segments 0. \texttt{np.add.reduceat} at the starts gives 3, 3, 7 for the example instead of 3, 0, 7, and an empty last segment, whose start is past the end, raises an \texttt{IndexError}.
+\omcode{code/interviews-3/08-performance-coding/python/iv_segment_sum.py}{1}{15}{Segment sums with empty segments.}\label{lst:iv3:perf:segment}
+
+\texttt{reduceat} is the obvious tool and is documented to behave this way: when an index is not smaller than the next one, it returns the element at that index rather than an empty sum. The empty middle segment starts at 2, the same index as the next segment, so it gets \texttt{values[2]}, which is 3. Empty sequences happen in real batches, after filtering or at the end of a shard, and a loss averaged per sequence then silently counts one token of the neighbour.
+
+\texttt{bincount} has no such case: a segment with no values simply has no weights. \texttt{minlength} keeps trailing empty segments in the output. The cumulative-sum alternative, the difference of a prefix sum at the ends and the starts, also works, but it cancels large running totals, so its error grows with the position in the array: on long float arrays keep the prefix sum in float64, as question 11 does, or prefer \texttt{bincount}, which sums each segment directly.
+
+The mean per segment divides by the lengths only where they are positive and leaves NaN elsewhere, which is the honest answer for an empty sequence. The test compares with a loop on 200 random cases with zero lengths.
+
+PyTorch's equivalents are \texttt{index\_add\_} and \texttt{segment\_reduce}; the same empty-segment question applies to each, and the test is the same.
+
+\iqfollow{Segment maxima?}{\texttt{np.maximum.at} on a buffer filled with $-\infty$, or sort by segment and use \texttt{reduceat} after removing empty segments.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:8}
+Subtract from $0, \ldots, T - 1$ the start of each token's document: the starts are the exclusive prefix sums, \texttt{cumsum(lengths) - lengths}, repeated by the lengths. For lengths 3, 2, 4, \cref{lst:iv3:perf:positions} gives 0 1 2 0 1 0 1 2 3. Subtracting the cumulative sums themselves, the document ends, gives $-3, -2, -1, -2, -1, -4, -3, -2, -1$: every position shifted by its document's length.
+\omcode{code/interviews-3/08-performance-coding/python/iv_packed_positions.py}{1}{13}{Position ids restarting at each packed document.}\label{lst:iv3:perf:positions}
+
+The inclusive and exclusive prefix sums differ by exactly the element itself, which is why the mistake is so common: both look like the start of something. The negative result fails loudly as an embedding index, which is the lucky case; with a rotary embedding, negative positions are valid angles, and the model simply sees every document at the wrong offsets.
+
+The positions matter because packing several documents into one row is meant to be invisible: each document should be encoded as if it stood alone, which needs both these positions and an attention mask that stops it seeing its neighbours. Without the restart, the second document of a row starts at position 3, and a model trained that way learns that documents never start at 0.
+
+Zero-length documents are handled: \texttt{np.repeat} with a count of 0 emits nothing. The test checks 200 random length lists against a list comprehension.
+
+The same pair of arrays, document ids and positions, is what attention kernels that support packed sequences take as input, often as cumulative sequence lengths.
+
+\iqfollow{Cumulative sequence lengths from the lengths?}{\texttt{np.cumsum(lengths)} with a 0 in front: the $S + 1$ boundaries that such kernels expect.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:9}
+Two broadcasts: equal document ids, \texttt{doc[:, None] == doc[None, :]}, and the causal condition, key index at most query index, combined with \texttt{\&}. \Cref{lst:iv3:perf:docmask} lets every token see itself. With $j < i$ instead, rows 0, 3 and 4, the first token of each document, have no allowed key and produce NaN.
+\omcode{code/interviews-3/08-performance-coding/python/iv_doc_causal_mask.py}{1}{15}{A causal mask for packed documents.}\label{lst:iv3:perf:docmask}
+
+A row with every key masked gets $-\infty$ everywhere; softmax of that is $0/0$, NaN, and the NaN spreads into every later layer and the loss. The first token of each document is exactly such a row under the strict comparison: its only key in its own document is itself. The test lists which rows go NaN: \texttt{[True, False, False, True, True, False, False, False]}.
+
+The test of the correct mask runs attention over the packed row and compares each document's slice with \texttt{scaled\_dot\_product\_attention} on that document alone, with \texttt{is\_causal=True}: equal to $10^{-6}$. It also counts the allowed pairs, $T(T + 1)/2$ per document, 6, 1 and 10.
+
+A dense $T \times T$ mask costs $T^2$ bytes per row of the batch, which is \num{64} MiB at $T = 8192$; kernels that handle packing take the document boundaries instead and skip blocks that are fully masked, which also saves the compute.
+
+\iqwrong{Masking with a large negative number such as $-10^9$ instead of $-\infty$. A fully masked row then gives a uniform distribution over the masked keys rather than NaN: no crash, and attention to other documents.}
+
+\iqfollow{Sliding-window attention within documents?}{Add \texttt{i - j < w} to the same conjunction.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:10}
+An einsum with subscripts \texttt{bqhd,bkhd->bhqk} contracts $d$ for every pair of query and key positions within each head, and its output order puts the heads first; the scale is $1/\sqrt{d}$. \Cref{lst:iv3:perf:einsum} also applies the weights to $v$ with a second einsum back to $(B, T, H, d)$. It equals a quadruple loop and \texttt{scaled\_dot\_product\_attention} on the transposed tensors.
+\omcode{code/interviews-3/08-performance-coding/python/iv_einsum_heads.py}{1}{15}{Attention scores for every head with einsum.}\label{lst:iv3:perf:einsum}
+
+The output subscripts decide the layout: the einsum never needs \texttt{q.transpose(1, 2)} and a \texttt{contiguous} copy, which a hand-written version would use to put the head dimension first. Whether the einsum itself copies internally is up to the backend, which usually turns it into one batched matrix product with views.
+
+Writing the output as \texttt{bhkq} gives the transposed score matrix: entry $(i, j)$ is now query $j$ against key $i$. Nothing crashes, the shapes are the same since $T_q = T_k$, and each score is a real score. Then the causal mask keeps the scores $q_j \cdot k_i$ with $j \le i$, the softmax normalises them along the wrong axis, and they are applied to $v_j$: the output is still causal, so a leakage test passes, but every weight belongs to the wrong pair. The test checks that the mutant's scores are exactly the transpose and that its attention differs from the reference.
+
+That is the general danger of einsum: a typo in the subscripts is a valid program. A test against a slow, obviously right version on shapes with distinct sizes for every axis catches it; one with $B = H = T$ might not.
+
+The test uses $B = 2$, $T = 5$, $H = 3$, $d = 4$, all different, for that reason.
+
+\iqfollow{Grouped-query attention?}{Give keys their own head axis $g$ and write \texttt{bqgrd,bkgd->bgrqk}, with $r$ query heads per group.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:11}
+One cumulative sum with a zero in front, then each window's sum as the difference of two entries, divided by $w$: $O(n)$. \Cref{lst:iv3:perf:rolling} keeps the cumulative sum in float64 even for float32 input. Over a million values near 2, the float32 version is off by 0.0157 in the last windows, 0.8\,\% of the value; the float64 one by less than $2 \times 10^{-7}$.
+\omcode{code/interviews-3/08-performance-coding/python/iv_rolling_mean.py}{1}{9}{A rolling mean from one cumulative sum.}\label{lst:iv3:perf:rolling}
+
+The running sum reaches about $2 \times 10^6$. Float32 has a 24-bit significand, so between $2^{20}$ and $2^{21}$ its spacing is $2^{20 - 23} = 0.125$: each addition of a value near 2 is rounded to a multiple of 0.125, with an error of up to 0.0625, and the difference of two such sums 100 steps apart carries the 100 rounding errors made in between: divided by 100, about 0.004 typically and 0.016 at worst. The error grows with the position, so the start of the curve looks fine and the end, the part people read, is the part that is wrong.
+
+The float64 sum has 29 more bits and keeps the error far below anything visible. \texttt{np.cumsum(x, dtype=np.float64)} avoids converting the whole array first.
+
+The test compares with a direct mean of every window on 50 random short arrays, then pins the two errors on the million-step curve against a float64 convolution.
+
+The alternative for long streams is the running update $s \leftarrow s + x_t - x_{t-w}$, whose error accumulates the same way; recomputing the sum exactly every few thousand steps, or Kahan summation, bounds it.
+
+\iqfollow{An exponential moving average instead?}{A recurrence, $m \leftarrow \beta m + (1 - \beta) x$, which does not accumulate a growing sum; \texttt{scipy.signal.lfilter} vectorises it.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:12}
+The hot spot is the vocabulary lookup: \texttt{t in vocab} and \texttt{vocab.index(t)} each scan the list, so every token costs up to two passes over 2001 entries. Build a dictionary once, keeping the first index of each token as \texttt{list.index} does, and look up in $O(1)$. \Cref{lst:iv3:perf:hot} gives identical output.
+\omcode{code/interviews-3/08-performance-coding/python/iv_hot_spot.py}{1}{7}{The fix: one dictionary built once.}\label{lst:iv3:perf:hot}
+
+\texttt{cProfile} counts calls exactly and times them with overhead. The test reads its call counts: in the slow version, \texttt{list.index} is called once per known token, \num{1600} here, and in the fix not at all; the fix calls \texttt{dict.setdefault} 2001 times, once per vocabulary entry. The calls are the evidence to quote, since they do not change between runs.
+
+What the profile hides is the \texttt{in} test. It is a bytecode operation, not a function call, so \texttt{cProfile} never lists it: its whole cost is charged to \texttt{encode}'s own time. A profile showing a large self time in a function that calls nothing heavy usually means a hidden scan of this kind. A sampling profiler such as py-spy, which reads the line being executed, would point at the line itself.
+
+The duplicate entry \texttt{w5} at the end of the vocabulary is in the test on purpose: a dictionary built with plain assignment would keep the last index and change the output, and \texttt{setdefault} keeps the first.
+
+Cost before: $O(NV)$ comparisons for $N$ tokens; after: $O(N + V)$.
+
+\iqwrong{Sorting the vocabulary and using \texttt{bisect}. Faster, $O(N \log V)$, but it changes the ids, which are positions in the original list.}
+
+\iqfollow{The tokenizer runs in many worker processes?}{Build the dictionary once before forking, or once per worker at start-up, never per batch.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:13}
+Gather every row of every bag at once, \texttt{table[ids]}, tag each row with its bag by \texttt{repeat\_interleave} of the bag lengths, sum into a zero tensor with one \texttt{index\_add\_}, and divide by the lengths clamped at 1. \Cref{lst:iv3:perf:bags} uses the same handful of operators for 64 bags or a million. The profiler records 730 operator calls for the loop and 56 for this version.
+\omcode{code/interviews-3/08-performance-coding/python/iv_op_calls.py}{1}{19}{Bag means with a constant number of operators.}\label{lst:iv3:perf:bags}
+
+The loop issues several small operators per bag: a slice of the ids, an index into the table, a mean, plus a stack at the end. Each PyTorch operator costs a few microseconds of dispatch whatever its size, so on small bags the loop's time is almost entirely overhead, and on a GPU each would also be a kernel launch. Counting calls shows that cost without timing anything; the counts come from \texttt{prof.key\_averages()}, include the operators called inside other operators, and do not change from one run to the next, so the test asserts them.
+
+The clamp keeps empty bags at zero rather than dividing by zero; \texttt{embedding\_bag} in mean mode returns zeros for empty bags too, and the test checks equality with it as well as with the loop.
+
+Why not time them: on this laptop a difference of a few per cent is within the noise, and a test that asserts a time fails on a loaded machine. Counts move only when the code changes.
+
+In production the answer is \texttt{embedding\_bag} itself, which fuses the gather and the reduction and never materialises \texttt{table[ids]}; writing it by hand shows what it saves.
+
+\iqfollow{Weighted bags?}{Multiply the gathered rows by per-id weights before \texttt{index\_add\_}, and divide by the summed weights.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:14}
+Accumulate \texttt{loss.item()}, a Python float, or \texttt{loss.detach()}. Adding the loss tensor itself makes the running total a node of the graph, connected to this step's graph, and every later addition chains another step's graph to it, so none of them is ever freed. \Cref{lst:iv3:perf:leak} also counts the autograd nodes a tensor reaches: 11, 18, 25 after three steps and 144 after twenty, seven more per step.
+\omcode{code/interviews-3/08-performance-coding/python/iv_loss_graph_leak.py}{1}{26}{A training loop that reports the mean loss without keeping graphs.}\label{lst:iv3:perf:leak}
+
+\texttt{backward} frees the buffers saved for the backward pass, but not the graph's nodes, and the nodes still reference the parameters' gradient accumulators and any tensors kept for shape. More importantly, if the loop never calls \texttt{backward}, as in an evaluation loop run without \texttt{torch.no\_grad()}, or if \texttt{retain\_graph=True} was used, the saved activations of every step are kept too, and memory then grows by a whole step's activations each time.
+
+The counting function walks \texttt{grad\_fn.next\_functions} from the total and counts distinct nodes: exactly what the total keeps reachable. Seven new nodes per step for a two-layer network, the addition to the total and the step's own backward nodes (the parameters' gradient accumulators are shared between steps and counted once), is a small leak per step that becomes large over an epoch, and enormous with a real model.
+
+\texttt{loss.item()} returns a Python number; on a GPU it waits for the device, a synchronisation per step that a hot loop may not want. \texttt{loss.detach()} accumulated into a tensor avoids that and reads the total once at the end.
+
+The test runs both loops on the same small network and twenty batches, and checks that the reported mean is a float.
+
+\iqfollow{Where else does this happen?}{Lists of outputs kept for metrics, a tensor stored on \texttt{self} for logging, and closures in callbacks: anything holding a tensor with a \texttt{grad\_fn}.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:15}
+Start \texttt{tracemalloc}, record the current traced memory, reset the peak, call the function, and return the peak minus the start: NumPy reports its buffers to \texttt{tracemalloc}. \Cref{lst:iv3:perf:peak} also has a softmax that allocates one output and works inside it with \texttt{out=}. On float32 scores of $64 \times 512 \times 512$, 64 MiB, the textbook version peaks at twice the input and this one at once the input.
+\omcode{code/interviews-3/08-performance-coding/python/iv_numpy_peak.py}{1}{25}{Peak bytes of a NumPy function, and a softmax with one buffer.}\label{lst:iv3:perf:peak}
+
+The textbook version computes \texttt{np.exp(s - s.max(axis=-1, keepdims=True))}: the subtraction makes one array, \texttt{exp} makes a second while the first is still alive, then \texttt{e / e.sum(axis=-1, keepdims=True)} makes a third while \texttt{e} is named and alive. The \texttt{out=} version subtracts into a new array and then does the exponential and the division inside it.
+
+\texttt{2 * x + 1} on a million float64 values peaks at one array, not two, because NumPy elides temporaries: when the left operand of an arithmetic operator is a temporary that nothing else references, and it is large, NumPy reuses its buffer for the result. The test shows the three cases: \texttt{2 * x + 1} at one array, \texttt{np.exp(2 * x)} at two since a function call is not elided, and \texttt{2 * x + 1} on a thousand values, 8 KB, at two, below the size at which elision starts. Knowing that, chains of operators are often already as lean as \texttt{out=} code, and calls are where the extra arrays come from.
+
+The measurement includes Python objects too, so the test compares with a tolerance of 1\,\% of the input.
+
+\iqwrong{Reading the process's resident memory before and after. Freed memory may not return to the system, and the peak between two readings is invisible.}
+
+\iqfollow{The same for PyTorch?}{\texttt{torch.profiler} with \texttt{profile\_memory=True}, or on a GPU \texttt{torch.cuda.max\_memory\_allocated} after a reset.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:16}
+\texttt{np.sqrt(d)} returns a NumPy float64 scalar, and under NumPy 2's promotion rules a NumPy scalar carries its type like an array: float32 divided by float64 is float64. The result is a new array of twice the bytes. A Python float is weakly typed and keeps the array's float32, so \cref{lst:iv3:perf:promote} divides by \texttt{math.sqrt(d)}. Measured with \texttt{peak\_bytes}, the promoted division peaks at twice the input and the fixed one at once.
+\omcode{code/interviews-3/08-performance-coding/python/iv_dtype_promotion.py}{1}{17}{Scaling scores without promoting them.}\label{lst:iv3:perf:promote}
+
+NumPy 1 looked at the value of a scalar and kept float32 when the value fitted; NumPy 2 adopted the rule that a Python \texttt{int}, \texttt{float} or \texttt{complex} is weak and adapts to the array, while a NumPy scalar is strong. Code that was memory-neutral under NumPy 1 can therefore double its memory after an upgrade, and every later operation on the float64 result is slower too. The test pins the cases: \texttt{s / np.sqrt(64)} is float64, \texttt{s / 8.0} and \texttt{s * np.float32(0.5)} stay float32, and \texttt{np.float32(1) * np.float64(1)} is float64.
+
+The same trap comes from constants computed with NumPy functions, from \texttt{np.mean} of an integer array, and from mixing an array loaded as float64 from a file into float32 work. Asserting the dtype at the end of a pipeline, as the test does, catches all of them.
+
+The scores here are $64 \times 512 \times 512$, 64 MiB in float32; promoted they need 128 MiB just for the scaled copy.
+
+PyTorch's rules differ in one detail worth knowing: a zero-dimensional tensor does not promote a tensor with dimensions of the same category, so float32 scores divided by a float64 scalar tensor stay float32. The test checks that too; a NumPy pipeline has no such safety.
+
+\iqfollow{Integer token counts divided by a total?}{Convert once, explicitly, to the dtype you want, rather than letting the division choose.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:17}
+Sum \texttt{numel() * element\_size()} over the parameters, the gradients and every non-scalar tensor in \texttt{opt.state}. \Cref{lst:iv3:perf:trainbytes} on the network of \num{2762} parameters with Adam measures $4n$, $4n$ and 0 before the first step, and $4n$, $4n$ and $8n$ after it: 16 bytes per parameter in float32.
+\omcode{code/interviews-3/08-performance-coding/python/iv_train_bytes.py}{1}{20}{The bytes of the training state.}\label{lst:iv3:perf:trainbytes}
+
+Adam creates its first and second moments lazily, on the first call to \texttt{step}, so a measurement taken before it misses the moments; that is the mutant, and it reports half the total. The scalar \texttt{step} counter in each parameter's state is skipped: it is a 0-dimensional tensor, not per-parameter memory.
+
+The rule: float32 Adam keeps 4 bytes of weight, 4 of gradient and 8 of moments per parameter, 16 in all. Mixed precision with bfloat16 weights and gradients plus float32 master weights and moments keeps $2 + 2 + 4 + 8$, also 16: it saves activation memory and compute, not optimiser state. For 7 billion parameters that is about 104 GiB before a single activation, which is why splitting the optimiser state among the data-parallel ranks is the first memory saving a large run makes.
+
+Activations are not in this count: they live only during a step and scale with batch size and sequence length, not with the parameter count alone. Peak memory is this state plus the activations of one step plus temporary buffers.
+
+The test builds the model, runs one backward pass and one step, and checks the three numbers and both rules.
+
+\iqfollow{SGD with momentum instead?}{One buffer, so 12 bytes per parameter in float32; plain SGD, 8.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:18}
+Allocate keys and values once as $(L, B, H, T_\text{max}, d)$ and write each step's new positions into the slice after the current length; return views of the filled part. \Cref{lst:iv3:perf:kvcache} advances the length after the last layer, so every layer of a step writes at the same position. For the example, the cache writes 672 key elements and concatenation \num{4560}.
+\omcode{code/interviews-3/08-performance-coding/python/iv_kv_prealloc.py}{1}{25}{A preallocated KV cache.}\label{lst:iv3:perf:kvcache}
+
+Each step writes only the new positions: 14 in all, times $B H d = 24$, on 2 layers, 672 elements of keys and as many of values. Concatenating builds a new tensor holding the whole history at every step, so it writes $5 + 6 + \cdots + 14 = 95$ positions per layer, \num{4560} elements of keys: the total written is quadratic in the length, and every step also allocates and frees a growing block, which fragments a GPU's allocator. The test counts both, checks that the cache's storage address never changes, and checks every view against the concatenated tensors.
+
+Preallocation fixes the shapes, which is also what lets a decoding step be captured once as a CUDA graph and replayed: the addresses must not move.
+
+The cost is reserving the maximum length for every sequence, used or not. With requests of very different lengths most of that memory is empty, which is the waste a paged cache removes.
+
+Writing past the maximum raises rather than wrapping or silently growing.
+
+\iqwrong{Using \texttt{torch.cat} with a preallocated \texttt{out=} tensor. The data still moves every step; only the allocation is saved.}
+
+\iqfollow{Batch rows of different lengths?}{Keep a length per row and a mask, or left-pad the prompts so every row writes at the same position.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:19}
+Sort the lengths, then dynamic programming over the sorted list: \texttt{best[k][i]} is the least padding for the $i$ shortest requests in $k$ batches, trying every last batch of at most $B$ consecutive requests, whose padding is its longest length times its size minus its sum. \Cref{lst:iv3:perf:buckets} is $O(nBm)$ for $m = \lceil n/B \rceil$ batches and returns the batches. On the 250 prompts, arrival order pads with \num{214847} tokens, a sorted list cut every 16 with \num{14079}, and the optimum with \num{13905}.
+\omcode{code/interviews-3/08-performance-coding/python/iv_bucket_batches.py}{1}{24}{The fewest padded tokens, by dynamic programming over sorted lengths.}\label{lst:iv3:perf:buckets}
+
+Why consecutive groups suffice: take an optimal split and two batches whose length ranges interleave. Swapping a long request of the batch with the smaller maximum for a shorter one of the other batch never raises either batch's maximum, and keeps the sizes, so the padding does not grow. Repeating the swaps gives batches that are intervals of the sorted order, as good as the optimum.
+
+Sorting alone does almost all of the work: from \num{214847} padded tokens to \num{14079}, a fifteenth. The dynamic program then chooses where to cut: with 250 requests in 16 batches, six batches can hold 15 instead of 16, and putting the short batches where the lengths jump saves 174 more tokens. On $1, 1, 1, 10, 10, 10, 10$ with $B = 4$, cutting every 4 pads the first batch to 10 and wastes 27 tokens, while the split $3 + 4$ wastes none; the test checks both, and compares with every partition into $\lceil n/B \rceil$ groups on 150 small cases.
+
+The number of batches is fixed on purpose. Without that constraint the minimum is trivial: batches of one have no padding at all, and the cost reappears as more forward passes.
+
+The catch in serving is latency: sorting a queue by length makes long prompts wait for others of their kind. Servers bucket by length within a time window rather than sorting a whole day.
+
+\iqfollow{Padding is not the cost, compute is?}{Attention costs grow with the square of the padded length; weigh each batch by its size times its longest length squared, and the same program applies.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:20}
+Run each round as a, b, b, a, and take the ratio of b's two times to a's two times; report the median over rounds. \Cref{lst:iv3:perf:abba} cancels any drift that is linear over a round, because a's runs sit symmetrically around b's. On the fake clock that slows by 1\,\% per call, two identical functions compare at exactly 1.0; timed one after the other, b looks 43\,\% slower, 1.4297.
+\omcode{code/interviews-3/08-performance-coding/python/iv_interleave_drift.py}{1}{19}{Comparing two versions in ABBA rounds.}\label{lst:iv3:perf:abba}
+
+With a linear drift, the cost of call $c$ is $1 + 0.01c$. In an ABBA round of 5 calls per run, a takes calls $c$ to $c + 4$ and $c + 15$ to $c + 19$, b takes $c + 5$ to $c + 14$: both sets of indices sum to $10c + 95$, so the times are equal and the ratio is 1. Run sequentially, all 55 calls of a come before all 55 of b, so b's calls are on average 55 calls later and 0.55 slower each.
+
+A plain alternation, ab ab ab, is not enough on its own: b always runs just after a, so it is always a little later, and the ratio is biased by one run's drift. Alternating who goes first, abab then baba, removes the bias only on average, and a median over rounds of alternating sign can still land on one side; the ABBA block removes it within each round.
+
+Real drifts are not linear, and they include noise, so the median over rounds and the spread of the round ratios are what to report. The fake clock makes the claim exact, which is why the test uses it rather than timing anything.
+
+\iqwrong{Running a and b in two separate processes at the same time. They compete for the same cores and memory bandwidth, and each slows the other unequally.}
+
+\iqfollow{When is a difference real?}{When an interval for the ratio, by bootstrap over rounds, excludes 1 and the effect is larger than the machine's noise floor.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:21}
+For each chunk of tokens, compute its logits, turn them in place into the softmax, take the loss as the log-sum-exp minus the target's logit, saved before the exponential, subtract 1 there to get the logits' gradient, divide by $N$, and accumulate \texttt{z @ W.T} into $dh$ and \texttt{h.T @ z} into $dW$. \Cref{lst:iv3:perf:chunkce} never holds more than one chunk of logits, and it matches PyTorch's loss and both gradients.
+\omcode{code/interviews-3/08-performance-coding/python/iv_chunked_ce.py}{1}{23}{Cross-entropy and its gradients, a chunk of tokens at a time.}\label{lst:iv3:perf:chunkce}
+
+Differentiating the mean cross-entropy by one row of logits gives the softmax minus the one-hot target, divided by $N$. The chunk's logit buffer is reused for the softmax and then for that gradient, so each chunk costs one $c \times V$ array plus the two products. Measured with \texttt{peak\_bytes}, chunks of 128 peak at about 4.8\,MB; one chunk of the whole batch peaks at 17.6\,MB, more than the 16.4\,MB of the full float32 logits alone. With a vocabulary of \num{200000} and \num{16000} tokens per device, the full logits would be 12.8\,GB in float32; the chunks keep that bounded by the chunk size.
+
+The mutant divides by the chunk's length, as if each chunk were its own batch. Its loss is still right, because the loss is accumulated and divided by $N$ separately, so a test of the loss alone passes; its gradients are 7.8 times too large in full chunks ($1000/128$) and 9.6 times in the short last one ($1000/104$), so even the direction of the total gradient is wrong.
+
+The test compares the loss and both gradients with \texttt{torch.nn.functional.cross\_entropy} and autograd, at $N = 1000$, $V = 4096$, $d = 32$.
+
+\iqwrong{Chunking the forward pass only and letting autograd keep every chunk's logits for the backward pass. The peak is back to $N \times V$.}
+
+\iqfollow{In PyTorch with autograd?}{Write it as an \texttt{autograd.Function} that computes the gradients in the forward pass, chunk by chunk, and returns them in \texttt{backward}.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:22}
+Install \texttt{torch.autograd.graph.saved\_tensors\_hooks} with a pack hook that adds up the bytes of each tensor it sees, once per storage, skipping parameters and views of them, and returns the tensor unchanged. \Cref{lst:iv3:perf:saved} measures \num{294912} bytes for the four blocks without checkpointing and \num{32768} with it, with identical gradients.
+\omcode{code/interviews-3/08-performance-coding/python/iv_checkpoint_saved.py}{1}{29}{Counting the bytes kept for the backward pass.}\label{lst:iv3:perf:saved}
+
+Without checkpointing, each block keeps its input for the first linear layer ($32 \times 64$ floats, \num{8192} bytes), the output of that layer for GELU's derivative ($32 \times 256$, \num{32768}), and GELU's output for the second linear layer (\num{32768}): \num{73728} per block, \num{294912} for four. With \texttt{checkpoint} on each block, only each block's input is kept, 4 times \num{8192}; the inside of each block is recomputed during the backward pass, one extra forward per block.
+
+Parameters are excluded because they exist whether or not anything is saved: a linear layer saves its weight, or a transposed view of it, for the gradient of its input, and counting it would hide the activations, which are what grows with the batch. The \texttt{\_base} of a view identifies it.
+
+The trade is about a third more compute, one extra forward of the checkpointed parts, for activation memory that no longer grows with depth inside a block. Checkpointing every block is the usual choice for transformer layers; finer choices, such as saving the matrix products and recomputing the cheap elementwise ones, give most of the saving for less recompute.
+
+\texttt{use\_reentrant=False} is the current form; it works with the hooks and with inputs that do not require gradients.
+
+\iqfollow{The same for a transformer layer?}{Attention probabilities, $B H T^2$ values per layer, usually dominate; a fused attention kernel that recomputes them in the backward pass removes them without checkpointing.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:23}
+One program per row: load the row into a block of the next power of two, with masked lanes filled with $-\infty$, subtract the row maximum, exponentiate, divide by the sum, and store only the real columns. \Cref{lst:iv3:perf:softmax} reads and writes the row once, and matches \texttt{torch.softmax} for 1, 37, 64 and 100 columns.
+\omcode{code/interviews-3/08-performance-coding/python/iv_row_softmax.py}{1}{22}{A fused row softmax in Triton.}\label{lst:iv3:perf:softmax}
+
+The fill value has to be neutral for both reductions: $-\infty$ never wins the maximum, and $\exp(-\infty) = 0$ adds nothing to the sum. Filled with 0, the padded lanes of a row whose values are all near $-20$ become the maximum, and each contributes $\exp(0) = 1$ to the sum: 27 padded lanes for 37 columns in a block of 64. Every real probability is then about $e^{-20}/27$, and the stored row sums to almost nothing; the test checks that it sums below $10^{-6}$. On rows with positive values the bug can hide entirely, since the real maximum is above 0 and the padded terms are small.
+
+Fusing matters on a GPU because the unfused version reads and writes the row once per step: the maximum, the subtraction, the exponential, the sum, the division. A row that fits in one block is read once and written once. That is the case this kernel handles; rows longer than a block need the online softmax of a later question.
+
+The interpreter runs the kernel on the CPU with real pointers and masks, so it checks the logic, never the speed. The block size must be a power of two, which \texttt{triton.next\_power\_of\_2} gives.
+
+\iqwrong{Subtracting the maximum after loading with a fill of 0, then masking the exponentials. The result is right while the row's values stay above about $-87$, since softmax ignores the shift, but the shift no longer protects against underflow: a row whose values all lie below that gives $0/0$, NaN. The fill must be $-\infty$ so that the maximum is the row's own.}
+
+\iqfollow{A row longer than a block?}{Loop over chunks of the row with an online maximum and sum, then a second pass to write.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:24}
+Each program owns a tile of $C$ given by two \texttt{program\_id}s, keeps a float32 accumulator, and loops over $K$ in steps of 16, loading a $16 \times 16$ tile of $A$ and one of $B$ with masks on every edge, filled with 0, and adding \texttt{tl.dot} of them. \Cref{lst:iv3:perf:matmul} takes all six strides, so a transposed view works without a copy.
+\omcode{code/interviews-3/08-performance-coding/python/iv_tiled_matmul.py}{1}{32}{A tiled matrix product in Triton.}\label{lst:iv3:perf:matmul}
+
+The masks on $K$ make the last partial step add zeros rather than whatever lies beyond the row; the masks on $M$ and $N$ keep the edge tiles from reading and writing outside $A$, $B$ and $C$. The test covers $1 \times 1 \times 1$, an exact $16^3$, and shapes of 20, 37, 23 and 33, 5, 17 that are not multiples of 16 in any dimension, plus $A$ given as a transposed view, whose strides are swapped.
+
+A loop over \texttt{range(0, K - BK + 1, BK)} rounds $K$ down to a multiple of the block. For $K = 32$ it is exactly right, which is why a test with sizes that are multiples of 16 never catches it. For $K = 37$ it stops after 32 and drops the last 5 terms of every dot product: the test shows the mutant's result equals the product of the first 32 columns of $A$ with the first 32 rows of $B$.
+
+On a GPU the tile sizes, the number of warps and the order in which programs walk the tiles decide the speed, and \texttt{triton.autotune} searches them; here, under the interpreter, only the result is checked.
+
+The accumulator is float32 whatever the input type: accumulating half-precision products in half precision loses digits quickly as $K$ grows.
+
+\iqfollow{Fuse a bias and an activation?}{Apply them to the accumulator before the store: one kernel, no extra pass over $C$.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:25}
+One program per row: load $x$ and the residual $r$ with masks, store $s = x + r$ as the new residual, compute $1/\sqrt{\text{mean}(s^2) + \varepsilon}$ with the mean over the row's $n$ real values, and store $s$ times that times the weight. \Cref{lst:iv3:perf:rmsnorm} reads $x$, $r$ and $w$ once and writes twice, and matches the PyTorch formula for widths 1, 37, 64 and 100.
+\omcode{code/interviews-3/08-performance-coding/python/iv_rmsnorm_fused.py}{1}{27}{Residual add and RMSNorm fused in Triton.}\label{lst:iv3:perf:rmsnorm}
+
+The masked lanes load 0 and contribute zero to the sum of squares; the sum is right. The divisor is the question: the mean is over the $n$ real values, not over the block of the next power of two. The mutant divides by the block, so for $n = 37$ in a block of 64 the mean is too small by $37/64$, and every output is too large by $\sqrt{64/37}$; the test checks that exact factor. For $n = 64$ the block equals the width and the mutant is right, so a test of power-of-two widths alone, which is what model widths usually are, never sees the bug, until a model with a width of 5120 uses a block of 8192.
+
+Fusing the residual add and the norm saves a full read and write of the activations per layer: unfused, the sum is written and read back before the norm. It is one of the first fusions inference engines make, because both operations are bound by memory, not by arithmetic.
+
+The new residual is stored before normalising because the next layer adds to the unnormalised sum; returning only the normalised output would lose it.
+
+\iqwrong{Normalising with the variance about the mean, as LayerNorm does. RMSNorm does not subtract the mean; the outputs differ whenever the row's mean is not zero.}
+
+\iqfollow{The backward pass?}{Save $s$ and the reciprocal norm per row; the gradient needs a row reduction of $\text{grad} \cdot w \cdot s$, one more pass.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:26}
+With \texttt{dynamic=False} every new length is a new static shape and a new graph: dynamo compiles lengths 1 to 8, hits its recompile limit of 8 on the ninth, and from then on runs the function eagerly, without saying more than one warning. The counters read 8 graphs for 9 frames. \Cref{lst:iv3:perf:recompile} pads to the next multiple of 16 with a zero mask, so lengths 1 to 40 use three shapes and three graphs; the default, \texttt{dynamic=None}, compiles twice.
+\omcode{code/interviews-3/08-performance-coding/python/iv_recompiles.py}{1}{19}{Bucketing lengths to bound recompilation.}\label{lst:iv3:perf:recompile}
+
+Dynamo guards each compiled graph on the shapes it saw. A new length fails the guard and triggers a recompile, which on a real model takes seconds to minutes, exactly when a request is waiting. After \texttt{recompile\_limit} recompiles of the same frame, it gives up and falls back to eager execution for every new shape, so the server is both slow to warm up and then uncompiled for most inputs. The test reads the \texttt{stats} and \texttt{frames} entries of \texttt{torch.\_dynamo.utils.counters} after each run.
+
+Padding to buckets bounds the number of shapes: lengths 1 to 16 become 16, 17 to 32 become 32, 33 to 40 become 48. The function must be written to ignore padding, which is why it takes a mask; the test checks equality with the unpadded eager result for every length. The cost is the compute spent on padding, up to 15 positions per request here.
+
+The default does something smarter: after a second distinct length, dynamo marks that dimension dynamic and compiles one graph symbolic in the length, which then serves every length. Static shapes still win when the compiler can exploit them, which is why buckets are common in serving.
+
+The test uses the \texttt{eager} backend, which counts graphs without generating code, so it runs in a second.
+
+\iqfollow{The batch size changes too?}{Bucket it as well, or mark it dynamic with \texttt{mark\_dynamic} from \texttt{torch.\_dynamo}.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:27}
+Each program loads its 16 queries once and walks the key blocks up to the diagonal. For each block it computes the scores, masks the future and the end of the sequence, takes the new running maximum, rescales the running sum and the accumulator by $\exp(m_\text{old} - m_\text{new})$, and adds the block's exponentials and their product with $V$. At the end it divides the accumulator by the sum. \Cref{lst:iv3:perf:flash} matches \texttt{scaled\_dot\_product\_attention} for $T$ of 1, 16, 37 and 50.
+\omcode{code/interviews-3/08-performance-coding/python/iv_flash_attention.py}{1}{40}{Causal attention with an online softmax in Triton.}\label{lst:iv3:perf:flash}
+
+The rescaling is what makes the result exact: every term already in the sum and the accumulator was computed as $\exp(s - m_\text{old})$, and must become $\exp(s - m_\text{new})$ before new terms are added. Without it, the mutant mixes terms with different shifts. If the maximum never grows after the first block, the factor is 1 and the mutant is right, so rows that see a single key block, the first 16, are exact; with $T = 37$, 12 of the 21 later rows are wrong, the ones whose maximum grows in a later block. A test with $T \le 16$ has one key block and never sees the bug.
+
+The online form never holds a $T \times T$ score matrix: memory is one block of scores per program, which is the point of the algorithm on a GPU, where the scores would otherwise be written to and read from high-bandwidth memory. Subtracting the running maximum also keeps the exponentials finite: the test feeds scores large enough that a naive $\exp$ overflows to infinity, and the kernel's output stays finite.
+
+The loop stops at the diagonal block, $(q_b + 1) \cdot 16$, since later keys are all masked: causal attention does about half the work of full attention. The interpreter checks the logic on tiny shapes, never the speed.
+
+\iqwrong{Dividing by the running sum inside the loop and accumulating normalised outputs. It can be made exact, but needs a different correction at every step and is slower; the division belongs at the end.}
+
+\iqfollow{The backward pass?}{Save the per-row log-sum-exp, $m + \log l$, and recompute the scores block by block in the backward pass instead of storing them.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:28}
+One program per row reads the logits in chunks of 64, keeping a running maximum $m$ and the sum $s$ of $\exp(z - m)$: for each chunk, take the new maximum, multiply $s$ by $\exp(m_\text{old} - m_\text{new})$, add the chunk's terms. The loss is $m + \log s$ minus the target's logit, loaded directly. \Cref{lst:iv3:perf:tce} matches \texttt{cross\_entropy} for $V$ of 1, 64, 65 and 1000, and on rows whose logit of 100 comes in a late chunk.
+\omcode{code/interviews-3/08-performance-coding/python/iv_triton_ce.py}{1}{28}{Cross-entropy with an online log-sum-exp in Triton.}\label{lst:iv3:perf:tce}
+
+The log-sum-exp is shifted by the maximum, $\log \sum e^{z} = m + \log \sum e^{z - m}$, so no exponential exceeds 1. The test's rows have a logit of 100: $e^{100}$ is about $2.7 \times 10^{43}$, beyond float32's largest value, so the unshifted textbook sum is infinite on every row, which the test checks, while the kernel's losses match PyTorch's.
+
+The largest logit sits in chunk 15 of 16, after the running maximum has been set by earlier chunks. Without the rescaling, the sum keeps terms computed against the old maximum and adds terms against the new one; the mutant's losses differ from the reference by more than $10^{-2}$, and the test checks that. With the largest logit in the first chunk the bug would be invisible, which is why the test places it late.
+
+Reading the row in chunks means a vocabulary of any size works with a fixed block, and the row is read once. A fused loss kernel also writes the gradient, softmax minus one-hot, in a second pass over the row, using the saved $m + \log s$, so the logits' gradient never needs the softmax stored.
+
+$V = 1$ and $V = 65$ test the edges: one value, and one value past a full chunk.
+
+\iqwrong{Computing the maximum in a first pass and the sum in a second. Exact and simple, but it reads the row twice.}
+
+\iqfollow{Label smoothing?}{Also accumulate the plain sum of the logits, which gives the mean log-probability over the row at no extra read.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:29}
+Keep a dictionary of running requests with their tokens left, and a first-come first-served queue. Each step: admit from the head of the queue while a slot is free and the head's prompt plus output fits in the KV memory still unreserved; the admitted request's prefill emits its first token; every running request emits one token; finished requests leave and release their slots and memory at once. \Cref{lst:iv3:perf:cb} matches a plain reference on 200 random workloads. On the example the last request finishes at step 72, against 240 with static batching, and the mean latency is 31.125 steps against 150.
+\omcode{code/interviews-3/08-performance-coding/python/iv_continuous_batching.py}{1}{28}{A continuous-batching scheduler, step by step.}\label{lst:iv3:perf:cb}
+
+Static batching takes four requests, runs them until the longest is done, and only then takes the next four. Every batch of the example holds one 60-token answer, so each batch takes 60 steps, and the three short requests in it wait for the long one: they finish at 60, 120, 180 and 240. Continuous batching refills a slot as soon as a short request ends, so short requests keep flowing past the long ones, and the four long ones run side by side.
+
+Reserving the whole output length at admission means a request never runs out of memory halfway, at the price of memory reserved and not yet used. Real engines reserve lazily, page by page, and preempt a request, saving or dropping its cache, when memory runs out; this version keeps the simpler rule and states it.
+
+Admission stops at the head of the queue when the head does not fit: no smaller request overtakes it. That keeps the order fair and avoids starving large requests, at some cost in throughput. A request whose prompt plus output exceeds the whole memory could never be admitted, and the function raises rather than looping forever.
+
+The test's reference re-implements the rules one token at a time with explicit lists, as plainly as possible; the two agree on every finish time.
+
+\iqfollow{Prefill is expensive?}{Give each step a token budget shared by decodes and prefills, and split long prompts into chunks across steps.}
+\end{solution}
+
+\begin{solution}{iq:iv3:performance-coding:30}
+Name each full block by the pair (its parent's name, its tokens), so a name stands for the whole prefix up to that block, and keep a dictionary from names to blocks. \texttt{acquire} names the request's full blocks first and checks that its new ones can all be had; then a known name is reused and its count raised, and a new one takes a free block, or evicts the least recently used idle one, and its 16 tokens need a prefill. \Cref{lst:iv3:perf:prefix} leaves 5126 of the \num{12934} prompt tokens to prefill on the 100 requests: 60\,\% of the work is reused.
+\omcode{code/interviews-3/08-performance-coding/python/iv_prefix_cache.py}{1}{40}{A block-level prefix cache with reference counts.}\label{lst:iv3:perf:prefix}
+
+The name chains to the parent because keys and values depend on every earlier token, not only the block's own: block 2 of two prompts with equal tokens in block 2 but different blocks 0 and 1 holds different keys and values. Looked up by its own tokens alone, as the mutant does, the second prompt reuses the first's block 2 and attends to a context it never had; the test shows the mutant reporting 2 tokens to compute where 4 are needed. The pair is the exact form of the hash chain real engines use, which hash the same pair to a fixed-size key.
+
+Reference counts protect blocks in use: \texttt{release} lowers them and moves a block to the idle list only at zero, and eviction takes only idle blocks. When the new blocks cannot all be had, \texttt{acquire} raises before taking anything, rather than evicting a live request's cache or keeping references the caller never receives and so can never release. The test fills a three-block cache and checks that, then releases one request and sees its unshared block go while the shared one stays; and a request that shares its first block and then fails leaves the shared block's count as it was.
+
+A partial last block is always prefilled and never cached, since a later request is unlikely to match it exactly; that is why the count includes each request's tail.
+
+The reference in the test counts a block as free whenever its exact prefix has been seen before, with no capacity limit; with \num{4096} blocks, nothing is evicted and the two agree on every request.
+
+\iqfollow{Requests that diverge in the middle of a block?}{The block is a miss from its start; smaller blocks catch more of a shared prefix at the price of more bookkeeping.}
+\end{solution}

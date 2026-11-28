@@ -1,0 +1,334 @@
+\chapter{Graphs and Tracing}\label{ch:hw:graphs-and-tracing}
+
+\texttt{torch.compile} accepts a function with an \texttt{if} on a tensor's value and runs it, and gives the right answer on inputs of either sign; \texttt{torch.\_dynamo.explain} shows that it cut the function into two graphs at the \texttt{if}. \texttt{torch.fx} refuses the same function outright, with a \texttt{TraceError}. \texttt{torch.jit.trace} accepts it, warns once, and from then on computes the branch of its example input for every input, which is wrong on the other sign. All three are capturing a program written in Python, and what each can capture is decided by how it reads the Python.
+
+This chapter captures BASE's first block, and small functions written to break each capture, with the four capture tools of PyTorch 2.14: \texttt{torch.fx}'s \omterm{def:hw:graphs-and-tracing:symbolic}{symbolic tracing}, \texttt{torch.jit.trace}, \texttt{torch.export} and dynamo, the front end of \texttt{torch.compile}. Everything printed about graphs is exact, true on any machine with the same PyTorch. Two steps time compiled code on the laptop of the earlier chapters, one thread: what a \omterm{def:hw:graphs-and-tracing:break}{graph break} costs, and what recompiling costs. Chapter 16 takes a graph further down, into XLA's, and chapter 17 lowers one to loops.
+
+\section{Eager execution and its cost}\label{sec:hw:graphs-and-tracing:eager}
+
+\begin{definition}[Eager execution]\label{def:hw:graphs-and-tracing:eager}
+\emph{Eager execution}\index{eager execution} runs each operation of a program as soon as the line that calls it runs, on concrete values, and returns its result before the next line starts. The framework sees one operation at a time and never the program, so it cannot reorder, fuse or skip anything.
+\end{definition}
+
+PyTorch is eager by default. Book~10 measured what that costs on a small model: the \emph{framework overhead}, the time spent in Python and in dispatch between operations, which is fixed per call and dominates when the tensors are small. The first step counts the calls one forward of BASE's first block makes.
+
+\omcode{code/hardware/15-graphs-and-tracing/steps/graphs.py}{1}{32}{A new file, graphs.py: BASE's first block, seeded and untrained, and dynamo's log messages kept in a list rather than printed with paths and times.}\label{lst:hw:graphs-and-tracing:graphs}
+
+\omcode{code/hardware/15-graphs-and-tracing/steps/s01_eager.py}{1}{27}{A new file: a \texttt{TorchFunctionMode} that counts every call reaching torch's function layer during one forward of the block.}\label{lst:hw:graphs-and-tracing:eager}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s01_eager.txt}{Exact: 30 calls of 13 kinds for one block.}
+
+Thirty calls, each one a trip from Python through PyTorch's dispatcher to a \omterm{def:hw:gpu-architecture:kernel}{kernel} and back: six linear maps, five transposes, three views, two layer norms, two matrix products, two additions, and one each of the rest. The four \texttt{\_\_get\_\_} calls are reads of \texttt{x.shape}, which the mode sees because a tensor's attributes also pass through torch's function layer. BASE has four blocks, so a forward is about 120 such calls before the embeddings and the head. Each knows nothing of the next: the GELU cannot be fused into the linear map before it, because when the linear map runs, the GELU has not been called yet.
+
+\section{Capturing a program}\label{sec:hw:graphs-and-tracing:capture}
+
+\begin{definition}[Computation capture]\label{def:hw:graphs-and-tracing:capture}
+\emph{Computation capture}\index{computation capture} records what a program computes as a data structure, usually a graph of operations, instead of only running it. A compiler can then analyse, transform and generate code for the whole graph at once.
+\end{definition}
+
+\begin{definition}[Intermediate representation]\label{def:hw:graphs-and-tracing:ir}
+An \emph{intermediate representation}\index{intermediate representation} (IR) is the form a compiler gives a program between its source and its machine code: a data structure that passes can read and rewrite. A graph of tensor operations is one IR; the loop nests of chapter 17 are another, lower one.
+\end{definition}
+
+There are two ways to capture a Python program. One reads the program's source or bytecode; the other runs it and records what it does.
+
+\begin{definition}[Tracing (of programs)]\label{def:hw:graphs-and-tracing:tracing}
+\emph{Tracing}\index{tracing (of programs)} captures a program by running it and recording the operations it performs. What the trace records is what that run did: a branch not taken, or a value read into Python, leaves no trace.
+\end{definition}
+
+\section{Symbolic tracing}\label{sec:hw:graphs-and-tracing:symbolic}
+
+\begin{definition}[Symbolic tracing]\label{def:hw:graphs-and-tracing:symbolic}
+\emph{Symbolic tracing}\index{symbolic tracing} runs a program on stand-in values instead of tensors. Each operation on a stand-in returns another stand-in and adds a node to a graph. Since a stand-in has no value, the program cannot look at one.
+\end{definition}
+
+\texttt{torch.fx} traces this way; its stand-ins are \texttt{Proxy} objects. Its graph has six kinds of node: \texttt{placeholder} for an input, \texttt{get\_attr} for a parameter or buffer, \texttt{call\_function}, \texttt{call\_method} and \texttt{call\_module} for operations, and \texttt{output}.
+
+\omcode{code/hardware/15-graphs-and-tracing/steps/s02_fx.py}{1}{15}{A new file: \texttt{torch.fx.symbolic\_trace} of the block's feed-forward, printed node by node with the code fx generates from it, then of the whole block.}\label{lst:hw:graphs-and-tracing:fx}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s02_fx.txt}{Exact: the feed-forward is three module calls; the whole block stops with a TypeError.}
+
+The feed-forward traces to five nodes, and its three layers stay as \texttt{call\_module} nodes: by default fx treats PyTorch's own modules as leaves and does not trace inside them (\cref{exo:hw:graphs-and-tracing:2}). From the graph fx writes Python back, a \texttt{forward} that calls the three layers in order and releases each intermediate as soon as it is used. The whole block does not trace. Its attention reads \texttt{T} from \texttt{x.shape} and slices its mask with \texttt{self.future[:T, :T]}, and under fx \texttt{T} is a \texttt{Proxy}: Python's slicing asks for an integer, and a stand-in cannot give one.
+
+\omcode{code/hardware/15-graphs-and-tracing/steps/s03_proxies.py}{1}{17}{A new file: a function that prints what it is given while fx traces it.}\label{lst:hw:graphs-and-tracing:proxies}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s03_proxies.txt}{Exact: during the trace, the input, its shape and every result are stand-ins; the prints run once, at trace time.}
+
+Everything the function touches during the trace is a stand-in: the input, its \texttt{shape} (an \texttt{Attribute}, a kind of \texttt{Proxy}), and \texttt{x * 2}. The prints ran while fx traced, and the traced module does not print: they were Python, not tensor operations, so the graph has no node for them. That is the general rule of tracing, and it is why a graph can be run without Python: anything that is not an operation on the stand-ins happens once, at capture, and is gone.
+
+\section{The Python that breaks tracing}\label{sec:hw:graphs-and-tracing:breaks}
+
+\begin{definition}[Data-dependent control flow]\label{def:hw:graphs-and-tracing:datadep}
+\emph{Data-dependent control flow}\index{data-dependent control flow} is a branch or a loop whose condition depends on the values in a tensor, such as \texttt{if x.sum() > 0}. Its path through the program is known only once the values are.
+\end{definition}
+
+\begin{failure}{crashes}{A branch that \omterm{def:hw:graphs-and-tracing:symbolic}{symbolic tracing} cannot take}\label{brk:hw:graphs-and-tracing:fxif}
+\omcode{code/hardware/15-graphs-and-tracing/steps/s04_fx_if.py}{1}{25}{A new file: a branch on a tensor's value, traced by fx, and the same choice written with \texttt{torch.where}.}\label{lst:hw:graphs-and-tracing:fxif}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s04_fx_if.txt}{Exact: the branch fails to trace; \texttt{torch.where} traces to 7 nodes and is right on both signs.}
+
+\texttt{x.sum() > 0} is a \texttt{Proxy}, and \texttt{if} asks Python for its truth value; fx raises rather than guess. Its documentation states the limit: \omterm{def:hw:graphs-and-tracing:symbolic}{symbolic tracing} ``does not currently support \emph{dynamic control flow}'', meaning ``loops or \texttt{if} statements where the condition may depend on the input values of the program''. The cure is to move the choice into the graph: \texttt{torch.where} computes both sides and selects element by element, which is one operation on stand-ins. It costs both branches' work, which is often cheap next to a \omterm{def:hw:graphs-and-tracing:break}{graph break} or a wrong answer.
+\end{failure}
+
+\begin{failure}{wrong}{A trace that baked in one branch}\label{brk:hw:graphs-and-tracing:jittrace}
+\omcode{code/hardware/15-graphs-and-tracing/steps/s05_jit_trace.py}{1}{18}{A new file: \texttt{torch.jit.trace} of the same function on an example of ones, and the trace called on negative values.}\label{lst:hw:graphs-and-tracing:jittrace}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s05_jit_trace.txt}{Exact: two warnings, a trace that only multiplies by 2, and a wrong answer on negative inputs.}
+
+\texttt{torch.jit.trace} runs the function on real tensors and records what happened. On ones, \texttt{x.sum() > 0} was true, the branch returned \texttt{x * 2}, and the trace is that one multiplication: the \texttt{if} became a constant. On $-1, -2, -3$ the function subtracts one and the trace still doubles. It did warn, with a \texttt{TracerWarning} that the boolean conversion ``might cause the trace to be incorrect''; a warning printed once at capture and never at the wrong call is easy to lose in a log. In PyTorch 2.14 \texttt{torch.jit.trace} also warns that it is deprecated in favour of \texttt{torch.compile} and \texttt{torch.export}.
+\end{failure}
+
+\section{Exporting a whole graph}\label{sec:hw:graphs-and-tracing:export}
+
+\texttt{torch.export} captures a whole program, with no Python left in it, for running elsewhere: a server, a phone, another compiler. It traces at the level of ATen, the operator library under PyTorch, and it records what it assumed about the inputs.
+
+\begin{definition}[Guard (of a compiled graph)]\label{def:hw:graphs-and-tracing:guard}
+A \emph{guard}\index{guard (of a compiled graph)} is a condition on the inputs, such as a dtype, a shape or a Python value, that held when a graph was captured and that the graph relies on. It is checked before the graph runs; when it fails, the graph is not valid for those inputs.
+\end{definition}
+
+\omcode{code/hardware/15-graphs-and-tracing/steps/s06_export.py}{1}{31}{A new file: \texttt{torch.export.export} of the block, with the sequence length free from 2 to 128, then left for export to choose, and the exported program called at two lengths.}\label{lst:hw:graphs-and-tracing:export}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s06_export.txt}{Exact: export refuses the range 2 to 128 and names its \omterm{def:hw:graphs-and-tracing:guard}{guard}; left to choose, it exports 28 operations, reports lengths 2 to 128, and fails a \omterm{def:hw:graphs-and-tracing:guard}{guard} at 128.}
+
+Where fx stopped at the slice, export traces through it: the length becomes a symbol, which an \texttt{aten.sym\_size.int} node reads from the input, and the mask is cut by two \texttt{aten.slice.Tensor} nodes. The 30 calls of \cref{lst:hw:graphs-and-tracing:eager} became 28 ATen operations: the four reads of \texttt{x.shape} became one \texttt{sym\_size} and the indexing two slices. The signature says what each input of the graph is: 12 parameters, the mask's buffer and one user input. The parameters are inputs of the graph, not values inside it, so the same program can run with other weights.
+
+The first export failed, and the failure is the useful part. Asked to accept every length from 2 to 128, export found that the program as traced holds only when the length is not 128, and refused with the \omterm{def:hw:graphs-and-tracing:guard}{guard} it would need. Left to choose the range itself, it exported and reported lengths 2 to 128, but the program still checks the \omterm{def:hw:graphs-and-tracing:guard}{guard} at every call, and a call at 128, the block's own window, fails with \texttt{Guard failed: x.size()[1] != 128}. The likely source is the slice \texttt{self.future[:T, :T]} of a $128 \times 128$ buffer, which can be traced as a different operation when it takes the whole buffer; this chapter did not trace the cause further. Either way, the exported program says plainly what it assumed, and refuses an input outside it instead of computing something else, which is the opposite of \cref{brk:hw:graphs-and-tracing:jittrace}.
+
+\section{Tracing by running: dynamo}\label{sec:hw:graphs-and-tracing:dynamo}
+
+Dynamo, the front end of \texttt{torch.compile}, does neither kind of tracing alone. It ``hooks into the Python frame evaluation API in CPython to dynamically modify Python bytecode right before it is executed'', in the words of the PyTorch 2 paper, and extracts sequences of PyTorch operations into fx graphs. Where it meets something it cannot put in a graph, it does not fail: it ends the graph there, lets Python run that piece, and starts a new graph after it.
+
+\begin{definition}[Graph break]\label{def:hw:graphs-and-tracing:break}
+A \emph{graph break}\index{graph break} is a point in a function where a capturing compiler stops one graph and resumes Python, because the next piece of code cannot be captured; the compiled function then runs as several graphs with Python between them.
+\end{definition}
+
+\omcode{code/hardware/15-graphs-and-tracing/steps/s07_dynamo.py}{1}{33}{A new file: five small functions: one clean, one that reads a value into Python, one that prints, one that calls numpy, and the branch of \cref{lst:hw:graphs-and-tracing:fxif}.}\label{lst:hw:graphs-and-tracing:dynamo}
+\omcode{code/hardware/15-graphs-and-tracing/steps/s07_dynamo.py}{35}{43}{The end of the file: \texttt{torch.\_dynamo.explain} on each.}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s07_dynamo.txt}{Exact: three of the five functions break once; the numpy call does not break.}
+
+The clean function is one graph of three operations. \texttt{.item()} reads a tensor's value into a Python float, and by default dynamo will not put that in a graph: the function becomes the graph before the read and the graph after it. The \texttt{print} cannot be a graph operation either, so it breaks, and it printed: unlike fx, dynamo runs the Python it cannot capture, every time. The numpy call does not break: dynamo traces numpy calls on values it knows into torch operations, and here the array is a constant, so the graph has four operations. The branch breaks at the \texttt{if} (\texttt{generic\_jump} is the bytecode instruction of a conditional jump); dynamo evaluates the condition in Python and continues into a second graph for the side taken, so the answer is right for both signs, at the price of a break. The warning dynamo logs for the \texttt{.item()} break was kept by \cref{lst:hw:graphs-and-tracing:graphs} rather than printed with its paths. \Cref{fig:hw:graphs-and-tracing:break} draws the two graphs of \texttt{prints}.
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,
+  op/.style={draw,rounded corners=2pt,fill=ocBlue!15,minimum width=1.7cm,minimum height=0.55cm},
+  py/.style={draw,rounded corners=2pt,fill=ocRed!12,minimum width=1.7cm,minimum height=0.55cm},
+  io/.style={draw,circle,inner sep=1.5pt,fill=white}]
+\node[draw,align=left,anchor=north west,font=\ttfamily\footnotesize,inner sep=5pt] (src) at (0,0)
+  {def prints(x):\\ \ \ \ \ y = x * 2\\ \ \ \ \ print(\textquotedbl{}y computed\textquotedbl{})\\ \ \ \ \ return y + 1};
+\node[anchor=south west] at (0,0.05) {the Python function};
+\node[io] (x) at (7.2,-0.1) {$x$};
+\node[op] (mul) at (7.2,-1.0) {\texttt{mul}};
+\node[py] (pr) at (7.2,-2.05) {\texttt{print}};
+\node[op] (add) at (7.2,-3.1) {\texttt{add}};
+\node[io] (o) at (7.2,-4.0) {out};
+\draw[->] (x) -- (mul); \draw[->] (mul) -- (pr); \draw[->] (pr) -- (add); \draw[->] (add) -- (o);
+\draw[dashed,ocBlue,thick] (5.9,0.25) rectangle (8.5,-1.45);
+\node[anchor=west,ocBlue] at (8.6,-0.6) {graph 1};
+\draw[dashed,ocBlue,thick] (5.9,-2.65) rectangle (8.5,-4.35);
+\node[anchor=west,ocBlue] at (8.6,-3.5) {graph 2};
+\node[anchor=west,ocRed,align=left] at (8.6,-2.05) {graph break:\\ Python runs this};
+\draw[->,gray] (src.east) ++(0,0.3) -- (5.8,-0.6);
+\draw[->,gray] (src.east) ++(0,-0.3) -- (5.8,-2.05);
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw how dynamo captures \cref{lst:hw:graphs-and-tracing:dynamo}'s \texttt{prints}: the multiplication goes into a first graph, the \texttt{print} cannot be captured and runs in Python, and the addition starts a second graph. \texttt{torch.fx} would instead run the \texttt{print} once while tracing and keep one graph without it. A schematic.}\label{fig:hw:graphs-and-tracing:break}
+\end{omfigure}
+
+\section{What a graph break costs}\label{sec:hw:graphs-and-tracing:breakcost}
+
+A break costs in two ways. Python runs between the graphs, with its overhead per call; and the compiler sees two graphs instead of one, so it cannot fuse across the cut, and the tensor at the cut must be written to memory and read back.
+
+\omcode{code/hardware/15-graphs-and-tracing/steps/s08_break_cost.py}{1}{38}{A new file: a chain of ten elementwise operations, whole, cut in two by \texttt{torch.\_dynamo.graph\_break()}, and cut at the same place inside its loop.}\label{lst:hw:graphs-and-tracing:breakcost}
+\omcode{code/hardware/15-graphs-and-tracing/steps/s08_break_cost.py}{41}{59}{The end of the file: the graphs of each, then the four timed in interleaved rounds at 1,000 and 16 million floats.}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s08_break_cost.txt}{Measured on the laptop, one thread: whole, the chain is 1.65 times faster than eager at 1,000 floats and 10.17 times at 16 million; one break makes it 1.88 and 2.04 times slower than whole; a break inside the loop leaves no graph at all.}
+
+The three versions compute the same values, and dynamo builds one graph, two graphs and none. A break inside a \texttt{for} loop is not a cut between two graphs: dynamo cannot resume a graph in the middle of a loop it is unrolling, so it gives up on the whole function, and \texttt{explain} reports no graph. The function runs eagerly with \texttt{torch.compile}'s checks on top, which is why at 16 million floats it is as slow as eager, 230.2~ms against 233.0, ten times the whole chain.
+
+At 16 million floats, 64~MB a tensor, the whole chain is one pass over memory: one read and one write, 22.3~ms. Eager makes ten passes, 233.0~ms, and the cut chain two, 45.7~ms, 2.04 times the whole: the time follows the passes, as chapter 5's bytes predict, since each pass streams 128~MB through a memory that the laptop reads at a few GB/s. At 1,000 floats, 4~KB, the bytes are nothing and each call is overhead: the whole chain takes 9.9~$\mu$s against eager's 16.4, about 1.6~$\mu$s an operation; the cut chain, 19.2~$\mu$s, is slower than eager. Each compiled graph costs about 9~$\mu$s a call on this laptop whatever it holds, so a graph of four operations does not repay its call (\cref{exo:hw:graphs-and-tracing:8}). A break is cheap only when the graphs on each side do enough work.
+
+\section{Guards and recompilation}\label{sec:hw:graphs-and-tracing:guards}
+
+Dynamo \omterm{def:hw:graphs-and-tracing:guard}{guards} each graph it builds on what it saw: the dtypes, the shapes, the Python values it read. Before running a graph, it checks the \omterm{def:hw:graphs-and-tracing:guard}{guards}; when they fail, it captures and compiles again.
+
+\begin{definition}[Recompilation]\label{def:hw:graphs-and-tracing:recompile}
+\emph{Recompilation}\index{recompilation} is the capture and compilation of a new graph for a function that already has one, because the \omterm{def:hw:graphs-and-tracing:guard}{guards} of every existing graph failed on the new inputs. The function then holds several compiled graphs, each with its own \omterm{def:hw:graphs-and-tracing:guard}{guards}.
+\end{definition}
+
+\omcode{code/hardware/15-graphs-and-tracing/steps/s09_recompile.py}{1}{30}{A new file: the block compiled by \texttt{torch.compile} and called at 12 sequence lengths, with \omterm{def:hw:graphs-and-tracing:recompile}{recompilations} logged into the kept messages.}\label{lst:hw:graphs-and-tracing:recompile}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s09_recompile.txt}{Measured on the laptop, one thread: two compilations, of 7.6 and 6.6~s; every later length reuses the second graph, at about eager's speed.}
+
+The first call compiled a graph specialised to length 16, in 7.6~s: dynamo captures, inductor generates C++ for the block's fused loops, and a compiler builds it, all on one thread. The second length failed the \omterm{def:hw:graphs-and-tracing:guard}{guard} on the input's size, which the last line quotes, and the second compilation, 6.6~s, made the length a symbol: by default PyTorch marks a dimension dynamic the first time it changes, so one graph serves every later length, and lengths 32 to 104 run at once, with no compilation. The steady times are close to eager's, from 8\,\% faster to 12\,\% slower, and slower at every length from 72 on: at these sizes, on this CPU, compiling the block buys almost nothing per call. The compilations cost 14.2~s, the time of several thousand calls of the block; a function called a few times is faster left eager.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.9\textwidth,height=5.6cm,ymode=log,xmin=12,xmax=108,
+  xtick={16,24,32,40,48,56,64,72,80,88,96,104},
+  xlabel={sequence length $T$, in the order called},ylabel={ms a call},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.97,0.5)},anchor=east,fill=white},
+  legend cell align=left]
+\addplot[ocRed,thick,mark=*,mark size=1.4pt] table[x=T,y=first]{figdata/hardware/15-graphs-and-tracing/recompile.csv};
+\addlegendentry{first call at the length}
+\addplot[ocBlue,thick,mark=square*,mark size=1.3pt] table[x=T,y=steady]{figdata/hardware/15-graphs-and-tracing/recompile.csv};
+\addlegendentry{compiled, steady}
+\addplot[gray,thick,dashed] table[x=T,y=eager]{figdata/hardware/15-graphs-and-tracing/recompile.csv};
+\addlegendentry{eager, steady}
+\node[anchor=west,font=\small,ocRed] at (axis cs:27,3000) {two compilations: 7.6 and 6.6 s};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the time of BASE's compiled first block at each of 12 lengths, called in turn: the first call at each length, alone, and the steady compiled and eager times, on a log scale. The first two lengths compile; the others reuse the dynamic graph. Measured on the laptop, one thread (\cref{lst:hw:graphs-and-tracing:recompile}, \texttt{fig\_recompile.py}).}\label{fig:hw:graphs-and-tracing:recompile}
+\end{omfigure}
+
+\Cref{fig:hw:graphs-and-tracing:recompile} draws the same run.
+
+\begin{failure}{wrong}{A compiled function past its recompile limit}\label{brk:hw:graphs-and-tracing:limit}
+\omcode{code/hardware/15-graphs-and-tracing/steps/s10_limit.py}{1}{30}{A new file: the block compiled with dynamic shapes off, through a backend that counts which calls ran a graph, on the same 12 lengths.}\label{lst:hw:graphs-and-tracing:limit}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s10_limit.txt}{Exact: one graph for each of the first eight lengths; the next four run eagerly, after one warning.}
+
+With \texttt{dynamic=False}, every new length fails the shape \omterm{def:hw:graphs-and-tracing:guard}{guards} of every graph so far and is compiled again, until the function holds 8 graphs, the default of \texttt{torch.\_dynamo.config.recompile\_limit} in PyTorch 2.14. The ninth length logs one warning, \texttt{hit config.recompile\_limit (8)}, and from then on every new length runs the Python of the block as written, op by op, as if \texttt{torch.compile} had not been called; a length that already has a graph keeps it. Nothing fails and the answers stay right. In a server whose inputs take many lengths, the compiled model gradually turns into the eager one, and the only signal was a warning logged once, at some point after start-up. Dynamic shapes or padding inputs to a few lengths prevent it; \texttt{fail\_on\_recompile\_limit\_hit} in tests (\cref{exo:hw:graphs-and-tracing:6}) turns it into an error, so that a test catches it.
+\end{failure}
+
+\section{What a graph allows}\label{sec:hw:graphs-and-tracing:passes}
+
+Once a program is a graph, a compiler can rewrite it before generating code. Each rewrite is a pass.
+
+\begin{definition}[Compiler pass]\label{def:hw:graphs-and-tracing:pass}
+A \emph{compiler pass}\index{compiler pass} is a function that reads an \omterm{def:hw:graphs-and-tracing:ir}{intermediate representation} and returns it rewritten, preserving what the program computes. A compiler is a sequence of passes.
+\end{definition}
+
+\begin{definition}[Dead-code elimination]\label{def:hw:graphs-and-tracing:dce}
+\emph{Dead-code elimination}\index{dead-code elimination} removes operations whose results are never used and that have no other effect.
+\end{definition}
+
+\begin{definition}[Constant folding]\label{def:hw:graphs-and-tracing:folding}
+\emph{Constant folding}\index{constant folding} runs, at compile time, the operations whose inputs are all known then, and replaces them by their results.
+\end{definition}
+
+\begin{definition}[Common-subexpression elimination]\label{def:hw:graphs-and-tracing:cse}
+\emph{Common-subexpression elimination}\index{common-subexpression elimination} (CSE) finds operations that compute the same function of the same inputs, keeps the first, and makes the others' users read its result.
+\end{definition}
+
+\omcode{code/hardware/15-graphs-and-tracing/steps/s11_passes.py}{1}{27}{A new file, s11\_passes.py: a module with a foldable constant, a repeated product and an unused exponential, and a dead-code pass.}\label{lst:hw:graphs-and-tracing:passes}
+\omcode{code/hardware/15-graphs-and-tracing/steps/s11_passes.py}{29}{61}{\omterm{def:hw:graphs-and-tracing:folding}{Constant folding} and \omterm{def:hw:graphs-and-tracing:cse}{common-subexpression elimination}.}
+\omcode{code/hardware/15-graphs-and-tracing/steps/s11_passes.py}{64}{74}{The end of the file: the three passes in turn, each checked against the traced output.}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s11_passes.txt}{Exact: from 9 nodes to 5, the output unchanged after each pass.}
+
+The parameter \texttt{scale} is a \texttt{get\_attr} node, so \texttt{scale.sqrt() * 2} is two operations on a constant, and the fold runs them once and keeps the result as a buffer of the module. The dead-code pass removed the exponential that nothing used. Before the fold, the two products \texttt{x * w} read the same node, but fx's trace had kept them as two operations; CSE merges them, and the last line of the generated code adds a product to itself. Each pass is a few lines because the graph makes the facts it needs explicit: who uses a node, which inputs it reads, which nodes are constants. The same passes on Python source would need a parser and a theory of what Python's names refer to.
+
+\begin{failure}{wrong}{A dead-code pass that deletes an in-place operation}\label{brk:hw:graphs-and-tracing:dce}
+\omcode{code/hardware/15-graphs-and-tracing/steps/s12_dce_side_effect.py}{1}{29}{A new file: s11's dead-code pass, fx's own, and fx's told about in-place methods, on a function whose first line adds one to its input in place.}\label{lst:hw:graphs-and-tracing:dce}
+\omoutput{code/hardware/15-graphs-and-tracing/outputs/s12_dce_side_effect.txt}{Exact: s11's pass and fx's own both remove the in-place addition and give $2, 4$ instead of $4, 6$.}
+
+\texttt{x.add\_(1)} returns \texttt{x}, and nothing uses what it returns: its effect is on \texttt{x}. A pass that judges by users alone removes it, and the function doubles the old values. fx's own \texttt{eliminate\_dead\_code} removes it too: in PyTorch 2.14 its purity test inspects functions and modules but treats every method call as free of effects, and its documentation warns that its coverage of side effects ``is very bad'' and that it should not be assumed sound. Told that a method whose name ends in an underscore, PyTorch's convention for in place, has an effect, it keeps the node and the answer is right. This is one reason \texttt{torch.export} and \texttt{torch.compile} rewrite in-place operations into pure ones before their passes run: a pass over a pure graph can trust the users.
+\end{failure}
+
+\section{What the chapter measured}
+
+\textbf{Exact.} Every graph, node count, trace, break reason, \omterm{def:hw:graphs-and-tracing:guard}{guard} and \omterm{def:hw:graphs-and-tracing:recompile}{recompilation} of s01 to s07 and s10 to s12, true with PyTorch 2.14 on any machine; the outputs of the passes against the traced ones.
+
+\textbf{Measured} on the laptop, one thread: the times of s08 and s09, eager and compiled with \texttt{torch.compile}'s default backend, which generates C++ for this CPU, with a fresh compile cache and interleaved rounds.
+
+\textbf{Published.} The limits of \omterm{def:hw:graphs-and-tracing:symbolic}{symbolic tracing} in the \texttt{torch.fx} documentation, and the design of dynamo in the PyTorch 2 paper.
+
+\textbf{Not measured.} Any \omterm{def:hw:gpu-architecture:gpu}{GPU}: inductor would generate \omterm{def:hw:triton:triton}{Triton} there, and the costs of a break and of a \omterm{def:hw:graphs-and-tracing:recompile}{recompilation} would differ in size, though not in kind.
+
+\begin{omsources}
+\item PyTorch 2.14 documentation, torch.fx, section ``Limitations of Symbolic Tracing'', read, accessed 2026-11-27.
+\item J. K. Reed, Z. DeVito, H. He, A. Ussery and J. Ansel, Torch.fx: Practical Program Capture and Transformation for Deep Learning in Python, MLSys 2022, arXiv 2112.08429, read (abstract), accessed 2026-11-27.
+\item J. Ansel et al., PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation, ASPLOS 2024, read (introduction), accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:graphs-and-tracing:1}
+\texttt{exercises/ex1\_model\_calls.py} runs \cref{lst:hw:graphs-and-tracing:eager}'s mode over one forward of BASE's whole model, and over a forward and backward of its loss. Run it. How do the counts compare with four times a block's, and why does the backward add almost nothing at this layer?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:graphs-and-tracing:2}
+\texttt{exercises/ex2\_leaves.py} traces the feed-forward and a layer norm with fx's default tracer and with one that treats no module as a leaf. Run it. What changes in the graph, and when would a compiler want each?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:graphs-and-tracing:3}
+\texttt{exercises/ex3\_trace\_lengths.py} traces BASE's first block with \texttt{torch.jit.trace} at length 64 and calls the trace at other lengths. Run it. Why is this trace right at every length when \cref{lst:hw:graphs-and-tracing:jittrace}'s was wrong on half its inputs?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:graphs-and-tracing:4}
+\texttt{exercises/ex4\_explain\_model.py} runs dynamo's \texttt{explain} on BASE's forward, its loss, and a whole training step with backward and AdamW. Run it. Where does the training step break, and what would it take to capture it as one graph?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:graphs-and-tracing:5}
+\texttt{exercises/ex5\_guards.py} compiles a function of a tensor, a Python integer and a Python float, then calls it with one thing changed at a time. Run it. Which changes compile a new graph, and why do the integer and the float compile only once each?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:graphs-and-tracing:6}
+\texttt{exercises/ex6\_one\_graph.py} runs \cref{lst:hw:graphs-and-tracing:limit}'s 12 lengths through the block four ways, then once with \texttt{fail\_on\_recompile\_limit\_hit}. Run it. Which way gives the fewest graphs, and what does each cost?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:graphs-and-tracing:7}
+\texttt{exercises/ex7\_cse\_random.py} runs \cref{lst:hw:graphs-and-tracing:passes}'s CSE on the difference of two random draws. Run it. What went wrong, what does the key of the CSE pass miss, and how would you fix it?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:graphs-and-tracing:8}
+\texttt{exercises/ex8\_breaks.py} times \cref{lst:hw:graphs-and-tracing:breakcost}'s chain at 1,000 floats with 0, 1, 2, 4 and 9 \omterm{def:hw:graphs-and-tracing:break}{graph breaks}, on the laptop. Run it. What does each break cost, and what is that cost made of?
+\end{exercise}
+
+\section{Problem: The graph you got}
+
+\begin{problem}[{Weekend problem --- The graph you got}]\label{pb:hw:graphs-and-tracing:1}
+How many graphs does \texttt{torch.compile} build for BASE's whole model fed a stream of ten inputs of changing batch size and length, and which input pattern keeps it at one? \texttt{exercises/pb\_stream.py} compiles the model with a backend that counts the graphs, feeds it the stream, the last call with gradients on, and prints for each call whether a graph was compiled and the first \omterm{def:hw:graphs-and-tracing:guard}{guard} that failed; then it feeds the same stream padded to $8 \times 128$ with dynamic shapes off.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item The stream is $(8, 128)$, $(8, 128)$, $(8, 64)$, $(8, 100)$, $(8, 37)$, $(4, 128)$, $(4, 64)$, $(8, 1)$, $(1, 50)$, $(8, 128)$. Which calls do you expect to compile, from \cref{lst:hw:graphs-and-tracing:recompile}'s behaviour?
+\item Which \omterm{def:hw:graphs-and-tracing:guard}{guards} will fail at the first change of batch size?
+\item Will a length of 1 or a batch of 1 be treated like any other size?
+\item Does turning gradients on for the last call change anything?
+\item With every input padded to $8 \times 128$ and dynamic shapes off, how many graphs?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run the script and record the verdict of each call.
+\item Which calls compiled that you did not predict, and what \omterm{def:hw:graphs-and-tracing:guard}{guard} did each fail?
+\item How many graphs did the stream build in all?
+\item How many graphs did the padded stream build?
+\item What is the cost of the padded stream in work, for the stream's lengths, against the one as it came?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The backend here only counts. With inductor, each graph is compiled to C++; using \cref{lst:hw:graphs-and-tracing:recompile}'s first calls, what would the seven graphs cost in start-up time?
+\item The padding is harmless for a causal model's outputs at the real positions. Would it be harmless for a loss computed over all positions, and for a model with bidirectional attention?
+\item A server sees lengths from 1 to 128 at random. How many graphs would dynamic shapes give, and how many would padding to multiples of 32 give?
+\item The model is untrained. Would training change the number of graphs?
+\item What would happen to this stream with \texttt{dynamic=False} and the default recompile limit?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the number of graphs for the stream as it came and padded.
+\item State which inputs caused \omterm{def:hw:graphs-and-tracing:recompile}{recompilation}, by kind.
+\item Which of these could a test catch before deployment, and how?
+\item Which pattern would you choose for a server, and why?
+\item Write the report's one sentence.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:graphs-and-tracing:1}
+What is the difference between tracing a model with \texttt{torch.jit.trace}, \omterm{def:hw:graphs-and-tracing:symbolic}{symbolic tracing} with \texttt{torch.fx}, and capturing it with \texttt{torch.compile}?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:graphs-and-tracing:2}
+What is a \omterm{def:hw:graphs-and-tracing:break}{graph break}, what causes one, and what does it cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:hw:graphs-and-tracing:3}
+A compiled model in production slowly gets slower over the first hours after each deployment. What would you look for?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:graphs-and-tracing:4}
+Why do changes of input shape cause \omterm{def:hw:graphs-and-tracing:recompile}{recompilation}, and what can you do about it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:graphs-and-tracing:5}
+You are writing a \omterm{def:hw:graphs-and-tracing:dce}{dead-code elimination} pass for a graph of PyTorch operations. What must it not remove?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:graphs-and-tracing:6}
+Why did PyTorch 2 capture graphs by rewriting Python bytecode rather than by \omterm{def:hw:graphs-and-tracing:symbolic}{symbolic tracing} or by a restricted language?
+\end{interviewq}

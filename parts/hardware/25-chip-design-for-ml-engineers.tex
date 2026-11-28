@@ -1,0 +1,375 @@
+\chapter{Chip Design for ML Engineers}\label{ch:hw:chip-design-for-ml-engineers}
+
+A multiply-accumulate unit, nineteen lines of Verilog, gives Python's answer on 64 dot products of 16 random bytes. Narrow its \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} to 16 bits and it still gives Python's answer on every test of small numbers; on full-range bytes in dot products of 64 it gives the wrong answer half the time, by exactly 65,536. Silicon built from that description would do the same, forever. A chip project spends much of its effort finding mistakes of that kind before the design is sent to be made, because after that they cannot be fixed.
+
+This chapter writes that unit and the tools to test it, then builds a multiplier out of gates to see what width costs in area and in time. It ends with the one step of chip design where machine learning has made public claims, and the public argument about them. Everything here is \emph{exact} or \emph{counted}. Icarus Verilog (version 11.0 on this laptop) simulates the designs, Verilator (4.038) lints them, and a Python model counts gates. The facts about the industrial flow are \emph{published} and dated. There is no synthesis tool: gate counts come from a netlist this chapter generates, not from a synthesised design, and the text says what that leaves out.
+
+\section{From RTL to silicon}\label{sec:hw:chip-design-for-ml-engineers:flow}
+
+The \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units} and \omterm{def:hw:tpus-and-other-accelerators:systolic}{systolic arrays} of chapter~4 begin as text.
+
+\begin{definition}[Register-transfer level]\label{def:hw:chip-design-for-ml-engineers:rtl}
+The \emph{register-transfer level}\index{register-transfer level} (RTL) describes a digital circuit as registers, which hold values from one clock edge to the next, and the combinational logic that computes each register's next value from the current ones. An RTL description is written in a hardware description language, Verilog, SystemVerilog or VHDL, and it says what the circuit computes each cycle, not which gates compute it.
+\end{definition}
+
+\begin{definition}[Logic synthesis]\label{def:hw:chip-design-for-ml-engineers:synthesis}
+\emph{Logic synthesis}\index{logic synthesis} turns an RTL description into a netlist: gates and flip-flops from a library of cells that a foundry's process can make, wired together, chosen to meet a clock period at the least area and power.
+\end{definition}
+
+\begin{definition}[Place and route]\label{def:hw:chip-design-for-ml-engineers:pnr}
+\emph{Place and route}\index{place and route} gives every cell of a netlist a position on the die and draws every wire between them in the metal layers. Placement decides where the cells go; routing draws the wires; both are judged by wirelength, congestion, timing and power.
+\end{definition}
+
+\begin{definition}[Tape-out]\label{def:hw:chip-design-for-ml-engineers:tapeout}
+\emph{Tape-out}\index{tape-out} is the release of a finished \omnolink{layout} to the foundry that will make the chip. The \omnolink{layout} goes as a GDSII or OASIS file: polygons, layer by layer. After tape-out the design is fixed; correcting it means a new set of masks and a new run through the factory.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,
+  st/.style={draw,rounded corners=2pt,fill=ocBlue!8,minimum height=0.8cm,minimum width=2.1cm,align=center},
+  ar/.style={-{Stealth[length=2mm]},thick,gray}]
+\node[st] (rtl) at (0,0) {RTL};
+\node[st] (ver) at (0,-1.4) {simulation and\\verification};
+\node[st] (syn) at (3,0) {logic\\synthesis};
+\node[st] (fp) at (6,0) {floorplan};
+\node[st] (pl) at (9,0) {placement};
+\node[st] (cts) at (9,-1.4) {clock tree};
+\node[st] (rt) at (6,-1.4) {routing};
+\node[st] (so) at (3,-1.4) {timing, power,\\checks (signoff)};
+\node[st,fill=ocRed!10] (to) at (6,-2.9) {GDSII:\\tape-out};
+\draw[ar] (rtl) -- (syn); \draw[ar] (syn) -- (fp); \draw[ar] (fp) -- (pl); \draw[ar] (pl) -- (cts);
+\draw[ar] (cts) -- (rt); \draw[ar] (rt) -- (so); \draw[ar] ([xshift=5mm]so.south) |- (to.west);
+\draw[ar,<->] (rtl) -- (ver);
+\draw[ar,dashed] ([xshift=-5mm]so.south) -- ++(0,-1.05) -| (ver.south) node[pos=0.25,below,font=\scriptsize]{fails timing: back to RTL};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the flow from RTL to \omterm{def:hw:chip-design-for-ml-engineers:tapeout}{tape-out}: the RTL is simulated and verified, synthesised into gates, floorplanned, placed, given a clock tree, routed and checked; a design that misses its timing goes back to the RTL. A schematic of the stages the OpenROAD documentation lists, not of any one company's flow.}\label{fig:hw:chip-design-for-ml-engineers:flow}
+\end{omfigure}
+
+\begin{dated}{2026-11}{An open-source flow (not run here)}\label{dat:hw:chip-design-for-ml-engineers:openroad}
+The OpenROAD project describes ``an Autonomous, No-Human-In-Loop (NHIL) flow, 24 hour turnaround from RTL-GDSII''. Its physical-design steps are floorplanning, global and detailed placement, clock tree synthesis, setup and hold timing optimisation, global and detailed routing, and chip finishing. Commercial flows have the same stages, with their own tools at each, and a large chip goes round the loop many times over months.
+\end{dated}
+
+An ML engineer rarely writes RTL. They are asked what the hardware should compute, at what precision, with what memory, and they read the answers that come back in the terms of this flow: an area, a clock, a power, a date. The rest of the chapter goes through the flow's first half on a unit small enough to read whole.
+
+\section{A multiply-accumulate unit in RTL}\label{sec:hw:chip-design-for-ml-engineers:mac}
+
+The cell of a \omterm{def:hw:tpus-and-other-accelerators:systolic}{systolic array}, and of every \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit}, multiplies two numbers and adds the product to an \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}. In int8 the two numbers are signed bytes and the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}, as chapter~13 required, is much wider.
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/mac.v}{1}{19}{A new file: a multiply-accumulate unit, two signed bytes in, an \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} of ACC bits that adds their product on every clock edge where en is high.}\label{lst:hw:chip-design-for-ml-engineers:mac}
+
+The module has a clock, a reset, an enable and two byte inputs; its output is a register. The \texttt{always} block says what happens at each rising clock edge: cleared on reset, otherwise the product added if enabled. The product is a wire, combinational logic with no memory, recomputed whenever \texttt{a} or \texttt{b} changes. Its declared width matters: in Verilog the width of the expression \texttt{a * b} is the width of its context, so declaring it ACC bits wide makes the multiplication happen at ACC bits, the bytes sign-extended first. One parameter, \texttt{ACC}, sets the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}'s width, and a test can override it.
+
+\section{Simulating it}\label{sec:hw:chip-design-for-ml-engineers:simulate}
+
+\begin{definition}[Testbench]\label{def:hw:chip-design-for-ml-engineers:testbench}
+A \emph{testbench}\index{testbench} is a module with no inputs or outputs that instantiates the design under test, drives its inputs cycle by cycle from a stimulus, and checks or prints its outputs. It exists only in simulation: it is never made into hardware, so it can read files, print and wait freely.
+\end{definition}
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/tb_mac.v}{1}{23}{A new file: a \omterm{def:hw:chip-design-for-ml-engineers:testbench}{testbench} that instantiates the unit (or the pipelined one of a later section), makes a clock, and can trace the first cycles.}\label{lst:hw:chip-design-for-ml-engineers:tb}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/tb_mac.v}{24}{43}{The end of the file: one pair a cycle from a file, the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} printed and cleared after every L pairs.}\label{lst:hw:chip-design-for-ml-engineers:tbloop}
+
+The \omterm{def:hw:chip-design-for-ml-engineers:testbench}{testbench} reads its stimulus from a file of hexadecimal words and prints sums; a Python script writes the words and checks the sums, in Python's exact integers. This is differential testing, as Book~3 did it for \omterm{def:hw:gpu-architecture:kernel}{kernels}: two independent implementations, one trusted, compared on many inputs.
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/vectors.py}{1}{39}{A new file: test vectors written from a seeded generator, and the simulator's sums checked against Python's dot products.}\label{lst:hw:chip-design-for-ml-engineers:vectors}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/vectors.py}{40}{62}{The end of the file: what a set of vectors covers, and the command line.}\label{lst:hw:chip-design-for-ml-engineers:cover}
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s01_simulate.sh}{1}{11}{A new file: 1,024 random pairs, the unit and its \omterm{def:hw:chip-design-for-ml-engineers:testbench}{testbench} compiled by Icarus Verilog and run, the sums compared.}\label{lst:hw:chip-design-for-ml-engineers:simulate}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s01_simulate.txt}{Exact, simulated by Icarus Verilog: every dot product equal.}
+
+All 64 dot products equal Python's. A simulator runs the RTL's semantics exactly, bit for bit, so this is not a measurement: rerun, it gives the same lines. What it proves is narrower than it looks, as the next test shows.
+
+\begin{failure}{wrong}{A 16-bit \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}, tested on small numbers}\label{brk:hw:chip-design-for-ml-engineers:narrow}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s02_narrow.sh}{1}{17}{A new file: the unit with \texttt{ACC} set to 16, tested first on bytes from $-7$ to 7 in dot products of 16, then on full-range bytes in dot products of 64.}\label{lst:hw:chip-design-for-ml-engineers:narrowtest}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s02_narrow.txt}{Exact, simulated: 64 of 64 equal on small values, 8 of 16 on full-range dot products of 64.}
+The quick test passes: 64 of 64. Its largest possible sum, 16 products of 49, is 784, far inside a 16-bit \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}'s range of $\pm 32{,}767$. On full-range bytes in dot products of 64, half the results are wrong, each by exactly $2^{16}$: the sum left the range and wrapped round, as two's complement arithmetic does, and the other half happened to stay inside. A dot product of 64 int8 products can reach $64 \times 2^{14} = 2^{20}$; it needs 22 bits with the sign. The fix is the wide \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} of chapter~13. The lesson is about the test: a test that cannot reach the failing input proves nothing about it, however many times it passes, and \cref{exo:hw:chip-design-for-ml-engineers:3} shows that a short random test misses it most of the time.
+\end{failure}
+
+\section{Linting}\label{sec:hw:chip-design-for-ml-engineers:lint}
+
+A simulator runs what is written. A linter reads it and complains about what is legal but probably wrong. Verilator, which also compiles Verilog into C++ for fast simulation, has a thorough one.
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/mac_bad.v}{1}{19}{A new file: the unit with its product declared eight bits wide and an enable that depends on itself.}\label{lst:hw:chip-design-for-ml-engineers:bad}
+
+\begin{failure}{crashes}{Two mistakes that simulate without a word}\label{brk:hw:chip-design-for-ml-engineers:lint}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s03_lint.sh}{1}{8}{A new file: Verilator's linter with every warning on, over the good unit and the bad one.}\label{lst:hw:chip-design-for-ml-engineers:linttest}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s03_lint.txt}{Exact: the good unit passes; the bad one stops the tool with two warnings.}
+Icarus compiles \texttt{mac\_bad.v} without complaint. Verilator refuses it, with exit status 1. The first warning is subtle: the eight-bit declaration makes Verilog compute \texttt{a * b} in eight bits, so the high byte of every product is lost, and the linter notices only where the eight-bit value is added to a 32-bit one. The second is a combinational loop: \texttt{go} is computed from itself through an inverter with no register in the way, a circuit that oscillates or settles wherever its analogue behaviour leaves it. No simulation of zeros and ones describes it, and synthesis tools refuse it or produce a circuit nobody can time. The good unit lints clean; an earlier draft of it did not, because it added a 16-bit product to a 32-bit \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} and left the sign extension implicit, which Verilator flags so that the designer says it on purpose.
+\end{failure}
+
+\section{Area and width}\label{sec:hw:chip-design-for-ml-engineers:area}
+
+What does the multiplier inside the unit cost? Without a synthesis tool and a cell library there is no real area, but there is a textbook circuit whose cost can be counted: the array multiplier. Each bit of one input ANDed with each bit of the other gives $n^2$ partial products; each row of them is added to the running sum by a ripple of adders, a half adder being two gates and a full adder five.
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/arraymult.py}{1}{27}{A new file: a netlist of two-input gates, and the half and full adders built from them.}\label{lst:hw:chip-design-for-ml-engineers:gates}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/arraymult.py}{28}{50}{The file continued: the array multiplier, a row of AND gates per bit of b, each row rippled into the running sum.}\label{lst:hw:chip-design-for-ml-engineers:array}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/arraymult.py}{51}{74}{The end of the file: the netlist evaluated on many input pairs at once, one bit of each Python integer per pair, and written out as gate-level Verilog.}\label{lst:hw:chip-design-for-ml-engineers:evaluate}
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s04_array_mult.py}{1}{17}{A new file: the 4- and 8-bit multipliers checked against Python on every pair of inputs, and their gates counted by kind.}\label{lst:hw:chip-design-for-ml-engineers:check}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s04_array_mult.txt}{Exact: every product right; 64 and 320 gates.}
+
+Every one of the 65,536 products of two bytes is right, checked in one pass, since each Python integer carries one bit of all 65,536 cases at once. A model of gates written in Python could share a mistake with Python's own arithmetic in principle, so the same netlist, written out as Verilog's own gate primitives, goes through Icarus too.
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/tb_mult.v}{1}{22}{A new file: a \omterm{def:hw:chip-design-for-ml-engineers:testbench}{testbench} that checks a generated multiplier against Verilog's multiplication.}\label{lst:hw:chip-design-for-ml-engineers:tbmult}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s05_netlist.sh}{1}{13}{A new file: the 8- and 16-bit multipliers as gate-level Verilog, simulated by Icarus.}\label{lst:hw:chip-design-for-ml-engineers:netlist}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s05_netlist.txt}{Exact, simulated: 320 and 1,408 gate instances, no wrong product.}
+
+The netlist is right. Its size against the width:
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s06_area.py}{1}{18}{A new file: the gates of the multiplier from 4 to 16 bits, and the power of the width that fits them.}\label{lst:hw:chip-design-for-ml-engineers:area}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s06_area.txt}{Counted: 4 to 5.5 gates per square bit over this range, tending to 6, and growing as width to the power 2.22.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=8.5cm,height=5.8cm,log basis x=2,xtick={4,8,16},xticklabels={4,8,16},xlabel={width, bits},ylabel={gates},
+  tick label style={font=\small},label style={font=\small},legend pos=north west,legend style={font=\small,draw=none,fill=none},legend cell align=left,table/col sep=comma]
+\addplot[ocBlue,thick,mark=*,mark size=1.8pt] table[x=width,y=gates]{figdata/hardware/25-chip-design-for-ml-engineers/area.csv};
+\addlegendentry{array multiplier}
+\addplot[gray,dashed] table[x=width,y=square]{figdata/hardware/25-chip-design-for-ml-engineers/area.csv};
+\addlegendentry{$6n^2$}
+\end{loglogaxis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the gates of the array multiplier against its width on log-log axes, with $6n^2$ for reference: the count is $6n^2 - 8n$ exactly, so the slope tends to 2 and sits a little above it at small widths. Counted (\cref{lst:hw:chip-design-for-ml-engineers:area}, \texttt{fig\_area.py}).}\label{fig:hw:chip-design-for-ml-engineers:area}
+\end{omfigure}
+
+The count is $6n^2 - 8n$ exactly: $n^2$ AND gates and about $n^2$ adders of five gates. Over 4 to 16 bits it fits a power of 2.22, which tends to 2 as the width grows. An 8-bit multiplier is 0.227 of a 16-bit one: 4.4 of them in the same gates. That ratio, close to the square of the ratio of widths, is the arithmetic behind the low-precision formats of chapter~6: halving the bits of a multiplier's inputs gives about four times the multipliers in the same silicon. Real multipliers use better circuits (Booth recoding halves the partial products, Wallace and Dadda trees add them in logarithmic depth) and real cells are not all the same size; the square law holds for them too, because the partial products are $n^2$ whatever adds them.
+
+\section{Timing and pipelining}\label{sec:hw:chip-design-for-ml-engineers:timing}
+
+\begin{definition}[Critical path (of a circuit)]\label{def:hw:chip-design-for-ml-engineers:critical-path}
+The \emph{critical path}\index{critical path (of a circuit)} of a synchronous circuit is the slowest path of combinational logic between two registers, or between an input and a register. A signal must cross it within one clock period, so its delay sets the highest clock frequency the circuit can run at. Book~16 uses the term in another sense, for the longest chain of dependent tasks in a plan.
+\end{definition}
+
+\begin{definition}[Timing closure]\label{def:hw:chip-design-for-ml-engineers:timing-closure}
+\emph{Timing closure}\index{timing closure} is the work of making every path of a placed and routed design meet the clock period, with margin for the slowest corner of voltage and temperature: by changing the RTL, the synthesis, the placement or the target clock, until no path fails.
+\end{definition}
+
+Counting gates on the longest path from an input to a product bit is a crude delay model, since every gate counts as one unit, but it shows how the delay grows.
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s07_depth.py}{1}{25}{A new file: the gate depth of the multiplier against width, and with a register after its middle row: the depth of each stage and the flip-flops the register needs.}\label{lst:hw:chip-design-for-ml-engineers:depth}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s07_depth.txt}{Counted: a depth of $6n - 8$ gates; one register cuts it to 59 at 16 bits, for 152 flip-flops.}
+
+The depth grows linearly, $6n - 8$ gates: 40 at 8 bits, 88 at 16. A 16-bit array multiplier therefore needs a clock period more than twice as long as an 8-bit one. A register after the middle row splits the path into stages of 56 and 59 gates. The clock can run about 1.5 times faster, not twice, because the last row's ripple carry is a long path of its own. The register must hold every wire that crosses it, 152 flip-flops at 16 bits, each larger than a gate. \Cref{exo:hw:chip-design-for-ml-engineers:5} adds more registers and finds the returns falling. This is pipelining, and it applies to the whole unit as well.
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/mac_pipe.v}{1}{26}{A new file: the unit with a register between the multiplier and the adder.}\label{lst:hw:chip-design-for-ml-engineers:pipe}
+
+\begin{omfigure}
+\begin{tikzpicture}[font=\small,
+  bx/.style={draw,fill=ocBlue!8,minimum height=0.8cm,minimum width=1.4cm,align=center},
+  rg/.style={draw,fill=ocRed!12,minimum height=1.0cm,minimum width=0.45cm},
+  ar/.style={-{Stealth[length=2mm]},thick}]
+\node (a) at (0,0.4) {a}; \node (b) at (0,-0.4) {b};
+\node[bx] (mul) at (1.6,0) {$\times$};
+\node[rg,label=below:{\scriptsize product}] (r1) at (3.2,0) {};
+\node[bx] (add) at (4.8,0) {$+$};
+\node[rg,label=below:{\scriptsize acc}] (r2) at (6.4,0) {};
+\draw[ar] (a) -- (mul.west |- a); \draw[ar] (b) -- (mul.west |- b);
+\draw[ar] (mul) -- (r1); \draw[ar] (r1) -- (add); \draw[ar] (add) -- (r2);
+\draw[ar] (r2.east) -- ++(0.4,0) |- ++(0,1.1) -| (add.north);
+\node[font=\scriptsize,gray] at (2.4,0.75) {stage 1};
+\node[font=\scriptsize,gray] at (5.6,1.35) {stage 2};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the pipelined unit: the multiplier's result is held in a register for one clock, and the adder adds the held product to the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} on the next. A schematic of \cref{lst:hw:chip-design-for-ml-engineers:pipe}.}\label{fig:hw:chip-design-for-ml-engineers:pipe}
+\end{omfigure}
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s08_pipelined.sh}{1}{14}{A new file: the pipelined unit linted, its first cycles traced on four known pairs, then s01's random test with the \omterm{def:hw:chip-design-for-ml-engineers:testbench}{testbench} waiting one more cycle for each result.}\label{lst:hw:chip-design-for-ml-engineers:pipetest}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s08_pipelined.txt}{Exact, simulated: each product reaches the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} one cycle late; every dot product right.}
+
+On the first edge the unit takes the pair (1, 2) and the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} still reads 0; the product 2 appears one cycle later, while the pair (3, 4) goes in. A new pair enters every cycle, and each result comes out one cycle later than in the plain unit, which, traced the same way, reads 2 after the first edge: a latency of 2 instead of 1, at the same throughput of one pair a cycle, with a clock that can be faster. The \omterm{def:hw:chip-design-for-ml-engineers:testbench}{testbench} needed one change, to wait an extra cycle before reading the last sum. Software sees this as the depth of a pipeline in an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}'s \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit}: results that arrive a fixed number of cycles after their inputs, which the compiler schedules around.
+
+\section{Verification}\label{sec:hw:chip-design-for-ml-engineers:verification}
+
+Verification is the work of showing, before \omterm{def:hw:chip-design-for-ml-engineers:tapeout}{tape-out}, that the RTL does what the specification says, under every input the hardware will see. On large chips it takes a large share of the engineers, more than design; no survey was read for this chapter, so no figure is given. Its tools are the ones above at scale: random stimulus, models in a higher-level language, checks on every output, and a measure of what the stimulus reached.
+
+\begin{failure}{wrong}{A random test that never reaches the overflow}\label{brk:hw:chip-design-for-ml-engineers:coverage}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s09_coverage.sh}{1}{16}{A new file: what s01's random pairs covered, and a directed test of 131,073 products of $-128$ by $-128$ in one dot product.}\label{lst:hw:chip-design-for-ml-engineers:coverage}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s09_coverage.txt}{Exact, simulated: the random test used 17 bits of the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}; the directed test overflows 32.}
+s01's test passed on the 32-bit unit, and the coverage says what that was worth: its largest partial sum was 56,450, a 17-bit number, and it never once drew the pair $(-128, -128)$, the largest product. Nothing in it came near the top of the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}. A directed test, written for that corner, feeds $2^{14}$ in 131,073 times; the true sum, $2^{31} + 2^{14}$, does not fit in 32 bits, and the unit reports $-2{,}147{,}467{,}264$, off by $2^{32}$. A matrix product with an inner dimension above 131,071 can hit it, if every product is the largest. Whether that matters is a specification question: the hardware team needs to be told the longest dot product the unit must handle, and whether to wrap, saturate (\cref{exo:hw:chip-design-for-ml-engineers:8}) or flag. Coverage of random tests is how a verification team finds the corners nobody wrote down; directed tests are how it checks them.
+\end{failure}
+
+Industrial verification adds what this chapter does not: assertions checked on every cycle, constrained random stimulus with coverage targets written from the specification, formal tools that prove a property for every input rather than test it on some, and emulation on large FPGA systems to run real software on the design before \omterm{def:hw:chip-design-for-ml-engineers:tapeout}{tape-out}. Bugs found after \omterm{def:hw:chip-design-for-ml-engineers:tapeout}{tape-out} are fixed in software if possible, with a workaround in the compiler or the driver, and with new masks if not.
+
+\section{Working with hardware teams}\label{sec:hw:chip-design-for-ml-engineers:teams}
+
+\begin{definition}[Hardware-software co-design]\label{def:hw:chip-design-for-ml-engineers:codesign}
+\emph{Hardware-software co-design}\index{hardware-software co-design} is designing a chip and the software that will run on it together, so that each decision of one is made knowing the other: which operations, formats and memory sizes the workloads need; which the compiler and \omterm{def:hw:gpu-architecture:kernel}{kernels} can use; which the silicon can afford.
+\end{definition}
+
+A chip taped out today is used for years against workloads that change every few months, so the questions an ML engineer is asked are about the future. What an ML team can hand a hardware team, with numbers:
+
+\begin{itemize}
+\item \textbf{The operations, with their shapes and their share of time.} Not ``transformers'' but the matrix products, their dimensions and their arithmetic intensity, the attention variants, the norms and activations, from profiles of the runs that matter (chapter~1).
+\item \textbf{The formats and their \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulators}.} Which inputs tolerate int8, \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} or fewer bits, and the longest dot product, which sets the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}'s width (this chapter's first failure).
+\item \textbf{Memory and bandwidth per FLOP.} Weights, activations and caches against the arithmetic, from the roofline and from chapter~24's models: decode wants bandwidth, training wants arithmetic.
+\item \textbf{Communication.} Collectives, their sizes and how much of them overlaps (chapters~21 and~24).
+\item \textbf{What can change.} Which of the above the team expects to move in two years, so that the design keeps room for it: programmability where the workload is uncertain, fixed function where it is not.
+\end{itemize}
+
+The hardware team hands back what each choice costs: area, power, clock, schedule. Chapter~24's model turns both lists into predicted \omterm{def:hw:what-a-training-step-costs:step-time}{step times}, which is where the two teams meet.
+
+\section{Where ML helps design}\label{sec:hw:chip-design-for-ml-engineers:mlhelps}
+
+\begin{definition}[Macro placement]\label{def:hw:chip-design-for-ml-engineers:macro}
+\emph{Macro placement}\index{macro placement} is the placement of a chip's large blocks (memories, processor cores, other pre-designed units) on the die, before the millions of small standard cells are placed around them. It is done early, constrains everything after it, and has been done by experts with tools over weeks.
+\end{definition}
+
+In 2020 a team of industry researchers posted, and in 2021 published in Nature, a method that learns to place macros with reinforcement learning. Its claims and the replies to them are the best-documented public debate on machine learning in chip design.
+
+\begin{paperfile}{Mirhoseini, Goldie, Yazgan et al., 2021, A graph placement methodology for fast chip design}\label{pap:hw:chip-design-for-ml-engineers:mirhoseini}
+\sfield{The problem} \omterm{def:hw:chip-design-for-ml-engineers:macro}{Macro placement} for modern \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} took experts with tools several weeks per design, and the result decided much of the chip's wirelength, congestion and timing.
+\sfield{The key idea} Pose placement as a reinforcement learning problem: an agent places the netlist's macros on a chip canvas one at a time, a neural network encodes the netlist into features shared by the policy and the value network, and the reward is a cheap proxy of wirelength and congestion. Training across many netlists is meant to let the agent place a new one faster and better.
+\sfield{The derivation} The preprint reports placements ``in under 6 hours'' that are ``superhuman or comparable'' on modern \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} netlists, against baselines that ``require human experts in the loop and take several weeks''.
+\sfield{What actually mattered} The question it put on the table: whether learning across designs can replace weeks of expert iteration on one. It made placement a benchmark that machine-learning groups now work on.
+\sfield{What superseded it} Its claims were disputed, as the next paper file shows. Replies and rebuttals continued into 2024, and the debate below is still open.
+\sfield{A small reproduction} \Cref{lst:hw:chip-design-for-ml-engineers:placement}: no learned placer, but the comparison at the centre of the debate, on sixteen macros: a placer that searches, judged against a weak baseline.
+\end{paperfile}
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/placement.py}{1}{25}{A new file: a toy netlist of macros and nets, its half-perimeter wirelength, and a random placement.}\label{lst:hw:chip-design-for-ml-engineers:toy}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/placement.py}{26}{42}{The file continued: a greedy placer, most connected macro first.}\label{lst:hw:chip-design-for-ml-engineers:greedy}
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/placement.py}{43}{67}{The end of the file: simulated annealing, moves that swap macros or move them to free sites, accepted by the Metropolis rule at a falling temperature.}\label{lst:hw:chip-design-for-ml-engineers:anneal}
+
+\omcode{code/hardware/25-chip-design-for-ml-engineers/steps/s10_placement.py}{1}{17}{A new file: 100 random placements, the greedy placer and simulated annealing on one netlist of 16 macros and 48 nets.}\label{lst:hw:chip-design-for-ml-engineers:placement}
+\omoutput{code/hardware/25-chip-design-for-ml-engineers/outputs/s10_placement.txt}{Counted: greedy 56.7\,\% shorter than random; annealing shorter still.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=8cm,height=5.2cm,ybar,bar width=0.9cm,ymin=0,ymax=470,xtick=data,
+  xticklabels={random (mean),greedy,annealing},
+  ylabel={wirelength (HPWL)},tick label style={font=\small},label style={font=\small},
+  nodes near coords,nodes near coords style={font=\small},enlarge x limits=0.25,table/col sep=comma]
+\addplot[fill=ocBlue!60,draw=ocBlue] table[x=x,y=hpwl]{figdata/hardware/25-chip-design-for-ml-engineers/placement.csv};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the half-perimeter wirelength of three placements of the same 16 macros: the mean of 100 random ones, a greedy placer and simulated annealing. Against random, either looks excellent; against each other, the greedy placer is 8.1\,\% worse. Counted (\cref{lst:hw:chip-design-for-ml-engineers:placement}, \texttt{fig\_placement.py}).}\label{fig:hw:chip-design-for-ml-engineers:placement}
+\end{omfigure}
+
+The greedy placer is 56.7\,\% shorter than the random mean: a striking result, if random is the baseline. Simulated annealing, a method from the 1980s, does better still: the greedy wirelength is 8.1\,\% longer than annealing's. On four more netlists greedy trails annealing by 11 to 20\,\% (\cref{exo:hw:chip-design-for-ml-engineers:6}). Whether a new placer is good depends on what it is compared with, and the comparison is only as strong as the baseline's own tuning and budget (\cref{exo:hw:chip-design-for-ml-engineers:7}).
+
+\begin{paperfile}{Cheng, Kahng, Kundu, Wang and Wang, 2023, An Updated Assessment of Reinforcement Learning for Macro Placement}\label{pap:hw:chip-design-for-ml-engineers:cheng}
+\sfield{The problem} The Nature paper's comparisons were hard to reproduce: its benchmarks and parts of its method were not public, and its baselines were the reference point of its claims.
+\sfield{The key idea} Rebuild the comparison in the open: the released Circuit Training code, a stronger simulated-annealing baseline (``go-with-the-winners'', multi-threaded), other macro placers, new public benchmarks in sub-10~nm technology, and a commercial place-and-route tool to measure the ``true reward'' of power, performance and area after routing.
+\sfield{The derivation} From-scratch training and fine-tuning of the released ``AlphaChip'' version against the alternatives on those benchmarks, with all data and flows published.
+\sfield{What actually mattered} The method: open benchmarks, strong baselines and post-route metrics are what make a placement claim checkable. Its abstract names ``still-missing confirmations (e.g., of CT's scalability and pre-training methodology)''.
+\sfield{What superseded it} The original authors replied in 2024 (below); a version of this assessment was published in IEEE Transactions on CAD, updated in 2026.
+\sfield{A small reproduction} \Cref{lst:hw:chip-design-for-ml-engineers:placement} and \cref{exo:hw:chip-design-for-ml-engineers:7}: the same placer ranked first or last depending on the baseline and its budget.
+\end{paperfile}
+
+The debate, stated rather than settled. For the method: its authors report placements in hours that match or beat experts on production \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} designs, and in 2024 they wrote that it has been ``deployed in state-of-the-art chips across Alphabet'', and argued that the critical assessment did not pre-train the method, used ``20x fewer RL experience collectors and half as many \omterm{def:hw:gpu-architecture:gpu}{GPUs}'', did not train to convergence and tested on circuits ``not representative of modern chips''. Against it: the independent assessment found that a well-tuned simulated annealing and other placers matched or beat the released code on open benchmarks measured after routing, and that its scalability and pre-training remained unconfirmed. The evidence each side asks for is public benchmarks on which the method, pre-trained as its authors prescribe, beats strong baselines given equal compute, measured after routing; at the time of writing no result accepted by both sides exists. For an ML engineer the lasting lesson is the one of chapter~24 and Book~11: a claim is a comparison, and the baseline decides it.
+
+\section{What the chapter measured}\label{sec:hw:chip-design-for-ml-engineers:measured}
+
+\textbf{Exact.} s01 to s03, s05, s08 and s09, simulated by Icarus Verilog 11.0 or linted by Verilator 4.038: every line reruns identically.
+
+\textbf{Counted.} s04, s06, s07 and s10: gates, depths and wirelengths of circuits and placements this chapter generates, under a unit-gate model.
+
+\textbf{Published.} OpenROAD's flow; the placement papers and their claims.
+
+\textbf{Not measured.} Any real area, delay or power: no synthesis tool, cell library or process was used, and none of the counts is a measurement of silicon.
+
+\begin{omsources}
+\item A. Mirhoseini, A. Goldie, M. Yazgan et al., A graph placement methodology for fast chip design, Nature 594, 207--212, 2021 (record), and the preprint Chip Placement with Deep Reinforcement Learning, arXiv 2004.10746, read, accessed 2026-11-28.
+\item C.-K. Cheng, A. B. Kahng, S. Kundu, Y. Wang and Z. Wang, An Updated Assessment of Reinforcement Learning for Macro Placement, arXiv 2302.11014, read, accessed 2026-11-28.
+\item A. Goldie, A. Mirhoseini and J. Dean, That Chip Has Sailed, arXiv 2411.10053, read, accessed 2026-11-28.
+\item The OpenROAD project documentation, read, accessed 2026-11-28.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:chip-design-for-ml-engineers:1}
+By hand: how many bits must an \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} have to hold any dot product of 4,096 int8 products, the inner dimension of a large matrix product? What is the longest dot product of $(-128) \times (-128)$ that a 32-bit \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} holds?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:chip-design-for-ml-engineers:2}
+By hand, from s06 and s07: how many 4-bit multipliers fit in the gates of one 8-bit multiplier, and how much shorter is the 4-bit one's \omterm{def:hw:chip-design-for-ml-engineers:critical-path}{critical path}? What does that suggest about int4 \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:chip-design-for-ml-engineers:3}
+\texttt{exercises/ex3\_lengths.sh} runs the 16-bit \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} on full-range bytes in dot products of 4 to 64 pairs. Run it. From what length does a test fail, and how often would a test of length 8 catch the bug?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:chip-design-for-ml-engineers:4}
+\texttt{exercises/mac\_unsigned.v} is the unit with \texttt{signed} left off its inputs; \texttt{exercises/ex4\_unsigned.sh} lints it and tests it on positive bytes and on full-range bytes. Run it. Which checks catch the mistake, and which test would a hurried engineer have written?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:chip-design-for-ml-engineers:5}
+\texttt{exercises/ex5\_cuts.py} cuts the 16-bit multiplier with one to three registers spread over its rows. Run it. How much faster can the clock run with each, and what does each cost in flip-flops?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:chip-design-for-ml-engineers:6}
+\texttt{exercises/ex6\_seeds.py} repeats s10 on five netlists. Run it. Is the ranking of the three placers stable, and how much does the gap between greedy and annealing vary?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:chip-design-for-ml-engineers:7}
+\texttt{exercises/ex7\_budget.py} gives simulated annealing budgets from 250 to 20,000 moves, three seeds each. Run it. At what budget does it overtake the greedy placer, and what does this say about comparing a new method with a baseline run at a small budget?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:chip-design-for-ml-engineers:8}
+\texttt{exercises/mac\_sat.v} saturates its \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} instead of wrapping; \texttt{exercises/ex8\_saturate.sh} runs s01's random test and s09's directed test on it. Run it. Is the directed result right? What does saturation cost in gates and delay, and when is it the better behaviour?
+\end{exercise}
+
+\section{Problem: The area of a MAC}
+
+\begin{problem}[{Weekend problem --- The area of a MAC}]\label{pb:hw:chip-design-for-ml-engineers:1}
+Count what precision costs. From the generated multipliers, find the power of the width that their gate counts follow, and the number of int4, int8, bfloat16-significand, float16-significand and float32-significand MACs that fit in the gates of one int16 MAC. Say what that implies about why \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} favour low precision. \texttt{exercises/pb\_area.py} does the counting. A MAC is taken as its multiplier plus a ripple-carry \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} of five gates a bit, and the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} widths are assumptions: 16 bits for int4, 32 for int8, 48 for int16, and the 24-bit significand of float32 for the three float formats.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item What power of the width will the multiplier's gates follow?
+\item How many int8 MACs will fit in one int16 MAC's gates?
+\item How many bfloat16-significand MACs, with their 8-bit significands (the hidden bit included)?
+\item How many float16-significand MACs, with 11 bits?
+\item Which part of a small MAC, multiplier or \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}, will dominate?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Record the fitted power from 4 to 24 bits and the exact formula.
+\item Record the gates of each MAC.
+\item Record each MAC's count per int16 MAC.
+\item Record the share of the int4 MAC that is its \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}.
+\item Record how \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} and \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} compare.
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The floating-point MACs here have no exponent logic, alignment shifter or normaliser. What would those add, and to which formats most?
+\item The gate model counts every gate as one. What do real cell libraries change?
+\item Booth recoding and Wallace trees change the multiplier. Does the square law survive?
+\item Area is not power. What dominates a \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit}'s power, and does it scale like area?
+\item The \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} widths were chosen. What would chapter~13's rule for the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} give for each format?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the fitted power and the exact count.
+\item State the MACs per int16 MAC for each format.
+\item Say why \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} costs less than \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} per MAC, and what it gives up.
+\item Say where the square law stops being the whole story, at the smallest widths.
+\item Write the paragraph an ML engineer would send a hardware team asking for int8 or \omterm{def:hw:number-formats-and-mixed-precision:fp8}{float8} support, with these numbers and their caveats.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:chip-design-for-ml-engineers:1}
+What is RTL, and what happens to it between being written and being a chip?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:chip-design-for-ml-engineers:2}
+Why does halving the precision of a \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit}'s inputs give about four times the throughput per area?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:chip-design-for-ml-engineers:3}
+Why does verification take so much of a chip project, and why does a passing random test prove less than it seems?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:chip-design-for-ml-engineers:4}
+What is pipelining in a circuit, what does it buy, and what does it cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:chip-design-for-ml-engineers:5}
+You are an ML engineer asked to help specify the next \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}. What do you hand the hardware team?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{research}]\label{iq:hw:chip-design-for-ml-engineers:6}
+A paper claims a learned method beats the state of the art at an engineering optimisation problem such as chip placement. How do you judge the claim?
+\end{interviewq}

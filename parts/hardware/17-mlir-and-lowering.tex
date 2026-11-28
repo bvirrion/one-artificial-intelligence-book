@@ -1,0 +1,301 @@
+\chapter{MLIR and Lowering}\label{ch:hw:mlir-and-lowering}
+
+Chapter~10's add \omterm{def:hw:gpu-architecture:kernel}{kernel} is eight lines of Python. Compiled by \omterm{def:hw:triton:triton}{Triton} for an A100-class \omterm{def:hw:gpu-architecture:gpu}{GPU}, it becomes 23 lines of one \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} \omterm{def:hw:mlir-and-lowering:dialect}{dialect}, 24 of another, 119 of \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR}, 360 of \omterm{def:hw:cuda-basics:ptx}{PTX} and 77 \omterm{def:hw:cuda-basics:sass}{SASS} instructions. At each step something is dropped: the Python, then the idea of a \omterm{def:hw:triton:tile}{tile}, then the \omterm{def:hw:triton:tile}{tile}'s shape, then the virtual registers. And something is added: which thread holds which element, then which instruction loads it, then which predicate register \omterm{def:hw:graphs-and-tracing:guard}{guards} it. Following one load of $x$ down those levels is how a compiler's output is read, and how a \omterm{def:hw:gpu-architecture:kernel}{kernel} that is slower than it should be is explained.
+
+Every program in this chapter is compiled on the laptop and never run. \omterm{def:hw:triton:triton}{Triton} compiles for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 with no \omterm{def:hw:gpu-architecture:gpu}{GPU} present, as in chapter~10; the \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} bindings that ship inside jaxlib parse, verify and transform modules on the CPU; \omterm{def:hw:xla-and-jax:xla}{XLA}'s CPU backend writes its \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} to disk, as in chapter~16. What the compilers print is \emph{exact} for these versions (\omterm{def:hw:triton:triton}{Triton} 3.8, JAX 0.6.2) on any machine, and nothing is timed: the evidence is the code itself.
+
+\section{Levels of representation}\label{sec:hw:mlir-and-lowering:levels}
+
+\begin{definition}[Lowering]\label{def:hw:mlir-and-lowering:lowering}
+\emph{Lowering}\index{lowering} rewrites a program from one \omterm{def:hw:graphs-and-tracing:ir}{intermediate representation} into another that is closer to the machine: fewer kinds of operation, more explicit about memory, threads and registers. A compiler lowers in several steps, and each step makes some decisions final.
+\end{definition}
+
+The chapter's helpers compile chapter~10's \omterm{def:hw:gpu-architecture:kernel}{kernel}, read its \omterm{def:hw:cuda-basics:sass}{SASS}, and strip the source locations that every \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} operation carries.
+
+\omcode{code/hardware/17-mlir-and-lowering/steps/lowering.py}{1}{38}{A new file, \omterm{def:hw:mlir-and-lowering:lowering}{lowering}.py: chapter 10's add \omterm{def:hw:gpu-architecture:kernel}{kernel} compiled for sm\_80, its \omterm{def:hw:cuda-basics:sass}{SASS} from the cubin, and \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} text without locations.}\label{lst:hw:mlir-and-lowering:lowering}
+
+\omcode{code/hardware/17-mlir-and-lowering/steps/s01_levels.py}{1}{18}{A new file: the add \omterm{def:hw:gpu-architecture:kernel}{kernel} at six levels, each level's size and its first load of $x$.}\label{lst:hw:mlir-and-lowering:levels}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s01_levels.txt}{Compiled for sm\_80, not run: from 8 lines of Python to 77 \omterm{def:hw:cuda-basics:sass}{SASS} instructions.}
+
+The load of $x$ is one line at every level, but not the same line. In Python and in \omterm{def:hw:triton:triton}{Triton}'s two \omterm{def:hw:mlir-and-lowering:dialect}{dialects} it is one operation on a whole \omterm{def:hw:triton:tile}{tile} of 1,024 elements. In \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} it has become a call to a piece of inline \omterm{def:hw:cuda-basics:ptx}{PTX}, in \omterm{def:hw:cuda-basics:ptx}{PTX} a predicated \texttt{ld.global}, in \omterm{def:hw:cuda-basics:sass}{SASS} an \texttt{LDG} guarded by \texttt{@!P0}. \Cref{fig:hw:mlir-and-lowering:ladder} lays the levels side by side with \omterm{def:hw:xla-and-jax:xla}{XLA}'s on a CPU, which this chapter follows too.
+
+\begin{omfigure}
+\begin{tikzpicture}[lvl/.style={draw,rounded corners=2pt,fill=ocBlue!8,minimum height=0.6cm,text width=4.7cm,align=center,font=\small},y=1.3cm,
+  note/.style={font=\scriptsize,text=gray!80!black,align=left,anchor=west},>=stealth]
+\node[font=\small\bfseries] at (0,0.6) {Triton, for an NVIDIA GPU};
+\node[lvl] (a1) at (0,0) {Python (\texttt{@triton.jit})};
+\node[lvl] (a2) at (0,-1.0) {TTIR (dialects \texttt{tt}, \texttt{arith})};
+\node[lvl] (a3) at (0,-2.0) {TTGIR (+ layouts, \texttt{ttg})};
+\node[lvl] (a4) at (0,-3.0) {LLVM IR (one thread)};
+\node[lvl] (a5) at (0,-4.0) {PTX (virtual ISA)};
+\node[lvl] (a6) at (0,-5.0) {SASS (sm\_80 machine code)};
+\foreach \i/\j/\t in {a1/a2/tiles of values, a2/a3/who holds each element, a3/a4/one thread's registers, a4/a5/LLVM's NVPTX backend, a5/a6/ptxas}
+  \draw[->,thick] (\i) -- node[note,xshift=2pt]{\t} (\j);
+\node[font=\small\bfseries] at (8,0.6) {XLA, for this CPU};
+\node[lvl] (b1) at (8,0) {Python (\texttt{jax.jit})};
+\node[lvl] (b2) at (8,-1.0) {jaxpr};
+\node[lvl] (b3) at (8,-2.0) {StableHLO (MLIR)};
+\node[lvl] (b4) at (8,-3.0) {HLO (fusions, layouts)};
+\node[lvl] (b5) at (8,-4.0) {LLVM IR (scalar, then vector)};
+\node[lvl] (b6) at (8,-5.0) {x86-64 machine code};
+\foreach \i/\j/\t in {b1/b2/trace, b2/b3/lower, b3/b4/XLA's passes, b4/b5/code generation, b5/b6/LLVM's X86 backend}
+  \draw[->,thick] (\i) -- node[note,xshift=2pt]{\t} (\j);
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the levels a program passes through on its way to machine code, for a \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernel} on a \omterm{def:hw:gpu-architecture:gpu}{GPU} and for a JAX function on a CPU, with what each step adds. Both reach \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} before the target's own code generator. A schematic of \cref{lst:hw:mlir-and-lowering:levels} and \cref{lst:hw:mlir-and-lowering:xlacpu}.}\label{fig:hw:mlir-and-lowering:ladder}
+\end{omfigure}
+
+\section{MLIR's ideas}\label{sec:hw:mlir-and-lowering:mlir}
+
+Three of the six levels are written in the same textual form, with \texttt{\%} values, dotted operation names and types after a colon: \omterm{def:hw:triton:triton}{Triton}'s two levels and chapter~16's \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO}. They are all \omterm{def:hw:mlir-and-lowering:mlir}{MLIR}.
+
+\begin{definition}[MLIR]\label{def:hw:mlir-and-lowering:mlir}
+\emph{MLIR}\index{MLIR} (multi-level \omterm{def:hw:graphs-and-tracing:ir}{intermediate representation}) is a framework for building compiler IRs. It fixes a few things, operations with operands, results, attributes and nested regions, values in static single assignment form, a textual format, a verifier and a pass manager, and leaves the operations themselves to be defined by each project in \omterm{def:hw:mlir-and-lowering:dialect}{dialects}, so that one program can mix operations from several levels during \omterm{def:hw:mlir-and-lowering:lowering}{lowering}.
+\end{definition}
+
+\begin{definition}[Dialect (of MLIR)]\label{def:hw:mlir-and-lowering:dialect}
+A \emph{dialect}\index{dialect (of MLIR)} of \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} is a named set of operations, types and attributes, with their verifiers and rewrite patterns, registered together: \texttt{arith} for scalar and elementwise arithmetic, \texttt{func} for functions, \texttt{stablehlo} for chapter~16's tensor operations, \texttt{tt} and \texttt{ttg} for \omterm{def:hw:triton:triton}{Triton}. An operation's name starts with its dialect's.
+\end{definition}
+
+\section{Reading a module}\label{sec:hw:mlir-and-lowering:module}
+
+jaxlib ships \omterm{def:hw:mlir-and-lowering:mlir}{MLIR}'s Python bindings, with the \omterm{def:hw:mlir-and-lowering:dialect}{dialects} JAX uses registered. The next step parses chapter~16's function, at a small size, from its \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} text, and walks it.
+
+\omcode{code/hardware/17-mlir-and-lowering/steps/s02_module.py}{1}{29}{A new file: a \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} module parsed with jaxlib's \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} bindings; every operation of its function with its \omterm{def:hw:mlir-and-lowering:dialect}{dialect} and result types.}\label{lst:hw:mlir-and-lowering:module}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s02_module.txt}{Exact: 19 \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} operations and one from \texttt{func}.}
+
+The module holds one operation, a \texttt{func.func}, whose single region holds one block of 20 operations: 19 from \texttt{stablehlo} and the \texttt{func.return} that ends it. Every result has a type, and every operation is an object the program can inspect: the parse built the data structure that passes rewrite, and printing it gives the text back.
+
+\section{Passes and canonicalisation}\label{sec:hw:mlir-and-lowering:passes}
+
+\begin{definition}[Canonicalisation (of an IR)]\label{def:hw:mlir-and-lowering:canonical}
+\emph{Canonicalisation}\index{canonicalisation (of an IR)} of an IR rewrites a program into one preferred form among equivalent ones, by applying each operation's folding and simplification patterns until none applies: constants computed, identities removed, unused pure operations deleted. Later passes can then expect one form instead of many.
+\end{definition}
+
+\omterm{def:hw:mlir-and-lowering:mlir}{MLIR}'s \texttt{canonicalize} pass applies whatever patterns the \omterm{def:hw:mlir-and-lowering:dialect}{dialects} in the program registered; it knows no algebra of its own. The next step runs it, and chapter~15's \omterm{def:hw:graphs-and-tracing:cse}{common-subexpression elimination}, on \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} from JAX and on a function written by hand in \texttt{arith}.
+
+\omcode{code/hardware/17-mlir-and-lowering/steps/s03_passes.py}{1}{21}{A new file: a function in the \texttt{arith} \omterm{def:hw:mlir-and-lowering:dialect}{dialect} written by hand, with a constant product, two additions of zeros and an unused product.}\label{lst:hw:mlir-and-lowering:arith}
+\omcode{code/hardware/17-mlir-and-lowering/steps/s03_passes.py}{24}{49}{The end of the file: a PassManager runs \texttt{canonicalize} and \texttt{cse} on \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} from JAX, then \texttt{canonicalize} on the hand-written function.}\label{lst:hw:mlir-and-lowering:passes}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s03_passes.txt}{Exact: canonicalize leaves JAX's \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} alone; cse merges the repeated product; on \texttt{arith}, 10 operations become 5.}
+
+On JAX's \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO}, \texttt{canonicalize} changed nothing, and \texttt{cse} merged the second product with the first: 7 operations became 5. On the hand-written function, \texttt{canonicalize} computed $2 \times 3 = 6$, deleted the unused product, and removed the addition of $-0.0$, but kept the addition of $+0.0$. That is not an oversight. In IEEE arithmetic $x + (-0.0) = x$ for every $x$, while $x + 0.0$ differs from $x$ when $x = -0.0$: the sum is $+0.0$. A canonicalisation pattern must preserve the program's meaning for every input, so it folds the first and not the second. \Cref{exo:hw:mlir-and-lowering:5} tries more identities, and finds which ones floats forbid.
+
+A pass may assume its input is well formed, because \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} checks every module it parses, and every module a pass produces when asked to.
+
+\begin{failure}{crashes}{A module that the verifier refuses}\label{brk:hw:mlir-and-lowering:verifier}
+\omcode{code/hardware/17-mlir-and-lowering/steps/s04_verifier.py}{1}{23}{A new file: a module written by hand in which a 4-vector is added to a 5-vector.}\label{lst:hw:mlir-and-lowering:verifier}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s04_verifier.txt}{Exact: the verifier names the operation, the rule it breaks and its position.}
+The text parses as syntax, but \texttt{stablehlo.add}'s verifier requires one shape for its operands and its result, and the module is refused with the line and column of the operation. Every \omterm{def:hw:mlir-and-lowering:dialect}{dialect} states such rules for its operations, and \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} runs them at parse time and between passes: a pass that builds an ill-typed operation is caught where it did it, not three levels later as a wrong answer. A compiler developer reads this error far more often than a user does.
+\end{failure}
+
+\section{Lowering, step by step}\label{sec:hw:mlir-and-lowering:lowering}
+
+Back to the add \omterm{def:hw:gpu-architecture:kernel}{kernel}. Its first \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} level, TTIR, is the Python \omterm{def:hw:gpu-architecture:kernel}{kernel} with every value made explicit.
+
+\omcode{code/hardware/17-mlir-and-lowering/steps/s05_ttir.py}{1}{8}{A new file: the add \omterm{def:hw:gpu-architecture:kernel}{kernel}'s TTIR, the body of its function, locations cut and pointer types shortened.}\label{lst:hw:mlir-and-lowering:ttir}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s05_ttir.txt}{Compiled for sm\_80: 19 operations from \texttt{tt} and \texttt{arith}.}
+
+Each Python line is now one to four operations. \texttt{tl.arange} is \texttt{tt.make\_range}, a tensor of 1,024 indices; the scalar program offset is broadcast to a tensor by \texttt{tt.splat} before it is added. The mask is \texttt{arith.cmpi slt}, a tensor of 1,024 booleans, and \texttt{tt.load} takes a tensor of 1,024 pointers and that mask. Nothing yet says how 1,024 elements are spread over a \omterm{def:hw:gpu-architecture:gpu}{GPU}'s threads: TTIR is the program of chapter~10, one \omterm{def:hw:triton:program}{program instance} working on whole \omterm{def:hw:triton:tile}{tiles}.
+
+\begin{definition}[Layout (of a Triton tensor)]\label{def:hw:mlir-and-lowering:layout}
+In TTGIR, the \emph{layout}\index{layout (of a Triton tensor)} of a tensor is an attribute that maps each of its elements to a thread of the block and to a register of that thread. A blocked layout gives the elements each thread holds in a row (\texttt{sizePerThread}), the threads of a \omterm{def:hw:gpu-architecture:warp}{warp} (\texttt{threadsPerWarp}), the \omterm{def:hw:gpu-architecture:warp}{warps} of the block (\texttt{warpsPerCTA}) and the order of the dimensions; the pattern repeats until the tensor is covered.
+\end{definition}
+
+\omcode{code/hardware/17-mlir-and-lowering/steps/s06_ttgir.py}{1}{21}{A new file: the add \omterm{def:hw:gpu-architecture:kernel}{kernel}'s TTGIR \omterm{def:hw:mlir-and-lowering:layout}{layout}, read and applied to chosen elements.}\label{lst:hw:mlir-and-lowering:ttgir}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s06_ttgir.txt}{Compiled for sm\_80: one element a thread at a time, 128 threads, 8 passes.}
+
+The TTGIR is the TTIR with one change: every tensor type carries \texttt{\#blocked}, and the module records its target, \texttt{cuda:80}, and 4 \omterm{def:hw:gpu-architecture:warp}{warps}. The \omterm{def:hw:mlir-and-lowering:layout}{layout} puts one element in each of 32 lanes and 4 \omterm{def:hw:gpu-architecture:warp}{warps}, 128 elements in one pass; 1,024 elements take 8 passes, so each thread holds 8 elements in 8 registers, elements $t$, $t + 128$, \ldots, $t + 896$. \Cref{fig:hw:mlir-and-lowering:layout} draws it. Neighbouring lanes hold neighbouring elements, which is what chapter~3's coalescing needs: a \omterm{def:hw:gpu-architecture:warp}{warp}'s 32 loads in one pass touch 128 contiguous bytes.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.95cm,y=0.5cm,font=\scriptsize]
+\foreach \w/\c in {0/ocBlue,1/ocRed,2/ocBlue,3/ocRed} {
+  \foreach \r in {0,...,7} {
+    \pgfmathtruncatemacro{\lo}{128*\r+32*\w}
+    \pgfmathtruncatemacro{\hi}{128*\r+32*\w+31}
+    \fill[\c!14] (3*\w,-\r) rectangle ++(3,-0.86);
+    \draw[gray!60] (3*\w,-\r) rectangle ++(3,-0.86);
+    \node at (3*\w+1.5,-\r-0.43) {elements \lo--\hi};
+  }
+  \node[font=\scriptsize,align=center] at (3*\w+1.5,0.75) {warp \w\\lanes 0--31};
+}
+\foreach \r in {0,...,7} \node[anchor=east] at (-0.1,-\r-0.43) {register \r};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw which thread holds which element of the add \omterm{def:hw:gpu-architecture:kernel}{kernel}'s 1,024-element \omterm{def:hw:triton:tile}{tile} under \texttt{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4]}: within a band, lane $\ell$ holds the band's $\ell$-th element; each row is one register of every thread. A schematic of \cref{lst:hw:mlir-and-lowering:ttgir}.}\label{fig:hw:mlir-and-lowering:layout}
+\end{omfigure}
+
+One element per thread per pass means 4-byte loads. A \omterm{def:hw:gpu-architecture:gpu}{GPU} can load 16 bytes in one instruction, four floats, if the address is a multiple of 16; \omterm{def:hw:triton:triton}{Triton} did not use that here, because nothing told it the pointers are aligned. When a \omterm{def:hw:gpu-architecture:kernel}{kernel} is launched, \omterm{def:hw:triton:triton}{Triton}'s launcher checks the arguments and compiles a version for pointers divisible by 16; \cref{exo:hw:mlir-and-lowering:4} gives the compiler the same hint and finds loads of four contiguous elements, 16 bytes each, and half the instructions.
+
+\section{Where layouts cost something}\label{sec:hw:mlir-and-lowering:conversion}
+
+A \omterm{def:hw:mlir-and-lowering:layout}{layout} is chosen for each tensor, and two operations may want the same tensor in different \omterm{def:hw:mlir-and-lowering:layout}{layouts}. Then the compiler inserts a conversion.
+
+\begin{definition}[Layout conversion]\label{def:hw:mlir-and-lowering:conversion}
+A \emph{layout conversion}\index{layout conversion} moves a tensor's elements from the threads and registers of one \omterm{def:hw:mlir-and-lowering:layout}{layout} to those of another (\texttt{ttg.convert\_layout} in TTGIR). When elements must change threads, the conversion goes through shared memory: every thread writes its elements, the block waits at a \omterm{def:hw:cuda-basics:barrier}{barrier}, and every thread reads the elements its new \omterm{def:hw:mlir-and-lowering:layout}{layout} gives it.
+\end{definition}
+
+\begin{failure}{wrong}{A transpose that goes through shared memory, seen only in TTGIR}\label{brk:hw:mlir-and-lowering:conversion}
+\omcode{code/hardware/17-mlir-and-lowering/steps/s07_layout_conversion.py}{1}{38}{A new file: a copy and a transpose of a $64 \times 64$ \omterm{def:hw:triton:tile}{tile}, compiled; \omterm{def:hw:mlir-and-lowering:conversion}{layout conversions}, shared memory and its traffic counted.}\label{lst:hw:mlir-and-lowering:conversion}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s07_layout_conversion.txt}{Compiled for sm\_80: the transpose costs 16~KiB of shared memory, 32 stores, 32 loads and a \omterm{def:hw:cuda-basics:barrier}{barrier} per thread.}
+The two \omterm{def:hw:gpu-architecture:kernel}{kernels} differ by one call, \texttt{tl.trans}, and in Python and TTIR the transpose looks free: it is one operation on a \omterm{def:hw:triton:tile}{tile}. In TTGIR it is a \texttt{ttg.convert\_layout} from \texttt{\#blocked1}, whose lanes run down the columns ($32 \times 1$), to \texttt{\#blocked}, whose lanes run along the rows ($1 \times 32$), so that both the load and the store are coalesced. Between them, each of the 128 threads writes its 32 elements to shared memory and reads 32 others after a \omterm{def:hw:cuda-basics:barrier}{barrier}: the whole 16~KiB \omterm{def:hw:triton:tile}{tile} makes a round trip through shared memory, which also counts against the block's shared-memory budget and so against \omterm{def:hw:gpu-architecture:occupancy}{occupancy}. The cost is real and is visible from TTGIR down, and nowhere above it. \Cref{exo:hw:mlir-and-lowering:6} writes the transpose another way and finds the same conversion: some thread must hand each element to another.
+\end{failure}
+
+\section{To the instructions}\label{sec:hw:mlir-and-lowering:instructions}
+
+\begin{definition}[LLVM IR]\label{def:hw:mlir-and-lowering:llvmir}
+\emph{LLVM IR}\index{LLVM IR} is the \omterm{def:hw:graphs-and-tracing:ir}{intermediate representation} of the LLVM compiler infrastructure: typed instructions on scalars, vectors such as \texttt{<8 x float>} and pointers, in static single assignment form, independent of any one processor. LLVM optimises it and generates machine code from it for many targets, among them x86-64 CPUs and, through its NVPTX backend, \omterm{def:hw:cuda-basics:ptx}{PTX} for NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPUs}.
+\end{definition}
+
+Below TTGIR, the program is one thread's. The next step finds the load of $x$ in \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} and in \omterm{def:hw:cuda-basics:ptx}{PTX}.
+
+\omcode{code/hardware/17-mlir-and-lowering/steps/s08_llir_ptx.py}{1}{26}{A new file: the first load of $x$ in \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} and in \omterm{def:hw:cuda-basics:ptx}{PTX}, with the instruction that computes its predicate.}\label{lst:hw:mlir-and-lowering:llirptx}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s08_llir_ptx.txt}{Compiled for sm\_80: 16 loads, 8 adds and 8 stores per thread. The 387 lines count blank ones, which \cref{lst:hw:mlir-and-lowering:levels}'s 360 do not.}
+
+A thread holds 8 elements of $x$ and 8 of $y$, so it makes 16 loads: the \omterm{def:hw:triton:tile}{tile} has been unrolled into registers. \omterm{def:hw:triton:triton}{Triton} writes each load in \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} as inline \omterm{def:hw:cuda-basics:ptx}{PTX}, \texttt{@\$2 ld.global.b32}, whose third operand, \texttt{i1 \%20}, is one element's mask: a single bit, no longer a tensor. In \omterm{def:hw:cuda-basics:ptx}{PTX} the bit lives in a predicate register, \texttt{\%p1}, set by \texttt{setp.lt.s32} (offset less than $n$), and \texttt{@\%p1} \omterm{def:hw:graphs-and-tracing:guard}{guards} the load: a lane whose element is past the end does not load. The \texttt{mov.u32 \$0, 0x0} before it sets the register to 0 first, so a masked-off element reads as 0, a value the \omterm{def:hw:triton:triton}{Triton} program did not ask for and should not rely on.
+
+\omcode{code/hardware/17-mlir-and-lowering/steps/s09_sass.py}{1}{27}{A new file: the \omterm{def:hw:cuda-basics:sass}{SASS} read from the cubin with cuobjdump, counted by opcode; the first loads, adds and stores; the branches.}\label{lst:hw:mlir-and-lowering:sass}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s09_sass.txt}{Compiled for sm\_80, not run: 77 instructions, every load predicated.}
+
+\texttt{ptxas} turned 360 non-blank lines of \omterm{def:hw:cuda-basics:ptx}{PTX} into 77 instructions. All 16 loads are predicated, each with \texttt{@!P\emph{n}}: the \omterm{def:hw:cuda-basics:sass}{SASS} computes the opposite comparison, \texttt{ISETP.GE} (offset at least $n$), and loads when it is false. The 8 additions are not predicated, since adding garbage in a register harms nothing if it is never stored; 7 of the 8 stores are predicated. The eighth, for the thread's last element $t + 896$, is not: \texttt{P0} holds that element's comparison, \texttt{@P0 EXIT} ends the threads for which it is past the end, and the others store it unconditionally. A predicate became a branch, by \texttt{ptxas}'s choice. (The \texttt{BRA} after the last \texttt{EXIT} branches to itself and never runs.) The offsets \texttt{+0x200}, \texttt{+0x400}, \ldots{} are the \omterm{def:hw:mlir-and-lowering:layout}{layout} of \cref{fig:hw:mlir-and-lowering:layout} made concrete: 512 bytes, 128 floats, between a thread's registers.
+
+\section{XLA on a CPU, down to vector instructions}\label{sec:hw:mlir-and-lowering:xlacpu}
+
+\omterm{def:hw:xla-and-jax:xla}{XLA}'s CPU backend also generates \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR}, and chapter~16's dump wrote it to files, before and after LLVM's optimisations. The next step reads both for chapter~16's GELU and sum.
+
+\omcode{code/hardware/17-mlir-and-lowering/steps/s10_xla_cpu.py}{1}{24}{A new file: the \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} \omterm{def:hw:xla-and-jax:xla}{XLA} generated for the fused loop, before and after LLVM's optimisations: vector types and calls.}\label{lst:hw:mlir-and-lowering:xlacpu}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s10_xla_cpu.txt}{Exact: no vector type before LLVM's passes; 44 uses of \texttt{<8 x float>} after.}
+
+The IR \omterm{def:hw:xla-and-jax:xla}{XLA} generated is scalar: a loop over elements, one float at a time, and a call to \texttt{tanhf} from the C library. After LLVM's passes it uses \texttt{<8 x float>}, eight floats in one 256-bit AVX2 register (chapter~2's \omterm{def:hw:cpus-caches-and-simd:vector-register}{vector registers}), 44 times; the call to \texttt{tanhf} is gone, replaced by an approximation \omterm{def:hw:xla-and-jax:xla}{XLA} provides, computed on vectors of 8, 4 and 16 floats with \texttt{llvm.fabs}. The \omterm{def:hw:cpus-caches-and-simd:vectorisation}{vectorisation} is LLVM's loop vectoriser's, on the scalar loop \omterm{def:hw:xla-and-jax:xla}{XLA} gave it: \omterm{def:hw:xla-and-jax:xla}{XLA} leaves to LLVM what LLVM does well.
+
+\begin{failure}{wrong}{Reading the unoptimised IR}\label{brk:hw:mlir-and-lowering:unopt}
+\omcode{code/hardware/17-mlir-and-lowering/steps/s11_unopt_trap.py}{1}{22}{A new file: a check that opens the first \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} file of the dump in sorted order and looks for vector types.}\label{lst:hw:mlir-and-lowering:unopt}
+\omoutput{code/hardware/17-mlir-and-lowering/outputs/s11_unopt_trap.txt}{Exact: the check reads the unoptimised file and concludes, wrongly, that nothing was vectorised.}
+\texttt{ir-no-opt} sorts before \texttt{ir-with-opt}, and the check read the file that LLVM had not yet optimised. Its verdict is true of that file and false of the program: \cref{lst:hw:mlir-and-lowering:xlacpu} found 44 vector operations in the code that runs. The rule is to read the last representation before machine code, or the machine code itself, and to know from the file name where in the pipeline it was written: \omterm{def:hw:xla-and-jax:xla}{XLA}'s dump names every stage.
+\end{failure}
+
+\section{Where lowering goes wrong}\label{sec:hw:mlir-and-lowering:wrong}
+
+Each \omterm{def:hw:mlir-and-lowering:lowering}{lowering} decides something the level above cannot express, and that is where performance is lost without any line of the source changing. The \omterm{def:hw:mlir-and-lowering:layout}{layout} decides whether loads are vectorised and whether a \omterm{def:hw:triton:tile}{tile} goes through shared memory; the \omterm{def:hw:cuda-basics:ptx}{PTX} decides whether a mask costs a predicate or a branch; LLVM's passes decide whether a CPU loop is vectorised. Three habits follow. Read the level where the decision is made: TTGIR for \omterm{def:hw:mlir-and-lowering:layout}{layouts} and conversions, \omterm{def:hw:cuda-basics:sass}{SASS} for what runs. Read the optimised form, not the first one in a directory. And give the compiler the facts it cannot prove, alignment above all, as \omterm{def:hw:triton:triton}{Triton}'s launcher does for pointers and as \cref{exo:hw:mlir-and-lowering:4} does by hand.
+
+\begin{paperfile}{Lattner, Amini, Bondhugula, Cohen, Davis, Pienaar, Riddle, Shpeisman, Vasilache and Zinenko, 2020, MLIR: A Compiler Infrastructure for the End of Moore's Law}\label{pap:hw:mlir-and-lowering:lattner}
+\sfield{The problem} Compiler infrastructures such as LLVM and the JVM offer ``a single abstraction level''. Languages and frameworks that need higher-level analysis each build their own IR (Swift, Rust, Julia, TensorFlow with several), with its own infrastructure, passes and bugs, and connecting them is expensive: software fragmentation, and slow progress on heterogeneous hardware.
+\sfield{The key idea} One infrastructure for many IRs. A small fixed core, ``little builtin, everything customizable'': operations with operands, results, attributes and regions, in SSA form, grouped into \omterm{def:hw:mlir-and-lowering:dialect}{dialects} that any project can define. Programs mix \omterm{def:hw:mlir-and-lowering:dialect}{dialects}, so a compiler can perform ``progressive \omterm{def:hw:mlir-and-lowering:lowering}{lowering}'', from high level to low in small steps, keeping high-level semantics as long as they are useful.
+\sfield{The derivation} Operations are declared in TableGen (ODS), from which the parser, printer, builder and verifier are generated. Verifiers enforce structural rules (``types must match exactly'', values defined once and obeying dominance, blocks ending in terminators) and each operation's own; ``verification failures are considered invariant violations and abort compilation''. Generic passes work through traits and interfaces: \omterm{def:hw:graphs-and-tracing:dce}{dead-code elimination} and CSE need only ``has no side effect'', and one canonicalisation pass applies each operation's patterns, subsuming LLVM's special-purpose combiners.
+\sfield{What actually mattered} The applications: TensorFlow's graphs, polyhedral code generation with the affine \omterm{def:hw:mlir-and-lowering:dialect}{dialect}, Fortran's flang, and domain-specific compilers. A compiler for lattice regression models built on \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} took 3 person-months and gave up to 8 times the performance on a production model.
+\sfield{What superseded it} Nothing replaced it; it became the common ground. \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO}, \omterm{def:hw:triton:triton}{Triton}'s TTIR and TTGIR, and many \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} compilers are \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} \omterm{def:hw:mlir-and-lowering:dialect}{dialects}, and the paper's ideas, \omterm{def:hw:mlir-and-lowering:dialect}{dialects} and progressive \omterm{def:hw:mlir-and-lowering:lowering}{lowering}, are now how ML compilers are built. The published version (CGO 2021) is titled ``\omterm{def:hw:mlir-and-lowering:mlir}{MLIR}: Scaling Compiler Infrastructure for Domain Specific Computation''.
+\sfield{A small reproduction} \Cref{lst:hw:mlir-and-lowering:module} parses a real \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} module with the bindings in jaxlib; \cref{lst:hw:mlir-and-lowering:verifier} trips a verifier; \cref{lst:hw:mlir-and-lowering:passes} runs \texttt{canonicalize} and \texttt{cse}, which folded and merged only what the \omterm{def:hw:mlir-and-lowering:dialect}{dialects}' patterns and the ``no side effect'' trait allowed; \cref{lst:hw:mlir-and-lowering:levels} follows a \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernel} through two \omterm{def:hw:mlir-and-lowering:dialect}{dialects} and out of \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} into \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR}.
+\end{paperfile}
+
+\section{What the chapter measured}
+
+\textbf{Exact.} s02 to s04 and s10 to s11: \omterm{def:hw:mlir-and-lowering:mlir}{MLIR} modules parsed, verified and transformed with jaxlib 0.6.2's bindings, and \omterm{def:hw:xla-and-jax:xla}{XLA}'s \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} for this CPU.
+
+\textbf{Compiled.} s01 and s05 to s09: \omterm{def:hw:triton:triton}{Triton} 3.8 compiled the \omterm{def:hw:gpu-architecture:kernel}{kernels} for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 with no \omterm{def:hw:gpu-architecture:gpu}{GPU} present; the \omterm{def:hw:cuda-basics:sass}{SASS} is \texttt{ptxas}'s, read with the \texttt{cuobjdump} that ships with \omterm{def:hw:triton:triton}{Triton}. Nothing ran on a \omterm{def:hw:gpu-architecture:gpu}{GPU}.
+
+\textbf{Published.} \omterm{def:hw:mlir-and-lowering:mlir}{MLIR}'s design, from the paper.
+
+\textbf{Not measured.} No time: what a \omterm{def:hw:mlir-and-lowering:conversion}{layout conversion} or a vector load is worth on a \omterm{def:hw:gpu-architecture:gpu}{GPU} is not measured here; chapter~3 gives the mechanisms, and these listings give the instructions.
+
+\begin{omsources}
+\item C. Lattner, M. Amini, U. Bondhugula, A. Cohen, A. Davis, J. Pienaar, R. Riddle, T. Shpeisman, N. Vasilache and O. Zinenko, MLIR: A Compiler Infrastructure for the End of Moore's Law, arXiv 2002.11054 (v2, 2020); published as MLIR: Scaling Compiler Infrastructure for Domain Specific Computation, CGO 2021, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:mlir-and-lowering:1}
+\texttt{exercises/ex1\_block\_sizes.py} compiles the add \omterm{def:hw:gpu-architecture:kernel}{kernel} at \omterm{def:hw:triton:tile}{tile} sizes of 128 to 4,096 with 1 to 8 \omterm{def:hw:gpu-architecture:warp}{warps}. Run it. How do the elements a thread holds and the size of the \omterm{def:hw:cuda-basics:sass}{SASS} follow from the \omterm{def:hw:mlir-and-lowering:layout}{layout}, and which configuration would you start from?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:mlir-and-lowering:2}
+\texttt{exercises/ex2\_dialects.py} counts the add \omterm{def:hw:gpu-architecture:kernel}{kernel}'s operations by \omterm{def:hw:mlir-and-lowering:dialect}{dialect} in TTIR and TTGIR, and its \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR} instructions. Run it. Why does TTGIR use no more operations than TTIR, and what are the 26 calls in the \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR}?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:mlir-and-lowering:3}
+\texttt{exercises/ex3\_verifier.py} parses three more broken modules. Run it. Which rule does each break, and which of them could a pass produce by mistake?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:mlir-and-lowering:4}
+\texttt{exercises/ex4\_alignment.py} compiles the add \omterm{def:hw:gpu-architecture:kernel}{kernel} again, told that its pointers and $n$ are multiples of 16. Run it. What changes in the \omterm{def:hw:mlir-and-lowering:layout}{layout}, the \omterm{def:hw:cuda-basics:ptx}{PTX} and the \omterm{def:hw:cuda-basics:sass}{SASS}, and why can the compiler not assume it by itself?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:mlir-and-lowering:5}
+Before running \texttt{exercises/ex5\_folding.py}, predict which of $x \times 1.0$, $x \times 0.0$, $x + (-0.0)$, $x + 0.0$, $x / 1.0$, $x - x$, $i \times 0$ and $i - i$ canonicalisation folds. Then run it and explain each float that was kept.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:mlir-and-lowering:6}
+\texttt{exercises/ex6\_transpose\_load.py} transposes by loading the \omterm{def:hw:triton:tile}{tile} down its columns instead of calling \texttt{tl.trans}. Run it. Why is there still a \omterm{def:hw:mlir-and-lowering:conversion}{layout conversion}, and when could a transpose avoid shared memory?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:mlir-and-lowering:7}
+\texttt{exercises/ex7\_shared\_sizes.py} compiles \cref{lst:hw:mlir-and-lowering:conversion}'s transpose for \omterm{def:hw:triton:tile}{tiles} of $16 \times 16$ to $256 \times 256$. Run it. How does the shared memory grow, what is odd about the largest \omterm{def:hw:triton:tile}{tile}, and what limits does it meet on sm\_80?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:mlir-and-lowering:8}
+\texttt{exercises/ex8\_vector\_width.py} asks \omterm{def:hw:xla-and-jax:xla}{XLA}'s CPU backend to prefer vectors of 128, 256 and 512 bits for \cref{lst:hw:mlir-and-lowering:xlacpu}'s function. Run it. What changes, why does asking for 512 bits change nothing on this laptop, and what would change on a server CPU?
+\end{exercise}
+
+\section{Problem: One load, six levels}
+
+\begin{problem}[{Weekend problem --- One load, six levels}]\label{pb:hw:mlir-and-lowering:1}
+For the add \omterm{def:hw:gpu-architecture:kernel}{kernel} at a \omterm{def:hw:triton:tile}{tile} of 1,024 and 4 \omterm{def:hw:gpu-architecture:warp}{warps}, how many load operations does each level contain per element loaded, and at which level does the mask stop being a tensor of booleans and become one bit per element? \texttt{exercises/pb\_one\_load.py} counts the loads at TTIR, TTGIR, \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR}, \omterm{def:hw:cuda-basics:ptx}{PTX} and \omterm{def:hw:cuda-basics:sass}{SASS}, and prints the mask at four levels.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item How many \texttt{tt.load} operations will TTIR hold, and for how many elements each?
+\item From \cref{fig:hw:mlir-and-lowering:layout}, how many elements of $x$ does one thread load?
+\item How many load instructions per thread do you expect in \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR}, \omterm{def:hw:cuda-basics:ptx}{PTX} and \omterm{def:hw:cuda-basics:sass}{SASS}?
+\item At which level do you expect the mask to become a scalar bit?
+\item Will \omterm{def:hw:cuda-basics:sass}{SASS} keep the comparison the way the source wrote it?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run the script and record the loads at each level.
+\item Record the mask at each level.
+\item Where did the count of loads change, and by what factor?
+\item Which level first shows one bit per element?
+\item What did the \omterm{def:hw:cuda-basics:sass}{SASS} do with the comparison?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item With the alignment hint of \cref{exo:hw:mlir-and-lowering:4}, how would the counts below TTGIR change?
+\item With 8 \omterm{def:hw:gpu-architecture:warp}{warps} instead of 4?
+\item If $n$ were a multiple of 1,024 and the compiler knew it, what would happen to the mask?
+\item Why can \omterm{def:hw:cuda-basics:sass}{SASS} compute the opposite comparison and negate the predicate?
+\item What does the load count say about the time the \omterm{def:hw:gpu-architecture:kernel}{kernel} takes, and what does it not say?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the loads per element at each level.
+\item State the level where the mask becomes a bit, and where it becomes a predicate register.
+\item Which level would you read to check a \omterm{def:hw:gpu-architecture:kernel}{kernel}'s memory instructions, and why?
+\item Which fact, given to the compiler, would most change these counts?
+\item Write the report's one sentence.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:mlir-and-lowering:1}
+What is \omterm{def:hw:mlir-and-lowering:mlir}{MLIR}, and what is a \omterm{def:hw:mlir-and-lowering:dialect}{dialect}?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:mlir-and-lowering:2}
+What does \omterm{def:hw:mlir-and-lowering:lowering}{lowering} lose, and why do compilers lower in several steps instead of one?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:mlir-and-lowering:3}
+How do you check what the compiler made of your \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernel}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:mlir-and-lowering:4}
+Why may a compiler not simplify $x + 0.0$ to $x$ for floats, and what other algebraic rewrites are unsafe?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:mlir-and-lowering:5}
+A \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernel} that transposes a \omterm{def:hw:triton:tile}{tile} uses much more shared memory than you expected. Why, and what can you do?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:hw:mlir-and-lowering:6}
+Someone says that \omterm{def:hw:xla-and-jax:xla}{XLA} does not vectorise on CPU, and shows you its \omterm{def:hw:mlir-and-lowering:llvmir}{LLVM IR}. What do you check?
+\end{interviewq}

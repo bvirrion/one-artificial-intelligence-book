@@ -1,0 +1,320 @@
+\chapter{Linux for Accelerators}\label{ch:hw:linux-for-accelerators}
+
+Random reads over 512~MiB on this laptop take 14.00~ns each when the buffer sits on 4~KiB pages and 8.97~ns when it sits on 2~MiB pages: 1.55 times faster, with nothing changed in the program but one \texttt{madvise} call made before the buffer was filled. Made after, the same call changes nothing. This chapter is about the layer between a training program and the hardware that nobody writes but everybody runs on: the \omnolink{kernel}'s pages, faults, CPUs, memory nodes and limits, and what each costs when it is set wrong.
+
+Every step of this chapter is \emph{measured} on the laptop, or read from its \omnolink{kernel}, except the arithmetic of TLB reach, which is \emph{counted}, and the facts about two-socket servers and \omterm{def:hw:gpu-architecture:gpu}{GPU} drivers, which are \emph{published} and dated. The laptop runs Linux in a virtual machine (WSL2) with one \omterm{def:hw:linux-for-accelerators:numa}{NUMA} node: what depends on that is said where it appears, and nothing here was run on a \omterm{def:hw:gpu-architecture:gpu}{GPU} node.
+
+\section{Pages and the TLB}\label{sec:hw:linux-for-accelerators:tlb}
+
+A program addresses virtual memory. The \omnolink{kernel} maps it, a page at a time, onto physical memory, and the processor translates every address it loads or stores through that map. Chapter~2 timed loads from caches and memory; each of those loads also needed a translation.
+
+\begin{definition}[Page fault]\label{def:hw:linux-for-accelerators:page-fault}
+A \emph{page fault}\index{page fault} is the exception a processor raises when a program touches a virtual page that has no valid mapping, or a mapping that forbids the access. The \omnolink{kernel} handles it: for fresh anonymous memory it finds a free physical page, fills it with zeros and maps it, and the instruction runs again. A minor fault needs no disk; a major fault reads the page from a file or from swap.
+\end{definition}
+
+\begin{definition}[Translation lookaside buffer]\label{def:hw:linux-for-accelerators:tlb}
+A \emph{translation lookaside buffer}\index{translation lookaside buffer} (TLB) is a small cache of recent virtual-to-physical translations inside each core. A load whose page is in the TLB is translated at no extra cost; on a miss the hardware walks the page tables in memory, several dependent loads, before the load itself can start. The TLB's \emph{reach} is its number of entries times the page size.
+\end{definition}
+
+The \omnolink{kernel} tells what pages it uses.
+
+\omcode{code/hardware/23-linux-for-accelerators/steps/s01_pagesize.sh}{1}{6}{A new file: the base page size, the huge-page lines of \texttt{/proc/meminfo}, and the transparent-huge-page mode.}\label{lst:hw:linux-for-accelerators:pagesize}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s01_pagesize.txt}{Read from the laptop's \omnolink{kernel}: 4~KiB pages, no reserved \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages}, and \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} only where a program asks.}
+
+Pages of 4,096 bytes; 2~MiB \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} available; none reserved in a pool; and the transparent mode \texttt{madvise}, the bracketed word, which is the default of many distributions. How many translations a TLB holds is the processor's business, and on x86 it says so through the \texttt{CPUID} instruction.
+
+\omcode{code/hardware/23-linux-for-accelerators/steps/s02_tlb.cpp}{1}{24}{A new file: CPUID leaf 2, which points to leaf 0x18, and leaf 0x18's list of TLBs.}\label{lst:hw:linux-for-accelerators:cpuid}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s02_tlb.txt}{Read from the laptop's virtual CPU: a pointer to a description, and no description.}
+
+The processor says its TLBs are described in leaf 0x18, and leaf 0x18 describes none: the hypervisor under WSL2 hides them. The arithmetic of reach therefore uses assumed sizes, of the order a current core has, and says so.
+
+\omcode{code/hardware/23-linux-for-accelerators/steps/s03_tlb_reach.py}{1}{23}{A new file: TLB reach for assumed sizes of 64 and 2,048 entries, and the pages s04's \omterm{def:hw:cpus-caches-and-simd:working-set}{working sets} span.}\label{lst:hw:linux-for-accelerators:reach}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s03_tlb_reach.txt}{Counted, for assumed TLB sizes: 8~MiB of reach on small pages, 4~GiB on huge ones.}
+
+With 2,048 entries, 4~KiB pages cover 8~MiB and 2~MiB pages 4~GiB. A random read anywhere in 512~MiB of small pages finds its translation in the TLB about once in 64; on \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages}, always. A miss is not a trip to memory every time: the page-table entries are data like any other and are often in the caches. How much the misses cost is a measurement.
+
+\section{Huge pages}\label{sec:hw:linux-for-accelerators:huge}
+
+\begin{definition}[Huge page]\label{def:hw:linux-for-accelerators:huge-page}
+A \emph{huge page}\index{huge page} is a page larger than the base 4~KiB, 2~MiB or 1~GiB on x86-64, mapped by one entry of the page tables and one entry of the TLB. Linux provides them in two ways: a reserved pool (hugetlbfs) that programs ask for explicitly, and \emph{transparent huge pages}, which the \omnolink{kernel} uses for anonymous memory either everywhere or, in the common \texttt{madvise} mode, only in ranges a program has advised with \texttt{madvise(MADV\_HUGEPAGE)}, and only on 2~MiB-aligned runs.
+\end{definition}
+
+\texttt{pages.py} maps memory, advises the \omnolink{kernel} on it before anything touches it, and reads back how much of it the \omnolink{kernel} put on \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages}; it maps with \texttt{MAP\_PRIVATE}, for a reason s05 shows.
+
+\omcode{code/hardware/23-linux-for-accelerators/steps/pages.py}{1}{24}{A new file, pages.py: a private anonymous mapping, aligned to 2~MiB, advised and then filled.}\label{lst:hw:linux-for-accelerators:pages}
+\omcode{code/hardware/23-linux-for-accelerators/steps/pages.py}{25}{39}{The end of the file: the huge-page count of the mapping that holds an array, and a random read.}\label{lst:hw:linux-for-accelerators:hugemib}
+\omcode{code/hardware/23-linux-for-accelerators/steps/s04_huge.py}{1}{23}{A new file: random reads at four working-set sizes, on each page size, interleaved, with \texttt{lab.timing}'s ratio and interval.}\label{lst:hw:linux-for-accelerators:huge}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s04_huge.txt}{Measured on the laptop: medians of nine rounds, and the median of the per-round ratios, which is not the ratio of the two medians, with its 95\,\% bootstrap interval.}
+
+The \omnolink{kernel} granted every byte asked for: 512~MiB of the advised buffer on \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages}, none of the other. At 8 and 32~MiB \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} are 1.16 and 1.12 times faster, with intervals from 1.04 and 1.11; at 128~MiB \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} are 1.32 times faster and at 512~MiB 1.55 times, [1.47, 1.92]. The large gain appears where the data and its page tables no longer fit in the caches, 24~MiB of last-level cache here: below that a TLB miss is a walk through cached page tables, and \cref{exo:hw:linux-for-accelerators:7} finds the bend between 16 and 32~MiB, far past the 8~MiB of reach. The 1.16 at 8~MiB did not repeat there, where 1 to 16~MiB stay within the noise: on this shared laptop, an effect of that size from one run is within the run-to-run noise. \omterm{def:hw:linux-for-accelerators:huge-page}{Huge pages} pay for large structures read at random: embedding tables, hash tables, a dataset held in memory, the key-value cache of a server.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{semilogxaxis}[width=9.5cm,height=5.4cm,log basis x=2,xtick={8,32,128,512},xticklabels={8,32,128,512},
+  xlabel={working set, MiB},ylabel={times faster on 2 MiB pages},ymin=0.8,ymax=2.0,
+  tick label style={font=\small},label style={font=\small},ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[gray,dashed,domain=6:700] {1};
+\addplot[ocBlue,thick,mark=*,mark size=1.6pt,error bars/.cd,y dir=both,y explicit]
+  table[x=mib,y=ratio,y error plus=plus,y error minus=minus]{figdata/hardware/23-linux-for-accelerators/huge.csv};
+\end{semilogxaxis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot how many times faster random reads run on 2~MiB pages than on 4~KiB pages, against the \omterm{def:hw:cpus-caches-and-simd:working-set}{working set}, with 95\,\% bootstrap intervals over nine interleaved rounds; the dashed line is no gain. Measured on the laptop (\cref{lst:hw:linux-for-accelerators:huge}, \texttt{fig\_huge.py}).}\label{fig:hw:linux-for-accelerators:huge}
+\end{omfigure}
+
+\begin{failure}{wrong}{\omterm{def:hw:linux-for-accelerators:huge-page}{Huge pages} requested and not granted}\label{brk:hw:linux-for-accelerators:not-granted}
+\omcode{code/hardware/23-linux-for-accelerators/steps/s05_not_granted.py}{1}{40}{A new file: a buffer that never asked, a shared mapping advised before filling, a private one advised after, and one asked for properly.}\label{lst:hw:linux-for-accelerators:notgranted}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s05_not_granted.txt}{Measured on the laptop: two requests that change nothing, and one that works.}
+Both mistakes call \texttt{madvise(MADV\_HUGEPAGE)} and both get nothing: 0~MiB on \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages}, and times within the noise of the buffer that never asked, 1.01 and 1.07 with intervals that hold 1. Python's \texttt{mmap.mmap(-1, n)} is a \emph{shared} anonymous mapping, which the \omnolink{kernel} treats as shared memory, under a separate switch; the first version of \texttt{pages.py} made exactly this mistake. The late advice comes after the first touch has already placed 4~KiB pages; the \omnolink{kernel}'s background thread may collapse them some day, scanning 16~MiB of pages every ten seconds at this machine's settings, but not during the benchmark. The wrong conclusion, ``\omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} do not help here'', would have been drawn from two experiments that never had \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages}. The check costs one read of \texttt{/proc/self/smaps} (\texttt{huge\_mib}): with it, the right request gives 256~MiB on \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} and 1.49 times faster reads. \Cref{exo:hw:linux-for-accelerators:3} repairs the late buffer with \texttt{MADV\_COLLAPSE}.
+\end{failure}
+
+\section{First touch and page faults}\label{sec:hw:linux-for-accelerators:first-touch}
+
+A program that allocates memory has not yet received any: the \omnolink{kernel} gives physical pages on the first touch of each, in a \omterm{def:hw:linux-for-accelerators:page-fault}{page fault}, and zeroes them. The cost lands on whoever touches first.
+
+\omcode{code/hardware/23-linux-for-accelerators/steps/s06_first_touch.py}{1}{24}{A new file: two passes over a fresh 512~MiB buffer on each page size, with the \omterm{def:hw:linux-for-accelerators:page-fault}{page faults} from \texttt{getrusage}.}\label{lst:hw:linux-for-accelerators:firsttouch}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s06_first_touch.txt}{Measured on the laptop: the first pass pays the faults.}
+
+On 4~KiB pages the first pass takes 134.4~ms and 131,072 faults, one per page; the second 39.4~ms and none. About 95~ms, seven tenths of the first pass, belong to the faults and the zeroing behind them, about 0.7~microseconds a page. On 2~MiB pages the same 512~MiB take 256 faults and the first pass 77.2~ms: 512 times fewer faults, but every byte is still zeroed. A benchmark that times its first pass measures the \omnolink{kernel}, which is why chapter~1's warm-up exists. A training step that touches fresh buffers, for an activation or a batch, pays it again, unless the allocator keeps its memory, as PyTorch's \omterm{def:hw:scheduling-and-memory-allocation:caching}{caching allocators} do.
+
+\omcode{code/hardware/23-linux-for-accelerators/steps/s07_prefault.py}{1}{20}{A new file: the same buffer mapped with \texttt{MAP\_POPULATE}.}\label{lst:hw:linux-for-accelerators:prefault}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s07_prefault.txt}{Measured on the laptop: the faults move into the \texttt{mmap} call.}
+
+\texttt{MAP\_POPULATE} takes the same 131,072 faults inside \texttt{mmap}, 76.4~ms, before any clock starts, and both passes then run at 38~ms. Prefaulting does not make the work go away; it moves it to a moment that is not being timed, or not on the critical path: the start of a job rather than its first step.
+
+\section{Cores, threads and pinning}\label{sec:hw:linux-for-accelerators:pinning}
+
+\begin{definition}[Simultaneous multithreading]\label{def:hw:linux-for-accelerators:smt}
+\emph{Simultaneous multithreading}\index{simultaneous multithreading} (SMT; Intel's name is Hyper-Threading) lets one physical core run two hardware threads at once, sharing its execution units, caches and TLBs. The operating system sees each thread as a CPU. Two threads on one core go faster together than one alone only when one leaves units idle that the other can use.
+\end{definition}
+
+\begin{definition}[Core pinning]\label{def:hw:linux-for-accelerators:pinning}
+\emph{Core pinning}\index{core pinning} restricts a thread or process to a chosen set of CPUs, with \texttt{taskset}, \texttt{sched\_setaffinity} or a launcher's option, so that the scheduler cannot move it. Pinning keeps its caches warm, keeps it off CPUs that other work needs, and lets two workers be placed on different cores rather than on SMT siblings.
+\end{definition}
+
+The \omnolink{kernel} lists its CPUs and the core each belongs to; s08 asks what that is worth.
+
+\begin{failure}{wrong}{Two workers pinned to one CPU, blamed on the code}\label{brk:hw:linux-for-accelerators:one-cpu}
+\omcode{code/hardware/23-linux-for-accelerators/steps/s08_siblings.sh}{1}{38}{A new file: the CPU list, then a fixed amount of multiplying alone, as two copies on one CPU, on two CPUs the \omnolink{kernel} calls one core's, and on two cores.}\label{lst:hw:linux-for-accelerators:siblings}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s08_siblings.txt}{Measured on the laptop: medians of five, the slower copy of each pair.}
+Two copies pinned to the same CPU each take 0.799~s, twice the 0.400 of one alone, and nothing in their code explains it. It happens without anyone choosing it: a launcher pins the main process to one CPU, the data-loading workers it forks inherit its affinity mask, and all of them share one CPU while the others idle. The check is \texttt{taskset -p} on a worker's process id, or \texttt{os.sched\_getaffinity(0)} inside it; the fix is to give each worker its own CPU, or the whole set. The pair the \omnolink{kernel} calls SMT siblings, CPUs 4 and 5 of core 2, takes 0.409~s, no slower than two cores, 0.414. On real hardware, two throughput-bound threads on sibling CPUs share one core's units and each runs slower than alone; this laptop's Linux runs in a virtual machine whose topology is the hypervisor's invention, and its vCPUs 4 and 5 run on whatever threads of the real processor the \omnolink{host} picks. Pinning in a virtual machine pins to virtual CPUs.
+\end{failure}
+
+Pinning is control, and control can be used badly.
+
+\omcode{code/hardware/23-linux-for-accelerators/steps/s09_unpinned.py}{1}{37}{A new file: the same benchmark free and pinned, on a quiet machine and while another process spins on the pinned CPU.}\label{lst:hw:linux-for-accelerators:unpinned}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s09_unpinned.txt}{Measured on the laptop: medians of 40 runs, 10th and 90th percentiles, the slowest, and the spread.}
+
+On a quiet machine pinning changes nothing: 17.76~ms free and 17.71 pinned, with spreads of 1.085 and 1.062 between the 90th and 10th percentiles. With another process spinning on CPU~4, the free benchmark goes elsewhere and takes 18.13~ms; pinned to CPU~4 it shares that CPU and takes 32.91. On a quiet machine with 22 CPUs the scheduler places one busy thread well. Pinning pays on a crowded node, where it keeps a training process's threads, its data workers and the interrupt handlers of its NICs from landing on each other, and on a \omterm{def:hw:linux-for-accelerators:numa}{NUMA} node, where it keeps a thread beside its memory; it costs when the pinned CPU is not the one that is free.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9.5cm,height=5.4cm,ybar,bar width=16pt,ymin=0,ymax=42,xtick={0,1,2,3},
+  xticklabels={{quiet, free},{quiet, pinned},{busy, free},{busy, pinned}},ylabel={ms per run},
+  tick label style={font=\small},label style={font=\small},ymajorgrids,grid style={gray!25},
+  enlarge x limits=0.18,table/col sep=comma]
+\addplot[fill=ocBlue!55,draw=ocBlue,error bars/.cd,y dir=both,y explicit]
+  table[x=x,y=median,y error plus=plus,y error minus=minus]{figdata/hardware/23-linux-for-accelerators/pinning.csv};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the median time of one run of s09's benchmark, with bars from the 10th to the 90th percentile of 40 runs: free and pinned to CPU~4, on a quiet laptop and with another process spinning on CPU~4. Measured on the laptop (\cref{lst:hw:linux-for-accelerators:unpinned}, \texttt{fig\_pinning.py}).}\label{fig:hw:linux-for-accelerators:pinning}
+\end{omfigure}
+
+\section{NUMA}\label{sec:hw:linux-for-accelerators:numa}
+
+\begin{definition}[NUMA]\label{def:hw:linux-for-accelerators:numa}
+\emph{NUMA}\index{NUMA} (non-uniform memory access) describes a machine whose memory is attached to several processors, or to several parts of one, called nodes: a core reaches its own node's memory faster than another node's, which it reaches over an inter-processor link. A two-socket server has at least two nodes, and its PCIe devices, \omterm{def:hw:gpu-architecture:gpu}{GPUs} and NICs among them, are attached to one socket each.
+\end{definition}
+
+\begin{definition}[First-touch policy]\label{def:hw:linux-for-accelerators:first-touch}
+Under Linux's default memory policy a page is allocated when it is first touched, in the \omterm{def:hw:linux-for-accelerators:page-fault}{page fault}, on the node of the CPU that touched it: the \emph{first-touch policy}\index{first-touch policy}. Memory allocated by one thread and filled by another lives where the filling thread ran, whatever happens to it afterwards.
+\end{definition}
+
+This laptop has one node, so its programs cannot show the effect, only what the \omnolink{kernel} says.
+
+\omcode{code/hardware/23-linux-for-accelerators/steps/s10_numa.sh}{1}{7}{A new file: the \omterm{def:hw:linux-for-accelerators:numa}{NUMA} nodes, from \texttt{/sys}.}\label{lst:hw:linux-for-accelerators:numa}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s10_numa.txt}{Read from the laptop's \omnolink{kernel}: one node, every CPU and all the memory on it.}
+
+One node, distance 10 to itself, all 22 CPUs and all the memory. On a two-socket server the same files list two nodes, each with half the CPUs, and a larger distance between them, a relative cost and not a time. The times have been measured by others.
+
+\begin{dated}{2026-11}{Local and remote memory on two two-socket servers, as published (not measured here)}\label{dat:hw:linux-for-accelerators:numa}
+Velten, Schöne, Ilsche and Hackenberg (2022) measured two dual-socket servers. On two Xeon Gold 6248 (Cascade Lake), a load from local memory took about 80~ns; from the other socket's memory ``At 138~ns, this value is $\sim$60~ns higher than a local main memory access''. On two EPYC 7702 (Rome), local memory took about 110~ns, and the other socket's 203 to 218~ns depending on the pair of nodes. These are idle latencies of single loads; bandwidth across the link is a separate limit.
+\end{dated}
+
+A process that reads memory on the far socket pays 1.7 to 2 times the latency of a local read on these two servers (\cref{exo:hw:linux-for-accelerators:4}). The usual way to get there is first touch: a data loader's main process fills a buffer on socket~0, and the worker that reads it, or the copy engine that moves it to a \omterm{def:hw:gpu-architecture:gpu}{GPU} on socket~1, is on the other side. The remedies are to bind each worker and its memory to the node of the \omterm{def:hw:gpu-architecture:gpu}{GPU} it feeds (\texttt{numactl --cpunodebind --membind}, or the launcher's option), and to let each worker touch its own buffers first.
+
+\begin{omfigure}
+\begin{tikzpicture}[box/.style={draw,rounded corners=2pt,align=center,font=\scriptsize,minimum height=0.8cm},
+  sock/.style={box,fill=ocBlue!12,minimum width=2.3cm,minimum height=1.3cm},
+  mem/.style={box,fill=ocMint!20,minimum width=2.3cm},dev/.style={box,fill=ocYellow!25,minimum width=1.1cm},
+  link/.style={thick},far/.style={thick,ocRed,->,>=stealth,dashed}]
+\node[sock] (s0) at (0,0) {socket 0\\cores 0--31};
+\node[sock] (s1) at (6,0) {socket 1\\cores 32--63};
+\node[mem] (m0) at (0,1.9) {memory of node 0};
+\node[mem] (m1) at (6,1.9) {memory of node 1};
+\draw[link] (s0) -- (m0); \draw[link] (s1) -- (m1);
+\draw[link,ocBlue!70!black,line width=1.6pt] (s0) -- node[above,pos=0.35,font=\scriptsize]{inter-socket link} (s1);
+\node[dev] (g0) at (-1.2,-1.9) {GPU 0}; \node[dev] (g1) at (0,-1.9) {GPU 1}; \node[dev] (n0) at (1.2,-1.9) {NIC 0};
+\node[dev] (g2) at (4.8,-1.9) {GPU 2}; \node[dev] (g3) at (6,-1.9) {GPU 3}; \node[dev] (n1) at (7.2,-1.9) {NIC 1};
+\foreach \d in {g0,g1,n0} \draw[link] (s0) -- (\d);
+\foreach \d in {g2,g3,n1} \draw[link] (s1) -- (\d);
+\draw[far] (g1.north east) to[out=50,in=-120] (3.6,-0.2) to[out=60,in=180] (m1.west);
+\node[font=\scriptsize,ocRed,align=center] at (3,2.15) {a loader for GPU 1\\whose data sits\\on node 1};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw a two-socket node: each socket with its own memory, its \omterm{def:hw:gpu-architecture:gpu}{GPUs} and its NIC, joined by the inter-socket link. A data loader feeding \omterm{def:hw:gpu-architecture:gpu}{GPU}~1 from memory first touched on node~1 crosses the link for every byte, and its reads take the remote latency. A schematic, not a particular server.}\label{fig:hw:linux-for-accelerators:node}
+\end{omfigure}
+
+\section{Memory limits and the OOM killer}\label{sec:hw:linux-for-accelerators:oom}
+
+\begin{definition}[cgroup]\label{def:hw:linux-for-accelerators:cgroup}
+A \emph{cgroup}\index{cgroup} (control group) is a set of processes, organised in a hierarchy, on which the \omnolink{kernel} counts and limits resources: CPU time, memory, I/O, the number of processes. In cgroup version~2 the memory controller's \texttt{memory.max} caps the memory the group may use, and \texttt{memory.swap.max} its swap. systemd, container runtimes and job schedulers put every job in its own cgroup.
+\end{definition}
+
+\begin{definition}[OOM killer]\label{def:hw:linux-for-accelerators:oom}
+The \emph{OOM killer}\index{OOM killer} is the part of the \omnolink{kernel} that, when memory runs out and cannot be reclaimed, chooses a process and kills it with \texttt{SIGKILL} to free memory, for the whole machine or, when a \omterm{def:hw:linux-for-accelerators:cgroup}{cgroup} reaches its \texttt{memory.max}, inside that \omterm{def:hw:linux-for-accelerators:cgroup}{cgroup}. The killed process gets no chance to clean up or to report; the record is in the \omnolink{kernel}'s log and in the \omterm{def:hw:linux-for-accelerators:cgroup}{cgroup}'s \texttt{memory.events}.
+\end{definition}
+
+\begin{failure}{crashes}{A process past its \omterm{def:hw:linux-for-accelerators:cgroup}{cgroup}'s memory limit}\label{brk:hw:linux-for-accelerators:oom}
+\omcode{code/hardware/23-linux-for-accelerators/steps/s11_cgroup_kill.sh}{1}{18}{A new file: a process that allocates 50~MB at a time, in a systemd unit limited to 200~MB and no swap, and the \omnolink{kernel}'s log of its end.}\label{lst:hw:linux-for-accelerators:oomkill}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s11_cgroup_kill.txt}{Measured on the laptop: four lines of progress, then \texttt{SIGKILL}.}
+The process reports holding 200~MB and is killed while asking for the next 50: \texttt{oom-kill}, \texttt{status=KILL}. It printed no error and ran no cleanup; a training job killed this way leaves a half-written checkpoint and a log that stops mid-line. The cause is in two places only: systemd's result for the unit, and the \omnolink{kernel}'s log, which names the \omterm{def:hw:linux-for-accelerators:cgroup}{cgroup} and the process and its resident memory, 204,160~kB of anonymous pages. A job that dies with exit status 137, 128 plus signal~9, with nothing in its own log, was very likely killed this way, and the first thing to read is \texttt{dmesg} or the \omterm{def:hw:linux-for-accelerators:cgroup}{cgroup}'s \texttt{memory.events}. The limit also counts the page cache the job's reads create, and memory pinned for transfers to a \omterm{def:hw:gpu-architecture:gpu}{GPU}, which a program's own count of its tensors does not show.
+\end{failure}
+
+Without \texttt{MemorySwapMax=0} the same process does not die: the \omterm{def:hw:linux-for-accelerators:cgroup}{cgroup} pushes the excess to swap and the process finishes, slowly (\cref{exo:hw:linux-for-accelerators:6}). On a training node that is usually worse: a job that swaps runs at a fraction of its speed without failing, and nobody is told.
+
+\section{Drivers and device settings}\label{sec:hw:linux-for-accelerators:drivers}
+
+A \omterm{def:hw:gpu-architecture:gpu}{GPU} node adds a driver and its settings to everything above. None can be shown here; the box records what the tool's documentation says, for the settings a training node usually fixes.
+
+\begin{dated}{2026-11}{\omterm{def:hw:gpu-architecture:gpu}{GPU} settings, as nvidia-smi documents them (not run here)}\label{dat:hw:linux-for-accelerators:nvsmi}
+NVIDIA's \texttt{nvidia-smi} documentation. Persistence mode, \texttt{-pm}: ``When persistence mode is enabled the NVIDIA driver remains loaded even when no active clients'' hold the \omterm{def:hw:gpu-architecture:gpu}{GPU}, so that a job does not pay to initialise it; ``After each reboot persistence mode will default to `Disabled'\,''. NVIDIA's driver-persistence documentation lists this mode as ``Persistence Mode (Legacy)'', beside a persistence daemon. ECC, \texttt{-e}: the setting ``takes effect after the next reboot and is persistent''. Application clocks, \texttt{-ac}: ``This option is deprecated'', replaced by \texttt{-lmc} and \texttt{-lgc}, which lock the memory and graphics clocks. MIG, \texttt{-mig}: ``Enables or disables Multi Instance \omterm{def:hw:gpu-architecture:gpu}{GPU} mode'', which splits one \omterm{def:hw:gpu-architecture:gpu}{GPU} into isolated instances. The settings that change behaviour need root.
+\end{dated}
+
+\section{A checklist for a training node}\label{sec:hw:linux-for-accelerators:checklist}
+
+Everything above, read from the machine in one place.
+
+\omcode{code/hardware/23-linux-for-accelerators/steps/s12_checklist.py}{1}{40}{A new file: each setting of this chapter, its value here, and what a training node wants.}\label{lst:hw:linux-for-accelerators:checklist}
+\omoutput{code/hardware/23-linux-for-accelerators/outputs/s12_checklist.txt}{Read from the laptop's \omnolink{kernel}, inside the capture tool's own \omterm{def:hw:linux-for-accelerators:cgroup}{cgroup}, whose limit is 4~GiB.}
+
+The laptop passes on pages and fails as a training node on swap, 8~GiB, and on the \omterm{def:hw:gpu-architecture:gpu}{GPU}, which it does not have. The memory limit it shows, 4~GiB, is the one the capture tool sets for every step of this book, so that a runaway step dies alone: the same practice, at a smaller scale. A real node adds what s12 cannot read here: the \omterm{def:hw:linux-for-accelerators:numa}{NUMA} node of each \omterm{def:hw:gpu-architecture:gpu}{GPU} and NIC (\texttt{nvidia-smi topo -m} prints the matrix), the CPUs reserved for interrupts, and the settings of the dated box above. \Cref{exo:hw:linux-for-accelerators:8} turns the checklist into a test a launcher can run before it starts a job.
+
+\section{What the chapter measured}
+
+\textbf{Measured.} s04 to s09 and s11 on the laptop (WSL2 on a 22-thread Core Ultra 7 155H, one \omterm{def:hw:linux-for-accelerators:numa}{NUMA} node): random reads, \omterm{def:hw:linux-for-accelerators:page-fault}{page faults}, pinned spinners and a killed process. Every time depends on the machine and its load.
+
+\textbf{Read from the \omnolink{kernel}.} s01, s02, s10 and s12: page sizes, the hidden TLBs, one \omterm{def:hw:linux-for-accelerators:numa}{NUMA} node, the checklist.
+
+\textbf{Counted.} s03 and the first, fourth and eighth exercises, with the TLB sizes in s03 assumed.
+
+\textbf{Published.} Local and remote \omterm{def:hw:cpus-caches-and-simd:latency}{memory latency} on two two-socket servers; \texttt{nvidia-smi}'s settings.
+
+\textbf{Not measured.} Any \omterm{def:hw:linux-for-accelerators:numa}{NUMA} effect, SMT on real hardware, and any \omterm{def:hw:gpu-architecture:gpu}{GPU} setting.
+
+\begin{omsources}
+\item Linux kernel documentation, Transparent Hugepage Support; Control Group v2; NUMA Memory Policy; read, accessed 2026-11-28.
+\item Linux man-pages, madvise(2), read, accessed 2026-11-28.
+\item M. Velten, R. Schöne, T. Ilsche and D. Hackenberg, Memory Performance of AMD EPYC Rome and Intel Cascade Lake SP Server Processors, ICPE 2022, arXiv 2204.03290, read, accessed 2026-11-28.
+\item NVIDIA, nvidia-smi documentation and Driver Persistence, read, accessed 2026-11-28.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:linux-for-accelerators:1}
+\texttt{exercises/ex1\_embedding.py} counts the pages that one batch of 8,192 lookups touches in an embedding table of 50,257 rows of 4,096 \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} values. Run it. How many times does the batch overflow s03's assumed second-level TLB on each page size?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:linux-for-accelerators:2}
+From s06's output, by hand: how long does one 4~KiB \omterm{def:hw:linux-for-accelerators:page-fault}{page fault} take, zeroing included? How long would the first pass over a fresh 16~GiB buffer of activations take on 4~KiB pages?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:linux-for-accelerators:3}
+\texttt{exercises/ex3\_collapse.py} fills a buffer without advice and then asks the \omnolink{kernel} to rebuild it on \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} at once, with \texttt{MADV\_COLLAPSE}. Run it. What did the call cost, and what did it buy?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:linux-for-accelerators:4}
+\texttt{exercises/ex4\_numa.py} applies the published latencies of the \omterm{def:hw:linux-for-accelerators:numa}{NUMA} box to a loader with 0, 50 and 100\,\% of its memory on the other socket. Run it. What does interleaving memory over both sockets buy against the worst case, and what does it cost against the best?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:linux-for-accelerators:5}
+\texttt{exercises/ex5\_fork.py} fills 256~MiB in a parent and forks two workers, one that reads every page and one that writes one byte in each. Run it. Why does the writer fault on every page, and what does this mean for data-loading workers that touch the parent's Python objects?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:linux-for-accelerators:6}
+\texttt{exercises/ex6\_swap.sh} runs s11's process to 400~MB under the same 200~MB limit, with swap allowed. Run it. What happened to the 200~MB above the limit, and which outcome would you rather have on a training node?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:linux-for-accelerators:7}
+\texttt{exercises/ex7\_knee.py} repeats s04 at seven \omterm{def:hw:cpus-caches-and-simd:working-set}{working sets} from 1 to 64~MiB. Run it. Where do \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} start to pay, and why not at the TLB reach that s03 computed?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:linux-for-accelerators:8}
+\texttt{exercises/ex8\_check\_node.py} checks s12's settings against a written specification and exits with a failure if any differs. Run it on the laptop. Which findings would you make fatal for a job, which only warnings, and what would you add for a \omterm{def:hw:gpu-architecture:gpu}{GPU} node?
+\end{exercise}
+
+\section{Problem: The node checklist}
+
+\begin{problem}[{Weekend problem --- The node checklist}]\label{pb:hw:linux-for-accelerators:1}
+Put numbers on the checklist: the gain of \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} for one benchmark, the cost of pinning badly for another, both measured on the laptop with their intervals, and the published \omterm{def:hw:linux-for-accelerators:numa}{NUMA} penalty applied to a data loader on a two-socket Xeon Gold 6248 node that waits on 5 million memory reads a step with its buffers first touched on the wrong socket. \texttt{exercises/pb\_node.py} reads s04's and s09's captured outputs and does the arithmetic.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item How much faster will \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} make s04's reads at 512~MiB?
+\item Will pinning make s09's benchmark faster on a quiet machine?
+\item What will pinning onto a busy CPU cost?
+\item How long will the loader's reads take a step with local memory?
+\item How much longer with all of its memory remote?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Record the huge-page gain and its interval.
+\item Record the pinned-over-free ratio on the quiet machine.
+\item Record it with CPU~4 busy.
+\item Record the loader's time per step, local and remote.
+\item Record the cost of the wrong socket per step.
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item s04's reads are independent and overlap. How does that change what latency predicts?
+\item The \omterm{def:hw:linux-for-accelerators:numa}{NUMA} latencies are idle latencies. What changes under load?
+\item The laptop's pinning results come from a virtual machine. What would differ on bare metal?
+\item The loader may be bound by bandwidth rather than latency. Which published figure would you then need?
+\item The huge-page gain was measured on one size of read. Would a sequential scan gain as much?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the huge-page result with its interval.
+\item State what pinning did here, in both cases.
+\item State the \omterm{def:hw:linux-for-accelerators:numa}{NUMA} cost per step and per 10,000 steps.
+\item Rank the three settings by what they are worth on a two-socket \omterm{def:hw:gpu-architecture:gpu}{GPU} node.
+\item Write the three lines of the node's setup script that this chapter justifies.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:linux-for-accelerators:1}
+Why do \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} speed up some programs, and which ones?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:linux-for-accelerators:2}
+A training job dies with exit status 137 and nothing in its log. What happened, and where do you look?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:linux-for-accelerators:3}
+What does first touch mean on a two-socket machine, and how can it slow a data loader?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:linux-for-accelerators:4}
+Your data-loading workers are slow and \texttt{top} shows one CPU at 100\,\% and the rest idle. What do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:linux-for-accelerators:5}
+You enabled \omterm{def:hw:linux-for-accelerators:huge-page}{huge pages} and the benchmark did not change. How do you find out why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:hw:linux-for-accelerators:6}
+Write the checklist you would run on a new \omterm{def:hw:gpu-architecture:gpu}{GPU} node before letting a training job onto it, and say why each item is there.
+\end{interviewq}

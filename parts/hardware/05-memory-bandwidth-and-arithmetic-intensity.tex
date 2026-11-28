@@ -1,0 +1,365 @@
+\chapter{Memory Bandwidth and Arithmetic Intensity}\label{ch:hw:memory-bandwidth-and-arithmetic-intensity}
+
+On one core of this laptop, a GELU over 64 million floats takes about 48 milliseconds and a $1\,024 \times 1\,024$ matrix product about 16, although the product does 32 times more arithmetic. Chapter~1 saw the same split inside a training step: the matrix products did 97.6\,\% of the FLOPs in half the time, and the elementwise operations, the softmaxes and the norms took a large share of the rest for almost no arithmetic. The two kinds of \omterm{def:hw:gpu-architecture:kernel}{kernel} wait on different things. The product waits on the arithmetic units; the GELU waits on memory.
+
+This chapter measures the two limits of the laptop's core, its \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}{memory bandwidth} and its peak rate of arithmetic, and joins them in one picture, the roofline, which predicts from two counts, a \omterm{def:hw:gpu-architecture:kernel}{kernel}'s FLOPs and its bytes, which limit it meets and how fast it can run at best. Then it tests the prediction on eleven \omterm{def:hw:gpu-architecture:kernel}{kernels}, and finds where it holds, where it fails and why. The same picture, drawn from published figures, places a decode step and a training step on an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}, and the chapter ends with the number by which large training runs report their efficiency, the \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:mfu}{model FLOP utilisation}. Everything timed is \textbf{measured} on the laptop's CPU, one core, one thread; the \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators}' figures are \textbf{published}; the FLOPs and bytes are \textbf{counted}. The roofline model itself is written once, as \texttt{lab/roofline.py}, and frozen with this chapter.
+
+\section{Two kernels}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:two}
+
+\Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:two} times both \omterm{def:hw:gpu-architecture:kernel}{kernels} and counts their work. The FLOPs follow \texttt{lab.accounting}'s rules from Book~5: two for each multiply-add of a matrix product, one for each element of an activation. The bytes are those each \omterm{def:hw:gpu-architecture:kernel}{kernel} must move at least once: the GELU reads 64 million floats and writes as many, the product reads two matrices and writes a third.
+
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s01_two_kernels.py}{1}{17}{A new file: a GELU over 64 Mi floats and a 1,024 x 1,024 matrix product, timed on one core, with their FLOPs and bytes.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:two}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s01_two_kernels.txt}{Measured on the laptop, one core: the product does 32 times the FLOPs in a third of the time.}
+
+Both \omterm{def:hw:gpu-architecture:kernel}{kernels} write into tensors made once beforehand (the \texttt{out=} forms), so that neither pays for fresh memory on every call; \cref{exo:hw:memory-bandwidth-and-arithmetic-intensity:5} shows what that costs. The product runs at 134.8 billion FLOPs a second and moves 0.8\,GB/s of its compulsory bytes; the GELU runs at 1.4\,GFLOP/s and moves 11.3\,GB/s. One is fast at arithmetic and nearly idle on memory; the other is the reverse. Before we can say which of them is near a limit, we need the limits.
+
+\begin{definition}[Memory traffic]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:traffic}
+The \emph{memory traffic}\index{memory traffic} of a \omterm{def:hw:gpu-architecture:kernel}{kernel} is the number of bytes it moves between the processor and one level of memory, usually the main memory (DRAM or HBM), reads and writes together. The \emph{compulsory} traffic is the least any implementation must move: each input read once and each output written once. The real traffic is larger when data is read more than once or intermediates are written out and read back.
+\end{definition}
+
+\section{Measuring memory bandwidth}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}
+
+\begin{definition}[Memory bandwidth]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}
+The \emph{memory bandwidth}\index{memory bandwidth} of a machine is the rate, in bytes a second, at which data can move between its processors and a level of its memory. A chip's data sheet gives a theoretical figure from the memory's clock and width; a benchmark gives the sustained figure a program reaches, which is lower and depends on how many cores ask at once.
+\end{definition}
+
+The standard benchmark is McCalpin's STREAM: four loops over arrays too large for any cache, each loading and storing whole arrays once. Its rule is that each array must be at least four times the size of all the last-level caches, so that no pass finds the previous one's data still cached. \Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:stream} writes the four loops for one core, on arrays of 256\,MiB, ten times the laptop's L3, compiled as chapter~2's fast saxpy was, with AVX2:
+
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s02_stream.sh}{1}{24}{A new file: STREAM's arrays of 256 MiB of doubles, and a timer that keeps the fastest of ten runs.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:stream}
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s02_stream.sh}{25}{42}{The end of the file: the four loops, STREAM's byte counts, and the build with AVX2.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:stream2}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s02_stream.txt}{Measured on the laptop, one core: about 18 to 24 GB/s, counted as STREAM counts.}
+
+STREAM counts the bytes the program asks for: 16 an element for copy and scale, 24 for add and triad. The core sustains 18 to 24\,GB/s, and we take the triad's 24.0\,GB/s as the laptop's memory roof. That figure belongs to one core: several cores together reach more, until the memory controller saturates, and this chapter keeps to one. The figure is also a measurement, with its noise: on this shared laptop the same triad varied by about ten per cent from run to run, and compiled at \texttt{-O2}, without \omterm{def:hw:cpus-caches-and-simd:vectorisation}{vectorisation}, it lost another ten (\cref{exo:hw:memory-bandwidth-and-arithmetic-intensity:1}). A benchmark of bandwidth must not itself be the bottleneck.
+
+The loops store into arrays they also read from, and a store to a line not in the cache usually brings the line in first, a \emph{write-allocate}: copy then moves 24 bytes an element, not 16. STREAM's documentation says plainly that it counts only the bytes the program requested, so its copy figure is lower than the traffic the memory really carries. Every byte count in this chapter follows the same convention, and says so.
+
+The rule about array sizes is not a formality. \Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:small} runs the same loops on arrays that fit in the core's 2\,MiB L2:
+
+\omcodes{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s03_small_arrays.sh}{1-2,11-11,14-14,16-16,26-27}{In the file of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:stream}, replace the comment, make the arrays 32 Ki doubles, run each loop a thousand times, and report microseconds.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:small}
+
+\begin{failure}{wrong}{A bandwidth measured in a cache}\label{brk:hw:memory-bandwidth-and-arithmetic-intensity:cache}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s03_small_arrays.txt}{Measured on the laptop, one core: arrays of 768 KiB in all give a ``\omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}{memory bandwidth}'' of 100 to 140 GB/s.}
+The same loops, on 768\,KiB of arrays, report 136.6\,GB/s for the triad, 5.7 times the figure of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:stream}. Nothing is wrong in the arithmetic: the program did move those bytes in that time. But after the first pass the arrays sit in L2, and what was measured is the L2's bandwidth, not the memory's. A roofline built on this figure would predict every \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound} \omterm{def:hw:gpu-architecture:kernel}{kernel} on large data five times too fast. The fix is STREAM's rule, arrays at least four times the last-level cache, and a check that the figure does not change when the arrays grow further. The small-array figure is not useless: it is the roof of the L2, and \cref{sec:hw:memory-bandwidth-and-arithmetic-intensity:predict} uses it.
+\end{failure}
+
+\section{Measuring peak compute}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:peak}
+
+\begin{definition}[Peak compute]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:peak}
+The \emph{peak compute}\index{peak compute} of a processor, for one kind of arithmetic, is the largest number of floating-point operations it can complete a second: the units' operations per cycle times the clock. Data sheets give it per number format (FP32, FP16 on \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units}, and so on); a benchmark that keeps every unit busy and touches no memory measures how close the chip comes to it.
+\end{definition}
+
+A core of the laptop has two units that each start one \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-add} on eight floats every cycle: 32 FLOPs a cycle. Each multiply-add takes several cycles to finish, so a loop that feeds every new one with the previous one's result waits each time. \Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:peak} keeps $K$ independent chains going, and touches no memory at all:
+
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s04_peak.sh}{1}{33}{A new file: AVX2 \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-adds} on 1 to 10 independent accumulators of eight floats, the fastest of five runs.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:peak}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s04_peak.txt}{Measured on the laptop, one core: one chain reaches 19.5 GFLOP/s; ten reach 151.1.}
+
+One accumulator reaches 19.5\,GFLOP/s, an eighth of the best: each multiply-add waits for its predecessor, and the units idle. Each added chain adds the same again, until eight or ten keep both units full: 151.1\,GFLOP/s. Divided by 32 FLOPs a cycle, that is a clock of about 4.7\,GHz, the core's boost clock under this load; the one-chain figure, 4 FLOPs a cycle, says that one multiply-add takes four cycles to finish. We take 151.1\,GFLOP/s as the laptop's peak, for float32 on one core. The matrix product of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:two} reached 89\,\% of it.
+
+\section{The memory wall}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:wall}
+
+The two limits are far apart. At 151.1\,GFLOP/s and 24.0\,GB/s, the core can do 6.3 FLOPs in the time it takes to bring one byte from memory, 25 FLOPs for every float.
+
+\begin{definition}[Machine balance]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:balance}
+The \emph{machine balance}\index{machine balance} of a processor and a memory is its \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:peak}{peak compute} divided by its \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}{memory bandwidth}, in FLOPs per byte: the arithmetic a \omterm{def:hw:gpu-architecture:kernel}{kernel} must do on each byte it moves for the two limits to take equal time.
+\end{definition}
+
+\Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:balance} sets the laptop's balance, read from the two measurements, beside the published figures of the two \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} of chapters~3 and~4. The roofline model of \texttt{lab/roofline.py} does the arithmetic; its \texttt{Roof} holds a peak and a bandwidth and nothing else.
+
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/laptop_roof.py}{1}{17}{A new file, laptop\_roof.py: the laptop's roof, read from the outputs of the two measurements.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:laptop}
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s05_balance.py}{1}{13}{A new file: the \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:balance}{machine balance} of the laptop's core and of three published roofs.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:balance}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s05_balance.txt}{The laptop's line is measured; the others are arithmetic on published figures. The balance is the ``ridge''.}
+
+The A100's FP32 lanes need 12.5 FLOPs a byte; its \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores}, 201; \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4, 229. The faster the arithmetic, the more of it each byte must feed, and the \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units} of chapter~4 have made arithmetic far faster than memory.
+
+\begin{definition}[Memory wall]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:wall}
+The \emph{memory wall}\index{memory wall} is the widening gap between how fast processors compute and how fast memory delivers data, which makes the time of more and more programs set by their \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:traffic}{memory traffic} rather than by their arithmetic. The term is Wulf and McKee's, from 1995.
+\end{definition}
+
+\begin{dated}{2026-11}{The gap, in published figures (not measured here)}\label{dat:hw:memory-bandwidth-and-arithmetic-intensity:wall}
+Gholami and colleagues (``AI and Memory Wall'', 2024) report that over the past twenty years the peak FLOP/s of server hardware grew 3.0 times every two years, DRAM bandwidth 1.6 times and interconnect bandwidth 1.4 times. The A100's data sheet gives 19.5 TFLOP/s for FP32, 312 for dense FP16 on its \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores}, and 1\,555\,GB/s of HBM2 on its 40\,GB model; Google's \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4 page gives 275 TFLOP/s for bf16 and 1\,200\,GB/s of HBM2. None of these is reproduced here.
+\end{dated}
+
+\section{Arithmetic intensity, recalled}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:intensity}
+
+Book~5, chapter~12 defined the other side of the comparison: a computation's arithmetic intensity, its FLOPs per byte moved. A \omterm{def:hw:gpu-architecture:kernel}{kernel} whose intensity is below the machine's balance cannot keep the arithmetic busy, whatever its code; one above it can, if its code is good. \Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:intensity} computes the intensity of the operators of one forward pass of BASE, from their shapes alone:
+
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s06_intensity.py}{1}{24}{A new file: the intensity of BASE's operators at float32, by formula, and lab.accounting's figure for the whole forward pass.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:intensity}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s06_intensity.txt}{Counted: the matrix products do 10 to 28 FLOPs a byte in BASE, the elementwise operators under one.}
+
+A square product of size $n$ does $2n^3$ FLOPs on $12n^2$ bytes at float32: $n/6$ FLOPs a byte, 170.7 at $n = 1\,024$, and its intensity grows with its size. The elementwise and row-wise operators do a fixed handful of FLOPs per element, so their intensity is a constant below one: GELU 0.125, softmax 0.375, LayerNorm 0.875, whatever the size. On the laptop, whose balance is 6.3, BASE's matrix products are above it and every other operator far below.
+
+\section{The roofline plot}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:roofline}
+
+Williams, Waterman and Patterson put the two numbers in one picture.
+
+\begin{definition}[Roofline plot]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:roofline}
+A \emph{roofline plot}\index{roofline plot} draws, on log-log axes, the attainable rate of arithmetic against arithmetic intensity: $\min(P, W \cdot I)$ for \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:peak}{peak compute} $P$, bandwidth $W$ and intensity $I$. The roof is a slanted line of slope $W$ up to the \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:balance}{machine balance} $P / W$, its \emph{ridge}, and flat at $P$ beyond. A \omterm{def:hw:gpu-architecture:kernel}{kernel} is placed at its intensity and its measured rate; its distance below the roof is what its code leaves on the table.
+\end{definition}
+
+\begin{definition}[Memory-bound]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}
+A \omterm{def:hw:gpu-architecture:kernel}{kernel} is \emph{memory-bound}\index{memory-bound} on a machine when moving its bytes takes longer than doing its FLOPs at the peak: its intensity is below the \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:balance}{machine balance}. Its time is set by its traffic, and the way to make it faster is to move fewer bytes.
+\end{definition}
+
+\begin{definition}[Compute-bound]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:compute-bound}
+A \omterm{def:hw:gpu-architecture:kernel}{kernel} is \emph{compute-bound}\index{compute-bound} on a machine when its FLOPs at the peak take longer than moving its bytes: its intensity is above the \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:balance}{machine balance}. Its time is set by its arithmetic, and the way to make it faster is to do fewer FLOPs or to reach a larger share of the peak.
+\end{definition}
+
+The two definitions are about the machine as much as the \omterm{def:hw:gpu-architecture:kernel}{kernel}: a matrix product of size 128, at 21.3 FLOPs a byte, is \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:compute-bound}{compute-bound} on the laptop and on an A100's FP32 lanes, and \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound} on its \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores}. \Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:roofline} measures a dozen \omterm{def:hw:gpu-architecture:kernel}{kernels} and places them:
+
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s07_roofline.py}{1}{35}{A new file: a triad, GELU, softmax and LayerNorm on 128 MiB arrays, a triad in L2 and six matrix products, measured on one core and placed under the laptop's roof.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:roofline}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s07_roofline.txt}{Measured on the laptop, one core: the products reach 80 to 97 \% of the roof, the large triad sits on it, the other \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound} \omterm{def:hw:gpu-architecture:kernel}{kernels} well under it, and the cached triad far above.}
+
+\Cref{fig:hw:memory-bandwidth-and-arithmetic-intensity:roofline} draws them. The products crowd under the flat roof, the larger ones nearest it. The triad on 128\,MiB of data sits on the slanted roof, at 106\,\% of it: the roof is a measurement taken at another moment, with its own noise, and a share a few per cent above one is that noise, not a broken model. The triad in L2 is five times above the DRAM roof, under the L2's own roof, which \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:small} measured. And GELU, softmax and LayerNorm sit between half and a fifth of the roof below them: each is \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound} by the roofline's arithmetic, and none reaches its memory limit.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11.5cm,height=7cm,xmode=log,ymode=log,xmin=0.05,xmax=1000,ymin=0.5,ymax=400,
+  xlabel={arithmetic intensity (FLOP per byte)},ylabel={GFLOP/s},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.98,0.03)},anchor=south east,fill=white},legend cell align=left]
+\addplot[ocBlue,very thick] table[x=intensity,y=dram]{figdata/hardware/05-memory-bandwidth-and-arithmetic-intensity/roof.csv};
+\addlegendentry{roof, DRAM}
+\addplot[ocBlue,thick,dashed] table[x=intensity,y=l2]{figdata/hardware/05-memory-bandwidth-and-arithmetic-intensity/roof.csv};
+\addlegendentry{roof, L2}
+\addplot[only marks,mark=*,ocRed,mark size=2pt] table[x=intensity,y=gflops]{figdata/hardware/05-memory-bandwidth-and-arithmetic-intensity/points.csv};
+\addlegendentry{measured kernels}
+\node[font=\scriptsize,anchor=east] at (axis cs:0.16,4.25) {triad};
+\node[font=\scriptsize,anchor=west] at (axis cs:0.18,20.5) {triad, in L2};
+\node[font=\scriptsize,anchor=north] at (axis cs:0.125,1.35) {GELU};
+\node[font=\scriptsize,anchor=north] at (axis cs:0.375,3.6) {softmax};
+\node[font=\scriptsize,anchor=west] at (axis cs:0.92,3.95) {LayerNorm};
+\node[font=\scriptsize,anchor=north] at (axis cs:60,110) {matrix products, 64 to 2\,048};
+\end{axis}
+\end{tikzpicture}
+\omcaption{Plot the laptop's roofline, one core, with eleven measured \omterm{def:hw:gpu-architecture:kernel}{kernels}: the DRAM roof from the triad of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:stream} and the peak of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:peak}, the L2 roof from \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:small}. Measured on the laptop (\texttt{fig\_roofline.py}, from the output of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:roofline}).}\label{fig:hw:memory-bandwidth-and-arithmetic-intensity:roofline}
+\end{omfigure}
+
+Williams, Waterman and Patterson proposed the picture in 2008 for the multicore processors of the time, whose cores, caches and memory systems differed in every way that mattered. Their intensity is counted on the traffic to DRAM after the caches have filtered it, and they called it \emph{operational} intensity to stress that, and because the operations need not be arithmetic. They measured their machines' bandwidth with microbenchmarks of their own, tuned beyond STREAM, and drew ``ceilings'' under the roof for optimisations a \omterm{def:hw:gpu-architecture:kernel}{kernel} lacks, such as \omterm{def:hw:cpus-caches-and-simd:simd}{SIMD} or prefetching. The ridge's position, they observed, says how hard a machine is to use well: the further right, the fewer \omterm{def:hw:gpu-architecture:kernel}{kernels} reach its peak. A roof for each level of memory, as \cref{fig:hw:memory-bandwidth-and-arithmetic-intensity:roofline} draws for L2, is the same idea one level up.
+
+\section{Predicting a kernel's limit}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:predict}
+
+The roof is also a prediction of time: a \omterm{def:hw:gpu-architecture:kernel}{kernel} of $F$ FLOPs and $B$ bytes takes at least $\max(F / P, B / W)$ seconds. \Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:predict} prints that bound beside the measured time:
+
+\omcodes{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s08_predict.py}{1-2,29-34}{In the file of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:roofline}, replace the docstring and the table: the predicted time, the measured one, and their ratio.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:predict}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s08_predict.txt}{Measured on the laptop, one core: the large products and the triad within 10 \%, the cached triad five times faster than predicted, the other \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound} \omterm{def:hw:gpu-architecture:kernel}{kernels} two to five times slower.}
+
+\Cref{fig:hw:memory-bandwidth-and-arithmetic-intensity:predict} draws the comparison. Three groups appear.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=7cm,xmode=log,ymode=log,xmin=0.001,xmax=500,ymin=0.0004,ymax=500,
+  xlabel={predicted time (ms)},ylabel={measured time (ms)},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.97,0.03)},anchor=south east,fill=white},legend cell align=left]
+\addplot[ocInk,thin,domain=0.001:500,samples=2] {x};
+\addlegendentry{measured = predicted}
+\addplot[only marks,mark=*,ocRed,mark size=2pt] table[x=predicted,y=measured]{figdata/hardware/05-memory-bandwidth-and-arithmetic-intensity/predicted.csv};
+\addlegendentry{kernels}
+\node[font=\scriptsize,anchor=north] at (axis cs:0.0164,0.0026) {triad, in L2};
+\node[font=\scriptsize,anchor=east] at (axis cs:10,56.6) {LayerNorm};
+\node[font=\scriptsize,anchor=east] at (axis cs:10,23) {GELU, softmax};
+\node[font=\scriptsize,anchor=west] at (axis cs:20,14) {triad};
+\node[font=\scriptsize,anchor=north west] at (axis cs:0.25,0.2) {products};
+\end{axis}
+\end{tikzpicture}
+\omcaption{Plot each \omterm{def:hw:gpu-architecture:kernel}{kernel}'s measured time against the roofline's prediction $\max(F/P, B/W)$, log-log, with the line where they are equal. Measured on the laptop (\texttt{fig\_roofline.py}, from the output of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:predict}).}\label{fig:hw:memory-bandwidth-and-arithmetic-intensity:predict}
+\end{omfigure}
+
+The large products and the large triad land within about 10\,\% of the line. The prediction is a bound, and these \omterm{def:hw:gpu-architecture:kernel}{kernels} reach it: the products because a tuned library keeps the multiply-add units busy, the triad because it is nothing but loads and stores. The two smallest products miss by 1.5 and 1.9 times; they run for microseconds, and a call's fixed costs, the framework overhead of Book~10 among them, are a large share of that.
+
+The triad in L2 runs five times faster than the bound allows. A bound broken this way is a counting error, not a fast \omterm{def:hw:gpu-architecture:kernel}{kernel}: its bytes never came from DRAM, so the DRAM roof does not apply to it. With the L2's measured 136.6\,GB/s it would be predicted at about 3\,microseconds, as measured.
+
+GELU, softmax and LayerNorm run two to five times slower than predicted. A bound can be loose, and here it is loose for two different reasons, which \cref{exo:hw:memory-bandwidth-and-arithmetic-intensity:4,exo:hw:memory-bandwidth-and-arithmetic-intensity:5} separate. GELU and softmax take the same time per element in L2 as from DRAM: memory is not their limit at all. Their FLOPs were counted by a rule, one per element for GELU, three for softmax, while the real instructions of an error function or an exponential are a dozen or more; they are \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:compute-bound}{compute-bound} on the work they really do, which the rule does not see. LayerNorm does get five times faster in L2, so it is limited by memory, but by more memory than we counted: the \texttt{out=} form of it, the profiler shows, computes into a fresh tensor and copies the result, so its real traffic is twice the compulsory bytes, and every call pays to bring fresh pages into use.
+
+\section{Traffic that was not counted}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:traffic}
+
+The last lesson is the general one. The roofline is as good as the bytes it is given, and the compulsory bytes are a lower bound on traffic, not a count of it. The commonest way to move more is to run a chain of elementwise operations one at a time, as eager PyTorch does. \Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:unfused} runs $y = \mathrm{relu}(0.5x + 1) \cdot x$ in four operations:
+
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s09_unfused.py}{1}{29}{A new file: a chain of four elementwise operations on 128 MiB, timed on one core, against two predictions of its traffic.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:unfused}
+
+\begin{failure}{wrong}{A traffic prediction from compulsory bytes}\label{brk:hw:memory-bandwidth-and-arithmetic-intensity:unfused}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s09_unfused.txt}{Measured on the laptop, one core: 4.7 times the time the compulsory bytes predict, and the prediction from every intermediate within 4 \%.}
+The chain needs only to read $x$ and write $y$: 256\,MiB, 11.2\,ms at the laptop's bandwidth. It takes 52.2\,ms. Each of the four operations reads its inputs from memory and writes its result back, so three intermediates of 128\,MiB are each written and then read again, and the last operation reads $x$ a second time: 1\,152\,MiB in all, which predicts 50.3\,ms, within 4\,\% of the measurement. The \omterm{def:hw:gpu-architecture:kernel}{kernel} is not slow; the prediction counted the wrong bytes. Any operation that writes an intermediate larger than the caches to memory, for the next to read back, pays that traffic. The fix is to stop writing intermediates out: do the four operations on each element, or on each cache-sized chunk, before moving on. Done by hand in chunks of 64\,Ki floats (\cref{exo:hw:memory-bandwidth-and-arithmetic-intensity:6}), the chain runs in about 30\,ms; done by a compiler, it is the fusion of chapters~15 and~16.
+\end{failure}
+
+\section{Rooflines of accelerators}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:accelerators}
+
+The same arithmetic, on published figures, explains the most important fact about running language models: training is \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:compute-bound}{compute-bound} and decoding is not. \Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:accelerators} takes one feed-forward weight matrix of a large model, $4\,096 \times 16\,384$ at two bytes an element, and computes its intensity when it decodes $B$ sequences at once, and when it trains on 4\,096 tokens:
+
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s10_accelerators.py}{1}{18}{A new file: one weight matrix in decode at batches 1, 8 and 64, and in a training step, on the A100's and \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4's published roofs.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:accelerators}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s10_accelerators.txt}{Arithmetic on published figures: a decode step at batch 1 can use 0.5 \% of either chip's peak; a training product can use all of it.}
+
+At batch 1, each 16-bit weight is read once and used for one multiply-add, 2 FLOPs on 2 bytes: one FLOP a byte, 0.5\,\% of an A100's peak at most, whatever the \omterm{def:hw:gpu-architecture:kernel}{kernel}. Batching helps in proportion: 64 sequences reach 31\,\%. The training product reuses each element thousands of times, at 1\,820 FLOPs a byte, nine times past the ridge. \Cref{fig:hw:memory-bandwidth-and-arithmetic-intensity:accelerators} draws both chips' roofs with these points. This is chapter~3's decode argument made general, and the reason why Book~10 batches requests and quantises weights to fewer bytes.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=6.5cm,xmode=log,ymode=log,xmin=0.1,xmax=10000,ymin=0.1,ymax=600,
+  xlabel={arithmetic intensity (FLOP per byte)},ylabel={TFLOP/s},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.98,0.03)},anchor=south east,fill=white},legend cell align=left]
+\addplot[ocBlue,very thick] table[x=intensity,y=a100]{figdata/hardware/05-memory-bandwidth-and-arithmetic-intensity/accelerators.csv};
+\addlegendentry{A100, FP16 tensor}
+\addplot[ocMint!70!black,thick,dashed] table[x=intensity,y=tpu]{figdata/hardware/05-memory-bandwidth-and-arithmetic-intensity/accelerators.csv};
+\addlegendentry{TPU v4, bf16}
+\addplot[only marks,mark=*,ocRed,mark size=2pt] table[x=intensity,y=a100]{figdata/hardware/05-memory-bandwidth-and-arithmetic-intensity/accelerator_points.csv};
+\addlegendentry{on the A100's roof}
+\node[font=\scriptsize,anchor=south east] at (axis cs:1,1.6) {decode, 1};
+\node[font=\scriptsize,anchor=south east] at (axis cs:8,12.4) {decode, 8};
+\node[font=\scriptsize,anchor=south east] at (axis cs:62.8,97.6) {decode, 64};
+\node[font=\scriptsize,anchor=north] at (axis cs:1820,290) {training};
+\end{axis}
+\end{tikzpicture}
+\omcaption{Plot two \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators}' published roofs with one $4\,096 \times 16\,384$ weight matrix placed on the A100's, in decode at three batches and in training. Arithmetic on published figures (\texttt{fig\_roofline.py}); nothing measured.}\label{fig:hw:memory-bandwidth-and-arithmetic-intensity:accelerators}
+\end{omfigure}
+
+The decode points leave out the keys and values that each sequence reads from its cache at every step, which grow with the context and are not shared between sequences; \cref{exo:hw:memory-bandwidth-and-arithmetic-intensity:8} adds them, and they pull decode further down the slope.
+
+\section{How much of the peak a run uses}\label{sec:hw:memory-bandwidth-and-arithmetic-intensity:mfu}
+
+A whole training run is many \omterm{def:hw:gpu-architecture:kernel}{kernels}, communication and pauses, and its efficiency is reported as one number: what share of the hardware's peak its useful arithmetic used.
+
+\begin{definition}[Model FLOP utilisation]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:mfu}
+The \emph{model FLOP utilisation}\index{model FLOP utilisation} (MFU) of a training run is the FLOPs its model needs per second of training, counted from the architecture (a forward and a backward pass of every token, about $6N$ for $N$ parameters), divided by the \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:peak}{peak compute} of all its chips in the number format it uses. Recomputed work and other overhead are not counted, so the figure compares runs on different systems and implementations.
+\end{definition}
+
+\begin{definition}[Hardware FLOP utilisation]\label{def:hw:memory-bandwidth-and-arithmetic-intensity:hfu}
+The \emph{hardware FLOP utilisation}\index{hardware FLOP utilisation} (HFU) of a run is the FLOPs its chips actually execute per second, recomputation included, divided by the same peak. It is at least the \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:mfu}{model FLOP utilisation}, and higher whenever the run trades arithmetic for memory.
+\end{definition}
+
+The difference matters when a run recomputes, as Book~8's activation checkpointing does: it keeps only some activations in the forward pass and recomputes the rest during the backward pass, so the hardware does more FLOPs than the model needs. \Cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:mfu} measures both on chapter~1's SMALL step, against the laptop's measured peak, plainly and with every block recomputed:
+
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s11_mfu.py}{1}{39}{A new file: chapter 1's SMALL training step, and a wrapper that makes a block recompute its forward pass during the backward.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:mfu}
+\omcode{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/steps/s11_mfu.py}{40}{56}{The end of the file: the plain model and a recomputing copy, timed alternately, with their FLOP counts, MFU and HFU.}\label{lst:hw:memory-bandwidth-and-arithmetic-intensity:mfu2}
+
+\begin{failure}{wrong}{Recomputed FLOPs counted as the model's}\label{brk:hw:memory-bandwidth-and-arithmetic-intensity:mfu}
+\omoutput{code/hardware/05-memory-bandwidth-and-arithmetic-intensity/outputs/s11_mfu.txt}{Measured on the laptop, one core: recomputation costs 38 \% more time for 26 \% more FLOPs; its MFU falls to 31 \% while its HFU stays near 39 \%.}
+The plain step uses 42.3\,\% of the core's peak. The recomputing one takes 1.38 times as long, and its MFU falls to 30.6\,\%. Its HFU, which counts the 239 million recomputed FLOPs, is 38.5\,\%: close to the plain step's figure, as if recomputation cost almost nothing. A team that reported HFU under the name MFU would claim a faster run than it has; one that compared its HFU with another team's MFU would compare different things. The same mistake in the denominator is as common: an MFU against a peak the run does not use, for instance a run in FP32 measured against an A100's FP16 tensor-core peak, is sixteen times too low. The fix is in the definitions: MFU counts only the model's FLOPs, from the architecture, against the peak of the format the run computes in, and a report says which it gives.
+\end{failure}
+
+The recomputing step also costs more time than its extra FLOPs: 1.38 against 1.26. The recomputed forward passes are small \omterm{def:hw:gpu-architecture:kernel}{kernels} with their overheads, and the bookkeeping of the checkpoint wrapper is not free. On an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} short of memory, that trade can still pay, because a larger batch fits, as PaLM's authors found.
+
+\begin{dated}{2026-11}{Published utilisations (not measured here)}\label{dat:hw:memory-bandwidth-and-arithmetic-intensity:published}
+PaLM's paper (Chowdhery and colleagues, 2022) proposed MFU because hardware FLOP counts depend on the implementation and on recomputation. It reports that PaLM 540B trained on 6\,144 \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4 chips at 238.3 thousand tokens a second, an MFU of 45.7\,\% without the attention's FLOPs or 46.2\,\% with them, and an HFU of 57.8\,\% counting rematerialisation; it lists GPT-3 at 21.3\,\%, Gopher at 32.5\,\% and Megatron-Turing NLG 530B at 30.2\,\%. The Llama~3 paper (2024) reports a BF16 MFU of 38 to 43\,\% for its 405B model on 8\,192 to 16\,384 \omterm{def:hw:gpu-architecture:gpu}{GPUs}, at 380 to 430 TFLOP/s a \omterm{def:hw:gpu-architecture:gpu}{GPU}. None of these is reproduced here.
+\end{dated}
+
+\section{What the chapter measured}
+
+\textbf{Measured on the laptop's CPU, one core, one thread.} The two \omterm{def:hw:gpu-architecture:kernel}{kernels} of the opening; STREAM's four loops on large and small arrays; the peak of \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-adds}; eleven \omterm{def:hw:gpu-architecture:kernel}{kernels} under the roof and against its prediction; the unfused chain; the training step's MFU and HFU. Times vary by about ten per cent between runs on this shared machine, and the text quotes ratios where it can.
+
+\textbf{Counted.} FLOPs by \texttt{lab.accounting}'s rules and compulsory bytes, from shapes. The rules are conventions: GELU's one FLOP an element is not the instructions an error function takes, which is why GELU misses its prediction.
+
+\textbf{Arithmetic on published figures.} The \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators}' balances and rooflines, the decode and training points, the published utilisations.
+
+\textbf{Not measured here.} Any \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}, and the bandwidth of more than one core.
+
+\begin{omsources}
+\item J. D. McCalpin, STREAM: Sustainable Memory Bandwidth in High Performance Computers, the benchmark's reference page (\texttt{cs.virginia.edu/stream}), read, accessed 2026-11-27.
+\item S. Williams, A. Waterman and D. Patterson, Roofline: An Insightful Visual Performance Model for Floating-Point Programs and Multicore Architectures, technical report UCB/EECS-2008-134, 2008, later in Communications of the ACM, read (report), accessed 2026-11-27.
+\item W. A. Wulf and S. A. McKee, Hitting the Memory Wall: Implications of the Obvious, ACM SIGARCH Computer Architecture News, 1995, cited for the term only, not read.
+\item A. Gholami, Z. Yao, S. Kim, C. Hooper, M. W. Mahoney and K. Keutzer, AI and Memory Wall, arXiv:2403.14123, 2024, abstract read, accessed 2026-11-27.
+\item A. Chowdhery and others, PaLM: Scaling Language Modeling with Pathways, arXiv:2204.02311, 2022, section 4.1 and appendix B read, accessed 2026-11-27.
+\item Llama Team, AI @ Meta, The Llama 3 Herd of Models, arXiv:2407.21783, 2024, section 3.3 and table 4 read, accessed 2026-11-27.
+\item NVIDIA, A100 data sheet and architecture whitepaper; Google Cloud, TPU v4 page: as in chapters~3 and~4.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:memory-bandwidth-and-arithmetic-intensity:1}
+\texttt{exercises/ex1\_scalar\_stream.sh} compiles \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:stream}'s program twice, at \texttt{-O2} and at \texttt{-O3 -mavx2}, and runs the triad three times each. Run it. Which build would you trust as the memory's bandwidth, and why can a loop that only loads and stores be limited by its instructions?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:memory-bandwidth-and-arithmetic-intensity:2}
+\texttt{exercises/ex2\_matmul\_intensity.py} prints the intensity of an $(M \times 1\,024)$ by $(1\,024 \times 1\,024)$ product as $M$ grows, at four bytes an element and at two, and the smallest $M$ at which it is \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:compute-bound}{compute-bound} on three roofs. Run it. Why does the intensity stop growing near $M = 1\,024$, and what is its limit as $M$ grows without bound?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:memory-bandwidth-and-arithmetic-intensity:3}
+\texttt{exercises/ex3\_decode\_batch.py} finds the decode batch at which a $4\,096 \times 16\,384$ weight matrix becomes \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:compute-bound}{compute-bound} on four roofs. Run it. Why is the answer close to the ridge for 16-bit weights and to twice the ridge for 32-bit ones?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:memory-bandwidth-and-arithmetic-intensity:4}
+\texttt{exercises/ex4\_in\_cache.py} times the triad, GELU, softmax and LayerNorm per element on 128\,MiB and on 256\,KiB. Run it. Which \omterm{def:hw:gpu-architecture:kernel}{kernels} are limited by memory, and what does the answer say about the FLOPs \texttt{lab.accounting} counts for GELU and softmax?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:memory-bandwidth-and-arithmetic-intensity:5}
+\texttt{exercises/ex5\_hidden\_copy.py} lists the operators the profiler sees in three calls of LayerNorm's \texttt{out=} form, and times a fill of a fresh 128\,MiB tensor against a fill of an existing one. Run it. How many bytes does one call really move, and what else does it pay for?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:memory-bandwidth-and-arithmetic-intensity:6}
+\texttt{exercises/ex6\_chunked\_chain.py} runs the chain of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:unfused} on whole arrays and one 64\,Ki-float chunk at a time. Run it. Predict the chunked version's time from its traffic and from its number of operator calls, and say why it does not reach the compulsory 11\,ms.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:memory-bandwidth-and-arithmetic-intensity:7}
+\texttt{exercises/ex7\_published\_mfu.py} recomputes the MFU of Megatron-Turing NLG and of PaLM from their published throughputs, by PaLM's rule, and the peak per \omterm{def:hw:gpu-architecture:gpu}{GPU} that Llama~3's own MFU figures imply. Run it. Compare with the published figures, and say what the implied peak tells you about the format Llama~3's MFU is computed against.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:memory-bandwidth-and-arithmetic-intensity:8}
+\texttt{exercises/ex8\_kv\_decode.py} adds each sequence's keys and values to the decode step of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:accelerators}, for contexts of 1\,024 to 32\,768 tokens. Run it. Why does a larger batch stop helping at long contexts, and which two changes to the model or the cache would move decode back up the slope?
+\end{exercise}
+
+\section{Problem: The laptop's roofline}
+
+\begin{problem}[{Weekend problem --- The laptop's roofline}]\label{pb:hw:memory-bandwidth-and-arithmetic-intensity:1}
+How well does the roofline built from two measurements predict the time of real \omterm{def:hw:gpu-architecture:kernel}{kernels} on this laptop, and where does it fail most? \texttt{exercises/pb\_roofline.py} reads the output of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:predict}, separates the \omterm{def:hw:gpu-architecture:kernel}{kernels} whose data comes from DRAM from those that fit in a cache, and reports the largest error among the first.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item From \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:stream,lst:hw:memory-bandwidth-and-arithmetic-intensity:peak}, write the laptop's roof and its ridge.
+\item Count the FLOPs and compulsory bytes of the triad, GELU, softmax and LayerNorm on $2^{25}$ floats, and of a square product of size 2\,048.
+\item Predict each one's time, and say which are \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound}.
+\item Which \omterm{def:hw:gpu-architecture:kernel}{kernels} of \cref{lst:hw:memory-bandwidth-and-arithmetic-intensity:roofline} have \omterm{def:hw:cpus-caches-and-simd:working-set}{working sets} that fit in the 24\,MiB L3?
+\item Before running anything: which \omterm{def:hw:gpu-architecture:kernel}{kernel} do you expect to miss its prediction most, and in which direction?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run \texttt{pb\_roofline.py}. Which DRAM \omterm{def:hw:gpu-architecture:kernel}{kernels} are within 25\,\% of the prediction?
+\item Which \omterm{def:hw:gpu-architecture:kernel}{kernel} has the largest error, and by what factor?
+\item Why is the cached triad's error not counted among them, and in which direction is it?
+\item Run \cref{exo:hw:memory-bandwidth-and-arithmetic-intensity:4}'s script. Which of the three slow \omterm{def:hw:gpu-architecture:kernel}{kernels} are limited by memory?
+\item Run \cref{exo:hw:memory-bandwidth-and-arithmetic-intensity:5}'s script. Recount LayerNorm's bytes and predict its time again.
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The roof assumes perfect overlap of arithmetic and memory. Which \omterm{def:hw:gpu-architecture:kernel}{kernel}'s measurement says how true that is here?
+\item The bandwidth is one core's. How would the roof and the predictions change if four cores ran four copies of each \omterm{def:hw:gpu-architecture:kernel}{kernel} at once?
+\item GELU's FLOPs were one per element. How many would make its prediction right, and is that plausible for an error function?
+\item The small products miss by 1.5 to 1.9 times. Add a fixed cost per call to the model; what cost fits both?
+\item The triad came out a few per cent above the roof. How many repeated measurements would you need to say whether that is noise?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the named result: the largest error of the roofline's prediction among the \omterm{def:hw:gpu-architecture:kernel}{kernels} whose data comes from DRAM, which \omterm{def:hw:gpu-architecture:kernel}{kernel} it is, and its factor.
+\item State the two reasons a \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound} prediction can be too optimistic, with one \omterm{def:hw:gpu-architecture:kernel}{kernel} for each.
+\item State when a measured point may lie above the roof, and what it then means.
+\item Give the rule you would follow before trusting a roofline prediction for a new \omterm{def:hw:gpu-architecture:kernel}{kernel}.
+\item Which single measurement would most improve the laptop's roofline as a predictor?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, inference}]\label{iq:hw:memory-bandwidth-and-arithmetic-intensity:1}
+Draw a roofline for a \omterm{def:hw:gpu-architecture:gpu}{GPU} and place a decode step at batch 1 on it.
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:memory-bandwidth-and-arithmetic-intensity:2}
+What is arithmetic intensity, and what is the intensity of a large square matrix product?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:memory-bandwidth-and-arithmetic-intensity:3}
+A profiler shows a \omterm{def:hw:gpu-architecture:kernel}{kernel} above the memory roof. What happened?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:memory-bandwidth-and-arithmetic-intensity:4}
+What is the difference between MFU and HFU, and which should a training run report?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:memory-bandwidth-and-arithmetic-intensity:5}
+Why is a chain of elementwise operations in eager PyTorch slower than its FLOPs and bytes suggest, and what fixes it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:memory-bandwidth-and-arithmetic-intensity:6}
+A new \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} doubles its peak FLOP/s and keeps its \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:bandwidth}{memory bandwidth}. Which workloads get faster, and what would you change in a model to benefit?
+\end{interviewq}

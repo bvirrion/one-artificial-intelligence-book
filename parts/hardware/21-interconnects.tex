@@ -1,0 +1,384 @@
+\chapter{Interconnects}\label{ch:hw:interconnects}
+
+A training step on many \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} spends part of its time moving bytes between them, and Book~8 counted those bytes for every collective it built. This chapter is about what carries them: the link inside a server, the network between servers, and the software in between. It starts on the laptop, where two processes exchange a message through a loopback TCP socket and through a buffer of \omnolink{shared memory}, and the socket turns out to cost 24 times as much as \omnolink{shared memory} for a small message and about the same for two megabytes. The difference is the operating system's \omnolink{kernel} for small messages and copies for large ones, and \omterm{def:hw:interconnects:rdma}{RDMA} was built to remove both. It then reads the published rates of \omterm{def:hw:interconnects:pcie}{PCI Express}, \omterm{def:hw:interconnects:nvlink}{NVLink}, \omterm{def:hw:interconnects:infiniband}{InfiniBand} and Ethernet, and builds a small network simulator, \texttt{lab.netsim}, in which links are shared fairly and a transfer's time is its latency plus its bytes over the slowest link it crosses. Chapters 22, 24 and 28 build on it.
+
+The results are of three tiers, named where they appear. The loopback times are \emph{measured} on the laptop's CPU, two processes on two cores. The simulator's times are \emph{counted}: exact consequences of the rates given to it, the same on any machine. The rates of real links are \emph{published}, by their standards bodies or their vendor, dated, and reproduced by nothing here: no \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}, no NIC and no network switch was used for this chapter.
+
+\section{A link: latency and bandwidth}\label{sec:hw:interconnects:link}
+
+Book~8's latency-bandwidth model gives a message of $n$ bytes the time $\alpha + n\beta$: a fixed cost $\alpha$, paid whatever the size, and $\beta$ seconds per byte, the inverse of the bandwidth. The first measurement checks it on the simplest link there is, the loopback interface of one machine, which a TCP socket between two local processes crosses without leaving the computer. A ping-pong sends a message of $n$ bytes, waits until the same $n$ bytes come back, and takes half the round trip as the one-way time, so that no clock has to be shared between the two processes.
+
+\omcode{code/hardware/21-interconnects/steps/pingpong.py}{1}{33}{A new file, pingpong.py: the receiving loop, which counts how many calls a message takes, and the process that echoes every message back.}\label{lst:hw:interconnects:pingpong}
+\omcode{code/hardware/21-interconnects/steps/pingpong.py}{34}{56}{The file continued: the TCP ping-pong, on a socket bound to port 0, with Nagle's algorithm turned off on both ends.}\label{lst:hw:interconnects:tcp}
+
+The listener binds port 0, which leaves the choice of a free port to the \omnolink{kernel}; a fixed port could collide with another program's. \texttt{TCP\_NODELAY} turns off Nagle's algorithm, which otherwise holds small segments back until there is ``a sufficient amount to send out'', as the Linux manual puts it, and would measure a timer rather than the link.
+
+\omcode{code/hardware/21-interconnects/steps/s01_pingpong.py}{1}{16}{A new file: messages of 8 bytes to 8 MiB, each sent and echoed back, 200 times for small ones and 30 for large.}\label{lst:hw:interconnects:s01}
+\omoutput{code/hardware/21-interconnects/outputs/s01_pingpong.txt}{Measured on the laptop, two processes on two cores: one-way time and achieved bandwidth over loopback TCP.}
+
+Every message up to 4~KiB takes about 15~microseconds one way, whatever its size: that is $\alpha$, the cost of a send and a receive through the \omnolink{kernel} and of waking the process that waits, paid twice per round trip. From about 32~KiB the bytes start to count; the achieved bandwidth rises to 9.76~GB/s at 2~MiB and falls back to 7.18 at 8~MiB.
+
+\omcode{code/hardware/21-interconnects/steps/s02_fit.py}{1}{27}{A new file: the same measurement, and $\alpha + n\beta$ fitted to it with weights $1/t$, so that each size counts by its relative error.}\label{lst:hw:interconnects:fit}
+\omoutput{code/hardware/21-interconnects/outputs/s02_fit.txt}{Measured on the laptop: the fitted line against each size, and the size at which its two terms are equal.}
+
+The fit gives $\alpha = 14.63$~microseconds and $1/\beta = 10.60$~GB/s, with its two terms equal at 155~kB: below that size a message is mostly latency, above it mostly bandwidth. The line is within 3.5\,\% of the measurement from 8~bytes to 32~KiB and at 2~MiB, but not everywhere. It is a fifth too slow at 256~KiB (39.37~microseconds against 32.13), and 30\,\% too fast at 8~MiB (806 against 1,143), where the buffers no longer fit in the caches. Two numbers summarise a link over a range of sizes; they are a model, and \cref{fig:hw:interconnects:pingpong} shows where it bends.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=10cm,height=6cm,xlabel={message size, bytes},ylabel={one-way time, microseconds},
+  log basis x=2,xtick={8,512,32768,2097152},xticklabels={8,512,32 ki,2 Mi},
+  legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none},
+  tick label style={font=\small},label style={font=\small},ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[only marks,mark=*,mark size=1.6pt,ocRed] table[x=n,y=tcp]{figdata/hardware/21-interconnects/pingpong.csv};
+\addplot[ocRed,thin] table[x=n,y=fittcp]{figdata/hardware/21-interconnects/pingpong.csv};
+\addplot[only marks,mark=square*,mark size=1.5pt,ocBlue] table[x=n,y=shm]{figdata/hardware/21-interconnects/pingpong.csv};
+\addplot[ocBlue,thin] table[x=n,y=fitshm]{figdata/hardware/21-interconnects/pingpong.csv};
+\legend{loopback TCP,$\alpha + n\beta$ fitted,shared memory,$\alpha + n\beta$ fitted}
+\end{loglogaxis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the one-way time of a message against its size over loopback TCP and through \omnolink{shared memory}, each with its fitted $\alpha + n\beta$: flat where $\alpha$ dominates, a slope of one where the bytes do, and the two paths apart by 24 times for small messages and together from 2~MiB. Measured on the laptop, two processes on two cores (\cref{lst:hw:interconnects:fit,lst:hw:interconnects:s04}, \texttt{fig\_pingpong.py}).}\label{fig:hw:interconnects:pingpong}
+\end{omfigure}
+
+A bandwidth is the slope of that line, and a common way to measure one is to forget the intercept.
+
+\begin{failure}{wrong}{A bandwidth measured with small messages}\label{brk:hw:interconnects:small}
+\omcode{code/hardware/21-interconnects/steps/s03_small_messages.py}{1}{9}{A new file: bytes divided by time, for 64-byte messages and for 8 MiB ones.}\label{lst:hw:interconnects:small}
+\omoutput{code/hardware/21-interconnects/outputs/s03_small_messages.txt}{Measured on the laptop: the same link, two bandwidths.}
+64-byte messages give 4.28~MB/s and 8~MiB ones 6,369~MB/s: the same link, 1,487 times apart. A small message's time is almost all $\alpha$, so its bytes divided by its time say how often a message can be sent, not how fast bytes move. A bandwidth is measured with messages well above the size where $\alpha$ and $n\beta$ are equal, 155~kB here, and a latency with the smallest messages; a figure from anything in between, such as a 4~kB benchmark, describes 4~kB messages and nothing else. The 8~MiB figure is itself below s01's 7.18~GB/s: two runs of the same transfer differ by a tenth on this shared machine.
+\end{failure}
+
+\section{Copies and the \omnolink{kernel}}\label{sec:hw:interconnects:copies}
+
+Where does $\alpha$ go? A second transport answers by removing the network altogether. The two processes share one buffer of memory, which Python's \texttt{multiprocessing.shared\_memory} provides ``to be accessed by one or more processes'', and a flag at its start: the sender copies the message in and sets the flag, the receiver, spinning on another core, sees it, copies the message out and copies its reply in.
+
+\omcode{code/hardware/21-interconnects/steps/pingpong.py}{57}{85}{The file continued: the two sides of the \omnolink{shared-memory} ping-pong, two copies a way and a flag that each side spins on.}\label{lst:hw:interconnects:shm}
+\omcode{code/hardware/21-interconnects/steps/pingpong.py}{86}{98}{The end of the file: the shared buffer, the echoing process, and the clean-up.}\label{lst:hw:interconnects:shmrun}
+\omcode{code/hardware/21-interconnects/steps/s04_shared_memory.py}{1}{12}{A new file: s02's sizes and fit, through \omnolink{shared memory}.}\label{lst:hw:interconnects:s04}
+\omoutput{code/hardware/21-interconnects/outputs/s04_shared_memory.txt}{Measured on the laptop, two processes on two cores: one-way time and achieved bandwidth through \omnolink{shared memory}.}
+
+Through \omnolink{shared memory}, small messages take 0.55 to 0.88~microseconds one way, and the fit gives $\alpha = 0.60$~microseconds, 24 times less than TCP's 14.63. Its bandwidth, 11.85~GB/s, is barely above TCP's 10.60, and at 2~MiB the two paths take the same time, 204 and 206~microseconds. The socket's extra cost is almost all fixed: the \omnolink{kernel}'s work per message, not per byte.
+
+\omcode{code/hardware/21-interconnects/steps/s05_copies.py}{1}{18}{A new file: one copy of each size timed on this core, against both paths' one-way times and the number of calls a TCP receive takes.}\label{lst:hw:interconnects:copies}
+\omoutput{code/hardware/21-interconnects/outputs/s05_copies.txt}{Measured on the laptop: two copies against each path's one-way time.}
+
+For small messages, two copies cost 0.64~microseconds, about what \omnolink{shared memory} takes in all and a twentieth of TCP's 14.90. TCP's fixed cost is not its copies: it is two system calls a way, the protocol's work in the \omnolink{kernel}, and waking the process that waits in \texttt{recv}. For large messages the copies are the cost. At 2~MiB two copies on one core take 102~microseconds, and both paths take about twice that, 208 and 203. Their copies move data between the caches of two cores, which a copy on one core does not, and that is the likely reason for the factor of two. At 8~MiB TCP takes 1,152~microseconds against \omnolink{shared memory}'s 848. A receive that took one call up to 256~KiB takes 9 at 2~MiB and 23 at 8~MiB: the \omnolink{kernel} hands the data over in pieces the size of its socket buffer. Small messages pay for the \omnolink{kernel}, large ones for the copies.
+
+Two ideas remove those costs, and they are worth naming apart.
+
+\begin{definition}[Kernel bypass]\label{def:hw:interconnects:bypass}
+\emph{Kernel bypass}\index{kernel bypass} is sending and receiving data without a system call on the data path: the application hands its requests to the network hardware directly, through queues and registers mapped into its own memory, and the operating system's \omnolink{kernel} is involved only to set them up. Linux's documentation of its verbs interface says that fast-path operations ``are typically performed by writing directly to hardware registers mmap()ed into userspace'', while the \omnolink{kernel} handles the slow path, resource management.
+\end{definition}
+
+\begin{definition}[Zero-copy transfer]\label{def:hw:interconnects:zero-copy}
+A \emph{zero-copy transfer}\index{zero-copy transfer} moves data from the sender's buffer to the receiver's without the CPU copying it into or out of an intermediate buffer: a device reads the source memory and writes the destination memory directly. It requires that memory to stay where it is while the device uses it, the \omterm{def:hw:cuda-basics:pinned}{page-locked memory} of chapter~9. Linux's \texttt{MSG\_ZEROCOPY} flag gives an ordinary socket a partial form, for sends only; its documentation warns that it is ``generally only effective at writes over around 10 KB'', because pinning pages has costs of its own.
+\end{definition}
+
+\omnolink{Shared memory} between two processes is already a bypass, since no system call carries the data, but not zero copy: s04 copies each message twice a way. A network between two machines needs both, and hardware that does the copying.
+
+\begin{omfigure}
+\begin{tikzpicture}[box/.style={draw,rounded corners=2pt,minimum height=0.55cm,text width=1.75cm,align=center,font=\scriptsize},
+  cpu/.style={box,fill=ocRed!12},hw/.style={box,fill=ocBlue!10},>=stealth,
+  lab/.style={font=\scriptsize,align=center,text width=2.35cm}]
+\node[font=\small\bfseries] at (2.1,0.8) {TCP, through the kernel};
+\node[box,fill=ocMint!15] (a1) at (0,0) {sender's buffer};
+\node[cpu] (k1) at (0,-1.2) {kernel socket buffer};
+\node[hw] (n1) at (0,-2.4) {NIC};
+\node[hw] (n2) at (4.2,-2.4) {NIC};
+\node[cpu] (k2) at (4.2,-1.2) {kernel socket buffer};
+\node[box,fill=ocMint!15] (a2) at (4.2,0) {receiver's buffer};
+\draw[->,thick,ocRed] (a1) -- node[right,font=\scriptsize] {copy} (k1);
+\draw[->,thick] (k1) -- node[right,font=\scriptsize] {DMA} (n1);
+\draw[->,thick] (n1) -- node[below,font=\scriptsize] {wire} (n2);
+\draw[->,thick] (n2) -- node[left,font=\scriptsize] {DMA} (k2);
+\draw[->,thick,ocRed] (k2) -- node[left,font=\scriptsize] {copy} (a2);
+\node[lab] at (2.1,-0.6) {CPU copies and a system call on each side};
+\begin{scope}[xshift=7.4cm]
+\node[font=\small\bfseries] at (2.1,0.8) {RDMA write};
+\node[box,fill=ocMint!15] (b1) at (0,0) {registered buffer};
+\node[hw] (m1) at (0,-2.4) {NIC};
+\node[hw] (m2) at (4.2,-2.4) {NIC};
+\node[box,fill=ocMint!15] (b2) at (4.2,0) {registered buffer};
+\draw[->,thick] (b1) -- node[right,font=\scriptsize] {DMA} (m1);
+\draw[->,thick] (m1) -- node[below,font=\scriptsize] {wire} (m2);
+\draw[->,thick] (m2) -- node[left,font=\scriptsize] {DMA} (b2);
+\node[lab,text width=1.8cm] at (2.1,-1.25) {a request posted to the NIC's queue; no CPU on the receiving side};
+\end{scope}
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the copies on a TCP path between two machines and on an \omterm{def:hw:interconnects:rdma}{RDMA} write: two CPU copies and two \omnolink{kernel} crossings against none. A schematic; on the laptop's loopback there is no NIC: the \omnolink{kernel} passes the sender's socket buffer to the receiver's, and the two CPU copies remain.}\label{fig:hw:interconnects:copies}
+\end{omfigure}
+
+\section{RDMA}\label{sec:hw:interconnects:rdma}
+
+\begin{definition}[RDMA]\label{def:hw:interconnects:rdma}
+\emph{RDMA}\index{RDMA} (remote direct memory access) is a network transfer in which one machine's network adapter reads or writes another machine's memory directly, with no CPU of the receiving machine involved in moving the data, no copy through the \omnolink{kernel}, and no system call on the data path. It combines \omterm{def:hw:interconnects:bypass}{kernel bypass} with \omterm{def:hw:interconnects:zero-copy}{zero-copy transfer}: the application registers the memory it will use beforehand, which pins it and tells the adapter its physical addresses, then posts requests (write these bytes there, read those) to queues that the adapter serves.
+\end{definition}
+
+The \omterm{def:hw:interconnects:infiniband}{InfiniBand} Trade Association describes it as ``memory manipulation semantics (\omterm{def:hw:interconnects:rdma}{RDMA}) without software intervention in the data movement path''. Linux's verbs documentation states the price: ``memory regions that are potential I/O targets'' must be ``kept resident'', so registration pins pages, costs time, and is done once for buffers that are reused, not per message. With no real adapter on the laptop, s06 models an \omterm{def:hw:interconnects:rdma}{RDMA} write in \texttt{lab.netsim} with published figures: a 400~Gb/s port and an adapter latency of under 0.6~microseconds, the figure a secondary source gives for the generation before.
+
+\omcode{code/hardware/21-interconnects/steps/s06_rdma_model.py}{1}{17}{A new file: an \omterm{def:hw:interconnects:rdma}{RDMA} write between two servers as $\alpha + n\beta$, with published figures, in \texttt{lab.netsim}.}\label{lst:hw:interconnects:rdma}
+\omoutput{code/hardware/21-interconnects/outputs/s06_rdma_model.txt}{Counted on \texttt{lab.netsim}, from published rates: one-way time and achieved bandwidth of an \omterm{def:hw:interconnects:rdma}{RDMA} write.}
+
+The model is a line, as the loopback measurement was, with different constants: $\alpha$ of 0.6~microseconds and 50~GB/s, so that its two terms are equal at 30~kB. Against the loopback socket's 14.63~microseconds and 10.60~GB/s, the modelled $\alpha$ is 24 times smaller and the bandwidth almost five times larger; 8~MiB arrive in 168~microseconds, at 99.6\,\% of the port's rate, and 64~KiB at 34.30~GB/s, two thirds of it. A real \omterm{def:hw:interconnects:rdma}{RDMA} write adds the time to post the request, the switch between the adapters and the PCIe crossings at each end; the model carries only what its two published numbers say, and a latency for a current adapter is not given here, because the vendor page read for this chapter quotes none.
+
+\section{InfiniBand and RoCE}\label{sec:hw:interconnects:infiniband}
+
+\omterm{def:hw:interconnects:rdma}{RDMA} needs a network whose adapters implement it. Two families dominate the clusters that train large models.
+
+\begin{definition}[InfiniBand]\label{def:hw:interconnects:infiniband}
+\emph{InfiniBand}\index{InfiniBand} is a switched network architecture, specified by the InfiniBand Trade Association, built for \omterm{def:hw:interconnects:rdma}{RDMA} from the start: its adapters, switches and cables form a fabric of its own, separate from the Ethernet a data centre uses for everything else, managed by a subnet manager that assigns addresses and routes. Its generations are named by data rate.
+\end{definition}
+
+\begin{definition}[RoCE]\label{def:hw:interconnects:roce}
+\emph{RoCE}\index{RoCE} (\omterm{def:hw:interconnects:rdma}{RDMA} over Converged Ethernet) carries \omterm{def:hw:interconnects:infiniband}{InfiniBand}'s transport over Ethernet, so that \omterm{def:hw:interconnects:rdma}{RDMA} runs on the same kind of network as the rest of a data centre. Its first version is an Ethernet link-layer protocol, limited to one broadcast domain; RoCE v2 puts the transport inside UDP over IPv4 or IPv6, which can be routed, on UDP port 4791. \omterm{def:hw:interconnects:rdma}{RDMA}'s transport assumes a network that rarely drops packets, so RoCE networks are configured for that, with flow control and congestion signals that ordinary Ethernet leaves off.
+\end{definition}
+
+\begin{dated}{2026-11}{\omterm{def:hw:interconnects:infiniband}{InfiniBand} and Ethernet adapter rates, as published (not measured here)}\label{dat:hw:interconnects:ib}
+\omterm{def:hw:interconnects:infiniband}{InfiniBand}'s generations, per 4-lane port, from a secondary source summarising the trade association's roadmap: EDR 100~Gb/s (2014), HDR 200 (2018), NDR 400 (2022), XDR 800 (2024); GDR at 1\,600 is announced. The same source gives adapter latencies of 0.5~microseconds for EDR and under 0.6 for HDR, and none for later generations. NVIDIA's adapter page lists ConnectX-7 at 400~Gb/s, ConnectX-8 at 800~Gb/s and ConnectX-9 at 1.6~Tb/s, with no latency figure. \omterm{def:hw:interconnects:roce}{RoCE} v2 is specified in Annex A17 of the \omterm{def:hw:interconnects:infiniband}{InfiniBand} architecture specification, release 1.2.1 (2014). None of these rates is reproduced here; 400~Gb/s is 50~GB/s in each direction.
+\end{dated}
+
+\section{PCI Express}\label{sec:hw:interconnects:pcie}
+
+Inside a server, the adapter, the \omterm{def:hw:gpu-architecture:gpu}{GPU} and the CPU meet on another link.
+
+\begin{definition}[PCI Express]\label{def:hw:interconnects:pcie}
+\emph{PCI Express}\index{PCI Express} (PCIe) is the point-to-point link that joins a CPU to its devices: \omterm{def:hw:gpu-architecture:gpu}{GPUs}, network adapters, disks. A link has 1 to 16 lanes, each a pair of one-way serial connections, and each generation doubles the rate of a lane. PCIe switches let several devices share the lanes of one connection to the CPU, and devices under one switch can exchange data without passing through the CPU's memory.
+\end{definition}
+
+\begin{dated}{2026-11}{\omterm{def:hw:interconnects:pcie}{PCI Express} rates, as published (not measured here)}\label{dat:hw:interconnects:pcie}
+From a secondary source summarising PCI-SIG's specifications, usable bandwidth of a 16-lane link in each direction: PCIe 3.0, 8~GT/s a lane, 15.75~GB/s (2010); 4.0, 16~GT/s, 31.5~GB/s (2017); 5.0, 32~GT/s, 63.0~GB/s (2019); 6.0, 64~GT/s with PAM-4 signalling and flit encoding, 121~GB/s (specified 2022, first implemented 2025). NVIDIA's Hopper architecture article gives PCIe Gen~5 as ``128 GB/sec total bandwidth (64 GB/sec in each direction)''. PCI-SIG's own pages could not be read for this chapter. This chapter's model server uses 64~GB/s each way.
+\end{dated}
+
+A 400~Gb/s adapter moves 50~GB/s each way and a PCIe 5.0 x16 link 63 to 64: the adapter's own link to its server is barely faster than the network, which is why the next generation of adapters needs the next generation of PCIe.
+
+\section{NVLink and the scale-up domain}\label{sec:hw:interconnects:nvlink}
+
+Between the \omterm{def:hw:gpu-architecture:gpu}{GPUs} of one server, PCIe is not enough, and the vendors built links of their own.
+
+\begin{definition}[NVLink]\label{def:hw:interconnects:nvlink}
+\emph{NVLink}\index{NVLink} is NVIDIA's link between \omterm{def:hw:gpu-architecture:gpu}{GPUs}, and between a \omterm{def:hw:gpu-architecture:gpu}{GPU} and some CPUs: many short, fast point-to-point links from each \omterm{def:hw:gpu-architecture:gpu}{GPU}, either straight to other \omterm{def:hw:gpu-architecture:gpu}{GPUs} or to NVLink switches that connect every \omterm{def:hw:gpu-architecture:gpu}{GPU} of a group to every other. A \omterm{def:hw:gpu-architecture:gpu}{GPU} can read and write another's memory over it with ordinary loads and stores. Each generation has raised the bandwidth per \omterm{def:hw:gpu-architecture:gpu}{GPU}.
+\end{definition}
+
+\begin{definition}[Scale-up domain]\label{def:hw:interconnects:scale-up}
+A \emph{scale-up domain}\index{scale-up domain} is the set of \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} joined by the fast, memory-semantic interconnect, such as \omterm{def:hw:interconnects:nvlink}{NVLink} through its switches: within it, any \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} reaches any other at that interconnect's bandwidth. Beyond it, traffic goes through PCIe and network adapters onto the slower scale-out network, \omterm{def:hw:interconnects:infiniband}{InfiniBand} or Ethernet. Its size, eight \omterm{def:hw:gpu-architecture:gpu}{GPUs} in a classic server and 72 in a rack-scale system, decides which parallel \omnolink{layouts} can keep their heaviest traffic on the fast links.
+\end{definition}
+
+\begin{dated}{2026-11}{\omterm{def:hw:interconnects:nvlink}{NVLink} by generation, as NVIDIA publishes it (not measured here)}\label{dat:hw:interconnects:nvlink}
+NVIDIA's \omterm{def:hw:interconnects:nvlink}{NVLink} page, labelled preliminary: \omterm{def:hw:interconnects:nvlink}{NVLink} bandwidth per \omterm{def:hw:gpu-architecture:gpu}{GPU} 900~GB/s for the fourth generation (Hopper), 1\,800~GB/s for the fifth (Blackwell) and 3\,000~GB/s for the sixth (Vera Rubin), with 18, 18 and 36 links per \omterm{def:hw:gpu-architecture:gpu}{GPU}; \omterm{def:hw:interconnects:nvlink}{NVLink} domains of 8 \omterm{def:hw:gpu-architecture:gpu}{GPUs} for the fourth generation's switch, and of 72 for the rack-scale systems of the fifth and sixth, which ``connect 72 \omterm{def:hw:gpu-architecture:gpu}{GPUs} in an all-to-all topology''. NVIDIA's Hopper architecture article: 18 links, 900~GB/s ``total bandwidth'', each link ``25 GB/sec effective bandwidth in each direction'', 7 times PCIe Gen~5. 900~GB/s is therefore the sum of both directions: 450~GB/s each way, which this chapter's model server uses. None of these figures is reproduced here.
+\end{dated}
+
+\Cref{fig:hw:interconnects:server} draws the server that \texttt{servers.py} builds, with those published rates and no latencies.
+
+\begin{omfigure}
+\begin{tikzpicture}[g/.style={draw,rounded corners=1.5pt,fill=ocMint!18,minimum width=0.8cm,minimum height=0.5cm,font=\scriptsize},
+  sw/.style={draw,rounded corners=1.5pt,fill=ocBlue!10,minimum height=0.5cm,font=\scriptsize},
+  p/.style={draw,rounded corners=1.5pt,fill=gray!12,minimum width=0.8cm,minimum height=0.45cm,font=\scriptsize},>=stealth]
+\foreach \s/\x in {A/0,B/7.4} {
+  \begin{scope}[xshift=\x cm]
+  \draw[rounded corners=4pt,gray!60,dashed] (-0.6,-3.35) rectangle (5.0,1.25);
+  \node[font=\small\bfseries,anchor=west] at (-0.55,1.0) {server \s};
+  \node[sw,minimum width=4.6cm] (nv\s) at (2.2,0.35) {NVLink switch};
+  \foreach \i/\gx in {0/0,1/1.45,2/2.9,7/4.4} {
+    \node[g] (g\i\s) at (\gx,-0.6) {gpu\i};
+    \draw[very thick,ocBlue] (g\i\s) -- (g\i\s |- nv\s.south);
+    \node[p] (p\i\s) at (\gx,-1.6) {PCIe};
+    \draw[thick] (g\i\s) -- (p\i\s);
+    \node[p,fill=ocYellow!25] (n\i\s) at (\gx,-2.6) {NIC};
+    \draw[thick] (p\i\s) -- (n\i\s);
+  }
+  \node[font=\scriptsize] at (3.65,-1.6) {\dots};
+  \end{scope}
+}
+\node[sw,minimum width=3cm] (leaf) at (6.2,-4.3) {leaf switch};
+\foreach \s in {A,B} \foreach \i in {0,1,2,7} \draw[thin,gray!70!black] (n\i\s.south) -- (leaf.north);
+\node[font=\scriptsize,align=left,anchor=west] at (-0.6,-4.3) {NVLink 450~GB/s each way\\PCIe 5.0 x16 64~GB/s\\NIC 400~Gb/s = 50~GB/s};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw two servers of eight \omterm{def:hw:gpu-architecture:gpu}{GPUs}: inside each, every \omterm{def:hw:gpu-architecture:gpu}{GPU} on an \omterm{def:hw:interconnects:nvlink}{NVLink} switch; out of each, every \omterm{def:hw:gpu-architecture:gpu}{GPU} through its PCIe switch to its own NIC, and the NICs to one leaf switch of the scale-out network. Four \omterm{def:hw:gpu-architecture:gpu}{GPUs} of eight are drawn. A schematic of \cref{lst:hw:interconnects:servers}, with the published rates of the dated boxes.}\label{fig:hw:interconnects:server}
+\end{omfigure}
+
+\omcode{code/hardware/21-interconnects/steps/servers.py}{1}{29}{A new file, servers.py: two servers of eight \omterm{def:hw:gpu-architecture:gpu}{GPUs} in \texttt{lab.netsim}, with the published rates.}\label{lst:hw:interconnects:servers}
+
+\begin{failure}{wrong}{A path across servers costed at \omterm{def:hw:interconnects:nvlink}{NVLink} speed}\label{brk:hw:interconnects:paths}
+\omcode{code/hardware/21-interconnects/steps/s11_paths.py}{1}{16}{A new file: 1~GB from one \omterm{def:hw:gpu-architecture:gpu}{GPU} to another in the same server and in the other one, and the second costed as if it stayed on \omterm{def:hw:interconnects:nvlink}{NVLink}.}\label{lst:hw:interconnects:paths}
+\omoutput{code/hardware/21-interconnects/outputs/s11_paths.txt}{Counted on \texttt{lab.netsim}, from published rates: the path each transfer takes and its slowest link.}
+Inside the server the gigabyte takes 2.22~ms on \omterm{def:hw:interconnects:nvlink}{NVLink}; to the other server it takes 20.00, bounded by the NIC's 50~GB/s, behind a PCIe link of 64. A plan that costs every GPU-to-GPU transfer at the \omterm{def:hw:interconnects:nvlink}{NVLink} rate, because the \omterm{def:hw:gpu-architecture:gpu}{GPUs} have \omterm{def:hw:interconnects:nvlink}{NVLink}, is 9 times too fast for every transfer that leaves the server. The bandwidth of a transfer is that of the slowest link on its path, and the path depends on where the two \omterm{def:hw:gpu-architecture:gpu}{GPUs} are. This is why parallel \omnolink{layouts} put the traffic that is heaviest and most frequent, tensor parallelism's, inside the \omterm{def:hw:interconnects:scale-up}{scale-up domain}, and leave the data-parallel gradients to cross the network.
+\end{failure}
+
+\section{A network simulator}\label{sec:hw:interconnects:netsim}
+
+The last two listings already used \texttt{lab.netsim}, the project's network simulator, written with this chapter. A network is \omnolink{hosts}, which send and receive, and switches, which forward; links join them, each with a bandwidth and a latency, in each direction by default. A flow moves a number of bytes from one \omnolink{host} to another along the path with the fewest hops. The simulator works at the level of flows, not packets: while several flows are active, each gets a rate, the rates change only when a flow starts or ends, and the simulation jumps from one such event to the next, which makes it exact for its model and fast.
+
+\omcode{code/hardware/21-interconnects/steps/s07_netsim_basics.py}{1}{15}{A new file: two \omnolink{hosts}, one link, and transfers of 1~byte to 1~GB against $\alpha + n\beta$.}\label{lst:hw:interconnects:basics}
+\omoutput{code/hardware/21-interconnects/outputs/s07_netsim_basics.txt}{Counted on \texttt{lab.netsim}: a lone transfer takes $\alpha + n\beta$ exactly.}
+
+A lone flow takes its source's software overhead, plus the latencies of its links once, plus its bytes over its slowest link: Book~8's model, to the last digit, by construction. The simulator earns its place when flows meet.
+
+\section{Sharing and congestion}\label{sec:hw:interconnects:sharing}
+
+When two flows cross the same link, they share it, and how they share it decides every completion time. Real networks share through congestion control, which slows a sender when the network signals a full queue; the simulator takes the outcome such control aims at.
+
+\begin{definition}[Max-min fair sharing]\label{def:hw:interconnects:max-min}
+\emph{Max-min fair sharing}\index{max-min fair sharing} gives every flow a rate such that no flow's rate can be raised without \omnolink{lowering} that of a flow whose rate is already no larger. Equivalently, every flow crosses at least one saturated link on which no other flow has a larger rate: its bottleneck. It is computed by progressive filling: raise all rates together until a link is full, fix the rates of the flows that cross it, and continue with the others.
+\end{definition}
+
+\omcode{code/lab/netsim.py}{131}{154}{Read lab.netsim's progressive filling: the link with the smallest fair share fixes the rates of its flows, and its capacity is taken from every other link they cross.}\label{lst:hw:interconnects:maxmin}
+\omcode{code/hardware/21-interconnects/steps/s08_sharing.py}{1}{31}{A new file: two flows on one link; three flows over two links of 100 and 200~Gb/s, one of them crossing both.}\label{lst:hw:interconnects:sharing}
+\omoutput{code/hardware/21-interconnects/outputs/s08_sharing.txt}{Counted on \texttt{lab.netsim}: equal halves on one link, and the max-min fair shares on two.}
+
+Two flows on one link get 50~Gb/s each and both end at 0.16~s, when one flow of 2~GB would. The three flows are the textbook example: the 100~Gb/s link is the bottleneck of the two flows from $a$, which get 50 each; the flow from $b$ to $c$ is alone with what they leave of the 200~Gb/s link, and gets 150. When it ends at 0.053~s, the two others cannot speed up, since their bottleneck is still full. Each rate change is an event; between events nothing changes, and the simulation's loop is short.
+
+\omcode{code/lab/netsim.py}{169}{202}{Read lab.netsim's loop: the rates of the active flows, the time to the next start or end, the bytes moved until then, and each flow's finish with its latencies added.}\label{lst:hw:interconnects:loop}
+
+Sharing is easy to forget when the plan is written as a sum.
+
+\begin{failure}{wrong}{Link bandwidths added for flows that share a bottleneck}\label{brk:hw:interconnects:sum}
+\omcode{code/hardware/21-interconnects/steps/s09_wrong_sum.py}{1}{24}{A new file: a server with two 400~Gb/s NICs sends two shards of 10~GB, one through each, to a server with one port.}\label{lst:hw:interconnects:sum}
+\omoutput{code/hardware/21-interconnects/outputs/s09_wrong_sum.txt}{Counted on \texttt{lab.netsim}: the plan is twice too fast.}
+The plan adds the two NICs' bandwidths and expects 0.20~s; the shards both end at the receiver's single 400~Gb/s port and take 0.40. Two NICs double the bandwidth out of the sender and do nothing for the receiver, nor for any link the two paths share. The fix is to follow each flow to its destination and find the links that more than one flow crosses; \cref{exo:hw:interconnects:6} removes the shared link in two ways.
+\end{failure}
+
+The worst case of a shared link is many senders and one receiver.
+
+\begin{definition}[Incast]\label{def:hw:interconnects:incast}
+\emph{Incast}\index{incast} is many senders transmitting to one receiver at the same time, so that the link into the receiver carries the sum of their traffic: each sender gets a fraction of its rate, and the switch in front of that link must queue, or drop, what arrives faster than it can leave. A collective's gather or reduce to one rank, and the replies of many servers to one request, are incasts.
+\end{definition}
+
+\omcode{code/hardware/21-interconnects/steps/s10_incast.py}{1}{31}{A new file: 1 to 16 senders of 64~MB each into one 400~Gb/s link, a 4~kB message sent at the same time, and the queue that line-rate senders would build.}\label{lst:hw:interconnects:incast}
+\omoutput{code/hardware/21-interconnects/outputs/s10_incast.txt}{Counted on \texttt{lab.netsim}, with the queue and its wait computed beside it.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=10cm,height=5.6cm,xmin=0,xmax=17,ymin=0,xlabel={senders},ylabel={ms},
+  legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none},legend columns=2,
+  tick label style={font=\small},label style={font=\small},ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[ocBlue,thick,mark=*,mark size=1.2pt] table[x=senders,y=all_ms]{figdata/hardware/21-interconnects/incast.csv};
+\addplot[ocRed,thick,dashed,mark=square*,mark size=1.2pt] table[x=senders,y=fifo_ms]{figdata/hardware/21-interconnects/incast.csv};
+\legend{every 64 MB shard delivered (netsim),a 4 kB message behind a first-in{,} first-out queue}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the time for $n$ senders of 64~MB each to deliver through one 400~Gb/s link, and the wait a 4~kB message would have behind the queue line-rate senders build. Under the simulator's fair sharing the same message takes at most 1.4~microseconds. Counted on \texttt{lab.netsim} (\cref{lst:hw:interconnects:incast}, \texttt{fig\_incast.py}).}\label{fig:hw:interconnects:incast}
+\end{omfigure}
+
+The completion time grows as $n$ times one shard's, 20.48~ms for 16 senders: the receiver's link is full and every sender gets a sixteenth of it, which is what max-min sharing gives and all any sharing can give. The small message is where models part. Under perfect fair sharing it gets its share at once and takes 1.39~microseconds, against 0.08 alone. A real switch does not share perfectly: if the senders started at their line rate, 960~MB would arrive faster than the link could drain it, and a 4~kB message queued behind it would wait 19.2~ms, longer than the whole transfer takes. No switch buffers a gigabyte, so in practice the queue overflows and packets are dropped, or flow control pauses the senders, and congestion control has to slow them before either happens. The simulator has no queues, which keeps it exact and simple, and makes it blind to the tail latency of Book~8: it is right about how long the bulk takes and wrong about the small message, and chapters 22 and 28 use it for the first and never for the second.
+
+\section{What the chapter measured}
+
+\textbf{Measured.} s01 to s05: one-way times over loopback TCP and \omnolink{shared memory}, and single copies, on the laptop, two processes on two cores of a shared machine, medians of 30 to 200 round trips. They depend on the CPU, its caches, the \omnolink{kernel} and the Python version.
+
+\textbf{Counted.} s06 to s11 and every exercise but the fourth: \texttt{lab.netsim}'s exact consequences of the rates given to it.
+
+\textbf{Published.} \omterm{def:hw:interconnects:infiniband}{InfiniBand}, \omterm{def:hw:interconnects:roce}{RoCE}, \omterm{def:hw:interconnects:pcie}{PCI Express} and \omterm{def:hw:interconnects:nvlink}{NVLink} rates and descriptions, in the dated boxes; Linux's and Python's documentation for the software.
+
+\textbf{Not measured.} Any NIC, switch, PCIe link between devices or \omterm{def:hw:interconnects:nvlink}{NVLink}: the laptop has none of them, and no transfer between \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} is timed or implied.
+
+\begin{omsources}
+\item NVIDIA, NVLink and NVLink Switch page, specifications marked preliminary, read, accessed 2026-11-28.
+\item NVIDIA Developer Blog, NVIDIA Hopper Architecture In-Depth (2022), section on fourth-generation NVLink and PCIe Gen~5, read, accessed 2026-11-28.
+\item NVIDIA, InfiniBand adapters page (ConnectX-7, -8, -9), read, accessed 2026-11-28.
+\item InfiniBand Trade Association, About InfiniBand, read, accessed 2026-11-28; its roadmap rates through Wikipedia, InfiniBand, and its RoCE v2 annex through Wikipedia, RDMA over Converged Ethernet (secondary), read, accessed 2026-11-28.
+\item RoCE Initiative, RoCE introduction, read, accessed 2026-11-28.
+\item PCI Express rates by generation through Wikipedia, PCI Express (secondary; PCI-SIG's site refused the fetch), read, accessed 2026-11-28.
+\item Linux \omnolink{kernel} documentation, Userspace verbs access, and MSG\_ZEROCOPY; Linux manual page tcp(7), read, accessed 2026-11-28.
+\item Python documentation, multiprocessing.shared\_memory and socket, read, accessed 2026-11-28.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:interconnects:1}
+\texttt{exercises/ex1\_ring\_or\_incast.py} puts four \omnolink{hosts} on one switch with 400~Gb/s links and runs three patterns of 1~GB flows: a ring, an \omterm{def:hw:interconnects:incast}{incast} to one \omnolink{host}, and every pair both ways. Before running it, predict each completion time; then run it. Which pattern is the slowest per byte delivered?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:interconnects:2}
+From s02's fitted $\alpha$ and $\beta$, by hand: how long does a 1~kB message take, and a 1~MB one? At what size does the link deliver half its bandwidth? Check your answers against s01's table.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:interconnects:3}
+\texttt{exercises/ex3\_duplex.py} sends 1~GB each way at once over a full-duplex link and over a link modelled as one shared channel. Run it. Which do real PCIe, \omterm{def:hw:interconnects:nvlink}{NVLink} and Ethernet links resemble, and what goes wrong if a model gets this wrong?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:interconnects:4}
+\texttt{exercises/ex4\_chunks.py} sends 8~MiB over loopback TCP in one call, and in calls of 64~KiB, 4~KiB and 512~bytes. Run it. What does each extra call cost, and what does that say about a library that sends a tensor in small pieces?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:interconnects:5}
+\texttt{exercises/ex5\_access.py} sends three flows into one 400~Gb/s link, one of them through a 100~Gb/s access link. Before running it, give each flow's max-min fair rate; then compare with an equal split. Why is the equal split not fair in the max-min sense?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:interconnects:6}
+\texttt{exercises/ex6\_two\_ports.py} reruns s09 with a second receiving server, then with a second port on the one receiver through a second leaf switch. Run it. What did each change remove, and which would you buy?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:interconnects:7}
+\texttt{exercises/ex7\_ring.py} runs a ring all-reduce of 1~GB as $2(p-1)$ phases, over the eight \omterm{def:hw:gpu-architecture:gpu}{GPUs} of one server and over the sixteen of both, and compares it with the ring's cost $2(p-1)/p \cdot N/B$. Run it. Which $B$ is right for sixteen, and what does that say about a ring that crosses a slow link twice?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:interconnects:8}
+\texttt{exercises/ex8\_check\_fairness.py} checks the two properties of the definition of \omterm{def:hw:interconnects:max-min}{max-min fair sharing} on 1,000 random cases, for \texttt{lab.netsim}'s rates and for an equal split. Run it. What does the equal split get wrong, and why is checking properties a better test of the simulator than checking examples?
+\end{exercise}
+
+\section{Problem: The slowest link}
+
+\begin{problem}[{Weekend problem --- The slowest link}]\label{pb:hw:interconnects:1}
+A 10~GB shard must go from one \omterm{def:hw:gpu-architecture:gpu}{GPU} to another in a different server, on the published rates of \texttt{servers.py}. Find its time, the link that bounds it, and what the time becomes when that link is no longer the limit. \texttt{exercises/pb\_slowest\_link.py} runs every part in \texttt{lab.netsim}.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item How long will the shard take across servers?
+\item Which link will bound it?
+\item How much faster will it be inside one server?
+\item If the NIC were ten times faster, how much faster would the shard be?
+\item With all eight \omterm{def:hw:gpu-architecture:gpu}{GPUs} of a server sending a shard at once, will the time change?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Record the path and time across servers.
+\item Record the bounding link and its rate.
+\item Record the time inside one server.
+\item Record the time with the NIC made ten times faster than PCIe, and the new bound.
+\item Record the eight-shard times with one NIC per \omterm{def:hw:gpu-architecture:gpu}{GPU} and with two per server.
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The model has no latencies. When would they matter for this shard?
+\item Every link runs at its published rate. What would a real transfer reach?
+\item The leaf switch is never a limit here. When would it be?
+\item The PCIe link of each \omterm{def:hw:gpu-architecture:gpu}{GPU} is its own. What if two devices shared a PCIe switch's uplink?
+\item The rates are published, not measured. Which one would you check first, and how?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the time and its bound.
+\item State the gain from a faster NIC alone.
+\item State what the \omterm{def:hw:interconnects:scale-up}{scale-up domain} is worth for this shard.
+\item State what sharing NICs costs.
+\item Write the one sentence a cluster designer should take from this.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:interconnects:1}
+What does \omterm{def:hw:interconnects:rdma}{RDMA} remove from a network transfer, compared with TCP?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:interconnects:2}
+What is the difference between scale-up and scale-out, and why does it matter for parallel \omnolink{layouts}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:interconnects:3}
+How would you measure the latency and the bandwidth of a link between two machines?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:interconnects:4}
+A server has eight 400~Gb/s NICs. Can it send at 3.2~Tb/s to another server? What could stop it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:interconnects:5}
+What is \omterm{def:hw:interconnects:incast}{incast}, where does it happen in training, and what can be done about it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:interconnects:6}
+You model collectives with $\alpha + n\beta$ per message. Where will the model be wrong on a real cluster?
+\end{interviewq}

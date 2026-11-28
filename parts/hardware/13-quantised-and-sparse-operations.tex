@@ -1,0 +1,342 @@
+\chapter{Quantised and Sparse Operations}\label{ch:hw:quantised-and-sparse-operations}
+
+An int8 dot product written with AVX2's byte-multiply instruction passes every test on small values and is wrong on large ones, with no error and no warning: the instruction adds its products in pairs into 16-bit sums and clips them. Book 10 chose the formats, int8 and int4 weights with their scales, and the pruning that makes weights zero; this chapter is about the \omterm{def:hw:gpu-architecture:kernel}{kernels} underneath, and what changes in them when the numbers shrink or vanish. Most of it is about where the numbers are added, and how wide that place is.
+
+Everything runs on one core of the laptop of chapters 2 and 12, a Core Ultra 7 155H with AVX2, \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-adds} and AVX-VNNI, and no AVX-512. Times are \textbf{measured}, as the best of five runs; bytes, misses and bits are \textbf{counted}; results of integer \omterm{def:hw:gpu-architecture:kernel}{kernels} are \textbf{exact}; the rates of an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} are \textbf{published}.
+
+\section{What changes when numbers shrink}\label{sec:hw:quantised-and-sparse-operations:shrink}
+
+A matrix-vector product, one token's pass through a weight matrix, reads every weight once and does one multiply-add with it. Chapter 5's roofline says such a product is bound by memory, so the bytes per weight set its time, and the format of the weights is the first thing to count.
+
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s01_bytes.py}{1}{16}{A new file: the bytes of an $8{,}192 \times 8{,}192$ matrix-vector product in four formats, and the roofline's time for each.}\label{lst:hw:quantised-and-sparse-operations:bytes}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s01_bytes.txt}{Counted: every format is bound by memory; int4 should take an eighth of float32's time.}
+
+The prediction is the whole case for quantised inference at batch 1: four times fewer bytes, four times less time. It assumes the \omterm{def:hw:gpu-architecture:kernel}{kernel} can keep up, and that the arithmetic on the smaller numbers is still right.
+
+\section{An int8 matrix-vector kernel}\label{sec:hw:quantised-and-sparse-operations:int8}
+
+\begin{definition}[Accumulator (of a kernel)]\label{def:hw:quantised-and-sparse-operations:accumulator}
+The \emph{accumulator}\index{accumulator (of a kernel)} of a \omterm{def:hw:gpu-architecture:kernel}{kernel} is the variable or register in which it adds up products, such as the running sum of a dot product. Its type can be wider than the operands': products of two $b$-bit integers need $2b$ bits, and a sum of $K$ of them up to $\log_2 K$ more, so int8 \omterm{def:hw:gpu-architecture:kernel}{kernels} add in int32 and low-precision floating-point \omterm{def:hw:gpu-architecture:kernel}{kernels} in float32.
+\end{definition}
+
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s02_int8_dot.cpp}{1}{26}{A new file: an $8{,}192 \times 8{,}192$ product in float32 and in int8, and a helper that keeps the best of five runs.}\label{lst:hw:quantised-and-sparse-operations:int8}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s02_int8_dot.cpp}{27}{45}{The quantisation: one symmetric scale per row of $W$, one for $x$.}\label{lst:hw:quantised-and-sparse-operations:int82}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s02_int8_dot.cpp}{46}{67}{The end of the file: the two scalar products, the int8 one with an int32 \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} and the scales applied once per output.}\label{lst:hw:quantised-and-sparse-operations:int83}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s02_int8_dot.txt}{Measured on the laptop, one thread, the best of five runs: int8 is 2.07 times faster, not 4, with a largest error of 1.3\,\% of the largest output.}
+
+Four times fewer bytes, and only 2.07 times faster. Neither loop is bound by memory: the float32 one streams its 256~MiB in 36.1~ms, 7.4~GB/s, under a third of the triad's 24.0. Both are scalar and add into one \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}, so each element waits for the previous addition, and a floating-point addition takes several cycles where an integer one takes one. The 2.07 is a gain of arithmetic, not of bytes; the bytes start to count only once the loop uses the vector units, which the next sections do. The error is that of the rounding to 255 levels: 4.710 on outputs of up to 351.7.
+
+\begin{failure}{wrong}{An \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} too narrow}\label{brk:hw:quantised-and-sparse-operations:int16}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s03_int16_acc.cpp}{1}{26}{A new file: one dot product of 8,192 int8 pairs, added in int16 and in int32, on small and on full-range values.}\label{lst:hw:quantised-and-sparse-operations:int16}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s03_int16_acc.txt}{Exact: on small values the two sums agree; on full-range values, int16 is wrong after 20 products.}
+
+A product of two int8 values fits in 16 bits, and on values of at most 3 a sum of 8,192 of them does too, so the int16 \omterm{def:hw:gpu-architecture:kernel}{kernel} passes. On values over the full range, the sum leaves the int16 range after 20 products and wraps around, modulo 65,536, without a sign of it; the final 19,183 has nothing to do with the true $-898{,}321$. A test on small values, the kind that is easy to check by hand, would pass this \omterm{def:hw:gpu-architecture:kernel}{kernel}. \Cref{exo:hw:quantised-and-sparse-operations:2} computes how wide the \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} must be for each format and length: int32 holds 131,071 worst-case int8 products, more than any row of a real model.
+\end{failure}
+
+\section{int8 with SIMD}\label{sec:hw:quantised-and-sparse-operations:simd}
+
+The scalar loop does one multiply-add per instruction. AVX2 has no instruction that multiplies bytes and adds into 32 bits; it has \texttt{vpmaddubsw} (\texttt{\_mm256\_maddubs\_epi16}), which multiplies 32 unsigned bytes by 32 signed bytes and adds adjacent products into 16 sums of 16 bits, and \texttt{vpmaddwd}, which adds adjacent pairs of those into 8 sums of 32 bits. Together, 32 multiply-adds in two instructions. The catch is in the first: its 16-bit sums are saturated.
+
+\begin{definition}[Saturating arithmetic]\label{def:hw:quantised-and-sparse-operations:saturating}
+\emph{Saturating arithmetic}\index{saturating arithmetic} clamps a result that leaves the range of its type to the nearest end of the range, instead of wrapping around: in signed 16 bits, $30{,}000 + 10{,}000$ gives 32,767. It suits signals, where a clipped value is close to the true one, and it hides overflow: a saturated sum is wrong by however much was cut off, with no flag set.
+\end{definition}
+
+\begin{failure}{wrong}{A byte product that saturates}\label{brk:hw:quantised-and-sparse-operations:maddubs}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s04_maddubs.cpp}{1}{32}{A new file: the int8 matrix-vector product with \texttt{vpmaddubsw} and \texttt{vpmaddwd}.}\label{lst:hw:quantised-and-sparse-operations:maddubs}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s04_maddubs.cpp}{33}{60}{The end of the file: activations up to 127, then up to 255, against the exact sums.}\label{lst:hw:quantised-and-sparse-operations:maddubs2}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s04_maddubs.txt}{Measured on the laptop, one thread, the best of five runs: 4.0~ms, exact with activations up to 127; with activations up to 255, every row is wrong.}
+
+The \omterm{def:hw:gpu-architecture:kernel}{kernel} streams its 64~MiB in 4.0~ms, 16.8~GB/s: 4.35 times faster than the scalar int8 loop of \cref{lst:hw:quantised-and-sparse-operations:int83}, and now close to the memory. With activations up to 127 it is exact. With full unsigned bytes, all 8,192 rows are wrong, and the \omterm{def:hw:gpu-architecture:kernel}{kernel} is no slower. \texttt{vpmaddubsw} multiplies 32 pairs of bytes and adds adjacent products into 16 signed bits with saturation: $255 \times 127 + 255 \times 127 = 64{,}770$ is clamped to 32,767. Only a few per cent of the pair sums of random data reach that range, as \cref{exo:hw:quantised-and-sparse-operations:3} counts, but a row has 4,096 of them, so every row has a few, each wrong by a different amount and none flagged.
+\end{failure}
+
+The cure is either to keep activations to 7 bits, as several libraries do, or an instruction without the 16-bit step. This core has AVX-VNNI, whose \texttt{vpdpbusd} multiplies unsigned bytes by signed bytes and adds each group of four products straight into a 32-bit lane, with no intermediate to saturate.
+
+\omcodes{code/hardware/13-quantised-and-sparse-operations/steps/s05_vnni.cpp}{1-3,14-15,21-21,31-31}{In the file of \cref{lst:hw:quantised-and-sparse-operations:maddubs}, replace the two instructions by \texttt{vpdpbusd}, delete the constant of ones, compile the function for AVX-VNNI, and add a check that the processor has it.}\label{lst:hw:quantised-and-sparse-operations:vnni}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s05_vnni.txt}{Measured on the laptop, one thread, the best of five runs: 3.6~ms, and exact with activations up to 255.}
+
+Exact on full bytes, and 10\,\% faster, at 3.6~ms: one instruction replaces two, but the \omterm{def:hw:gpu-architecture:kernel}{kernel} was already close to the memory, so little time was left to save. \Cref{exo:hw:quantised-and-sparse-operations:4} handles signed activations on these unsigned-by-signed instructions: shift them by 128 into unsigned bytes, and subtract 128 times the sum of each row's weights, computed once.
+
+\section{Four bits}\label{sec:hw:quantised-and-sparse-operations:four}
+
+\begin{definition}[Low-bit packing]\label{def:hw:quantised-and-sparse-operations:packing}
+\emph{Low-bit packing}\index{low-bit packing} stores values of fewer than 8 bits several to a byte, such as two 4-bit weights per byte, in a layout chosen so that a \omterm{def:hw:gpu-architecture:kernel}{kernel} can unpack a whole vector of them with a few shifts and masks in registers. The layout is part of the format: a \omterm{def:hw:gpu-architecture:kernel}{kernel} that reads the nibbles in another order computes with the wrong weights.
+\end{definition}
+
+No instruction on this processor multiplies 4-bit numbers. An int4 \omterm{def:hw:gpu-architecture:kernel}{kernel} reads its weights two to a byte, which halves the bytes again, and then spends instructions turning each byte into two int8 values before the int8 arithmetic. \Cref{fig:hw:quantised-and-sparse-operations:nibbles} draws the layout this chapter uses: in each block of 32 bytes, byte $j$ holds weight $j$ in its low half and weight $32 + j$ in its high half, so that a mask gives the first 32 weights in order and a shift and a mask give the next 32.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.36cm,y=0.5cm,font=\scriptsize]
+\foreach \j/\b/\lo/\hi in {0/0/w_0/w_{32},1/1/w_1/w_{33},2/2/w_2/w_{34},7/31/w_{31}/w_{63}} {
+  \pgfmathsetmacro{\xx}{\j < 7 ? 3.4*\j : 3.4*4}
+  \draw[thick] (\xx,0) rectangle ++(3,1.2);
+  \fill[ocBlue!25] (\xx+1.5,0) rectangle ++(1.5,1.2);
+  \fill[ocMint!35] (\xx,0) rectangle ++(1.5,1.2);
+  \draw (\xx+1.5,0) -- ++(0,1.2);
+  \node at (\xx+0.75,0.6) {$\hi$};
+  \node at (\xx+2.25,0.6) {$\lo$};
+  \node[anchor=south] at (\xx+1.5,1.2) {byte \b};
+}
+\node at (11.9,0.6) {$\cdots$};
+\node[anchor=west,align=left] at (17.6,0.6) {one block of 32 bytes,\\ 64 weights, each stored as $w + 8$};
+\draw[->,thick] (8.3,-0.2) -- (8.3,-1.3);
+\fill[ocBlue!25] (0,-2.6) rectangle (20.6,-1.6); \node at (10.3,-2.1) {$w_0, w_1, \ldots, w_{31}$: byte AND 15, minus 8};
+\fill[ocMint!35] (0,-3.9) rectangle (20.6,-2.9); \node at (10.3,-3.4) {$w_{32}, \ldots, w_{63}$: byte shifted right by 4, AND 15, minus 8};
+\node[anchor=west,align=left] at (21.2,-2.75) {two vectors of 32 int8 weights,\\ in the order of $x_k$ and $x_{k+32}$};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the int4 layout of \cref{lst:hw:quantised-and-sparse-operations:formats}: two weights in each byte, the first 32 of a block in the low halves and the next 32 in the high halves, and the unpack into two vectors of int8 in registers. A schematic.}\label{fig:hw:quantised-and-sparse-operations:nibbles}
+\end{omfigure}
+
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s06_formats.cpp}{1}{34}{A new file: the product with a batch of $B$ vectors, in float32 with \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-adds}, with the pragma that keeps the four \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulators} in registers.}\label{lst:hw:quantised-and-sparse-operations:formats}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s06_formats.cpp}{35}{58}{The int8 \omterm{def:hw:gpu-architecture:kernel}{kernel}, as in \cref{lst:hw:quantised-and-sparse-operations:maddubs}, for a batch.}\label{lst:hw:quantised-and-sparse-operations:formats1}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s06_formats.cpp}{59}{81}{The int4 \omterm{def:hw:gpu-architecture:kernel}{kernel}, which unpacks 64 weights from 32 bytes into two vectors of int8.}\label{lst:hw:quantised-and-sparse-operations:formats2}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s06_formats.cpp}{82}{113}{The end of the file: the three formats timed at $B = 1$, 4, 16 and 64.}\label{lst:hw:quantised-and-sparse-operations:formats3}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s06_formats.txt}{Measured on the laptop, one thread, the best of five runs: at $B = 1$, int8 is 4.08 times faster than float32 and int4 8.19 times; at $B = 64$, still 5.21 and 6.07 times.}
+
+The \texttt{\#pragma GCC unroll 4} line is the lesson of \cref{ch:hw:matrix-multiply-kernels}: without it, GCC keeps the array \texttt{acc} in memory instead of in registers, as it did there, and the float32 \omterm{def:hw:gpu-architecture:kernel}{kernel} would be slower than it needs to be, which would flatter the integer \omterm{def:hw:gpu-architecture:kernel}{kernels}. With it, at $B = 1$, every format runs at about 80\,\% of the roofline's prediction of \cref{lst:hw:quantised-and-sparse-operations:bytes}, 14.15~ms against 11.19 for float32 and 1.73 against 1.40 for int4, so the speedups are the bytes ratios, 4.08 and 8.19 against 4 and 8.
+
+From $B = 16$, the times grow almost in proportion to the batch (\cref{fig:hw:quantised-and-sparse-operations:formats}): reading $W$ from memory is no longer what limits them. The roofline says that from there the formats should converge on the compute peak and the gain should go. It does not: at $B = 64$, int8 is still 5.21 times faster. float32 does 4.3 billion multiply-adds in 316~ms, 27~GFLOP/s, 18\,\% of the 151.1 of \cref{lst:hw:quantised-and-sparse-operations:bytes}'s roof. These \omterm{def:hw:gpu-architecture:kernel}{kernels} never reach the peak: for each vector of the batch they load a row of $W$ and the vector again, from the caches, two loads for each multiply-add instruction. They are bound by their loads, and an int8 load brings 32 weights where a float32 one brings 8. int4 gains least there: at $B = 64$ it is only 1.16 times faster than int8, because each block of its weights is unpacked again for every vector, in instructions int8 does not need.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.9\textwidth,height=5.8cm,xmode=log,log basis x=2,ymode=log,xtick={1,4,16,64},
+  xticklabels={1,4,16,64},xlabel={batch size $B$},ylabel={ms a product},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.03,0.97)},anchor=north west,fill=white},
+  legend cell align=left]
+\addplot[ocRed,thick,mark=*,mark size=1.3pt] table[x=batch,y=float32]{figdata/hardware/13-quantised-and-sparse-operations/measured_formats.csv};
+\addlegendentry{float32}
+\addplot[ocBlue,thick,mark=square*,mark size=1.3pt] table[x=batch,y=int8]{figdata/hardware/13-quantised-and-sparse-operations/measured_formats.csv};
+\addlegendentry{int8}
+\addplot[ocMint!70!black,thick,mark=triangle*,mark size=1.6pt] table[x=batch,y=int4]{figdata/hardware/13-quantised-and-sparse-operations/measured_formats.csv};
+\addlegendentry{int4}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the time of \cref{lst:hw:quantised-and-sparse-operations:formats}'s product in each format against the batch size, the median of three runs, on log scales. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_formats.py}).}\label{fig:hw:quantised-and-sparse-operations:formats}
+\end{omfigure}
+
+A layout like this one is easy to get subtly wrong, and the wrong version is hard to see.
+
+\begin{failure}{wrong}{Nibbles unpacked in the wrong order}\label{brk:hw:quantised-and-sparse-operations:nibbles}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s07_nibbles.py}{1}{33}{A new file: \cref{lst:hw:quantised-and-sparse-operations:formats}'s layout in numpy, a correct unpack and one with the halves swapped, each tested on two kinds of weights.}\label{lst:hw:quantised-and-sparse-operations:swap}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s07_nibbles.txt}{Exact: the swapped unpack passes when the two halves of each block are equal, and is wrong on random weights.}
+
+The swapped unpack reads weight $32 + j$ where it should read weight $j$. On weights whose two halves are equal, a pattern that a test built from a repeated \omterm{def:hw:triton:tile}{tile} produces, the swap changes nothing. On random weights the product is $-257{,}957$ against $-294{,}677$: the same size, the same sign, plausible as an output, and wrong. Such a bug in a model gives a small loss of accuracy that looks like quantisation error. Test packing with weights in which every position is different, and compare against an unpacked reference exactly, in integers.
+\end{failure}
+
+\section{Scales per block}\label{sec:hw:quantised-and-sparse-operations:scales}
+
+One scale per row is set by the row's largest weight. Trained weights have a few large values; with only 16 levels, the scale they impose rounds most of the others to zero. A scale per small block confines each outlier to its own block.
+
+\begin{definition}[Block-scaled format]\label{def:hw:quantised-and-sparse-operations:blockscaled}
+A \emph{block-scaled format}\index{block-scaled format} stores a tensor in blocks of $k$ consecutive values that share one scale, with each value in a few bits. The scale costs its bits divided by $k$ per value. The OCP microscaling (MX) formats fix $k = 32$ and an 8-bit scale that is a power of two (E8M0), with elements in 8-, 6- or 4-bit floating point or in int8.
+\end{definition}
+
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s08_block_scales.py}{1}{28}{A new file: int4 rows with outliers, with one scale per row and per block of 32, the block scale in 16 bits or as a power of two.}\label{lst:hw:quantised-and-sparse-operations:scales}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s08_block_scales.txt}{Exact: blocks of 32 cut the error by more than three, for half a bit a weight.}
+
+With one scale per row, the outliers set the step at $10/7$, and 52.4\,\% of the weights round to zero: the relative error is 0.393. With a scale per block of 32, only the blocks holding an outlier suffer, and the error falls to 0.114 for 4.5 bits a weight. A power-of-two scale in 8 bits costs a quarter of a bit and rounds each scale up to the next power of two, which wastes part of the range: 0.165. The MX formats make that choice because multiplying by a power of two is a change of exponent, free in hardware; their 4-bit format, MXFP4, stores small floating-point numbers rather than integers. \Cref{exo:hw:quantised-and-sparse-operations:5} varies the block size.
+
+\section{Sparse kernels}\label{sec:hw:quantised-and-sparse-operations:sparse}
+
+Book 10 timed a CSR product against a scalar dense loop and found it nearly twice as fast at half zeros. The comparison depends on the dense \omterm{def:hw:gpu-architecture:kernel}{kernel}: against one that uses the vector units, it turns over.
+
+\begin{failure}{wrong}{A sparse \omterm{def:hw:gpu-architecture:kernel}{kernel} at moderate sparsity}\label{brk:hw:quantised-and-sparse-operations:csr}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s09_csr.cpp}{1}{40}{A new file: a dense matrix-vector product with AVX2 and the compressed sparse row product.}\label{lst:hw:quantised-and-sparse-operations:csr}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s09_csr.cpp}{41}{79}{The end of the file: matrices of 50 to 99\,\% zeros, in random places, timed both ways.}\label{lst:hw:quantised-and-sparse-operations:csr2}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s09_csr.txt}{Measured on the laptop, one thread, the best of five runs: at 50\,\% sparsity CSR is 1.15 times slower than dense; from 75\,\% it is faster.}
+
+At 50\,\% zeros, CSR is 1.15 times slower than the dense \omterm{def:hw:gpu-architecture:kernel}{kernel}, not twice as fast. From 75\,\% it wins, and by close to the ratio of the bytes each \omterm{def:hw:gpu-architecture:kernel}{kernel} streams: 0.62 of dense at 75\,\%, 0.23 at 90\,\%. The dense \omterm{def:hw:gpu-architecture:kernel}{kernel} takes 7.2~ms whatever the sparsity, 18.7~GB/s: it multiplies the zeros too, and is bound by memory. Book 10's scalar dense loop did one multiply-add for every element, zeros included, and CSR skipped half of them; against a dense \omterm{def:hw:gpu-architecture:kernel}{kernel} that waits on memory, only bytes count, and at half zeros CSR does not move fewer. \Cref{fig:hw:quantised-and-sparse-operations:csr} draws both, and \cref{exo:hw:quantised-and-sparse-operations:6} finds where they would be equal.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.9\textwidth,height=5.4cm,ymode=log,xtick={50,75,90,95,99},
+  xlabel={sparsity (\%)},ylabel={ms a product},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.03,0.03)},anchor=south west,fill=white},
+  legend cell align=left]
+\addplot[ocRed,thick,mark=*,mark size=1.3pt] table[x=sparsity,y=dense]{figdata/hardware/13-quantised-and-sparse-operations/measured_csr.csv};
+\addlegendentry{dense, AVX2}
+\addplot[ocBlue,thick,mark=square*,mark size=1.3pt] table[x=sparsity,y=csr]{figdata/hardware/13-quantised-and-sparse-operations/measured_csr.csv};
+\addlegendentry{CSR, scalar}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the time of \cref{lst:hw:quantised-and-sparse-operations:csr}'s two \omterm{def:hw:gpu-architecture:kernel}{kernels} against the sparsity, the median of three runs, on a log scale: the dense \omterm{def:hw:gpu-architecture:kernel}{kernel}'s time does not depend on the zeros, and CSR's crosses it between 50 and 75\,\%. Measured on the laptop's Core Ultra 7 155H, one thread (\texttt{bench\_formats.py}).}\label{fig:hw:quantised-and-sparse-operations:csr}
+\end{omfigure}
+
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s10_csr_why.py}{1}{25}{A new file: the bytes and inner-loop instructions of both \omterm{def:hw:gpu-architecture:kernel}{kernels}, and the loads of $x$ in CSR order on \texttt{lab.cachesim}.}\label{lst:hw:quantised-and-sparse-operations:why}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s10_csr_why.txt}{Counted: at 50\,\% sparsity, CSR moves as many bytes as dense and issues 5.33 times as many instructions.}
+
+CSR stores an index of 4 bytes beside each value of 4: at 50\,\% sparsity it streams exactly as many bytes as the dense matrix, and its time per byte decides. Its inner loop handles one nonzero with a load of the value, a load of the index, a load of $x$ at that index and a scalar multiply-add, where the dense loop handles sixteen elements with four vector loads and two vector multiply-adds: 5.33 times as many instructions at 50\,\%. They cost only 15\,\% of time, because the dense \omterm{def:hw:gpu-architecture:kernel}{kernel} spends most of its own waiting for memory, but at equal bytes they lose. The loads of $x$ at random places cannot be vectorised without gathers, which are slow on this core, and in the simulator $x$ does not even stay in L1: each row's own 32~KiB of values and indices pass through L1 and push it out, so 16,364 lines are missed for 8,684 distinct ones. At 90\,\%, CSR still issues 1.07 times the dense \omterm{def:hw:gpu-architecture:kernel}{kernel}'s instructions and is 4.4 times faster: on a matrix that streams from memory, the bytes decide, and an index for every nonzero is what makes unstructured sparsity cost bytes.
+
+\section{2:4 sparsity}\label{sec:hw:quantised-and-sparse-operations:twofour}
+
+\begin{definition}[2:4 sparsity]\label{def:hw:quantised-and-sparse-operations:twofour}
+\emph{2:4 sparsity}\index{2:4 sparsity} is a structured pattern in which every group of four consecutive weights along a row has at most two nonzeros. A 2:4 matrix is stored as its nonzero values, half the dense count, and for each value a 2-bit position in its group; \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units} built for it, such as the A100's sparse \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores}, select the matching inputs in hardware and do half the multiplications.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.8cm,y=0.5cm,font=\scriptsize]
+\foreach \v [count=\i from 0] in {0.7,0,0,-1.2,0,0.4,2.1,0} {
+  \ifdim \v pt=0pt \def\c{white}\else \def\c{ocBlue!30}\fi
+  \draw[fill=\c] (\i,0) rectangle ++(1,1);
+  \node at (\i+0.5,0.5) {\v};
+}
+\draw[very thick] (0,0) rectangle (4,1); \draw[very thick] (4,0) rectangle (8,1);
+\node[anchor=east] at (-0.2,0.5) {a dense row};
+\foreach \v [count=\i from 0] in {0.7,-1.2,0.4,2.1} {
+  \draw[fill=ocBlue!30] (\i,-2) rectangle ++(1,1); \node at (\i+0.5,-1.5) {\v}; }
+\node[anchor=east] at (-0.2,-1.5) {values};
+\foreach \p [count=\i from 0] in {0,3,1,2} {
+  \draw[fill=ocMint!35] (\i,-3.5) rectangle ++(1,1); \node at (\i+0.5,-3) {\p}; }
+\node[anchor=east] at (-0.2,-3) {2-bit positions};
+\node[anchor=west,align=left] at (9,-1.5) {each group of four keeps two values:\\ 2 values of 4 bytes and 4 bits of positions\\ in place of 16 bytes, 1.88 times fewer};
+\draw[->,gray!70!black] (2,-0.1) -- (1.5,-0.9);
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw a row of eight weights in the 2:4 pattern and how \cref{lst:hw:quantised-and-sparse-operations:twofour} stores it: the nonzero values, and the position of each in its group of four. A schematic.}\label{fig:hw:quantised-and-sparse-operations:twofour}
+\end{omfigure}
+
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s11_two_four.cpp}{1}{31}{A new file: an $8{,}192 \times 8{,}192$ matrix pruned to the 2:4 pattern, and the dense product on it.}\label{lst:hw:quantised-and-sparse-operations:twofour}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s11_two_four.cpp}{32}{55}{The sparse \omterm{def:hw:gpu-architecture:kernel}{kernel}, which reads $x$ at the two stored positions of each group.}\label{lst:hw:quantised-and-sparse-operations:twofour2}
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s11_two_four.cpp}{56}{85}{The end of the file: pruning to the two largest of each four, then both \omterm{def:hw:gpu-architecture:kernel}{kernels} timed.}\label{lst:hw:quantised-and-sparse-operations:twofour3}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s11_two_four.txt}{Measured on the laptop, one thread, the best of five runs: the 2:4 \omterm{def:hw:gpu-architecture:kernel}{kernel} reads 1.88 times fewer bytes and is 1.76 times slower.}
+
+The 2:4 matrix is 136~MiB against 256, and the \omterm{def:hw:gpu-architecture:kernel}{kernel} that reads it is 1.76 times slower than the dense one. The dense \omterm{def:hw:gpu-architecture:kernel}{kernel} streams 20.9~GB/s and is bound by memory; the sparse one moves 6.3~GB/s and is bound by its instructions, about a dozen scalar ones for each group of four: a load of the positions, a shift, two masks, two loads of $x$ at computed places, two loads of values and two scalar multiply-adds. Halving the bytes pays only if handling each value costs no more than the memory saves, and on a CPU without a selection instruction it costs more. The structure is meant for hardware that does the selection itself.
+
+\section{What accelerators do}\label{sec:hw:quantised-and-sparse-operations:accel}
+
+On a \omterm{def:hw:gpu-architecture:gpu}{GPU}, every change of this chapter is built into the \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units}. Each halving of the bits doubles the rate of a \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor core}, and \omterm{def:hw:quantised-and-sparse-operations:twofour}{2:4 sparsity} doubles it again, because the units do the selection and the narrow arithmetic in hardware.
+
+\omcode{code/hardware/13-quantised-and-sparse-operations/steps/s12_accelerators.py}{1}{10}{A new file: the A100's published peak rates by format, dense and with \omterm{def:hw:quantised-and-sparse-operations:twofour}{2:4 sparsity}.}\label{lst:hw:quantised-and-sparse-operations:accel}
+\omoutput{code/hardware/13-quantised-and-sparse-operations/outputs/s12_accelerators.txt}{Published: from 156 to 2,496 tera-operations per second, against 19.5 without the \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores}.}
+
+The \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulators} stay wide: the \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores} add int8 products into int32, and 16-bit products into float32, for the reasons of \cref{sec:hw:quantised-and-sparse-operations:int8}. The published peaks are for large products; a matrix-vector product at batch 1 on a \omterm{def:hw:gpu-architecture:gpu}{GPU} is bound by memory, as it is here, and gains from the smaller bytes, not from the faster units. The peaks are in \cref{dat:hw:quantised-and-sparse-operations:a100}.
+
+\begin{dated}{2026-11}{Published rates and formats (as published)}\label{dat:hw:quantised-and-sparse-operations:a100}
+NVIDIA's A100 architecture whitepaper (2020) lists peak tensor-core rates of 156~TFLOP/s for TF32, 312 for \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} and \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, 624~TOP/s for int8 and 1,248 for int4, each doubled ``using the new Sparsity feature'', against 19.5~TFLOP/s for float32 without the \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores}. It defines \omterm{def:hw:quantised-and-sparse-operations:twofour}{2:4 sparsity} as ``two non-zero values in every four-entry vector'', compressed ``for a 2x reduction in data footprint and bandwidth'', and the sparse \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor core} ``doubles math throughput by skipping the zeros''.
+\end{dated}
+
+\begin{dated}{2026-11}{The OCP microscaling formats (as published)}\label{dat:hw:quantised-and-sparse-operations:mx}
+The OCP Microscaling Formats (MX) Specification, version 1.0 (September 2023), written by engineers of Microsoft, AMD, Arm, Intel, Meta, NVIDIA and Qualcomm, defines MXFP8, MXFP6, MXFP4 (elements in FP4, E2M1) and MXINT8, each with a scaling block of 32 elements and a scale in E8M0, ``an unsigned representation of a conventional biased Float32 exponent''.
+\end{dated}
+
+\section{What the chapter measured}
+
+\textbf{Measured} on the laptop's Core Ultra 7 155H, one thread, the best of five runs: s02, s04 to s06, s09 and s11, and \texttt{bench\_formats.py}'s medians of three runs for the figures.
+
+\textbf{Exact.} The integer sums of s02 to s07, against exact references; the dequantisation errors of s08.
+
+\textbf{Counted.} The bytes and roofline times of s01, the instructions and simulated misses of s10.
+
+\textbf{Published.} The A100's rates and the MX formats (\cref{dat:hw:quantised-and-sparse-operations:a100,dat:hw:quantised-and-sparse-operations:mx}).
+
+\textbf{Not measured.} Any \omterm{def:hw:gpu-architecture:gpu}{GPU}, and any accuracy of a quantised or pruned model, which Book 10 measured.
+
+\begin{omsources}
+\item x86 instruction reference derived from the Intel Software Developer's Manual, \emph{PMADDUBSW} and \emph{VPDPBUSD}, read, accessed 2026-11-27.
+\item Open Compute Project, OCP Microscaling Formats (MX) Specification, version 1.0, 2023, read.
+\item NVIDIA, NVIDIA A100 Tensor Core GPU Architecture, whitepaper, 2020, Table 1 and the section on fine-grained structured sparsity, read.
+\item A. Mishra, J. Albericio Latorre, J. Pool, D. Stosic, D. Stosic, G. Venkatesh, C. Yu and P. Micikevicius, Accelerating Sparse Deep Neural Networks, 2021, arXiv 2104.08378, abstract read.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:quantised-and-sparse-operations:1}
+\texttt{exercises/ex1\_roof\_batch.py} gives the roofline's time for \cref{lst:hw:quantised-and-sparse-operations:formats}'s product in each format at batch sizes 1 to 64, as if every format ran at the float32 peak. Run it. At which batch does each format stop being bound by memory, and why does the gain of int4 over float32 vanish from there on?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:quantised-and-sparse-operations:2}
+\texttt{exercises/ex2\_accumulator\_bits.py} gives the bits a sum of $K$ products of int8 or int4 values can need, and the longest worst-case dot product an int16 and an int32 \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} hold. Run it. Derive the formula, and say whether an int16 \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} is ever safe for int4 weights in a real layer.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:quantised-and-sparse-operations:3}
+\texttt{exercises/ex3\_saturation.py} emulates \texttt{vpmaddubsw} in numpy and gives the share of pair sums that saturate for activations drawn up to 63, 127, 128, 191 and 255. Run it. Why do 127 and 128 never saturate, why do so few pairs saturate even at 255, and what does that say about the values a \omterm{def:hw:gpu-architecture:kernel}{kernel}'s tests should use?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:quantised-and-sparse-operations:4}
+\texttt{exercises/ex4\_signed.py} multiplies signed int8 activations with an unsigned-by-signed instruction by shifting them by 128. Run it. Derive the correction term, say when it is computed, and say why the shifted sums cannot overflow int32 for a row of 4,096.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:quantised-and-sparse-operations:5}
+\texttt{exercises/ex5\_block\_size.py} quantises \cref{lst:hw:quantised-and-sparse-operations:scales}'s rows with blocks of 8 to 8,192 weights, with 16-bit and power-of-two scales. Run it. Which block size would you choose for 4.25 bits a weight, and why does the power-of-two scale cost about the same share of extra error at every block size?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:quantised-and-sparse-operations:6}
+\texttt{exercises/ex6\_crossover.py} reads \cref{lst:hw:quantised-and-sparse-operations:csr}'s captured times, gives CSR's time per nonzero at each sparsity and the sparsity at which the two \omterm{def:hw:gpu-architecture:kernel}{kernels} would be equal. Run it. Why is the time per nonzero not constant, and what would move the crossover?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:quantised-and-sparse-operations:7}
+\texttt{exercises/ex7\_nm\_patterns.py} counts the storage of $N{:}M$ patterns with a position per value and with the minimum number of bits. Run it. Prove the minimum, $\log_2 \binom{M}{N}$ bits a group, and say why hardware uses 2 bits a value anyway.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:quantised-and-sparse-operations:8}
+\texttt{exercises/ex8\_in\_cache.py} runs \cref{lst:hw:quantised-and-sparse-operations:formats} again with 512 rows, so that the weights fit in the caches. Run it. How do the formats rank when the bytes no longer come from memory, and what does the int4 \omterm{def:hw:gpu-architecture:kernel}{kernel} spend its time on?
+\end{exercise}
+
+\section{Problem: The bytes and the bits}
+
+\begin{problem}[{Weekend problem --- The bytes and the bits}]\label{pb:hw:quantised-and-sparse-operations:1}
+How much faster are int8 and int4 matrix-vector products than float32 at batch 1, when the matrix is too large for the caches, against what the bytes predict, and at what batch size does the gain disappear? \texttt{exercises/pb\_bytes\_bits.py} runs \cref{lst:hw:quantised-and-sparse-operations:formats} three times and reports the best time of each format at each batch size, the speedups, and the first batch at which each falls below 1.2.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item From \cref{lst:hw:quantised-and-sparse-operations:bytes}, what speedups do int8 and int4 have at batch 1?
+\item Which is more likely to fall short of its prediction, and why?
+\item At which batch should float32 stop being bound by memory on this core?
+\item What happens to the speedups above that batch?
+\item Does the int4 \omterm{def:hw:gpu-architecture:kernel}{kernel} do more or less work per weight than the int8 one?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run the script and record the speedups at each batch size.
+\item How close does each format come to its bytes ratio at batch 1?
+\item At which batch does each speedup fall below 1.2?
+\item Is int4 ever slower than int8? When?
+\item How did the three runs differ?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The roofline's bandwidth comes from a triad, which reads two arrays and writes one. Is it the right figure for a \omterm{def:hw:gpu-architecture:kernel}{kernel} that only reads?
+\item The int8 \omterm{def:hw:gpu-architecture:kernel}{kernel} keeps activations to 7 bits. What would VNNI change in speed and in range?
+\item The float32 \omterm{def:hw:gpu-architecture:kernel}{kernel} was written with four \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulators}. Would a better \omterm{def:hw:gpu-architecture:kernel}{kernel} change the batch at which the gain disappears?
+\item On a \omterm{def:hw:gpu-architecture:gpu}{GPU} at batch 1, would the speedups be closer to the bytes ratio, or further?
+\item Real inference also dequantises scales and adds biases. Where would those costs show in this table?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the measured speedups at batch 1 against the predicted ones.
+\item State the batch at which int4 stops paying on this core.
+\item Why does quantisation help decoding more than training?
+\item What would make int4 pay at large batches?
+\item Write one sentence on when fewer bits make a \omterm{def:hw:gpu-architecture:kernel}{kernel} faster.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{inference}]\label{iq:hw:quantised-and-sparse-operations:1}
+Why are int8 \omterm{def:hw:gpu-architecture:kernel}{kernels} accumulated in int32? What goes wrong with int16?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{inference, infra}]\label{iq:hw:quantised-and-sparse-operations:2}
+Weight-only int4 quantisation makes decoding faster but large-batch prefill barely faster. Why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:quantised-and-sparse-operations:3}
+How would you write an int4 matrix-vector \omterm{def:hw:gpu-architecture:kernel}{kernel} on a CPU with no 4-bit instructions? What layout would you choose, and how would you test it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, inference}]\label{iq:hw:quantised-and-sparse-operations:4}
+Why do \omterm{def:hw:quantised-and-sparse-operations:blockscaled}{block-scaled formats} use blocks of 32 rather than one scale per row? What does a power-of-two scale cost?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{inference, research}]\label{iq:hw:quantised-and-sparse-operations:5}
+You prune 50\,\% of a model's weights at random and the inference gets slower. Explain, and say what kind of sparsity would help.
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:quantised-and-sparse-operations:6}
+Design the \omterm{def:hw:gpu-architecture:kernel}{kernel} side of a new low-bit format for an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}: what must the hardware provide, and where must it keep wide numbers?
+\end{interviewq}

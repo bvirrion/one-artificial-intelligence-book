@@ -1,0 +1,254 @@
+\section*{Chapter \ref{ch:iv2:distributed-training} --- Distributed Training}
+\markboth{\protect\omTocMark{}{Answers: Distributed Training}}{\protect\omTocMark{}{Answers: Distributed Training}}
+
+\begin{solution}{iq:iv2:distributed-training:1}
+Each rank sends $2 \times 63/64 \times 14\,\text{GB} = 27.6\,\text{GB}$, which takes 0.55\,s at 50\,GB/s. With 1\,024 ranks it sends 28.0\,GB: the count tends to twice the gradient size, whatever the number of ranks.
+
+A ring all-reduce runs in two halves\index{all-reduce: ring bytes}: chunks are summed as they travel round the ring, then the finished sums travel round once more. In each half, a rank sends $P - 1$ chunks of size $S/P$, so $2(P-1)/P \times S$ in all. The 7 billion bf16 gradients make $S = 14$\,GB.
+
+The bandwidth term is flat in $P$, which is why rings scale, but the latency term is not: a ring takes $2(P - 1)$ steps, each paying the link latency, so at large $P$ and small messages latency dominates (question \ref{iq:iv2:distributed-training:8}). The bytes are also per rank and per step, so the time has to be hidden behind the backward pass, which shrinks as ranks are added at a fixed global batch.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:2}
+Each rank sends about $3 \times 63/64 \times 14\,\text{GB} = 41.3\,\text{GB}$ per step, against 27.6\,GB for plain data parallelism: 1.5 times as much. In exchange, each rank holds $1/64$ of the weights, gradients and optimiser state instead of all of them.
+
+An all-gather and a reduce-scatter each send $(P - 1)/P \times S$\index{sharding: communication}. Full sharding does two all-gathers and one reduce-scatter; plain data parallelism does one all-reduce, which is one of each.
+
+For the 7-billion-parameter model with Adam, the model state per rank falls from 112\,GB to 1.75\,GB, which frees memory for larger microbatches or makes the model fit at all. The extra all-gather can be overlapped with compute by prefetching the next layer's weights, so its cost is usually more memory for the prefetch buffer than time. If the model fits with only the optimiser state sharded, that stage sends no more than plain data parallelism, and is the better choice.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:3}
+Each rank holds 480\,GB with plain data parallelism, 125.6\,GB with the optimiser state sharded, 66.6\,GB with gradients sharded too, and 7.5\,GB with everything sharded. On an 80\,GB accelerator, the last two fit before activations, but only full sharding leaves much room for them (72\,GB against 13\,GB).
+
+The state is 2 bytes of bf16 weights, 2 of gradients and 12 of fp32 state per parameter\index{sharding: memory per rank}, 16 in all. Sharding a part divides it by 64: $(4 + 12/64)$, $(2 + 14/64)$ and $16/64$ bytes per parameter.
+
+The optimiser state is three quarters of the total, so sharding it alone saves the most, at no extra traffic (question \ref{iq:iv2:distributed-training:2}). Activations come on top and can be larger than the state at long sequence lengths, so the right stage depends on what remains for them. With tensor or pipeline parallelism, each rank's model share is smaller to start with, and the sharding stages divide that share.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:4}
+The bubble is $(p - 1)/(m + p - 1)$: 17.9\,\% with 32 microbatches, 5.2\,\% with 128, and also 5.2\,\% with 32 microbatches and 4 interleaved chunks per device, where it becomes $(p - 1)/(vm + p - 1)$.
+
+The first stage idles while the pipeline fills, the last while it drains\index{pipeline parallelism: bubble}, $p - 1$ microbatch times each, against $m$ microbatches of work per stage.
+
+More microbatches need a larger global batch or smaller microbatches. The first may hurt convergence beyond the critical batch (question \ref{iq:iv2:distributed-training:17}), and the second lowers the efficiency of each matrix product. Interleaving keeps the batch but multiplies the point-to-point messages between stages by $v$, and makes the schedule harder to debug. Which is cheaper depends on the bandwidth between stages and on how far the batch can grow.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:5}
+The job's mean time between interruptions is $50\,000/16\,384 = 3.05$ hours, so about 7.9 stops a day. A two-hour stretch passes without one with probability $e^{-2/3.05} = 52\,\%$.
+
+Independent exponential failures add their rates\index{failures at scale: job MTBF}, so the job fails at 16\,384 times the rate of one accelerator.
+
+Eight stops a day make restarting a daily routine, so its speed and its automation matter as much as the save interval (question \ref{iq:iv2:distributed-training:18}). Real fleets add failures that are not accelerators: hosts, network links, switches, storage and software. Those raise the rate and arrive in correlated bursts. Plan from the job's measured interruption rate, not from a component's datasheet.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:6}
+The checkpoint is $30 \times 10^9 \times 14 = 420$\,GB. It takes 8.4\,s to write at 50\,GB/s and 84\,s at 5\,GB/s. The bf16 weights can always be left out, since they are a rounding of the fp32 master copy, which saves 60\,GB. A checkpoint kept only for evaluation needs only weights, 60\,GB.
+
+Per parameter, 2 bytes of bf16 weights and 12 bytes of fp32 state\index{checkpoints: size}.
+
+A checkpoint that will be resumed needs the full optimiser state, the data loader's position, the random states and the step counter. Keeping every tenth checkpoint complete and the others as weights only saves storage, but only the complete ones can be resumed, so the interval for resuming is what sets the save cost. Write speed is often limited by the storage system's total bandwidth shared by every job, not by the accelerators.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:7}
+A step contains at least one pause with probability $1 - (1 - 10^{-4})^{4096} = 33.6\,\%$. A third of the steps then take half a second longer, which adds about 0.17\,s to a 1\,s step.
+
+The synchronous step waits for every rank\index{stragglers: rare pauses}, so it is slow if any rank is. The expected number of paused ranks per step is $4096 \times 10^{-4} = 0.41$.
+
+Rare per-rank events turn into frequent per-step events when they are multiplied by thousands of ranks. Find them by logging per-rank step times and looking at the maximum, not the mean. Fix them at the source: disable or schedule garbage collection, pin background daemons away from the training cores, and take logging and metrics off the critical path. Waiting for all ranks is what makes them expensive (question \ref{iq:iv2:distributed-training:24}).
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:8}
+The 560 buckets of 25\,MB each pay $2 \times 63 \times 5\,\mu\text{s} = 0.63$\,ms of latency, 0.35\,s in all, against 0.55\,s of bandwidth time. With 100\,MB buckets, 140 of them add 0.09\,s. Larger buckets cut latency but start later and leave a larger last bucket exposed after the backward pass.
+
+Each ring all-reduce has $2(P - 1)$ steps\index{all-reduce: buckets}, so latency is paid per bucket, while the bandwidth term depends only on the total bytes.
+
+Overlap is the reason for buckets: a bucket is sent as soon as its gradients are ready, while the backward pass continues. The first bucket waits until it is full, and the last one is sent after the backward pass ends, so its whole transfer is exposed: 4\,ms for a 100\,MB bucket here. A good size makes latency small against bandwidth and keeps the tail short. Tune it with a profile of the step, not from the formula alone, since kernels and communication compete for memory bandwidth.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:9}
+A flat ring over 64 accelerators is limited by the slowest link it crosses and takes $2 \times 63/64 \times 14/50 = 0.55$\,s. The hierarchical scheme takes 0.08\,s inside the nodes and 0.06\,s across them, 0.14\,s in all, 3.9 times faster.
+
+Inside a node, a reduce-scatter and an all-gather of 14\,GB over 8 accelerators take $2 \times 7/8 \times 14/300 = 0.082$\,s\index{all-reduce: hierarchical}. Across nodes, each accelerator all-reduces its eighth, 1.75\,GB, with its counterparts on the other 7 nodes: $2 \times 7/8 \times 1.75/50 = 0.061$\,s.
+
+The slow links carry only an eighth of the data, because the fast links reduce it first. The gain depends on the ratio of the bandwidths and on each accelerator having its own path between nodes. With one network card per node instead, the cross-node term grows by the number of accelerators sharing it. Collective libraries choose such schemes from the topology, so the job is to check that they did, with a measured bus bandwidth per collective.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:10}
+Each all-reduce moves an activation tensor of $8\,192 \times 8\,192 \times 2 = 134$\,MB, and each rank sends $2 \times 7/8 \times 134 = 235$\,MB for it. Four per layer and 80 layers make 75\,GB per microbatch. That is 0.25\,s at 300\,GB/s and 1.5\,s at 50\,GB/s, against about 1\,s of compute per rank, so the 8 ranks must share a node's fast links. These figures assume 400\,TFLOP/s per rank, 300\,GB/s inside a node and 50\,GB/s between nodes, as in questions \ref{iq:iv2:distributed-training:9} and \ref{iq:iv2:distributed-training:12}.
+
+The all-reduces follow the attention and the feed-forward block in each direction\index{tensor parallelism: communication}. The model has about $12 h^2 L = 64$ billion parameters, so a microbatch costs $6 \times 64 \times 10^9 \times 8\,192 / 8 = 4.0 \times 10^{14}$ FLOPs per rank, about 1\,s at 400\,TFLOP/s.
+
+The tensor-parallel traffic grows with the activations, not with the parameters, and sits on the critical path, since each layer waits for its all-reduce. Across nodes it would cost more than the compute. Replacing the all-reduces by reduce-scatters and all-gathers over the sequence saves activation memory at the same traffic. Pipeline and data parallelism, which send less often, take the slower links.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:11}
+Each rank sends $8\,192 \times 2 \times 4\,096 \times 2 \times 63/64 = 132$\,MB per dispatch, since all but $1/64$ of the assignments go to other ranks. A step needs four all-to-alls per layer: dispatch and combine in the forward pass, and the same two in reverse in the backward pass.
+
+Each of the 16\,384 token-expert assignments carries one hidden vector of 8\,kB\index{expert parallelism: all-to-all}.
+
+The all-to-all is harder to hide than an all-reduce, because the experts cannot start until their tokens arrive. Its cost also depends on balance: a popular expert receives more tokens, and its rank sets the time (question \ref{iq:iv2:distributed-training:22}). Placing experts so that most traffic stays inside a node, overlapping the dispatch of one microbatch with the compute of another, and routing to fewer experts per token all cut the cost.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:12}
+Yes, by a factor of about 16. A block of attention takes $4 \times 16\,384^2 \times 8\,192 = 8.8 \times 10^{12}$ FLOPs, 22\,ms, while passing on a block of keys and values takes 67\,MB, 1.3\,ms. The ratio grows with the block size, and the transfer stops being hidden below about 1\,000 tokens per rank.
+
+Compute grows as the square of the block, transfer linearly\index{ring attention: overlap}: the ratio is $s_b \times 8\,192 \times 50 \times 10^9 / (400 \times 10^{12} \times 1\,024) = s_b/1\,000$.
+
+The causal mask halves the compute on average and makes it uneven between ranks, since the first rank's queries see few keys. Balancing it, for instance by giving each rank one early and one late block, matters more than the transfer. Grouped-query attention helps here: keys and values eight times narrower than the queries make the transfer small.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:13}
+The expected maximum of 4\,096 standard normals is about 3.6, so a step takes about $1 + 3.6 \times 0.03 = 1.11$\,s. The cluster waits for $1 - 1/1.11 = 9.8\,\%$ of the time.
+
+The maximum of $n$ standard normals grows like $\sqrt{2 \ln n}$\index{stragglers: expected maximum}; at 4\,096 a seeded draw of 2\,000 steps gives 3.63.
+
+Even small, unbiased jitter costs about 10\,\% at this scale. It falls if the per-rank time is less variable: fixed sequence lengths, no shared resources on the host, clocks and power states held steady. Packing sequences to equal lengths is often the biggest lever, since data-dependent work is a common source of jitter. The cost grows slowly with ranks, but it grows with the spread linearly.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:14}
+Each replica gets 64 microbatches with 16 replicas and 32 with 32. The 8-stage pipeline idles $7/71 = 9.9\,\%$ of the time and the 4-stage one $3/35 = 8.6\,\%$. The shallower pipeline puts twice as many layers on each accelerator, so twice the weights and optimiser state, and each rank all-reduces twice as many gradients across replicas.
+
+The global batch is shared among replicas, so more replicas leave fewer microbatches each\index{parallel layouts: pipeline depth}.
+
+With full or optimiser sharding across the 32 replicas, the extra state costs little memory, and the data-parallel traffic can be overlapped. But the activations kept per stage also grow, since a stage has more layers. If memory allows, depth 4 is a little faster. If not, depth 8 with interleaving reaches a lower bubble than either.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:15}
+With all forward passes first, the first stage holds all 32 microbatches' activations at its peak, 64\,GB. Under one-forward-one-backward it holds at most 8, the pipeline depth, so 16\,GB.
+
+Under one-forward-one-backward, a stage starts backward passes once the first microbatch returns\index{pipeline parallelism: activation memory}, and stage $i$ keeps $p - i$ microbatches in flight. The first stage sends its first microbatch earliest and gets it back last, so it holds the most.
+
+The schedule leaves the bubble unchanged and bounds the memory by the depth instead of the number of microbatches, which is what lets $m$ grow. The imbalance means the first stage needs the most memory, which can be offset by giving it fewer layers or by recomputing its activations.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:16}
+Each accelerator copies $420/1\,024 = 0.41$\,GB to host memory, which takes 16\,ms; that is the stop. The background write of 420\,GB at 5\,GB/s takes 84\,s, so it finishes well before the next save in 30 minutes, which it must, or saves pile up.
+
+The copy is per accelerator and in parallel\index{checkpoints: asynchronous}; the write shares the storage system's total bandwidth.
+
+New failures: a machine can die after the copy and before its shard is written, leaving an incomplete checkpoint, so the checkpoint must be declared valid only when every shard and a manifest are written, and the previous one kept until then. Host memory must hold the copy without crowding the data loader. The write competes with the data loader for network and storage bandwidth. And a failure of the storage system can now go unnoticed for a whole interval unless the write is checked.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:17}
+At 0.5 million tokens, the run needs 5 times the minimum steps and 1.25 times the minimum tokens; at 2 million, twice each; at 8 million, 1.25 times the steps and 5 times the tokens. With plenty of accelerators, larger batches finish in fewer steps. With plenty of time and little hardware, a smaller batch uses the fewest tokens and so the least compute.
+
+The two factors follow from the stated law\index{critical batch size: steps and tokens}, at $B/B_{\text{noise}}$ of 0.25, 1 and 4.
+
+At the noise scale, both are twice their minima, which is the usual compromise. The noise scale is not fixed: it grows during training as the loss falls, so batch-size schedules that grow the batch can stay near it. It is measured from the variance of gradients across microbatches, and the law is an approximation to check on short runs before a long one is committed.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:18}
+The faster save wins: it brings the overhead from 20.6\,\% to 12.1\,\%, while the shorter restart brings it to 15.1\,\%. Both together give 6.6\,\%. At the square-root interval of 22.6 minutes, the base overhead is 6.2\,\% in saves, 6.2\,\% in lost work and 8.2\,\% in restarts.
+
+At the square-root interval, the save and lost-work terms are equal\index{checkpoints: overhead budget}, and their sum is $\sqrt{2C/M}$. It shrinks like $\sqrt{C}$: a tenth of the save gives $\sqrt{0.1} = 0.32$ of the 12.4\,\%, 3.9\,\%. The restart term $R/M$ does not depend on the interval and falls in proportion, from 8.2\,\% to 2.7\,\%.
+
+The save term wins here because it is larger and because the interval also shortens, so less work is lost per failure. A ten-times-faster save usually means an asynchronous one (question \ref{iq:iv2:distributed-training:16}). Restarts shorten with warm spares, a scheduler that replaces a machine without re-queuing the job, faster loading of the checkpoint and quicker initialisation of the collectives. After the save is fast, the restart is two thirds of what remains, and it becomes the target.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:19}
+The model FLOPs utilisation is $6 \times 3 \times 10^{10} \times 4.19 \times 10^6 / (2.0 \times 1\,024 \times 10^{15}) = 36.9\,\%$. Full recomputation runs the forward pass twice, 8 FLOPs per parameter per token instead of 6, so the hardware does $8/6 \times 36.9 = 49.2\,\%$ of its peak.
+
+Model FLOPs count only what the model needs\index{model FLOPs utilisation}: forward 2, backward 4 per parameter per token. Recomputation adds another forward, 2.
+
+Report the model figure: it is what compares across implementations, since recomputation is a cost of the implementation, not of the model. The hardware figure says how well the kernels themselves run. The gap between them is the price of recomputation, and selective recomputation of only the cheap-to-redo parts, such as the attention softmax, recovers most of it.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:20}
+In the seeded simulation, the overhead is 22.8\,\%, the exact formula gives 22.8\,\% and the first-order formula 20.6\,\%. Of the 228 lost hours over 1\,000 hours of work, 62 are saves, 74 lost work and 93 restarts, over 371 stops. With an 8.4\,s save at its own square-root interval of 7.2 minutes, the overhead falls to 12.7\,\%.
+
+The simulation is \texttt{lab.clustersim.simulate}, with Young's interval\index{checkpoints: simulated overhead}; the exact value is its \texttt{exact\_overhead}. The first-order formula misses the failures that hit saves and the work being redone (several failures per interval), which matter at an interval of a tenth of the mean; both the exact value and the simulation treat restarts as immune to failures.
+
+With a short save, restarts are 86 of the 127 lost hours: the formula's restart term, 8.2\,\%, now dominates. The faster save halves the overhead at the same restart. Simulations are needed once saves, restarts and failures interact, and they must use the same failure draws for each policy compared, as \texttt{clustersim} does.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:21}
+When every failure destroys local storage, the second level hurts: the overhead is 24.5\,\% with a remote save every fourth time and 26.7\,\% every eighth, against 22.8\,\% for remote saves only. When 30\,\% do, it helps: 20.5\,\% and 18.6\,\%. The second level pays when most failures leave the local copy readable.
+
+The local interval is $\sqrt{2 \times 4/3600 \times 3.05}$ hours, 4.9 minutes\index{checkpoints: two levels}. After a failure that destroys local storage, the job falls back to the last remote save, which is older the rarer remote saves are.
+
+Measure how failures end: a process crash, a host reboot with intact disks, or a lost machine. Local copies can also be replicated to a neighbour's memory, which survives the loss of one machine, so that only correlated failures fall back to the remote save. Simulate with the measured mix before choosing.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:22}
+With a uniform router, 1.7\,\% of assignments are dropped at a factor of 1.0, and none at 1.25 or 2.0. With the skewed router, 18.6\,\%, 10.9\,\% and 0.9\,\% are. The capacity factor must cover the router's imbalance, not only chance.
+
+Each expert receives a multinomial share of the 32\,768 assignments\index{mixture of experts: capacity}; its capacity is the factor times 512. Uniformly, the spread is about 22 assignments, a few per cent of the capacity.
+
+Dropped tokens skip the layer, which degrades training silently. Fix the imbalance first with a load-balancing loss or a bias on the router's logits adjusted per expert. Then raise the factor, which costs compute and memory on every expert for the padding, or use a dispatch with no capacity limit at the cost of uneven ranks. Log the drop rate per layer through training, since imbalance changes as the router learns.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:23}
+In fp32, the three sums differ by $7 \times 10^{-7}$ of the total and are about $10^{-6}$ of it off the exact sum. In bf16 they differ by 4.8\,\% and are up to 5.8\,\% off. Summed per rank in bf16, 8 ranks give an error of 0.3\,\% and 64 ranks 0.05\,\%. Changing the world size changes the bits even in fp32 (by $7 \times 10^{-8}$ of the sum here), so a run is reproducible only at a fixed layout and order.
+
+Floating-point addition is not associative\index{reproducibility: reduction order}. A bf16 accumulator keeps 8 bits of mantissa, so once the sum is large, small additions are rounded away.
+
+Accumulate gradients and reductions in fp32 at least. Bitwise reproducibility needs a fixed reduction order, fixed world size and deterministic kernels, which is affordable for debugging runs and expensive at scale. For production runs, compare to a tolerance, and check that the difference between two runs started from the same state is no larger than between two seeds.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:24}
+In the seeded simulation, the mean step is 1.109\,s with jitter only and 1.239\,s with the pauses added. Proceeding without the 41 slowest ranks, 1\,\%, brings it to 1.070\,s in both cases, so it recovers all of the pauses and about a third of the jitter's cost (0.109\,s to 0.070\,s). It costs 1\,\% of each step's gradient, a smaller effective batch, and can bias training if the slow ranks are slow for a reason tied to their data.
+
+With 0.41 paused ranks per step on average, a step whose slowest 41 ranks are skipped almost never waits for a pause\index{stragglers: backup workers}.
+
+It is allowed only in data parallelism, where each rank's gradient is a separate sample. Tensor and pipeline ranks each hold part of the model, so none can be skipped. Check for bias: long sequences take longer, so a dropped rank's batch may not be a random one. Rotating which data a rank sees, or reweighting, helps. Measure whether the loss curve per token matches the run that waits.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:25}
+The step is $(32 + 7) \times 13 = 507$ layer-times against $39 \times 83/8 = 405$ for a perfect balance, 25\,\% slower. Moving three layers off the last stage, to stages of 11, 11, 11 and 10, 10, 10, 10 layers plus 7 layers and the head, brings the slowest stage to 11 and the step to 429, 6\,\% above the ideal.
+
+A pipeline runs at the pace of its slowest stage\index{pipeline parallelism: balance}, so every stage waits for it at every microbatch.
+
+The embedding, the head and the loss are the usual imbalances, and their cost depends on the vocabulary. Measure each stage's time in a profile and not from the layer count, since attention costs vary with sequence length. Layers come in whole units, so a perfect balance may need splitting the head across stages, or tensor parallelism on the head alone.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:26}
+Twice the accelerators interrupt twice as often: a mean of 1.53 hours, about 16 stops a day. The exact overhead rises from 22.8\,\% to 39.4\,\% (40.4\,\% in a seeded simulation), so the doubling buys $2 \times 1.228/1.394 = 1.76$ times the useful throughput, not 2.
+
+The interval falls to 16 minutes\index{failures at scale: doubling}, but the restart term $R/M$ doubles, to 16\,\%, which the interval cannot help.
+
+At this scale, the restart and save costs set how large a job can usefully be. Before doubling, cut the restart time and make saves asynchronous: with an 8.4\,s save and a 5-minute restart, the overheads would be 6.9\,\% and 11.5\,\%, and the doubling would buy 1.92. Also check that the batch can grow with the job without hurting convergence (question \ref{iq:iv2:distributed-training:28}).
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:27}
+The useful compute at peak takes 0.74\,s. Recomputation adds 0.25\,s, the kernels run at about 58\,\% of peak and add 0.71\,s, the bubble adds 0.19\,s and the exposed all-reduce 0.12\,s: 2.0\,s in all. Kernel efficiency is the largest loss, then recomputation.
+
+The ideal time is $6 \times 3 \times 10^{10} \times 4.19 \times 10^6 / 1.024 \times 10^{18}$\index{model FLOPs utilisation: budget}. The bubble with 64 microbatches on 8 stages is $7/71 = 9.9\,\%$ of the pipeline's time, $1.88$\,s, so the compute is 1.69\,s, against 0.98\,s at peak.
+
+The budget points to profiling the kernels first: small matrix products, memory-bound operations and launch gaps. Fusing them and raising the microbatch size, if memory allows, attack the largest term. Selective recomputation frees 0.2\,s if memory allows it. The bubble and the all-reduce come next. Each term should be measured, not inferred, with a timeline of one step.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:28}
+Steps fall from 1.5 to 1.125 times their minimum, 25\,\% fewer, while tokens rise from 3 to 9 times theirs, three times as many. At a fixed time per step the run is 25\,\% shorter, for four times the accelerators: three times the compute. For a compute-bound run, no. For a hard deadline, perhaps, if the data exists.
+
+The batch moves from twice to eight times the noise scale\index{critical batch size: batch increase}, well into diminishing returns.
+
+The time per step is also not fixed: more accelerators bring more communication and more interruptions (question \ref{iq:iv2:distributed-training:26}). If the data is limited, nine times the minimum tokens may require repeating it. Growing the batch during the run, as the noise scale grows, gets much of the speed-up at a smaller cost in tokens.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:29}
+Use tensor parallelism of 8 inside each node, 512 data-parallel replicas with sharded gradients and optimiser state, and no pipeline. Save asynchronously about every 16 minutes, and expect about 9 million tokens per second at 40\,\% utilisation, minus 4\,\% for failures: about 22.6 trillion tokens in 30 days.
+
+\textbf{Layout.}\index{training plan: layout} The model state is 480\,GB. With tensor parallelism of 8, each rank holds 3.75 billion parameters; sharding gradients and optimiser state over 512 replicas brings the state to $3.75 \times 10^9 \times (2 + 14/512) = 7.6$\,GB, leaving 70\,GB for activations with selective recomputation. No pipeline means no bubble.
+
+\textbf{Batch.} With 512 replicas, 8 million tokens per step is 4 sequences of 4\,096 per replica per step. Check the gradient noise scale on a short run; if it is near 2 million, start smaller and grow the batch.
+
+\textbf{Communication.} Each rank's 7.5\,GB of bf16 gradients take about 0.3\,s to reduce-scatter and gather at 50\,GB/s, against a step of about 0.9\,s: hidden if overlapped.
+
+\textbf{Failures and saves.} The job's mean time between failures is $50\,000/4\,096 = 12.2$ hours. A 420\,GB checkpoint is copied to host memory in milliseconds and written in 84\,s. With a 10\,s blocking cost and a 15-minute restart, the interval is 15.6 minutes and the overhead 4.3\,\%, half of it restarts.
+
+\textbf{Throughput.} $4\,096 \times 10^{15} \times 0.4 / (6 \times 3 \times 10^{10}) = 9.1$ million tokens per second. Measure utilisation on the real layout in the first day and revise.
+\end{solution}
+
+\begin{solution}{iq:iv2:distributed-training:30}
+At the same global batch, each replica gets a quarter of the microbatches, which grows the pipeline bubble. The job also fails four times as often and waits for more stragglers. Assume the 8-stage, 64-microbatch layout of question \ref{iq:iv2:distributed-training:27}. The bubble, failures and stragglers alone give 2.9; exposed communication would push it lower, so measure it, but it cannot be large here. Fix the bubble first.
+
+\textbf{Bubble.}\index{scaling efficiency: loss budget} With an 8-stage pipeline, 64 microbatches per replica become 16: the bubble goes from 9.9\,\% to 30.4\,\%, a factor 0.77 on throughput. Measure it from per-stage timelines.
+
+\textbf{Failures.} The interruption rate quadruples. With an 84\,s save and a 15-minute restart, the exact overhead goes from 3.7\,\% to 8.6\,\%, a factor 0.95. Measure it as the share of wall-clock time spent outside training.
+
+\textbf{Stragglers.} The expected maximum of 1\,024 normals is 3.25 standard deviations and of 4\,096 3.63, so at 3\,\% jitter the step grows by 1\,\%. Measure per-rank step times.
+
+\textbf{Communication.} Per-replica compute is a quarter, so less of the all-reduce can be hidden. Measure exposed communication in a timeline.
+
+The product $4 \times 0.77 \times 0.95 \times 0.99 = 2.9$ matches. Fix the bubble with interleaving or a shallower pipeline, then restarts and asynchronous saves, then overlap.
+\end{solution}

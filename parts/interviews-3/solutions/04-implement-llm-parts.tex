@@ -1,0 +1,653 @@
+\section*{Chapter \ref{ch:iv3:implement-llm-parts} --- Implement the Parts of a Language Model}
+\mbox{}
+
+\begin{solution}{iq:iv3:implement-llm-parts:1}
+Draw strings from a pool of awkward code points, encode, decode, and collect every string that does not come back unchanged or whose ids leave the vocabulary, as in \cref{lst:iv3:llm:roundtrip}. The test catches the decoder that turns each token into text on its own and joins the pieces: it fails on 186 of 200 random strings, while the series' tokeniser passes them all.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_roundtrip.py}{1}{20}{A randomised round-trip test for a byte-level tokeniser.}\label{lst:iv3:llm:roundtrip}
+
+A byte-level tokeniser merges bytes, not characters, so a token can hold the first two bytes of a four-byte emoji and the next token the other two. Decoding each token alone gives replacement characters for both halves; decoding the concatenated bytes gives the emoji. The pool is built to hit that case and its neighbours: two-byte accented letters, a letter followed by a combining accent, three-byte Chinese characters, a four-byte emoji, an emoji sequence joined by a zero-width joiner, a byte-order mark that some decoders silently drop, and runs of spaces and \texttt{\textbackslash r\textbackslash n} that a pre-tokeniser may split or normalise.
+
+The pool is written with \texttt{chr} so that the file stays plain ASCII and its intent is visible. Two hundred strings of up to 40 code points run in a fraction of a second. The vocabulary check catches an encoder that emits an id it cannot decode, such as a special token the decoder does not know.
+
+\iqfollow{Is a round trip enough?}{No: it does not check that the encoding is the one training would produce. That needs a comparison with a reference encoder, which is a separate test.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:2}
+Query $i$ sits at position $S - T + i$, so it may see keys $0$ to $S - T + i$: that is the lower triangle shifted right by $S - T$, \texttt{np.tril(ones((T, S)), k=S - T)}, as in \cref{lst:iv3:llm:causal}. The square mask's first row has a single \texttt{True}, so one new token after five cached ones would attend only to the first token of the prompt, not to all six positions.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_causal_offset.py}{4}{10}{The causal mask for new queries after cached keys.}\label{lst:iv3:llm:causal}
+
+The shape is the point. Without a cache, queries and keys cover the same positions and the mask is square. With a cache, the keys include every position so far while the queries are only the new ones, and the mask is the bottom $T$ rows of the full $S \times S$ mask. A single decoding step, $T = 1$, sees every key; a prefill, $T = S$, gets the ordinary triangle.
+
+The test compares the mask with the rows the series' KV cache cuts from its own triangular buffer, for prefills, single steps and chunks in the middle of a sequence, and checks that more queries than keys raise an error, since a query cannot sit before the start of the cache. Using the square mask's first $T$ rows is the classic mistake, and it is silent: the outputs have the right shape, the model still writes plausible text, and only a comparison with the uncached model shows the difference.
+
+\iqwrong{Skipping the mask whenever $T = 1$, which is correct, and also for the prefill, which is not.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:3}
+Walk \texttt{named\_parameters(remove\_duplicate=False)}, skip any tensor already seen by its identity and any frozen one, since the stem asks for trainable values, and add each size under the first part of its name, as in \cref{lst:iv3:llm:count}. A tied head and embedding are one tensor, so it is counted once, under the name that holds it first. \texttt{state\_dict()} lists every name, including both names of a shared tensor, so summing it counts the tied matrix twice.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_count_params.py}{4}{13}{Parameters by component, each shared tensor once.}\label{lst:iv3:llm:count}
+
+\texttt{model.parameters()} already removes duplicates, which is why the plain sum gives the right total. The default \texttt{named\_parameters()} removes duplicates the same way, by identity, keeping the first name, so it gives the same breakdown: the tied head is counted under the embedding and vanishes from the head's line. The explicit loop only makes that rule visible, which matters when someone reads the breakdown and asks where the head went; the state dictionary, by contrast, lists it twice.
+
+The test checks the total against \texttt{model.parameters()} and against the series' analytic count for an untied model: 1280 values each for the token embedding and the head of a model with a vocabulary of 40 and width 32. After tying, the total drops by exactly 1280, the head disappears from the breakdown, and the sum over \texttt{state\_dict()} exceeds the true total by that same 1280.
+
+The same identity test finds accidental sharing: two modules built from one list of layers, for instance, which trains half the parameters the configuration promises.
+
+\iqfollow{Why count by top-level child?}{Because the question asked in practice is where the parameters are: embeddings against blocks against the head. A finer breakdown is one more split of the name.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:4}
+Draw starts from $0$ to $N - T - 1$ inclusive, which is \texttt{rng.integers(0, N - T)} since the upper bound is exclusive, then take $T + 1$ consecutive tokens from each start and split them into inputs and targets, as in \cref{lst:iv3:llm:windows}. A window starting at $N - T - 1$ ends exactly at the last token.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_lm_windows.py}{4}{13}{Random training windows and their shifted targets.}\label{lst:iv3:llm:windows}
+
+Each window needs $T$ inputs and one more token for the last target, hence $T + 1$ positions. With the bound one too high, the last possible start is $N - T$, whose window reaches index $N$, one past the end. In NumPy, fancy indexing raises an \texttt{IndexError}, but only on the rare batch that draws that start; with slicing, \texttt{tokens[s:s + T + 1]} silently returns a shorter window, and the error surfaces later as a shape mismatch, or not at all. The test draws 2000 starts with the wrong bound and checks that the index error occurs.
+
+With the bound one too low, nothing fails: the last token is never a target, a bias that no loss curve shows. The test therefore checks that both extremes occur: over 2000 windows of a 50-token array with $T = 10$, the smallest start is 0 and the largest 39. It also checks that the targets equal the inputs plus one on an array of consecutive integers, which pins the shift, and that $T = N$ is refused.
+
+Building one index array and gathering once avoids a Python loop over the batch.
+
+\iqwrong{Shifting by one in the wrong direction, \texttt{x = w[:, 1:]} and \texttt{y = w[:, :-1]}: the model learns to copy the previous token, which a causal model sees, and its loss falls far faster and lower than it should: a loss too good to be true is the symptom.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:5}
+Sum the masked negative log-likelihoods, divide by the number of real tokens, and take the exponential once, as in \cref{lst:iv3:llm:ppl}. Averaging per-sequence perplexities is a different number because it weights every sequence equally, whatever its length, and because it averages exponentials. With equal lengths it is biased upwards, by Jensen's inequality; with unequal lengths it weights sequences instead of tokens and can err either way: high when short sequences are the hard ones, as in the test, low when long ones are (a 1-token sequence at loss 0 and a 100-token one at loss 2 give 4.19 against the pooled 7.24).
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_perplexity.py}{4}{8}{Perplexity over the real tokens of a batch.}\label{lst:iv3:llm:ppl}
+
+Perplexity exponentiates the average per-token loss, so its unit is the token: a two-token sequence and a hundred-token one contribute in proportion to their tokens. In the test, a batch with per-token losses of 4 on a sequence of two real tokens and 1 on a sequence of four gives a pooled perplexity of $e^{12/6} = e^2 \approx 7.4$, while the mean of the two sequences' perplexities is $(e^4 + e)/2 \approx 28.7$, close to four times larger. A single hard, short sequence dominates the averaged version.
+
+The mask matters as much. Padding positions carry whatever loss the model gives them, often large, as the test's value of 99 shows; including them changes the result completely. A uniform model over 50 tokens gives a perplexity of exactly 50, the sanity check that pins the formula.
+
+Two batches with different numbers of real tokens are combined the same way: add the sums and the counts, then divide once.
+
+\iqfollow{And perplexity per word, rather than per token?}{Divide the same total by the number of words. It compares models with different tokenisers, which per-token perplexity cannot.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:6}
+Divide the logits by the temperature, take the exponential after subtracting each row's maximum, and invert the cumulative sum with one uniform draw per row, scaled by the row's total instead of normalising, as in \cref{lst:iv3:llm:temperature}. To test the distribution, draw 40{,}000 tokens from the same row and compare the frequencies with the softmax at that temperature: the test asks for an error below $0.01$ at temperatures $0.5$, $1$ and $2$.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_temperature.py}{4}{12}{Sampling with a temperature, by inverting the cumulative sum.}\label{lst:iv3:llm:temperature}
+
+The index of the first cumulative value above $u$ is the number of cumulative values at or below it, which a comparison and a sum give without a loop or a search. The \texttt{np.minimum} guards against the case where rounding puts $u$ at the very top of the last interval. Temperature 0 cannot be divided by, and means the limit of an ever sharper distribution, which is the argmax; it draws nothing, so it consumes no random numbers.
+
+Logits of 1000 overflow \texttt{np.exp} unless the maximum is subtracted first; the test runs that case with overflow errors turned on. With the logits 1000 and 999, the first token should be drawn with probability $1/(1 + e^{-1}) \approx 0.73$, and the test checks that, and that a token with logit $-1000$ is never drawn.
+
+The frequency test is the one that catches a temperature applied after the softmax: renormalising $p/\tau$ gives $p$ back, so that version samples at temperature 1 whatever is asked.
+
+\iqwrong{Using \texttt{rng.choice(V, p=p)} once per row in a loop. It is correct, slow for large batches, and fails on probabilities that do not sum to 1 within NumPy's tolerance.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:7}
+Find each row's $k$-th largest value with \texttt{np.partition}, which costs linear time instead of a sort, and set every logit below it to $-\infty$, as in \cref{lst:iv3:llm:topk}. Logits tied with the $k$-th largest are all kept, so a row can keep more than $k$ tokens; that is what the series' sampler does, and the test compares with it exactly.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_top_k.py}{4}{9}{Top-$k$ filtering without a full sort.}\label{lst:iv3:llm:topk}
+
+\texttt{np.partition(z, -k)} places the $k$-th largest value at index $-k$ and puts only larger or equal values after it; the slice that takes index $-k$ as a list keeps the axis, so the comparison broadcasts over each row. A $k$ larger than the vocabulary is clamped, which keeps every token.
+
+Ties are a real choice, not an edge case to ignore. Keeping exactly $k$ tokens means breaking ties by index, which favours tokens with small ids for no reason; keeping all tied tokens is symmetric and only matters when logits are exactly equal, which happens with quantised logits and with masked or penalised ones. Either is defensible, but the filter must match the sampler it replaces, or two code paths sample from different sets. The test uses a row $[3, 3, 3, 1]$ with $k = 2$, which keeps three tokens.
+
+The other check is against the sampler for $k$ from 1 to beyond the vocabulary on random rows. The slip the test shows is \texttt{np.argsort(z)[:k]}, which sorts in increasing order and so keeps the $k$ least likely tokens: the sampler then writes nonsense, and nothing raises.
+
+\iqfollow{Where does top-$k$ go relative to the temperature?}{After it, in the series' sampler; for top-$k$ alone the order does not matter, since a positive temperature keeps the order of the logits.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:8}
+A cache stores, for every layer, every key-value head, every position and every sequence, one key vector and one value vector of the head size, so it holds $2 \cdot L \cdot B \cdot H_{kv} \cdot T \cdot d_h$ values, as in \cref{lst:iv3:llm:kvbytes}. To agree with a cache object, the arguments must copy its storage choices: its value type, and the length it preallocates, which is often the block size rather than the current length. Grouped-query attention changes only the number of heads stored: $H_{kv}$, not $H_q$. For 32 layers, 32 heads of 128, 4096 positions and 2-byte values the function gives $2^{31}$ bytes, 2\,GiB per sequence; with 8 key-value heads, 512\,MiB.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_kv_bytes.py}{1}{4}{The size of a KV cache.}\label{lst:iv3:llm:kvbytes}
+
+The check against a real cache is what turns a formula into a tested one. The series' cache preallocates its key and value tensors at the block size in float32, so the function, called with 4 bytes per value, the model's heads and its block size, must give exactly \texttt{KVCache(cfg, B).bytes()}; the test checks a model of 3 layers with 6 heads of size 8 and a batch of 5.
+
+The number that matters in serving is the product with the batch: 16 sequences of 4096 tokens with grouped heads need 8\,GiB of cache on top of the weights. The cache grows linearly in both the context length and the count of concurrent sequences, and that, not the weights, is usually what limits a server's batch.
+
+Grouped-query attention divides the cache by $H_q / H_{kv}$ without changing the number of query heads, which is why the formula takes key-value heads, not query heads. Forgetting that the values are stored as well as the keys is the usual slip; the test checks that it halves the result.
+
+\iqwrong{Using the model width $d$ in place of $H_{kv} d_h$. It is right for plain multi-head attention and four times too large for the grouped example.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:9}
+The role of the next token decides: position $t$ predicts \texttt{ids[t + 1]}, so its target is kept when \texttt{ids[t + 1]} is the assistant's, as in \cref{lst:iv3:llm:sft}. With the role of the input token instead, the first token of each answer is never trained, and the first token after each answer, usually a marker of the user's turn, is.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_sft_labels.py}{3}{12}{Inputs and targets for supervised fine-tuning on the assistant's tokens.}\label{lst:iv3:llm:sft}
+
+The mask belongs to the targets, not to the inputs, because the loss is computed on targets. The test makes the shift visible on ten ids, $10$ to $19$, with the assistant's tokens at positions 3--5 and 8--9. The kept targets are 13, 14, 15, 18 and 19: every assistant token, each predicted from the token before it, including 13 predicted from the last user token 12. The wrong version keeps 14, 15, 16 and 19: it drops the opening tokens of both answers and trains the model to predict token 16, which belongs to the user.
+
+The error does real damage. The first token of an answer is often the most important one, since it decides its direction, and training the user's turn marker teaches the model to end its answers by starting the user's next turn, which then has to be cut by a stop rule.
+
+The value $-100$ is the default that PyTorch's cross-entropy ignores; using it means the loss needs no separate mask.
+
+\iqfollow{And the end-of-turn token after an answer?}{It should be trained, so that the model learns to stop: mark it as the assistant's when building the roles.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:10}
+Take the log-softmax of the logits at positions $0$ to $T - 2$, gather the log-probabilities of the tokens at positions $1$ to $T - 1$, multiply by the mask from position 1 on, and sum each row, as in \cref{lst:iv3:llm:seqlogprob}. The first token is never scored: nothing comes before it, so the model gives it no probability.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_seq_logprob.py}{3}{9}{The log-probability of an answer, summed over its tokens.}\label{lst:iv3:llm:seqlogprob}
+
+The shift is the whole difficulty. Running a causal model on \texttt{ids} gives at position $t - 1$ the distribution of token $t$. The version without the shift gathers token $t$ from position $t$'s logits, which predict token $t + 1$, and returns a number of the right shape and plausible size; the test shows it differs from a loop that applies the definition position by position.
+
+The mask is aligned with \texttt{ids}, so \texttt{mask[:, 1:]} selects the scored tokens; marking the answer tokens with 1 and the prompt with 0 gives the log-probability of the answer given the prompt, which is what DPO and reward computations need. Summing, not averaging, keeps it a log-probability of the whole answer; a per-token average is a different quantity, useful for comparing answers of different lengths, and it must be chosen on purpose.
+
+\texttt{log\_softmax} computes the normalisation in a stable way; taking the log of a softmax loses precision for unlikely tokens, whose probability underflows long before its logarithm does.
+
+\iqwrong{Scoring the prompt as well. The log-probability of the prompt is the same under both answers of a pair, so DPO cancels it, but a reward computed from it does not.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:11}
+Write $-\log\sigma(m)$ as $\operatorname{softplus}(-m) = \log(1 + e^{-m})$ with \texttt{np.logaddexp(0, -m)}, which never overflows; its derivative in the margin is $-\sigma(-m)$, divided by the number of pairs, and the rejected reward gets the opposite, as in \cref{lst:iv3:llm:bt}. At a margin of $-800$, the version that computes $\sigma(m)$ first gets exactly 0 and returns $-\log 0 = \infty$; this one returns $800$.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_bt_loss.py}{4}{10}{The Bradley--Terry loss, stable for any margin.}\label{lst:iv3:llm:bt}
+
+The Bradley--Terry model says that the probability of preferring the chosen answer is $\sigma(r_c - r_r)$, so the loss depends on the rewards only through their difference: adding a constant to every reward changes nothing, which is why reward models are often normalised after training. The gradient is the same size and opposite sign for the two rewards; a pair already ranked by a wide margin contributes almost nothing, and a pair ranked the wrong way contributes close to the full unit.
+
+The sigmoid in the gradient is computed as $\exp(-\operatorname{softplus}(m))$, which also stays finite, so the gradient of the extreme pair is exactly $-1$, as the test checks with floating-point overflow turned into an error. The test compares loss and gradients with PyTorch's \texttt{logsigmoid} and autograd on random margins of a few units.
+
+A loss of infinity is not harmless: one such pair in a batch makes the mean infinite and the gradient NaN, and the whole run must restart from a checkpoint.
+
+\iqfollow{And with ties in the data, pairs labelled equally good?}{The model has no term for a tie. Drop those pairs, or use a target of $1/2$ in a binary cross-entropy on the margin.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:12}
+Keep a boolean per row; at each step take the argmax, replace it by the padding token where the row is already finished, append, mark the rows that just wrote the stop token, and leave the loop when all rows are marked, as in \cref{lst:iv3:llm:greedy}. Test it against a generator with no stop rule: up to and including its first stop token, each row must equal that generator's row, and after it hold only padding.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_greedy_batch.py}{4}{16}{Greedy decoding of a batch, with finished rows.}\label{lst:iv3:llm:greedy}
+
+The replacement happens before the stop check, so a finished row's padding cannot finish it again, and the row that writes the stop token keeps it: the output shows where each answer ended. A batch cannot shrink in place, since its rows share tensors, so finished rows keep running through the model and their outputs are discarded; the early exit saves the steps after the last row finishes.
+
+The reference here is the series' generator with temperature 0 and no stop token, which runs all $n$ steps. The test picks as the stop token one that row 0 writes at its third step, so that at least one row stops early, and then checks every row: identical prefix up to its first stop token, padding after. Greedy decoding needs no random state, so the comparison is exact.
+
+Running the whole prefix through the model at each step, as here, costs a quadratic amount of work; a KV cache removes that, and its tests then compare with this simpler version.
+
+\iqwrong{Leaving finished rows free to continue and cutting at the first stop token afterwards. The text is the same, but the batch runs to $n$ steps every time, and a streaming client sees tokens after the stop.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:13}
+\texttt{[7, 7, 7, 7, 7]} must become \texttt{[9, 9, 7]} with the new id 9: occurrences are taken from the left and do not overlap, so the pairs at positions 0 and 2 merge, and the 7 at position 4 is left. Replacing every matching position would treat positions 0, 1, 2 and 3 as four matches and merge overlapping pairs. \Cref{lst:iv3:llm:mergevec} keeps only the matches at an even distance from the start of their run of consecutive matches.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_merge_vec.py}{4}{17}{A byte-pair merge without a loop over positions.}\label{lst:iv3:llm:mergevec}
+
+A match at position $i$ means $a_i a_{i+1}$ is the pair. Matches can only conflict with their neighbours, and only inside a run of consecutive matches, which happens when the pair is $(x, x)$ and $x$ repeats. Scanning left to right takes the first match of a run, skips the next, takes the one after, and so on: exactly the matches at an even offset in their run. The run start of every position comes from a running maximum of the indices where a run begins, a standard way to propagate a value forward without a loop.
+
+The output keeps the new id at each kept match and drops the element right after it. The test compares with the series' loop-based merge on 300 random sequences over an alphabet of three symbols, which makes long runs frequent, and on empty and single-element inputs.
+
+The vectorised version pays off on long sequences; on a short word the loop is as fast. Training applies a merge to every piece, so it is the inner loop of the whole training.
+
+\iqwrong{\texttt{np.where(hit)} followed by deleting each next element. In a run of three equal symbols it merges both overlapping pairs and loses a symbol.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:14}
+Look at the last bytes of the buffer: UTF-8 marks every continuation byte with the bits \texttt{10}, and the leading byte of a character announces its length, so the last non-continuation byte says how many bytes its character needs. If fewer have arrived, hold them back, as in \cref{lst:iv3:llm:utf8}; otherwise decode everything.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_utf8_stream.py}{1}{25}{A streaming decoder that never shows half a character.}\label{lst:iv3:llm:utf8}
+
+A leading byte \texttt{110xxxxx} starts a two-byte character, \texttt{1110xxxx} three, \texttt{11110xxx} four, and \texttt{0xxxxxxx} is a whole ASCII character. A character is at most four bytes, so the scan looks at no more than the last four. If the last leading byte has all its continuation bytes, the buffer ends on a boundary; if not, those bytes wait for the next token. A buffer made only of continuation bytes is invalid, and is passed to the decoder, which replaces it, rather than held forever.
+
+The test streams three strings, one built from accented letters, Chinese characters, emoji and Devanagari, and checks that the pieces join to the full decoding and that no piece contains the replacement character. It first checks that some token of that text really ends inside a character, or the test would prove nothing. Python's \texttt{codecs.getincrementaldecoder} does the same job and is the right tool in production; writing it shows the encoding is understood.
+
+\iqwrong{Decoding each token with \texttt{errors=replace} and printing it. Every split character appears as two replacement marks, and a streaming interface cannot take them back.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:15}
+Count every adjacent pair inside every piece, weighted by the piece's count, pick the most frequent pair with ties going to the smaller pair, record it as the next merge, and apply it to every piece, as in \cref{lst:iv3:llm:bpetrain}. Test it against a reference trainer on the same text: here the merges must equal those of the series' tokeniser, all 44 of them for a vocabulary of 300. Counting each distinct piece once gives other merges, which the test shows.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_bpe_train.py}{6}{21}{Training byte-pair merges from counted pieces.}\label{lst:iv3:llm:bpetrain}
+
+Training on pieces rather than on the raw text is what makes it fast: the 20{,}000 characters of the test's text hold 5535 pieces but only 1161 distinct ones, so each merge touches a table of 1161 short tuples instead of the whole text. It is also what keeps merges inside words, since a pair is only counted within a piece; the pre-tokeniser, here a regular expression that splits words with their leading space, numbers and punctuation, decides where tokens can never cross.
+
+The weight matters because the merges should follow the text, not the vocabulary: a pair frequent in one common word must outrank a pair spread over many rare ones. Without the weights, \texttt{the}, seen hundreds of times, counts like a word seen once.
+
+The tie rule makes training deterministic. Without it, the order of iteration over a dictionary decides between equal counts, and two runs on the same data can give two tokenisers. The merge step is the one written earlier in the chapter, so the training loop has no index arithmetic of its own.
+
+\iqfollow{What does a merge cost here?}{A full recount of every pair in every piece. The incremental version updates only the pieces that contain the merged pair.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:16}
+List the adjacent pairs of the piece's bytes, pick the one whose merge has the lowest rank, apply it, and repeat until no pair has a merge, as in \cref{lst:iv3:llm:bpeencode}. Taking the longest vocabulary entry from the left is another tokeniser: it can produce tokens that training never built at that place, and the test finds pieces of the corpus where the two disagree.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_bpe_encode.py}{4}{14}{Encoding a piece by applying merges in rank order.}\label{lst:iv3:llm:bpeencode}
+
+Encoding replays training on the new text: training applied its merges in a fixed order, and the encoder applies them in the same order, so the pairs it merges are the ones the model saw merged. A merge's rank is the index at which training added it, and in this layout the new id itself, since id $256 + i$ comes from merge $i$, so a smaller id means an earlier merge. A pair with no merge has rank infinity, and when the best pair is one of those the piece is done.
+
+Longest match looks right because each output token is in the vocabulary. But a token can be in the vocabulary because of other words. Suppose training merged \texttt{s} and \texttt{t} early and built \texttt{est} from \texttt{e} and \texttt{st}; in a word where the merge of rank order would first join \texttt{e} with the letter before it, longest match still reaches for \texttt{est} and splits the word in a way the model rarely saw. The model then reads a sequence of ids that is unusual for that word, and its predictions degrade.
+
+The test compares the encoder with the series' tokeniser on every distinct piece of a text, accents and emoji included. Each step scans all pairs, so a piece of $n$ bytes costs $O(n^2)$; pieces are short, and a cache per piece makes repeats free.
+
+\iqwrong{Applying each merge once, in list order, to the whole sequence: correct, since a merge's parts always exist before it, but it costs one pass per merge in the vocabulary.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:17}
+Split the text on the allowed special strings with one regular expression whose alternatives are escaped and sorted longest first, keep the separators, map each separator to its id and encode every other part with the ordinary encoder, as in \cref{lst:iv3:llm:specials}. With no special allowed, the function is the ordinary encoder.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_specials.py}{4}{17}{Special tokens, only where they are allowed.}\label{lst:iv3:llm:specials}
+
+User text must be encoded with nothing allowed because special ids are control signals: an end-of-turn or a role marker tells the model where a message stops and who speaks. If a user can type the marker and have it become the real token, the user can end the message early and append text that the model reads as coming from the system or from the assistant. Encoding the same characters as ordinary text gives a different sequence of ids that the model has learned to treat as text. The chat template inserts the real specials itself, around content encoded with none allowed.
+
+Escaping matters because special strings are full of characters that regular expressions interpret. \texttt{<|end|>} unescaped means \texttt{<} or \texttt{end} or \texttt{>}, and the split happens on every \texttt{<}, which the test shows. Longest first matters when one special is a prefix of another: with \texttt{<|end} and \texttt{<|endoftext|>}, the alternation tries alternatives in order and stops at the first that matches, so it must try the longer one first.
+
+\texttt{re.split} with a capturing group returns the separators at the odd indices, which is how the loop tells them apart. The test checks a string with three specials all allowed, none allowed, and one allowed, where the other two are encoded as text.
+
+\iqwrong{Stripping special strings from user text. The user's message is changed silently, and a near-miss such as an extra space still gets through.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:18}
+Treat features $i$ and $i + d/2$ as the real and imaginary parts of a complex number and multiply it by $e^{\mathrm{i} m \theta_i}$, with $\theta_i = b^{-2i/d}$ and $b = 10000$: in real arithmetic, $(a\cos - b\sin, a\sin + b\cos)$, as in \cref{lst:iv3:llm:rope}. The test checks the result against that complex multiplication, and checks that the dot product of a query rotated to position 5 and a key rotated to position 2 equals the one at positions 13 and 10.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_rope.py}{4}{12}{Rotary positions in the half-split layout.}\label{lst:iv3:llm:rope}
+
+The relative property follows from the complex form. The real part of $q_m \overline{k_n}$, summed over pairs, is the dot product; rotating $q$ by $m\theta$ and $k$ by $n\theta$ multiplies $q\overline{k}$ by $e^{\mathrm{i}(m - n)\theta}$, so only $m - n$ remains. A rotation also keeps the norm of every vector, which the test checks: rotary positions move information around the circle without scaling it.
+
+The layout is a convention fixed by the model's weights, not a property of rotary embeddings. Pairing neighbours $(2i, 2i + 1)$ is mathematically the same method, but the projection weights of a model trained with the half-split layout expect the other pairing, so loading them with the neighbour layout rotates the wrong pairs. Nothing errors and the loss is merely worse, which is why the test shows that the two layouts give different outputs for the same input.
+
+The frequencies run from 1 for the first pair down to nearly $1/b$ for the last, so early pairs turn fast and encode fine position, and late pairs barely turn and carry long-range information.
+
+\iqfollow{Why apply it to queries and keys but not to values?}{Because positions enter attention only through the scores, which are dot products of queries and keys. The values are averaged with those scores and need no position of their own.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:19}
+Query head $h$ reads key-value head $\lfloor h / g \rfloor$, with $g = H_q / H_{kv}$: consecutive query heads share a key-value head. Reshape the queries to $(B, H_{kv}, g, T, d)$ and contract with \texttt{einsum} against keys of shape $(B, H_{kv}, T, d)$, so each key-value head serves its group without being copied, as in \cref{lst:iv3:llm:gqa}.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_gqa.py}{5}{16}{Grouped-query attention without copying keys and values.}\label{lst:iv3:llm:gqa}
+
+The grouping convention comes from the projections: the query projection's output is split into $H_q$ heads in order, and the model was trained with the first $g$ of them attending through the first key-value head. \texttt{repeat\_interleave} along the head axis reproduces that, by repeating each key-value head $g$ times in place; \texttt{np.tile} repeats the whole set of heads, so query head 1 reads key-value head 1 instead of 0, which the test shows giving other outputs. With 8 query heads and 2 key-value heads, the right map sends heads 0--3 to 0 and 4--7 to 1; tiling sends even heads to 0 and odd heads to 1.
+
+Avoiding the copy matters at inference, where the cache holds $H_{kv}$ heads to save memory; expanding them to $H_q$ at every step would give that memory back for the duration of the step. The reshape of the queries is free, since the group axis is a split of the head axis.
+
+The test compares the output with PyTorch's attention on keys and values expanded by \texttt{repeat\_interleave}, and with its \texttt{enable\_gqa} option, which does the grouping itself.
+
+\iqwrong{Reshaping the queries to $(B, g, H_{kv}, T, d)$. It is the tiling mistake again, inside the reshape.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:20}
+Read the weights out of the state dictionary as float64 arrays, and apply each layer in the order of the block's \texttt{forward}: normalise, project to queries, keys and values, split into heads, mask, softmax, merge the heads, project, add, then normalise, expand, apply GELU, contract, add, as in \cref{lst:iv3:llm:blocknp}. In float64 it matches PyTorch's block to $10^{-12}$ on both blocks of a small model.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_block_np.py}{6}{28}{One pre-normalised block from its state dictionary.}\label{lst:iv3:llm:blocknp}
+
+The transposed weight goes unnoticed because the attention projections are square, $d \times d$: \texttt{x @ W} has the same shape as \texttt{x @ W.T}, so nothing fails and the output is simply another function. PyTorch's \texttt{nn.Linear} stores its weight as (out, in) and computes $xW^\top$; reading a checkpoint into another framework is where this convention bites. The feed-forward weights are not square, so a transposition there fails loudly; the attention is where a test against the original is needed, and the test checks that the untransposed product differs.
+
+The other details that a match to $10^{-12}$ forces: layer normalisation uses the biased variance and $\varepsilon = 10^{-5}$ inside the root, the activation is the exact GELU, computed with \texttt{erf}, the scores are scaled by $1/\sqrt{d_h}$ with $d_h$ the head size, not the model width, and the attention projections have no bias in this model, so the code must not invent one. A mismatch of $10^{-3}$ usually means one of these.
+
+Heads are split by reshaping each projection to $(T, h, d_h)$ and moving the head axis first, and merged by the reverse.
+
+\iqfollow{What does a block cost in NumPy compared with PyTorch?}{About the same on CPU for these sizes: both spend their time in the same matrix products. The difference is that PyTorch also records the graph for a backward pass.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:21}
+Append the new positions' keys and values to the cache, compute queries for the new positions only, and attend from them to every cached position with the causal mask for $n$ new queries after $S - n$ cached keys, as in \cref{lst:iv3:llm:kvatt}. A prefill of 5 positions followed by 4 single steps gives exactly the outputs of one pass over the 9 positions. The prefill needs the triangular part of the mask; single steps see every key.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_kv_attention.py}{5}{22}{Causal attention with a KV cache.}\label{lst:iv3:llm:kvatt}
+
+The cache works because a position's key and value depend only on that position's input, and the causal mask means no earlier position ever needs a later one. So the keys and values of the prompt are computed once and reused at every step; only the new token's query, key and value are new. The mask from earlier in the chapter handles both cases with one function: \texttt{causal\_mask(5, 5)} is the triangle, \texttt{causal\_mask(1, 6)} is a row of six \texttt{True}.
+
+The version that masks only when one token arrives is the classic shortcut, since a single new token never needs a mask. The test shows what it breaks: the outputs of the prompt positions are wrong, because each of them sees its future, while every later step is right. In a model with several layers, those wrong outputs become the next layer's inputs, and every later token is affected.
+
+The concatenation reallocates the cache at every step, which costs a quadratic amount of copying; the series' cache preallocates the full length instead, and so do production servers.
+
+\iqwrong{Recomputing the keys and values of every position at each step. The outputs are right and the cache is pointless.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:22}
+A decoded token must get its absolute position, the number of tokens already in the cache: the $k$-th call starting after $s$ cached positions numbers its tokens $s, s + 1, \ldots$. Rotate each key once at that position when it enters the cache, and each query at its own position, as in \cref{lst:iv3:llm:ropecache}. If every call numbers from 0, each decoded token is rotated as if it were the first, and every score with an earlier key encodes the wrong distance.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_rope_cache.py}{6}{19}{Rotary positions under a KV cache.}\label{lst:iv3:llm:ropecache}
+
+Rotating keys before storing them is what makes the cache valid: a key's rotation depends only on its own position, which never changes, so it can be applied once. Storing unrotated keys and rotating them at each step would also be correct, and would cost a rotation of the whole cache per step.
+
+The test runs a prefill of 4 and 5 single steps and compares with one pass over 9 positions, and checks that the one-pass version equals plain attention on rotated queries and keys. The version that restarts at 0 gets the prefill right, since its positions do start at 0, and every decoded token wrong: the test checks both halves. That pattern, a correct prompt and degraded continuations, is the signature of a position bug under a cache, and a test that only checks the prefill misses it.
+
+With learned position embeddings, the same rule applies to the embedding lookup: the new token reads row $s$ of the position table, not row 0. The series' cache does it with \texttt{torch.arange(position, position + n)}.
+
+\iqfollow{And with a sliding window that drops old keys?}{The positions stay absolute; relative distances are unaffected because rotary scores depend only on differences.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:23}
+With a probability of $0.987$ for the first token and $p = 0.5$, the rule keeps that token alone: a token stays if the mass of the tokens strictly above it is below $p$, and nothing is above the first. The version that drops every token whose cumulative sum, itself included, exceeds $p$ drops all three, since every cumulative sum exceeds $0.5$; the row becomes all $-\infty$, and the softmax gives NaN. \Cref{lst:iv3:llm:topp} sorts once, computes the mass before each token, and scatters the decision back to vocabulary order.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_top_p.py}{4}{14}{Top-$p$ filtering of a batch of logits.}\label{lst:iv3:llm:topp}
+
+The kept set is the smallest prefix of the sorted tokens whose total reaches $p$: the token that crosses the threshold is included, which guarantees at least one token, whatever $p$. Computing the mass before each token, the cumulative sum minus the token's own probability, expresses that in one comparison.
+
+The probabilities are computed from the sorted logits by subtracting the first, which is the maximum, so they are stable. \texttt{put\_along\_axis} with the sorting permutation writes each decision at the token's original index; forgetting that step applies the mask in sorted order to unsorted logits, a silent and serious bug.
+
+The test compares with the series' sampler on eight random rows at four values of $p$, including $0.999$, which keeps almost everything, and $0.05$, which usually keeps one token. A stable sort makes ties deterministic.
+
+\iqwrong{Keeping the tokens whose cumulative sum, the token itself included, is below $p$. That drops the token that crosses $p$ and can empty a row when the first token alone exceeds it; the sum before the token, compared strictly, always keeps the first token for $p > 0$.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:24}
+For each row, take the distinct ids of its history, divide their logits by the penalty where positive and multiply where negative, as in \cref{lst:iv3:llm:reppen}. Both cases move the logit down, which is the goal; dividing a negative logit by a penalty above 1 moves it towards zero, up, and makes the repeated token more likely.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_rep_penalty.py}{4}{12}{A repetition penalty on a batch of logits.}\label{lst:iv3:llm:reppen}
+
+The asymmetry exists because the penalty is multiplicative. A positive logit of 3 divided by $1.3$ becomes $2.3$; a negative logit of $-2$ divided by $1.3$ becomes $-1.5$, which is larger. Multiplying the negative ones instead, $-2 \times 1.3 = -2.6$, keeps the direction. A subtractive penalty, $z - \alpha$, avoids the case split, and some samplers use one, but it is another rule with other numbers.
+
+\texttt{np.unique} applies the penalty once per token, however many times it appeared: the rule is about presence, not frequency. Applying it once per occurrence would make a token seen five times five penalties less likely, which is a frequency penalty, a different setting with a different name. The test's second row holds token 2 three times, and its logit must be penalised exactly once.
+
+The test compares with the series' sampler, which uses a gather and a scatter on the full history, and checks that each penalised logit decreased. The loop over rows is fine here: the history of each row has its own length in practice, and the work per row is tiny next to a model step.
+
+\iqfollow{Does the penalty apply to the prompt's tokens?}{In most implementations, yes, since the history includes the prompt. A summary that must repeat names from the document then gets penalised for doing its job.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:25}
+After each piece, search the whole text received so far for every stop string; if one is found, show the text up to the earliest one and stop. Otherwise, hold back the longest tail of the text that is the beginning of some stop string, since the next piece might complete it, and show the rest, as in \cref{lst:iv3:llm:stop}. Test it on random split points: whatever the split, the text shown must be exactly the text before the first stop string.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_stop_strings.py}{1}{23}{Stop strings over a stream of text.}\label{lst:iv3:llm:stop}
+
+A stop string such as a newline followed by a turn marker is usually several tokens long, and the tokeniser decides where the boundaries fall, so checking each new piece on its own misses it: in the test, the newline and the first two letters arrive in one piece and the rest of the marker in the next. Searching the accumulated text finds it; holding back a possible prefix ensures that nothing of it was shown before it was recognised. The pieces \texttt{Hello}, \texttt{\ there\textbackslash nUs} and \texttt{er:\ more} give \texttt{Hello}, then \texttt{\ there} with \texttt{\textbackslash nUs} held, then nothing, and the stream is stopped.
+
+The test then cuts one string at 200 random sets of six points and checks, after every piece, that whatever has been shown beyond the answer is a prefix of the stop string, and at the end that exactly the answer was shown. The held tail is at most one character less than the longest stop string, so the delay it adds to streaming is a few characters.
+
+Searching the whole text at each step costs time proportional to its length; searching only from a little before the last emitted position is enough, and is the obvious optimisation.
+
+\iqwrong{Matching stop strings against token ids instead of text. The same string has many tokenisations, and the model may write any of them.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:26}
+Concatenate the documents with an end-of-text token after each, record the document of every position, cut the stream into rows, and mask each target whose document differs from its input's, as in \cref{lst:iv3:llm:pack}. Unmasked, every end-of-text token is trained to predict the first token of the next document, which is unrelated to it: per example that target is noise, and in aggregate it teaches the distribution of document starts.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_packing.py}{3}{18}{Packing documents into rows, with the boundary targets masked.}\label{lst:iv3:llm:pack}
+
+In the test's small case, documents $[1, 2, 3]$, $[4, 5]$ and $[6, 7, 8, 9]$ with rows of 4 give inputs $[1, 2, 3, 0]$ and $[4, 5, 0, 6]$. The first row's last target, 4, starts document 1 and is masked; in the second row, the target 6 after the end-of-text is masked, while the target 7 after 6 is kept, both being in document 2. Every position keeps its document id, which the attention needs if documents must not see each other, and the positions inside each document.
+
+The masked targets are a small share of the tokens, one per document. Masking removes their noise at the price of never learning what follows an end-of-text token, which is how a model generates a fresh document after one; many training setups keep them for that reason. Either is a choice to make knowingly.
+
+Packing wastes nothing: no padding, every row full. The tail of the stream that does not fill a row is dropped here; across an epoch, a streaming loader carries it into the next batch.
+
+\iqfollow{Is masking these targets enough to separate documents?}{No: the attention still lets a document read the previous one. That needs a document mask in the attention, which the chapter writes later.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:27}
+Assign the embedding's \texttt{Parameter} to the head, \texttt{model.head.weight = model.token.weight}, as in \cref{lst:iv3:llm:tie}; both are $V \times d$, and \texttt{nn.Linear} computes $hW^\top$, so the logits are $hE^\top$. Check the sharing with \texttt{is}, which tests object identity. After a backward pass, the gradient of $E$ is the sum of the two gradients the untied model gives its embedding and its head, which the test checks.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_tie.py}{1}{6}{Tying the output head to the token embedding.}\label{lst:iv3:llm:tie}
+
+$E$ is used twice, to look up input tokens and to score output tokens, and the chain rule adds the gradients of the two uses. Autograd does that automatically when both modules hold the same \texttt{Parameter}. The test builds an untied copy whose head starts with the embedding's values, runs the same loss through both, and checks that the tied gradient equals the untied embedding's gradient plus the untied head's.
+
+Copying the values, \texttt{head.weight.copy\_(token.weight)}, ties nothing: the matrices are equal at step 0 and drift apart from the first update. That is the version that looks right in a test of the forward pass. Tying also changes what the optimiser sees, one tensor instead of two, and \texttt{model.parameters()} lists it once, so the parameter count falls by $Vd$.
+
+Tying saves the $V \times d$ head, which is a large share of a small model, and it makes the input and output geometry of tokens the same.
+
+\iqfollow{Does a checkpoint keep the tie?}{\texttt{state\_dict} stores both names with equal values, and loading restores both, but only re-running the tying code makes them one tensor again.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:28}
+At a small initialisation the logits are near zero and the prediction is near uniform, so the first loss is near $\ln 40 \approx 3.689$; the test measures $3.681$. Then AdamW at $3 \times 10^{-3}$ with clipping at 1 drives the loss below $0.05$; the run in \cref{lst:iv3:llm:overfit} takes 108 steps on 4 rows of 16 random tokens, and the test allows 300.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_overfit_gpt.py}{5}{20}{Overfitting one batch with a small GPT.}\label{lst:iv3:llm:overfit}
+
+Random tokens are the honest test of memorisation: there is no pattern to learn, so the only way down is to store the batch in the weights, and a model of a few tens of thousands of parameters can store 64 targets. Each target is predicted from its prefix, and the prefixes are all different. Here the targets are drawn apart from the inputs, so a leaking causal mask gives no shortcut; with the usual shifted targets it would, and the loss would fall far faster.
+
+The order inside the loop is the usual one: forward, loss, \texttt{zero\_grad}, backward, clip, step. Clipping comes after the backward pass and before the optimiser step; \texttt{set\_to\_none=True} frees the gradients rather than filling them with zeros. The loop records the loss before the step, so the last entry is the loss that passed the threshold.
+
+The first loss is a check on the initialisation and the loss wiring: a first loss far above $\ln V$ means the logits start large, and one far below means the targets leak into the inputs. A loss that will not fall at all usually means the optimiser holds other tensors than the model's, for instance those of a copy made after the optimiser was built.
+
+\iqwrong{Calling \texttt{opt.step()} before \texttt{loss.backward()}. With \texttt{zero\_grad} at the top of the loop, as here, every step sees no gradients and the loss never moves; with \texttt{zero\_grad} after the step, each step applies the previous gradients one step late, and a loss that still falls hides the swap.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:29}
+Write $\Delta = \log\pi - \log\pi^{\text{ref}}$ for each answer's change from the reference; the margin is $z = \beta(\Delta_c - \Delta_r)$, chosen minus rejected, and the loss the mean of $-\log\sigma(z)$, as in \cref{lst:iv3:llm:dpo}. When the policy equals the reference, $z = 0$ and the loss is $\ln 2$. Its gradient in the policy's log-probability of a chosen answer is $-\beta\,\sigma(-z)/n$ over $n$ pairs: the further a pair is from being ranked correctly, the harder it pushes.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_dpo.py}{4}{9}{The DPO loss and the implicit reward margin.}\label{lst:iv3:llm:dpo}
+
+\texttt{F.logsigmoid} is the stable form of $\log\sigma$, so margins of any size are safe. The margin is returned detached, as a metric: $\beta(\log\pi - \log\pi^{\text{ref}})$ is the implicit reward of each answer, and a margin that grows during training is the first thing to plot. The test checks the loss against $\operatorname{softplus}(-z)$, the gradient against the closed form, and the value $\ln 2$ at equality.
+
+The reference terms are what make DPO a constrained objective: they measure each answer's change from the starting model, so the loss rewards raising the chosen answer relative to where it started, not in absolute terms. Without them, $\beta(\log\pi_c - \log\pi_r)$, a pair the reference already ranks correctly starts with a positive margin and is pushed less, so the loss mostly rewards rankings the model already had; with them, every pair starts at margin 0. The test shows the two losses differ when the references are not equal.
+
+The reference log-probabilities are constants: computed once without a graph, or cached for the whole dataset before training.
+
+\iqfollow{What does $\beta$ control?}{The scale of the margin, and so how far the policy must move before the loss saturates. A small $\beta$ lets it move further from the reference.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:30}
+With $r = \log q - \log p$ at a token sampled from the policy $p$, the plain estimator is $k_1 = -r$, and the non-negative one is $k_3 = e^r - 1 - r$, as in \cref{lst:iv3:llm:kl}. Both have expectation $\mathrm{KL}(p \,\Vert\, q)$ under $p$. On the test's ten-token distributions, with a true KL of $1.277$, 400{,}000 samples give means within $0.01$ of it for both; $k_1$ is negative on 20\,\% of the samples, and its variance is $4.15$ against $1.91$ for $k_3$.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_kl_estimators.py}{4}{10}{Two per-token estimators of the KL divergence.}\label{lst:iv3:llm:kl}
+
+$k_1$ is unbiased by definition: $\mathrm{KL}(p \Vert q) = \mathbb E_p[\log p - \log q]$. It is negative whenever the sampled token is more likely under the reference than under the policy, which is common, so a per-token penalty built from it sometimes rewards the policy for moving away.
+
+$k_3$ adds $e^r - 1$, whose expectation under $p$ is $\sum_x p(x)\,q(x)/p(x) - 1 = 0$, so it stays unbiased; and $e^r - 1 - r \ge 0$ for every $r$, since the exponential lies above its tangent at 0. The added term is negatively correlated with $-r$, which is where the lower variance comes from in this case. It is computed with \texttt{np.expm1}, which keeps precision when $r$ is near zero, the usual case when the policy is close to the reference.
+
+Neither is a full KL: both use only the sampled token. The full KL over the vocabulary at each position is exact and costs the whole distribution, which is affordable at small vocabularies and is the reference the test computes.
+
+\iqfollow{Which one goes into the loss and which into the reward?}{Either can be used in both places, but the gradient of an estimator is not the gradient of the KL, and code that confuses the two is wrong without failing.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:31}
+Map the group ids to $0, \ldots, G - 1$ with \texttt{np.unique(return\_inverse=True)}, compute each group's count, mean and variance with \texttt{np.bincount} and weights, and subtract and divide by indexing those arrays with the inverse, as in \cref{lst:iv3:llm:grpoadv}. A group whose answers all score the same gets zeros: its rewards carry no information about which answer was better.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_grpo_adv.py}{4}{13}{Group-relative advantages, with no loop over groups.}\label{lst:iv3:llm:grpoadv}
+
+The baseline is the group mean because the answers in a group share a prompt: subtracting the mean removes the difficulty of the prompt, which would otherwise dominate the signal. Dividing by the group's standard deviation puts every group on the same scale. The $\varepsilon$ keeps the equal-reward group finite, and since its numerators are zero up to the rounding of the mean, its advantages are zero or within about $10^{-10}$ of it (exactly zero for the test's rewards of 0.5).
+
+\texttt{np.unique} sorts the ids, so the groups can arrive in any order and the ids can be any integers; the test uses 7, 2 and 9, unsorted. \texttt{bincount} with weights sums the rewards, then the squared deviations, of each group in one pass. A group of two answers with rewards 3 and 1 gets $+1$ and $-1$, which the test checks.
+
+Normalising by the batch instead of the group mixes prompts: an easy prompt whose answers all score high pushes all of them up, and a hard prompt's best answer can get a negative advantage. The test shows that the batch-normalised values differ.
+
+The standard deviation here is the biased one, dividing by the group size; with eight answers per group the difference from the unbiased one is a factor $\sqrt{8/7}$ on every advantage, a rescaling that matters only to match another implementation exactly.
+
+\iqwrong{Dividing by the standard deviation with no $\varepsilon$: the equal-reward group returns $0/0$, NaN, and one such group poisons the batch's loss.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:32}
+The last real token of each row is at index $T - 1 - \operatorname{argmax}(\text{flipped mask})$: flipping the mask puts the last \texttt{True} first, and \texttt{argmax} on a boolean array returns the first \texttt{True}. Gather the values at those indices, as in \cref{lst:iv3:llm:rmlast}. It works for padding on either side, which the test checks with both.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_rm_last.py}{3}{9}{The score at the last real token, whatever the padding side.}\label{lst:iv3:llm:rmlast}
+
+\texttt{values[:, -1]} reads the last column, which is a padding position for every row shorter than the longest under right padding: the reward is then the value of a padding token, which says nothing about the answer. Under left padding it is right, which is why the bug comes and goes with the tokeniser's padding side.
+
+\texttt{mask.sum(1) - 1} is the count of real tokens minus one: correct under right padding, where the real tokens start at index 0, and wrong under left padding, where they end at $T - 1$. In the test's left-padded batch it gives 3 and 4 instead of 5 and 5.
+
+The scan through the flipped mask works because it does not care where the real tokens start, only where they end. A mask with a gap in the middle, which should not exist, would still give the last real token. The \texttt{.int()} conversion is needed because \texttt{argmax} does not accept boolean tensors.
+
+The same gather is used for any per-sequence quantity read at the end: the value of a sequence-level critic, a classification head on a decoder, or an end-of-turn embedding.
+
+\iqfollow{Why the last token, and not a mean over tokens?}{In a causal model only the last position has read the whole sequence. A mean mixes in positions that saw only a prefix.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:33}
+Keep, for every pair, its weighted count and the set of pieces that contain it. A merge then visits only the pieces in the merged pair's set: for each, subtract all of its old pairs, merge it, and add all of its new pairs, as in \cref{lst:iv3:llm:bpefast}. The merges equal those of the naive trainer and of the series' tokeniser, which the test checks.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_bpe_fast.py}{6}{32}{Byte-pair training with incremental pair counts.}\label{lst:iv3:llm:bpefast}
+
+Correctness does not depend on tracking which pairs a merge destroys or creates, the bookkeeping that hand-written updates get wrong: the piece's whole contribution is removed and added back. A new pair that already existed elsewhere simply gains this piece's count, and a pair that existed in this piece only before the merge loses it. Pieces with no occurrence of the merged pair are untouched, and their contributions stay valid.
+
+The index may hold stale entries: a piece that lost a pair stays in that pair's set. Visiting a stale piece is harmless, since the merge leaves it unchanged and the subtraction and addition cancel. \texttt{+counts} drops pairs whose count reached zero before the maximum is chosen, which keeps the tie rule and the stopping test exact.
+
+The cost of a merge is proportional to the pieces it touches, a few for most merges, instead of the whole table. The choice of the best pair still scans all counts; a heap with lazy deletion removes that scan as well, and is what large trainers use. The test also compares the two trainers on a classic five-word example.
+
+\iqwrong{Updating only the pairs adjacent to each merge site, by hand. In a run such as \texttt{a a a} the neighbours overlap, and the counts drift by one.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:34}
+Allow position $j$ to be seen by position $i$ when $j \le i$ and both are in the same document: the causal triangle intersected with a block-diagonal mask built by comparing document ids, as in \cref{lst:iv3:llm:docmask}. Positions inside each document restart at 0 at its first token, computed by subtracting the index where its run of ids starts. The test runs each document alone and checks that the packed row gives the same outputs.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_doc_mask.py}{4}{21}{Attention and positions for a packed row of documents.}\label{lst:iv3:llm:docmask}
+
+Packing without this mask lets a document attend to the end of the previous, unrelated one. The model learns to use that context or to ignore it, but either way the training no longer matches inference, where a document is alone. The test shows that the causal mask alone gives the first document's outputs correctly, since it has nothing before it, and every later document's wrong.
+
+The positions matter for the same reason: with learned absolute positions, a document starting at index 1000 of the row would be trained at positions it never occupies at inference. With rotary positions and this mask only differences matter, so the reset changes nothing but rounding. The run start of each position comes from the running maximum of the indices where the id changes, the same trick as in the merge step.
+
+Every row of the mask has its diagonal entry, so no row is fully masked, and the softmax never sees an all-$-\infty$ row. The mask costs $T^2$ booleans per row; attention kernels with variable-length support take the document boundaries instead and skip the masked blocks entirely.
+
+\iqfollow{Is the loss mask at document boundaries still needed with this?}{Yes: the attention mask stops a document from reading the previous one, but the end-of-text position's target is still the next document's first token.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:35}
+Write each new key and value into slot $t \bmod W$, which overwrites the oldest entry, record the slot's absolute position, and attend from the query to every filled slot, as in \cref{lst:iv3:llm:window}. Over 20 steps with $W = 4$, the outputs equal those of full attention with the mask $t - W < j \le t$. The order of the slots does not matter because attention is a weighted sum over a set: permuting keys together with their values changes nothing.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_window_cache.py}{4}{22}{A sliding-window KV cache in a ring of slots.}\label{lst:iv3:llm:window}
+
+The ring keeps memory at $W$ rows whatever the length of the sequence, which is the point of a sliding window: decoding a long text costs the same per step as decoding a short one. A shifting buffer, dropping the first row and appending, would give the same outputs and copy the whole window at every step.
+
+Positions are stored per slot because something must still know them: rotary embeddings need each key's absolute position, applied when the key enters the cache, and a mask over the window needs to know which slots are filled. Slots start at $-1$, so the first $W - 1$ steps attend only to the positions that exist.
+
+The test checks the window of exactly $W$ positions: with $j \ge t - W$ instead of $j > t - W$ the window holds $W + 1$ positions, a mismatch with the model's training that the test shows gives other outputs. It also checks that after 20 steps the slots hold exactly positions 16 to 19.
+
+\iqwrong{Masking with \texttt{j > i - W} in training and keeping $W + 1$ slots at inference, or the reverse. Off-by-one windows rarely crash; they make long texts slightly worse.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:36}
+Keep a pool of blocks, a free list, and per sequence a table of block numbers and a length. Appending allocates a block when the last one is full, then writes at offset $n \bmod b$; gathering indexes the pool with the table and trims to the length; releasing returns the table's blocks to the free list; an empty free list raises \texttt{MemoryError} before anything is recorded, so a new sequence that cannot start leaves no empty table behind, as in \cref{lst:iv3:llm:paged}. To test that reuse never overwrites a live sequence, release one sequence, fill its blocks with another, and check that the other sequences still gather their original values.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_paged.py}{4}{34}{A paged KV cache: shared blocks and per-sequence tables.}\label{lst:iv3:llm:paged}
+
+Paging removes the waste of contiguous caches: a contiguous cache must reserve the maximum length for every sequence, while a paged one allocates a block of a few positions at a time, so memory follows the actual lengths. The cost is indirection, since a sequence's keys are scattered; the gather here copies them into one array, and a paged attention kernel reads the blocks in place instead.
+
+The test interleaves appends to three sequences, so their blocks alternate in the pool: sequence \texttt{a} ends up with blocks 0 and 3, because \texttt{b} and \texttt{c} took 1 and 2 before \texttt{a} needed a second one. Gathering must still return each sequence's values in order. After \texttt{a} is released, a new sequence takes its two blocks and the two never used, and the 17th append fails cleanly.
+
+Freed blocks keep their old contents; the length is what makes them invisible, so a gather that ignored the length would read stale values.
+
+\iqfollow{How would two requests with the same prompt share their cache?}{By pointing both tables at the same blocks for the shared prefix and counting references, copying a block only when one of them writes into it.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:37}
+At each step, extend every live prefix by every token, sort the candidates by score, move those that end with the end-of-sequence token to a finished list, and keep the best \texttt{width} others; at the end, return the best of finished and live, as in \cref{lst:iv3:llm:beam}. With a width as large as the number of possible sequences it is exhaustive search, which the test checks on ten random Markov models over four tokens; with width 1 it is greedy decoding, and it can miss the best sequence: greedy is beaten by the exhaustive answer for 7 of 30 random models.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_beam.py}{1}{20}{Beam search with finished hypotheses.}\label{lst:iv3:llm:beam}
+
+The score is the sum of the log-probabilities, the log-probability of the whole sequence. A finished hypothesis leaves the beam so that it no longer takes a slot, and it competes at the end with the live ones; finished sequences are often shorter, and shorter sequences have higher log-probability, which is why production beam search usually divides by a power of the length. The test's brute force applies the same rule, so the comparison is exact.
+
+Ties are broken by the smaller sequence, which makes the result deterministic on the small integer tables of the test. Breaking out of the candidate loop once the beam is full also drops the finished hypotheses ranked below it. That is a convention, an end of sequence counts only if it ranks within the top \texttt{width}, and it makes width 1 exactly greedy; collecting them all would return a different sequence in some cases (92 of 600 on the test's tables).
+
+Beam search finds high-probability sequences, which for open-ended text are often repetitive or bland; it suits tasks with one right answer, such as translation, more than conversation.
+
+\iqwrong{Keeping finished hypotheses in the beam. They take slots without being extended, and the beam narrows as the search goes on.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:38}
+The checkpoint must hold the optimiser's state, the moment estimates and the step counter that its bias correction uses, the state of the random generator that draws the batches, and the step reached, besides the weights, as in \cref{lst:iv3:llm:resume}. With all four, 4 steps, a save, a load into a fresh model, optimiser and generator, and 6 more steps give weights equal to 10 uninterrupted steps, tensor by tensor with \texttt{torch.equal}.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_resume.py}{7}{32}{Saving and restoring everything the next step depends on.}\label{lst:iv3:llm:resume}
+
+Bitwise equality is the right bar because it is achievable on one machine and it catches everything: any missing piece changes some bit. Without the optimiser's state, AdamW restarts its moments at zero and its bias correction at step 1, so the first resumed steps are larger than they should be. Without the generator's state, the resumed run draws other batches; the test shows that reseeding the generator, the common shortcut, breaks equality.
+
+The fresh generator in the test is deliberately seeded differently before the load, to show that the loaded state replaces it entirely. The save goes through an in-memory buffer here; a real run writes to a temporary file and renames it, so that a crash in the middle of saving never leaves a half-written checkpoint where the last good one was.
+
+Other state belongs in the checkpoint when the loop has it: the learning-rate scheduler, a gradient scaler for mixed precision, the position of a data loader that streams files, the random states of NumPy and Python if they are used, and PyTorch's own global generators (\texttt{torch.get\_rng\_state}, and the CUDA ones) if dropout or unseeded draws are. Each is a source of a resumed run that differs a little, which shows up only as a loss curve that does not overlap.
+
+\iqfollow{And across a different number of GPUs?}{Bitwise equality is then lost, because reductions change order. The test becomes a tolerance on the loss.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:39}
+Move a window of at most $C$ tokens forward by $s$ tokens at a time; each window scores only its last $s$ targets, those no earlier window scored, and reads the rest as context, as in \cref{lst:iv3:llm:strided}. With stride 1, token $t$ is predicted from the $\min(t, C - 1)$ tokens before it, which the test checks against a loop that builds that window for every token. Disjoint windows give the first token of each window no context, and later ones little, so the average loss is higher than the model's real loss on the text.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_strided_ppl.py}{7}{24}{Perplexity of a long text with overlapping windows.}\label{lst:iv3:llm:strided}
+
+Each window of length $L$ gives $L - 1$ predictions; the last $s$ of them are new, and the earlier ones were scored by previous windows with less context. The loop keeps \texttt{scored}, the index of the next unscored token, so every token from 1 to $N - 1$ is scored exactly once, and the first token, which has no context, is never scored. The stride must be below the context, or a window would not reach back to the token before its first new target; the assertion says so.
+
+Stride trades accuracy for cost. Stride 1 costs one forward pass per token; stride $s$ costs about $N/s$ passes and gives every scored token at least $C - s$ tokens of context. Stride $C - 1$ is almost disjoint windows; the usual compromise is $s = C/2$, at least half the context for every token. The test checks the extreme case where one window covers the whole text: the strided result then equals the loss of a single pass, and the disjoint estimate differs from the stride-1 one.
+
+Comparing perplexities across papers requires the same stride, the same context and the same tokeniser; any of the three changes the number.
+
+\iqwrong{Scoring every target of every window, overlapping ones included, and averaging. Early tokens of each window are counted several times, with little context, and the estimate is biased upwards.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:40}
+Per layer, the four projections cost $2 \cdot T \cdot d \cdot 4d$, the scores and the weighted values $2 \cdot 2 \cdot T^2 d$ over all heads together, and the feed-forward layer $2 \cdot 2 \cdot T d \cdot d_{ff}$; the head adds $2 T d V$, all times the batch, as in \cref{lst:iv3:llm:flops}. PyTorch's FLOP counter, which counts matrix products only, gives exactly that on two configurations. The rule of 2 FLOPs per weight per token leaves out the attention products, $4T^2 d$ per layer, which the test checks is exactly the difference.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_flops.py}{1}{7}{The FLOPs of the matrix products of a forward pass.}\label{lst:iv3:llm:flops}
+
+The head count does not appear in the attention term: $h$ heads of size $d/h$ cost $h \cdot T^2 \cdot d/h = T^2 d$ multiply-adds for the scores, the same as one head of size $d$. The rule $2N$ per token, with $N$ the parameters, counts every weight once per token, which is the projections, the feed-forward layer and the head; the attention products involve no weight, so they are missing, and their share grows with $T$. At $T = 40$ and $d = 48$ they are small; at long contexts they dominate.
+
+The embedding lookups cost no FLOPs, which is why the embedding matrix is excluded from the $2N$ rule even though it is a parameter.
+
+Matching the counter exactly is a strong test, since any missing or doubled term shows. It also shows what the counter does not count: the series' fuller accounting adds the norms, the softmax, the biases and the residual additions, and the matrix products are 96\,\% of that total for the first configuration, which is why counting them alone is usually enough.
+
+\iqfollow{And the backward pass?}{About twice the forward: each product needs the gradient in its input and in its weight. Training costs about three times the forward FLOPs.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:41}
+Walk the modules in registration order, look at each module's own parameters only, skip any tensor already placed, and put a parameter in the decayed group exactly when it is the weight of an \texttt{nn.Linear}, as in \cref{lst:iv3:llm:decay}. Decaying every tensor of two or more dimensions differs on the embeddings: the token and position tables are two-dimensional, so that rule decays them, while this one does not.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_decay_groups.py}{4}{19}{Parameter groups for AdamW, decided by module type.}\label{lst:iv3:llm:decay}
+
+Weight decay pulls weights towards zero, which regularises a matrix that mixes features. It does nothing useful to a normalisation gain, whose natural value is 1, or to a bias, and for an embedding it shrinks the rows of rare tokens, which receive few gradient updates, more than those of common ones. Deciding by the module, not by the shape, says what is meant; the shape rule happens to agree on gains and biases, which are one-dimensional, and disagrees on embeddings.
+
+The tie decides itself by order. The token embedding is registered before the head, so the walk over \texttt{model.modules()} meets the shared matrix first as an embedding and places it in the undecayed group; when the head comes, the identity check skips it. With a different registration order, the same matrix would be decayed: the docstring states the rule so that a reader can check it.
+
+The test checks four things on a small GPT: 13 decayed tensors, the four projections and two feed-forward matrices of each of two blocks plus the head; every parameter in exactly one group; one AdamW step with zero gradients shrinks the decayed tensors by $1 - 0.1 \times 0.1$ and leaves the others bit for bit; after tying, 12 decayed tensors and the shared one listed once.
+
+\iqwrong{Building the groups by parameter name, such as names ending in \texttt{bias}. A renamed module moves silently from one group to the other.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:42}
+The objective of a token is $\min(\rho A, \operatorname{clip}(\rho, 1 - \epsilon, 1 + \epsilon) A)$, with $\rho = \exp(\log p - \log p_{\text{old}})$ and $A$ its answer's advantage; the loss is minus its average, over all real tokens or within each answer first, as in \cref{lst:iv3:llm:grpoloss}. Over all tokens, every token weighs $1/\sum_b n_b$; per answer, a token of an answer of $n_b$ tokens weighs $1/(B\,n_b)$, so short answers' tokens weigh more. A token gets no gradient when the clipped term is the smaller: a positive advantage with $\rho > 1 + \epsilon$, or a negative one with $\rho < 1 - \epsilon$; and whenever its answer's advantage is 0, as in a group whose answers all score the same.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_grpo_loss.py}{4}{15}{The clipped surrogate, averaged two ways.}\label{lst:iv3:llm:grpoloss}
+
+The test makes the weights concrete with answers of 2, 8 and 5 tokens and advantages of 1. Per answer, a token of the 2-token answer gets a gradient of $-1/(3 \times 2) = -1/6$ and a token of the 8-token answer $-1/24$; over all tokens, both get $-1/15$. Averaging per answer therefore pushes short correct answers' tokens four times harder, and short wrong answers' tokens four times harder down, which biases the length of answers in training. The token mean gives every token the same weight, whatever the length of its answer.
+
+The clip makes the update conservative: once a token's probability has moved by a factor $1 \pm \epsilon$ in the favourable direction, it stops contributing. The test sets $\rho = e^{0.5} > 1.2$ for every token with positive advantages and checks that all gradients are exactly zero. The minimum, not the clipped term alone, keeps the unfavourable direction unclipped, so a bad move is always corrected.
+
+The test also checks both averages against a loop over tokens.
+
+\iqfollow{Why $\log p - \log p_{\text{old}}$ and not $p / p_{\text{old}}$?}{The ratio of two tiny probabilities is computed far more accurately as the exponential of a difference of logarithms.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:43}
+Create one generator per row, seeded from the request, and draw each row's token with its own generator, as in \cref{lst:iv3:llm:rowseeds}. Test it by running a request alone and inside a batch, at different positions and with different neighbours: its tokens must be identical in every case. One generator for the batch fails because each draw consumes random numbers for every row, so a row's numbers depend on how many rows come before it.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_row_seeds.py}{5}{16}{Batched sampling with one generator per request.}\label{lst:iv3:llm:rowseeds}
+
+\texttt{torch.multinomial} with a batch draws all rows from one stream, and the series' sampler does that, which is fine for a single user and breaks reproducibility in a server: the batch is assembled from whatever requests arrive together, so the same request with the same seed gets other text on each run. The test shows it: the same prompt sampled with the same seed alone and as the second row of a batch gives different tokens.
+
+The model's logits for a row do not depend on its neighbours either, as long as the batch has no padding or the padding is masked correctly, and the arithmetic is deterministic; on a GPU, batch-size-dependent kernels can break that even with per-row generators, a separate problem with separate fixes. On CPU in float64, the test's model gives identical logits.
+
+The loop over rows is a cost: one small draw per row and step. A counter-based generator keyed on (seed, request, step) removes the loop, since each row's numbers are a pure function of those keys.
+
+\iqwrong{Seeding one generator per batch from the sum of the requests' seeds. Two runs with the same batch agree, which is what the test of the developer usually checks, and any change in batching breaks it.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:44}
+Fill every answer token with $-\beta(\log p - \log p_{\text{ref}})$, zero outside the mask, then add the reward model's score at each row's last real token, found by flipping the mask, as in \cref{lst:iv3:llm:klreward}. The rewards of one answer add up to its score minus $\beta$ times the sum of its per-token log-ratios, which the test checks.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_kl_reward.py}{4}{11}{Per-token rewards with a KL penalty.}\label{lst:iv3:llm:klreward}
+
+The reward model scores the whole answer, so its score arrives once, at the end, like the reward of a game at its last move; the KL penalty is spread over the tokens, each paying for its own departure from the reference. A value function trained on these rewards then assigns credit back through the answer.
+
+Placing the score is where the padding bites. Under right padding, the last column is padding for every shorter answer; adding the score there puts the reward on a position the mask then zeroes, or worse, one that the advantage computation still reads. The test's first answer has four real tokens out of six and checks that the score lands at index 3 and that indices 4 and 5 are exactly zero.
+
+The sum over an answer equals the score minus $\beta$ times the single-sample estimate of the sequence's KL from the reference, so the objective is the familiar reward minus a KL penalty, written per token.
+
+$\beta$ sets the price of departing from the reference; too small and the policy drifts to whatever the reward model over-rates, too large and it barely moves.
+
+\iqfollow{Why put the KL into the reward rather than into the loss?}{Both are used. In the reward, it is credited like any other reward by the value function and advantages; in the loss, it is a direct regulariser with its own gradient.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:45}
+For each chat, keep its last \texttt{max\_len} tokens, shift into inputs and targets, set to $-100$ every target that is not the assistant's, then right-pad the inputs with the padding token, the targets with $-100$, and build the attention mask, as in \cref{lst:iv3:llm:collate}. Cut from the left: the end of a chat holds its last answer, which is what the example trains, and the oldest turns are the cheapest to lose.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_chat_collate.py}{3}{22}{Collating chats for supervised fine-tuning.}\label{lst:iv3:llm:collate}
+
+The test's first chat has 12 tokens and is cut to its last 8, ids 14 to 21: inputs 14 to 20, and targets kept where the next token is the assistant's, which gives 15, 16, 17 and 18, then $-100$ for 19, which belongs to the user, then 20 and 21. The second chat, 6 tokens long, is padded to the batch's width of 7 inputs. Padding the targets with $-100$, not with the padding id, matters: a padding id as target would train the model to predict padding.
+
+Cutting from the right would keep the system prompt and the first turns and drop the final answer, leaving an example with little or nothing to train. The test checks that the right-cut version loses the last token. A real collator does better than a blind cut: it drops whole turns from the start and keeps the system prompt, so that no turn is cut in half.
+
+The truncation happens before the shift, so the targets are always the inputs' successors within the kept window; shifting first and cutting the two arrays separately risks cutting them at different points.
+
+\iqwrong{Truncating the inputs to \texttt{max\_len} and the targets to \texttt{max\_len} separately after the shift. The two arrays then differ in length or alignment by one.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:46}
+Padding changes two things, and the step must undo both: the positions and the attention. Each real token's position is the count of real tokens before it in its row, \texttt{cumsum(mask) - 1}, not its column; and no query may attend to a padding key, so the causal mask is intersected with the row's mask over all positions so far, as in \cref{lst:iv3:llm:paddedstep}. The generation loop runs one prefill and then one cached step per token, as in \cref{lst:iv3:llm:paddedgen}; every row equals its prompt's greedy output alone.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_padded_step.py}{4}{27}{A cached forward step for a left-padded batch.}\label{lst:iv3:llm:paddedstep}
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_padded_gen.py}{5}{21}{Greedy decoding of prompts of unequal lengths in one batch.}\label{lst:iv3:llm:paddedgen}
+
+Left padding puts every prompt's last token in the last column, so each step appends one column for all rows and the cache stays rectangular. The price is that a prompt of 3 tokens in a batch of width 7 starts at column 4; with positions taken from columns, its tokens would sit at positions 4 to 6, which the model never saw at the start of a text. Learned positions make the error large; the test shows that a mask of all ones, which counts padding in the positions and lets queries read padding, gives another next token for at least one short prompt, and the right one for the longest, which has no padding.
+
+A padding query attends to padding keys only, which would be a fully masked row and a NaN; the step lets padding queries see everything instead, since their outputs are never used, and keeps every number finite. NaNs in padding rows do no harm until a later layer mixes them in, so avoiding them is cheaper than tracking them.
+
+The cache holds keys and values for padding positions too; they are masked out at every step, so they cost memory and nothing else.
+
+\iqfollow{Why not right padding?}{Then the rows' next positions are in different columns, and each step would write each row at its own index. It works with a per-row position and is more bookkeeping.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:47}
+Compute the four sequence log-probabilities over the answer tokens, with the reference's two inside a \texttt{no\_grad} block, then the loss, the backward pass and the step, as in \cref{lst:iv3:llm:dpotrain}. The first loss must be $\ln 2$ and the first margin 0, because the policy starts equal to the reference. After 15 steps on four pairs, the loss has fallen from $0.693$ to $0.181$ and the mean margin has risen to $1.62$; the reference's weights must be unchanged and carry no gradient.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_dpo_train.py}{6}{19}{One DPO step against a frozen reference.}\label{lst:iv3:llm:dpotrain}
+
+The reference is a deep copy made before training, with \texttt{requires\_grad} turned off, so no optimiser can reach it, and its forward passes build no graph. The test keeps a clone of its weights and checks them with \texttt{torch.equal} after the run, and checks that none of them has a gradient. A shared module between policy and reference, the result of a shallow copy, would move the reference with the policy and keep the margin at zero for ever; that is the first thing to suspect when DPO does not learn.
+
+The prompt is shared by the chosen and rejected answers, and the mask scores only the answer tokens; the prompt's log-probability would cancel in the margin anyway, but scoring it adds noise to the reported log-probabilities.
+
+The margin grows quickly because the pairs are random tokens: the policy can raise the probability of four specific answers easily. On real data the margin can grow while both answers' log-probabilities fall, the rejected one faster; logging the chosen answers' log-probabilities beside the margin shows it.
+
+\iqfollow{Why the margin rather than the loss as the training curve?}{The loss saturates near zero; the margin keeps showing how far the policy has moved, which is also what $\beta$ is meant to restrain.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:48}
+Walk the sequence's blocks in order, keeping the running maximum $m$ of the scores, the running sum of $e^{s - m}$ and the running weighted sum of values; when a block raises the maximum, multiply the sum and the accumulator by $e^{m_{\text{old}} - m_{\text{new}}}$ before adding the block, and divide once at the end, as in \cref{lst:iv3:llm:pagedattn}. Reading the last block in full includes rows beyond the sequence's length, stale or zero keys, which change the softmax; the test shows a different output.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_paged_attn.py}{4}{20}{Decoding attention over a paged cache with an online softmax.}\label{lst:iv3:llm:pagedattn}
+
+The online softmax is exact, not an approximation. After any number of blocks, the sum equals $\sum_j e^{s_j - m}$ over the keys seen and the accumulator $\sum_j e^{s_j - m} v_j$, with $m$ the current maximum; rescaling both by the same factor keeps the identity when the maximum changes, and their ratio at the end is the softmax-weighted mean. The test checks it against a gather and a plain softmax for four sequences, one of a single position and two that end inside a block.
+
+Working block by block is what lets a kernel read a paged cache in place: each block is a contiguous tile of keys and values, and the running state is two numbers and one output vector per query. The gather in the earlier paged cache allocates and copies the whole sequence first, which costs memory traffic equal to the cache read twice.
+
+The first block starts with $m = -\infty$, and $e^{-\infty} = 0$ scales the empty sum and accumulator harmlessly. The number of valid rows in the last block is $n - j b$; every other block is full.
+
+\iqwrong{Normalising each block's softmax on its own and averaging the blocks' outputs. That weights every block equally, whatever its scores.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:49}
+Load the state dictionary into float64 arrays and apply the model in NumPy, keeping per layer the keys and values of every position so far, as in \cref{lst:iv3:llm:gptnp}. The logits of the prompt's last token match PyTorch's to $10^{-10}$, and greedy generation of 10 tokens gives exactly PyTorch's tokens. After a prompt of 4 tokens and 10 generated ones, each layer's key cache has shape $(4, 14, 8)$: 4 heads, 14 positions, head size 8. The loop also feeds the 10th generated token through a step whose logits are not used, so the cache holds $4 + 10$; stopping as soon as that token is produced leaves 13.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_gpt_np.py}{7}{37}{A small GPT in NumPy with a KV cache.}\label{lst:iv3:llm:gptnp}
+
+Each step embeds only the new tokens, at positions starting from the number already cached, and runs them through every layer; each layer appends its new keys and values and attends from the new queries to all of its cached positions with the offset causal mask. The prompt is one step of 4 tokens; each generated token is one step of 1. Only the last position's logits are needed for the next token, so only that row goes through the final normalisation and the head.
+
+The heads are split with \texttt{np.split} along the feature axis and stacked, $(h, n, d_h)$, which matches the model's own reshape of $(n, d)$ into $(n, h, d_h)$: head $i$ owns features $i d_h$ to $(i + 1) d_h - 1$ in both.
+
+Equality of tokens, not only closeness of logits, is the bar for greedy decoding: a difference of $10^{-10}$ changes a token only on an exact tie, and the model's initialisation in the test makes ties impossible in practice. The listing reuses the layer normalisation and the mask from earlier answers, so the model's code is the cache logic and the weight names.
+
+\iqfollow{What does the cache save here?}{The prompt's keys and values are computed once instead of at each of the 10 steps; without it, step $k$ reprocesses all $4 + k$ positions.}
+\end{solution}
+
+\begin{solution}{iq:iv3:implement-llm-parts:50}
+Keep the beams as the rows of one batch and one KV cache. At each step, add each beam's score to its next-token log-probabilities, take the top \texttt{width} over all beams and tokens, recover each winner's parent beam and token, and reorder the cache's rows with \texttt{index\_select} along the batch axis so that each new beam inherits its parent's history, as in \cref{lst:iv3:llm:beamcache}. For widths 1, 3 and 5 it returns the sequence and score of beam search without a cache.
+\omcode{code/interviews-3/04-implement-llm-parts/python/iv_beam_cache.py}{5}{24}{Beam search with a reordered KV cache.}\label{lst:iv3:llm:beamcache}
+
+The reorder is the whole difficulty. After a step, beam 0 may descend from old beam 2, and beams 1 and 2 both from old beam 0; the cache rows must follow, or each beam continues from another beam's past. The first reorder also expands the cache from the prompt's single row to \texttt{width} rows, since every first-step beam descends from row 0.
+
+A cache copied to every beam once and never reordered keeps each row's own history while its tokens come from a parent; the test shows that its scores differ from the correct ones. Nothing crashes, the text even reads plausibly, and only the comparison with the uncached search shows the bug.
+
+\texttt{topk} over the flattened $(\text{beams} \times V)$ scores finds the best extensions in one call; integer division and remainder by $V$ give parent and token. The reference runs the model on the full prefix for every candidate prefix, which is slow and obviously right. The cache is float32 here, so scores agree to $10^{-4}$ and the token sequences exactly.
+
+\iqfollow{How do production servers avoid copying the cache at each step?}{With a paged cache, beams share their common prefix's blocks by reference, and a reorder becomes a change of block tables.}
+\end{solution}

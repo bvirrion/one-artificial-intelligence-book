@@ -16,6 +16,7 @@ ENTRY = {
     4: "one_ai_book_04_reinforcement_learning.tex",
     5: "one_ai_book_05_language_models.tex",
     6: "one_ai_book_06_pretraining.tex",
+    7: "one_ai_book_07_hardware.tex",
     8: "one_ai_book_08_distributed.tex",
     9: "one_ai_book_09_post_training.tex",
     10: "one_ai_book_10_inference.tex",
@@ -29,6 +30,8 @@ ENTRY = {
     14: "one_ai_book_14_vision_robotics_science.tex",
     15: "one_ai_book_15_production_ml.tex",
     20: "one_ai_book_20_interviews_1.tex",
+    21: "one_ai_book_21_interviews_2.tex",
+    22: "one_ai_book_22_interviews_3.tex",
 }
 
 LANGS = {n: ("en",) for n in ENTRY}

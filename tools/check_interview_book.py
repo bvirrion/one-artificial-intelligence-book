@@ -172,6 +172,28 @@ def lesson_books():
     return sorted(p for p in (ROOT / "parts").iterdir() if p.is_dir() and not p.name.startswith("interviews"))
 
 
+# Sibling interview books a book must also keep clear of (2026-11-27, reported by Books 21 and 22's writers): each
+# book is checked against the EARLIER ones only, so that a closed book's gate never turns red because of a later book.
+# One Quant Book 20 (code interviews) is the closest sibling of Book 22. Its labels share the iv3 prefix with Book 22's,
+# so they are read as iq:quant-iv3:..., which is also how a near-ok line names them.
+QUANT_CODE = ROOT.parent / "one-quant-book" / "parts" / "interviews-3"
+SIBLINGS = {
+    "interviews-1": [],
+    "interviews-2": [(ROOT / "parts" / "interviews-1", "")],
+    "interviews-3": [(ROOT / "parts" / "interviews-1", ""), (ROOT / "parts" / "interviews-2", ""),
+                     (QUANT_CODE, "quant-")],
+}
+
+
+def sibling_files(book):
+    """(file, label prefix): the English question and answer files of the sibling interview books (no translations)."""
+    for parts, pfx in SIBLINGS.get(book, []):
+        if not parts.exists():
+            continue
+        for f in sorted(list(parts.glob("[0-9]*.tex")) + list((parts / "solutions").glob("[0-9]*.tex"))):
+            yield f, pfx
+
+
 def our_texts(book):
     """(where, kind, text): every question stem and answer of the book, and its text chapters whole."""
     parts = ROOT / "parts" / book
@@ -254,6 +276,16 @@ def originality(book, verbose=True, only=None):
                 hits.append(f"{ours[sh]} shares with {f.relative_to(ROOT)}: {' '.join(sh)}")
             for m in LESSON_IQ.finditer(text):
                 lesson_stems[m.group(1)] = tokens(m.group(2))
+    # 1c. against the sibling interview books, whole, and their stems for the content test below
+    n_sib = 0
+    for f, pfx in sibling_files(book):
+        n_sib += 1
+        text = f.read_text(encoding="utf-8")
+        where = f.relative_to(ROOT.parent)
+        for sh in shared(tokens(text), ours):
+            hits.append(f"{ours[sh]} shares with {where}: {' '.join(sh)}")
+        for m in Q.finditer(text):
+            lesson_stems[m.group(2).replace("iq:", "iq:" + pfx, 1)] = tokens(m.group(3))
     # 1b. against the local harvest (optional: absent on CI)
     n_rows, near_titles = 0, []
     our_joined = {w: " ".join(t) for w, t in stems.items()}
@@ -288,10 +320,11 @@ def originality(book, verbose=True, only=None):
             if other != k:
                 hits.append(f"{other} and {k} share a stem run: {' '.join(sh)}")
     counts = dict(ours=n_ours, shingles=len(ours), lesson_files=n_files, lesson_iq=len(lesson_stems),
-                  harvest_rows=n_rows)
+                  harvest_rows=n_rows, sibling_files=n_sib)
     if verbose:
         print(f"originality: {n_ours} texts of ours, {len(ours)} shingles, against {n_files} lesson files, "
-              f"{len(lesson_stems)} interviewq stems and {n_rows} harvest rows")
+              f"{n_sib} sibling interview files, {len(lesson_stems)} interviewq and sibling stems and {n_rows} "
+              f"harvest rows")
         for line in sorted(set(near_titles))[:40]:
             print("  near a short harvest title (read it):", line)
         for line in shown[:60]:

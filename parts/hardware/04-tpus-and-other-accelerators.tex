@@ -1,0 +1,380 @@
+\chapter{TPUs and Other Accelerators}\label{ch:hw:tpus-and-other-accelerators}
+
+In 2013 Google projected that if its users spoke to their phones for three minutes a day, the speech-recognition networks behind them would need twice the company's data centres. It built a chip instead, in fifteen months, and the chip did one thing: it multiplied an 8-bit matrix by a block of 8-bit vectors, 65\,536 multiply-adds at every tick of a 700\,MHz clock. Its heart is an old idea from the 1970s, the \omterm{def:hw:tpus-and-other-accelerators:systolic}{systolic array}: a \omterm{def:hw:gpu-architecture:grid}{grid} of tiny cells, each doing one multiply-add per beat and passing its operands to its neighbours, so that data read once from memory is used across a whole row or column of the \omterm{def:hw:gpu-architecture:grid}{grid}.
+
+This chapter builds that \omterm{def:hw:gpu-architecture:grid}{grid} in numpy and runs it beat by beat. A $4 \times 4$ array multiplies two $4 \times 4$ matrices in 10 beats and spends most of them filling and draining; fed 400 rows against the same weights it stays busy 99\,\% of the time. The whole design is a bet on that difference, and the chapter counts when the bet pays: how many rows an array needs, what a shape one past the array's size costs, when the array waits for its weights, and how wide its sums must be. Every number is \textbf{counted} on the chapter's simulator or \textbf{exact}, and the figures of real chips are \textbf{published}; nothing is timed, because no \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} is at hand.
+
+\section{Matrix units}\label{sec:hw:tpus-and-other-accelerators:units}
+
+Chapter~3's \omterm{def:hw:gpu-architecture:gpu}{GPU} is a general machine with a matrix engine added. The chips of this chapter start from the other end.
+
+\begin{definition}[Accelerator]\label{def:hw:tpus-and-other-accelerators:accelerator}
+An \emph{accelerator}\index{accelerator} is a processor attached to a \omterm{def:hw:gpu-architecture:host}{host} computer to run one class of work faster or more cheaply than the \omterm{def:hw:gpu-architecture:host}{host}'s CPU, by giving up generality: a \omterm{def:hw:gpu-architecture:gpu}{GPU} for many-threaded arithmetic, a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} for matrix products, and other chips for the operations of neural networks. The \omterm{def:hw:gpu-architecture:host}{host} keeps the program, and the accelerator runs the \omterm{def:hw:gpu-architecture:kernel}{kernels} it is sent.
+\end{definition}
+
+The operation they are built around is the matrix product, and the way to see what hardware it wants is to write it as a sum of outer products: $C = AW$ is $\sum_k a_{:,k}\, w_{k,:}$, column $k$ of $A$ times row $k$ of $W$. Each term is a full $M \times N$ \omterm{def:hw:gpu-architecture:grid}{grid} of independent multiplies, \cref{lst:hw:tpus-and-other-accelerators:outer}:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s01_outer_products.py}{1}{13}{A new file: a 4 x 4 x 4 product as four outer products, checked against numpy's.}\label{lst:hw:tpus-and-other-accelerators:outer}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s01_outer_products.txt}{Exact: the four outer products add up to the product, to the last bit or one rounding.}
+
+\begin{definition}[Matrix unit]\label{def:hw:tpus-and-other-accelerators:matrix-unit}
+A \emph{matrix unit}\index{matrix unit} is a block of a processor that performs a small matrix product, or a whole \omterm{def:hw:gpu-architecture:grid}{grid} of multiply-adds of one, as a single operation: many multipliers and adders wired together, fed by a few wide reads, so that each operand fetched is used many times. The MXU of a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} and the \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor core} of a \omterm{def:hw:gpu-architecture:gpu}{GPU} are matrix units.
+\end{definition}
+
+A \omterm{def:hw:gpu-architecture:grid}{grid} of $n \times n$ multiplier-adders does $n^2$ multiply-adds a beat, but only if it is fed: $2n^2$ operands a beat if each cell reads its own two. The cells cannot all read a memory at once. The \omterm{def:hw:tpus-and-other-accelerators:systolic}{systolic array}'s answer is to read each operand once at the edge of the \omterm{def:hw:gpu-architecture:grid}{grid} and let the cells hand it on.
+
+\section{A systolic array, beat by beat}\label{sec:hw:tpus-and-other-accelerators:systolic}
+
+\begin{definition}[Systolic array]\label{def:hw:tpus-and-other-accelerators:systolic}
+A \emph{systolic array}\index{systolic array} is a \omterm{def:hw:gpu-architecture:grid}{grid} of identical cells, each connected only to its neighbours, in which data moves one cell per beat in fixed directions and each cell does one operation per beat on what passes through it. Operands enter at the edges, are used by every cell they cross, and results leave at another edge; the name, from H.~T.~Kung's work, compares the rhythm to a heart's.
+\end{definition}
+
+\begin{definition}[Dataflow (of an accelerator)]\label{def:hw:tpus-and-other-accelerators:dataflow}
+The \emph{dataflow}\index{dataflow (of an accelerator)} of a \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit} or an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} is the choice of which operand stays in place in the cells and which ones move: the weights, the outputs or the inputs. It decides which reads from memory are shared across cells, and so which shapes the unit runs well.
+\end{definition}
+
+\begin{definition}[Weight-stationary dataflow]\label{def:hw:tpus-and-other-accelerators:weight-stationary}
+A \emph{weight-stationary}\index{weight-stationary dataflow} \omterm{def:hw:tpus-and-other-accelerators:dataflow}{dataflow} loads one tile of the weight matrix into the cells, one weight per cell, and keeps it there while rows of the input stream through: each input moves across a row of cells, each partial sum moves down a column, and a column's bottom cell emits one output. A tile's weights are read once and used for every row that passes.
+\end{definition}
+
+\Cref{fig:hw:tpus-and-other-accelerators:array} draws a $4 \times 4$ \omterm{def:hw:tpus-and-other-accelerators:weight-stationary}{weight-stationary} array. Cell $(k, j)$ holds $w_{kj}$. Row $m$ of $A$ enters on the left, its element $k$ into row $k$ of the array, but skewed: element $k$ enters at beat $m + k$, so that it meets in cell $(k, j)$ the partial sum $\sum_{i<k} a_{mi} w_{ij}$ coming down from the cell above. The cell adds $a_{mk} w_{kj}$ and passes the sum down, and passes $a_{mk}$ right. Output $(m, j)$ leaves the bottom of column $j$ at beat $m + (n - 1) + j$.
+
+\begin{omfigure}
+\begin{tikzpicture}[cell/.style={draw=ocBlue,fill=ocBlue!8,minimum size=0.95cm,font=\scriptsize},
+  >=stealth]
+\foreach \k in {0,1,2,3} {
+  \foreach \j in {0,1,2,3} {
+    \node[cell] (c\k\j) at (\j*1.4, -\k*1.2) {$w_{\k\j}$};
+  }
+}
+\foreach \k in {0,1,2,3} {
+  \foreach \j in {0,1,2} { \draw[->,ocRed,thick] (c\k\j.east) -- ++(0.45,0); }
+}
+\foreach \j in {0,1,2,3} {
+  \foreach \k in {0,1,2} { \draw[->,ocBlue,thick] (c\k\j.south) -- ++(0,-0.25); }
+  \draw[->,ocBlue,thick] (c3\j.south) -- ++(0,-0.5) node[below,font=\scriptsize] {$c_{m\j}$};
+}
+\node[font=\scriptsize,anchor=east] at (-1.0,0) {$a_{m0}$ at beat $m$};
+\node[font=\scriptsize,anchor=east] at (-1.0,-1.2) {$a_{m1}$ at beat $m{+}1$};
+\node[font=\scriptsize,anchor=east] at (-1.0,-2.4) {$a_{m2}$ at beat $m{+}2$};
+\node[font=\scriptsize,anchor=east] at (-1.0,-3.6) {$a_{m3}$ at beat $m{+}3$};
+\foreach \k in {0,1,2,3} { \draw[->,ocRed,thick] (-0.95,-\k*1.2) -- (c\k0.west); }
+\node[font=\scriptsize,align=left,anchor=west] at (5.4,-0.6) {inputs move right,\\one cell a beat};
+\node[font=\scriptsize,align=left,anchor=west] at (5.4,-2.4) {partial sums move\\down, one cell a beat};
+\end{tikzpicture}
+\omcaption{Read a \omterm{def:hw:tpus-and-other-accelerators:weight-stationary}{weight-stationary} \omterm{def:hw:tpus-and-other-accelerators:systolic}{systolic array}: each cell holds one weight, inputs enter on the left skewed by one beat per row and move right, partial sums move down, and column $j$ emits $c_{mj}$. Schematic of \texttt{systolic\_array.py}.}\label{fig:hw:tpus-and-other-accelerators:array}
+\end{omfigure}
+
+\Cref{lst:hw:tpus-and-other-accelerators:sim1,lst:hw:tpus-and-other-accelerators:sim2} are the simulator, a chapter file and not a lab module. It keeps three $n \times n$ \omterm{def:hw:gpu-architecture:grid}{grids}, the activations, the flags saying which hold a row of $A$, and the partial sums, and at each beat shifts the first two right and the third down:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/systolic_array.py}{1}{35}{A new file, systolic\_array.py: what it counts, and an array whose integer accumulators refuse to wrap.}\label{lst:hw:tpus-and-other-accelerators:sim1}
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/systolic_array.py}{37}{66}{The rest of the class's core: one pass of the rows of A through a tile of weights, beat by beat.}\label{lst:hw:tpus-and-other-accelerators:sim2}
+
+A product larger than the array is cut into tiles of $n \times n$ weights, each loaded and then streamed through; \cref{lst:hw:tpus-and-other-accelerators:sim3} adds that, with the beats a tile's load takes, which \cref{sec:hw:tpus-and-other-accelerators:feeding} uses:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/systolic_array.py}{68}{85}{The end of the file: a product of any size, in tiles, with the beats each tile's weights take to load.}\label{lst:hw:tpus-and-other-accelerators:sim3}
+
+\Cref{lst:hw:tpus-and-other-accelerators:run} runs it on the chapter's opening example:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s02_systolic.py}{1}{14}{A new file: 4 and then 400 rows of A through a 4 x 4 array holding the same weights.}\label{lst:hw:tpus-and-other-accelerators:run}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s02_systolic.txt}{Counted on the chapter's simulator: 4 rows keep the array busy 40\,\% of its cell-beats, 400 rows 99\,\%.}
+
+Four rows take 10 beats for 64 multiply-adds on 16 cells: 64 of 160 cell-beats, a utilisation of 0.40. Four hundred rows take 406 beats, 99\,\%. Where the other beats go is visible in \cref{lst:hw:tpus-and-other-accelerators:wavefront}, which prints which cells hold a row of $A$ at each beat:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s03_wavefront.py}{1}{11}{A new file: record the busy cells of the 4 x 4 x 4 product at every beat and draw them, one group per row of the array.}\label{lst:hw:tpus-and-other-accelerators:wavefront}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s03_wavefront.txt}{Counted on the chapter's simulator: the work enters as a diagonal, never fills the 16 cells, and leaves as a diagonal.}
+
+The first row of $A$ enters cell $(0, 0)$ alone at beat 0; three beats later it has reached the far corner of the first row of cells and the top of the last column, and the fourth row of $A$ is just entering. The busy cells form a band moving diagonally across the \omterm{def:hw:gpu-architecture:grid}{grid}, 12 cells at its widest, and the last output leaves at beat 9. With $M$ rows, one pass takes $M + 2n - 2$ beats: $n - 1$ to fill, $M$ to stream, $n - 1$ to drain. \Cref{lst:hw:tpus-and-other-accelerators:equal} checks that the array computes what it should, on shapes that need tiles and padding:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s04_equal.py}{1}{12}{A new file: 50 random shapes up to 29 x 29 x 29 on an 8 x 8 array, against numpy.}\label{lst:hw:tpus-and-other-accelerators:equal}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s04_equal.txt}{Exact: the array agrees with numpy to a few units in the last place on every shape.}
+
+\section{What the design assumes}\label{sec:hw:tpus-and-other-accelerators:assumes}
+
+The fill and the drain are fixed costs, paid once per pass whatever $M$ is, so the array's utilisation is $M / (M + 2n - 2)$. \Cref{lst:hw:tpus-and-other-accelerators:utilisation} counts it for a $128 \times 128$ array, the size of a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s MXU:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s05_utilisation.py}{1}{14}{A new file: one pass of 1 to 4,096 rows through a 128 x 128 array, counted and in closed form.}\label{lst:hw:tpus-and-other-accelerators:utilisation}
+
+\begin{failure}{wrong}{A matrix-vector product on a \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit}}\label{brk:hw:tpus-and-other-accelerators:matvec}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s05_utilisation.txt}{Counted on the chapter's simulator: one row keeps a 128 x 128 array 0.4\,\% busy; it takes 256 rows to reach half.}
+One row of $A$, a matrix-vector product, gives the right answer and keeps the array 0.4\,\% busy: 16\,384 multiply-adds in 255 beats of 16\,384 cells. A decode step at batch 1, chapter~3's weight read, is exactly this shape. On a $4\,096$-wide array, the size a designer might choose to raise the peak, the same product would use $1 / 8\,191$ of it. The peak of a \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit} is a promise about large $M$: half of it at $M = 256$ for this array, and 94\,\% at $4\,096$. The fixes are on the software side: batch the rows (chapter~3's decode argument again), or, for a single sequence, use a unit that is not a \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit}, such as the \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s vector unit or a \omterm{def:hw:gpu-architecture:gpu}{GPU}'s ordinary cores.
+\end{failure}
+
+\Cref{fig:hw:tpus-and-other-accelerators:utilisation} draws the curve for three sizes. A larger array has a higher peak and needs proportionally more rows to approach it: the 50\,\% point is at $M = 2n - 2$.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.6cm,xmode=log,log basis x=2,xmin=0.8,xmax=5000,ymin=0,ymax=1.05,
+  xtick={1,4,16,64,256,1024,4096},xticklabels={1,4,16,64,256,1\,024,4\,096},
+  xlabel={rows $M$ of $A$ in one pass},ylabel={utilisation},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.03,0.97)},anchor=north west,fill=white},legend cell align=left]
+\addplot[ocMint!70!black,thick,mark=*,mark size=1.2pt] table[x=rows,y=n32]{figdata/hardware/04-tpus-and-other-accelerators/utilisation.csv};
+\addlegendentry{$32 \times 32$}
+\addplot[ocBlue,thick,mark=square*,mark size=1.2pt] table[x=rows,y=n128]{figdata/hardware/04-tpus-and-other-accelerators/utilisation.csv};
+\addlegendentry{$128 \times 128$}
+\addplot[ocRed,thick,mark=triangle*,mark size=1.4pt] table[x=rows,y=n256]{figdata/hardware/04-tpus-and-other-accelerators/utilisation.csv};
+\addlegendentry{$256 \times 256$}
+\end{axis}
+\end{tikzpicture}
+\omcaption{Plot the utilisation of a \omterm{def:hw:tpus-and-other-accelerators:weight-stationary}{weight-stationary} array against the rows of $A$ in one pass, for three array sizes: each curve is $M / (M + 2n - 2)$, and a larger array needs more rows. Counted on the chapter's simulator (\texttt{fig\_systolic.py}).}\label{fig:hw:tpus-and-other-accelerators:utilisation}
+\end{omfigure}
+
+The second assumption is that shapes are multiples of the array. A weight matrix of $K \times N$ is cut into $\lceil K/n \rceil \lceil N/n \rceil$ tiles, and the last tile in each direction is padded with zeros that the cells multiply like any other weight. \Cref{lst:hw:tpus-and-other-accelerators:padding} counts the waste:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s06_padding.py}{1}{14}{A new file: weights of 128 by 127 to 257 columns on a 128 x 128 array, and the share of the busy cell-beats that multiply padding.}\label{lst:hw:tpus-and-other-accelerators:padding}
+
+\begin{failure}{wrong}{A shape one past the array's size}\label{brk:hw:tpus-and-other-accelerators:padding}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s06_padding.txt}{Counted on the chapter's simulator: 129 columns take two tiles, and almost half the work multiplies zeros.}
+At 128 columns the product fits one tile and wastes nothing; at 129 it takes two, and the second holds one real column and 127 of zeros: 49.6\,\% of the busy cell-beats multiply padding, and the product takes twice as long for 0.8\,\% more work. The answer is right, and only the counts show the cost. 257 columns waste a third, and 129 in both directions, \cref{exo:hw:tpus-and-other-accelerators:3}, three quarters. This is why model dimensions are chosen as multiples of 128, and why a framework that targets such a chip pads, or refuses, shapes that are not; GPT-2's vocabulary of 50\,257, which Book~5 counted, is a classic offender: 392 full tiles of 128 columns and a 393rd holding 81, padded with 47 columns of zeros; padding the vocabulary to 50\,304, the next multiple of 128, removes the ragged tile. The fix is in the model's design, not the \omterm{def:hw:gpu-architecture:kernel}{kernel}: choose sizes the hardware tiles exactly.
+\end{failure}
+
+\Cref{fig:hw:tpus-and-other-accelerators:padding} draws the waste against the width: a sawtooth with a tooth at every multiple of the array.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5cm,xmin=96,xmax=400,ymin=0,ymax=0.55,xtick={128,256,384},
+  xlabel={columns $N$ of the weights},ylabel={share padded},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,yticklabel={\pgfmathparse{\tick*100}\pgfmathprintnumber{\pgfmathresult}\,\%}]
+\addplot[ocBlue,thick] table[x=width,y=padding]{figdata/hardware/04-tpus-and-other-accelerators/padding.csv};
+\end{axis}
+\end{tikzpicture}
+\omcaption{Plot the share of busy cell-beats that multiply padding against the width of the weights, on a $128 \times 128$ array: zero at each multiple of 128, nearly one half one column past it. Counted on the chapter's simulator (\texttt{fig\_systolic.py}).}\label{fig:hw:tpus-and-other-accelerators:padding}
+\end{omfigure}
+
+\section{Feeding the array}\label{sec:hw:tpus-and-other-accelerators:feeding}
+
+A \omterm{def:hw:tpus-and-other-accelerators:weight-stationary}{weight-stationary} array reads each weight once per tile and uses it once per row. If the rows are few, the weights must be replaced often, and the array waits for them. How long it waits depends on where the weights come from.
+
+\begin{definition}[On-chip memory]\label{def:hw:tpus-and-other-accelerators:on-chip}
+\emph{On-chip memory}\index{on-chip memory} is the memory on the same die as an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}'s compute units, megabytes of SRAM in buffers, caches or scratchpads, read at a bandwidth and latency far better than the off-chip DRAM or HBM beside it. Software or hardware stages data in it so that the compute units are fed from it rather than from the off-chip memory.
+\end{definition}
+
+The first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} kept its activations in a 24\,MiB on-chip buffer but read its weights from off-chip DRAM at 34\,GB/s. \Cref{lst:hw:tpus-and-other-accelerators:bandwidth} turns the published figures into beats:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s07_bandwidth.py}{1}{10}{A new file: the beats to load one 256 x 256 tile of int8 weights at the first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s published bandwidth and clock, and the utilisation that allows.}\label{lst:hw:tpus-and-other-accelerators:bandwidth}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s07_bandwidth.txt}{Arithmetic on published figures: a tile of weights takes 1,349 beats to arrive; fewer rows than that leave the array waiting.}
+
+At 48.6 bytes a beat, a $256 \times 256$ tile of 8-bit weights takes 1\,349 beats to arrive. If each tile is used by fewer rows, the array is starved: at 200 rows per tile, it can be busy at most 14.8\,\% of the time, whatever its peak. The paper file at the end of this section finds this number in the first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s own performance counters.
+
+Even when the rows suffice, a tile's load and its compute can be overlapped or not.
+
+\begin{definition}[Double buffering]\label{def:hw:tpus-and-other-accelerators:double-buffering}
+\emph{Double buffering}\index{double buffering} is keeping two buffers for the same data, so that the compute units work from one while the next block of data is loaded into the other, and then swapping them: the load's time is hidden behind the compute's, up to the shorter of the two.
+\end{definition}
+
+\Cref{lst:hw:tpus-and-other-accelerators:double} counts both ways on four tiles:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s08_double_buffer.py}{1}{15}{A new file: four tiles of a 256 x 256 weight matrix on a 128 x 128 array, with and without the next tile loading during this one's compute.}\label{lst:hw:tpus-and-other-accelerators:double}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s08_double_buffer.txt}{Counted on the chapter's simulator: overlapping the loads saves the most when a load takes as long as a tile's compute.}
+
+Each tile computes for 510 beats. A load of 128 beats is short, and hiding it saves 15\,\%; a load of 510 beats, equal to the compute, is hidden entirely after the first tile and saves 38\,\%; a load of 1\,000 beats is longer than the compute, and only the compute's 510 can hide in it, so the saving falls to 25\,\% and the array is again waiting, now for memory alone. \omterm{def:hw:tpus-and-other-accelerators:double-buffering}{Double buffering} overlaps; it never removes a bottleneck. The first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s Weight FIFO was four tiles deep, the same idea with more slots.
+
+\begin{paperfile}{Jouppi, Young, Patil, Patterson and 74 others, 2017, In-Datacenter Performance Analysis of a Tensor Processing Unit}\label{pap:hw:tpus-and-other-accelerators:jouppi}
+\sfield{The problem} Neural-network inference in Google's data centres was growing faster than CPUs could absorb, and the speech-recognition projection of 2013 would have doubled the data centres. Latency mattered more than throughput: user-facing services set a limit on the 99th-percentile response time, which forced small batches on CPUs and \omterm{def:hw:gpu-architecture:gpu}{GPUs}.
+\sfield{The key idea} A coprocessor on the PCIe bus doing one thing well: a $256 \times 256$ \omterm{def:hw:tpus-and-other-accelerators:weight-stationary}{weight-stationary} \omterm{def:hw:tpus-and-other-accelerators:systolic}{systolic array} of 8-bit multiply-adders, 65\,536 of them, at 700\,MHz, 92 trillion operations a second, with 4\,MiB of 32-bit accumulators, a 24\,MiB on-chip buffer for activations, weights from 8\,GiB of off-chip DRAM at 34\,GB/s through a FIFO four tiles deep, and a handful of CISC instructions issued by the \omterm{def:hw:gpu-architecture:host}{host}. No caches, no branch prediction, no out-of-order execution: the space went to the multipliers and the buffer.
+\sfield{The derivation} A roofline analysis (chapter~5's subject) of six production networks, representing 95\,\% of the \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s work: two multilayer perceptrons, two LSTMs and two convolutional networks, measured with hardware performance counters against a Haswell CPU and a K80 \omterm{def:hw:gpu-architecture:gpu}{GPU} of the same years.
+\sfield{What actually mattered} The MLPs and LSTMs, 90\,\% of the workload, were limited by the weights' memory bandwidth, not by the array: their useful MACs were 6 to 12.5\,\% of peak, and weight-stall cycles 44 to 62\,\%. Only one convolutional network came near the peak, at 78\,\%. Yet the chip was 15 to 30 times faster than its contemporaries on these workloads, at the latency limit, and its operations per watt 30 to 80 times higher. The authors' model of a revision with GDDR5 weight memory, five times the bandwidth, moved the roofline's ridge from 1\,350 operations a byte to 250 and made the chip 2.6 to 3.9 times faster on average.
+\sfield{What superseded it} The second-generation \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} and its successors trained as well as served: bfloat16 multiplies with 32-bit accumulation, HBM in place of DDR3, $128 \times 128$ arrays, several per chip, and chips joined into pods of thousands by their own links. The bandwidth lesson was taken: \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4 reads 1\,200\,GB/s.
+\sfield{A small reproduction} \Cref{lst:hw:tpus-and-other-accelerators:bandwidth}'s 1\,349 beats is the paper's ridge point of 1\,350 operations a byte under another name. Its bound, $\min(1, \text{uses} / 1\,349)$, against the paper's measured useful MACs (\cref{exo:hw:tpus-and-other-accelerators:4}): 14.8\,\% against 12.5 for MLP0, 12.5 against 9.4 for MLP1, 4.7 and 7.1 against 8.2 and 6.3 for the LSTMs, and the bound of 100\,\% for the convolutional networks against 78.2 and 22.5, the second explained in the paper by shallow layers that fill half the array. And the paper's argument against a $512 \times 512$ array, 18 against 32 microseconds for a $600 \times 600$ matrix, comes out of the same model as 17.3 against 30.8 (\cref{exo:hw:tpus-and-other-accelerators:7}).
+\end{paperfile}
+
+\section{The TPU}\label{sec:hw:tpus-and-other-accelerators:tpu}
+
+\begin{definition}[TPU]\label{def:hw:tpus-and-other-accelerators:tpu}
+A \emph{TPU}\index{TPU} (tensor processing unit) is Google's family of \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} for neural networks. The first generation, deployed in 2015, was an inference coprocessor built around one $256 \times 256$ \omterm{def:hw:tpus-and-other-accelerators:systolic}{systolic array} of 8-bit multiply-adders; later generations, from the second on, are training chips with one or two TensorCores each, every TensorCore holding several systolic \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units} (MXUs) of $128 \times 128$ or $256 \times 256$ bfloat16 multipliers, a vector unit and a scalar unit, \omterm{def:hw:gpu-architecture:hbm}{high-bandwidth memory}, and links that join thousands of chips into a pod.
+\end{definition}
+
+\Cref{fig:hw:tpus-and-other-accelerators:tpu} draws a TensorCore as Google's documentation describes it. The MXUs do the matrix products; the vector unit does everything element-wise, the activations, the softmax, the normalisations; the scalar unit runs the control flow and computes addresses. The multiplies take bfloat16 inputs, a format chapter~6 defines, and the sums are kept in 32-bit floats. There is no thread, no \omterm{def:hw:gpu-architecture:warp}{warp}, no cache in the \omterm{def:hw:gpu-architecture:gpu}{GPU}'s sense: the compiler, XLA (chapter~16), decides statically which data sits in \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory} and when each tile moves, which is why \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPUs} reward static shapes that are multiples of 128, and why a shape that changes from call to call costs a recompilation.
+
+\begin{omfigure}
+\begin{tikzpicture}[box/.style={draw=ocBlue,fill=ocBlue!8,minimum height=0.75cm,font=\small,align=center},>=stealth]
+\draw[ocRed,fill=ocRed!4,rounded corners=2pt] (-0.3,0.6) rectangle (7.9,-3.1);
+\node[font=\small,anchor=west] at (-0.2,0.35) {one TensorCore};
+\node[box,minimum width=1.6cm] (m1) at (0.8,-0.5) {MXU\\[-2pt]{\scriptsize $128 \times 128$}};
+\node[box,minimum width=1.6cm] (m2) at (2.6,-0.5) {MXU};
+\node[box,minimum width=1.6cm] (m3) at (4.4,-0.5) {MXU};
+\node[box,minimum width=1.6cm] (m4) at (6.2,-0.5) {MXU};
+\node[box,minimum width=4.0cm] (vec) at (2.0,-1.8) {vector unit\\[-2pt]{\scriptsize activations, softmax}};
+\node[box,minimum width=3.0cm] (sca) at (5.8,-1.8) {scalar unit\\[-2pt]{\scriptsize control, addresses}};
+\node[box,minimum width=7.8cm,minimum height=0.5cm] (sram) at (3.8,-2.75) {on-chip memory};
+\node[box,minimum width=7.8cm,draw=ocRed,fill=ocRed!8] (hbm) at (3.8,-4.0) {HBM, off chip (TPU v4: 32 GiB at 1\,200 GB/s per chip)};
+\draw[<->,thick,ocRed] (sram.south) -- (hbm.north);
+\node[font=\scriptsize,anchor=west] at (8.0,-0.5) {bfloat16 in,};
+\node[font=\scriptsize,anchor=west] at (8.0,-0.85) {FP32 sums};
+\end{tikzpicture}
+\omcaption{Read a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} TensorCore: \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units} for the products, a vector unit for element-wise work, a scalar unit for control, fed from \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory} and HBM. A \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4 chip has two such cores with four MXUs each. Drawn from Google's \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} system architecture documentation; schematic.}\label{fig:hw:tpus-and-other-accelerators:tpu}
+\end{omfigure}
+
+Book~4's AlphaZero generated its games on 5\,000 first-generation \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPUs} and trained on 64 of the second generation: the inference chip of the paper file for the many cheap forward passes of self-play, and the training chip for the gradient steps.
+
+\begin{dated}{2026-11}{\omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} generations, as Google documents them (not measured here)}\label{dat:hw:tpus-and-other-accelerators:tpus}
+The first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} (Jouppi and colleagues, 2017): one $256 \times 256$ array of 8-bit multiply-adders at 700\,MHz, 92 trillion operations a second, 28\,MiB of \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory}, 8\,GiB of DDR3 at 34\,GB/s, typically 40\,W. Google Cloud's \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} documentation: every TensorCore has one or more MXUs, a vector unit and a scalar unit; an MXU is $128 \times 128$ before \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v6e and $256 \times 256$ on v6e and TPU7x, takes bfloat16 inputs (and lower precisions on some generations) and accumulates in FP32; a $128 \times 128$ MXU does 16\,K multiply-accumulates a cycle. \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4: two TensorCores per chip, four MXUs each, 275 trillion bfloat16 or int8 operations a second per chip, 32\,GiB of HBM2 at 1\,200\,GB/s, pods of 4\,096 chips in a 3-D mesh or torus. Newer generations exist with larger figures; none of these is reproduced here.
+\end{dated}
+
+\section{Matrix units inside GPUs}\label{sec:hw:tpus-and-other-accelerators:tensor}
+
+\omterm{def:hw:gpu-architecture:gpu}{GPUs} took the same idea in smaller pieces. Since the Volta generation, the A100's predecessor, an NVIDIA SM has had \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units} next to its ordinary arithmetic lanes.
+
+\begin{definition}[Tensor core]\label{def:hw:tpus-and-other-accelerators:tensor-core}
+A \emph{tensor core}\index{tensor core} is a \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit} inside an NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPU}'s SM that computes a small matrix product with accumulation, $D = AB + C$, on tiles of a few by a few elements per clock, in reduced-precision inputs with wider sums. A \omterm{def:hw:gpu-architecture:warp}{warp} drives it with matrix instructions that take whole tiles from the registers of its 32 threads.
+\end{definition}
+
+An A100 \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor core} does 256 \omterm{def:hw:cpus-caches-and-simd:fma}{fused multiply-adds} a clock on 16-bit inputs, an $8 \times 4 \times 8$ product, and an SM has four. A \omterm{def:hw:gpu-architecture:warp}{warp} drives them through the \texttt{mma} instructions of the PTX instruction set, whose shapes are fixed; the one for 16-bit floating-point inputs used most is \texttt{m16n8k16}, a $16 \times 16$ tile of $A$ times a $16 \times 8$ tile of $B$. \Cref{lst:hw:tpus-and-other-accelerators:tensor} cuts a $64 \times 64$ output tile into them:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s11_tensor_core_shapes.py}{1}{14}{A new file: a 64 x 64 x 64 tile in mma.m16n8k16 instructions, at the A100's published 256 FMAs a clock per \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor core}, against a 128 x 128 MXU.}\label{lst:hw:tpus-and-other-accelerators:tensor}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s11_tensor_core_shapes.txt}{Counted, with published rates: 128 instructions and 256 clocks of one SM's \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor cores}, against 16 beats of one MXU.}
+
+A \omterm{def:hw:gpu-architecture:warp}{warp} issues 128 \texttt{mma} instructions for the tile, each 2\,048 multiply-adds and 8 clocks of a \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor core}. The difference from a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} is the granularity: a \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor core} is a tiny \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit} fed from registers by a \omterm{def:hw:gpu-architecture:warp}{warp}, many per chip, 432 on an A100; an MXU is a large one fed from \omterm{def:hw:tpus-and-other-accelerators:on-chip}{on-chip memory} by the compiler, a few per chip. The \omterm{def:hw:gpu-architecture:gpu}{GPU} keeps its generality, every SM still runs chapter~3's \omterm{def:hw:gpu-architecture:simt}{SIMT} code, and pays for it in area and power spent on schedulers, caches and register files; the \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} spends them on multipliers. Chapter~12 builds a matrix product that feeds tensor-core-sized tiles from shared memory.
+
+\section{Other designs}\label{sec:hw:tpus-and-other-accelerators:others}
+
+Every \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} for neural networks answers the same two questions, which operand to keep still and where to keep the data, and the answers differ more than the arithmetic does. Some keep the outputs stationary and stream both operands; some put all the memory on the chip and none beside it; some build one chip from a whole wafer. Other companies build \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} for neural networks too; the specification pages we tried could not be reached, and we quote nothing about them.
+
+\begin{dated}{2026-11}{One wafer, one chip (not measured here)}\label{dat:hw:tpus-and-other-accelerators:others}
+Cerebras's chip page describes its third-generation wafer-scale engine as one chip of 46\,225\,mm$^2$, about 56 times the die of an A100, with 900\,000 cores and 4 trillion transistors. A design this large keeps its working data in SRAM spread among the cores, so that the question of feeding the array becomes a question of fitting the model on the wafer. No figure here is reproduced.
+\end{dated}
+
+\section{Which programs suit which chip}\label{sec:hw:tpus-and-other-accelerators:which}
+
+The counts of this chapter give the rule. A \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit} pays for its fill, its drain and its weight loads once per tile, so it suits programs that pass many rows through each tile: large batches, long sequences, training. It suits shapes that are multiples of its size, and programs whose shapes do not change, so that a compiler can plan every move ahead. It suits narrow integer or bfloat16 inputs, as long as the sums are wide, which \cref{lst:hw:tpus-and-other-accelerators:int8} checks:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s09_int8.py}{1}{17}{A new file: int8 inputs with int32 partial sums on a 64 x 64 array, for dot products of 64 to 1,024 terms, against numpy's exact product and its float32 one.}\label{lst:hw:tpus-and-other-accelerators:int8}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s09_int8.txt}{Exact: 32-bit sums of 8-bit products are exact, and so is float32 while the sums stay small.}
+
+With 32-bit sums the array's product equals the exact one at every length. Float32 also agrees here, because these sums stay far below $2^{24}$, the largest integer a float32 holds exactly. The products of Book~10's quantised models are such sums. The first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} kept its 16-bit products in 32-bit accumulators; \cref{lst:hw:tpus-and-other-accelerators:int16} shows why the accumulator must be wider than a product:
+
+\omcodes{code/hardware/04-tpus-and-other-accelerators/steps/s10_int16.py}{1-2,11-13}{In the file of \cref{lst:hw:tpus-and-other-accelerators:int8}, change the docstring, and give the array 16-bit partial sums.}\label{lst:hw:tpus-and-other-accelerators:int16}
+
+\begin{failure}{crashes}{Partial sums in 16 bits}\label{brk:hw:tpus-and-other-accelerators:int16}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s10_int16.txt}{Exact: the simulator's overflow check stops the 16-bit array at the tenth cell of the first column.}
+A product of two int8 values is at most $128 \times 128 = 16\,384$ in size, which fits in 16 bits; a sum of two such products already may not. The simulator checks every partial sum against its type and stops at beat 9, in cell $(9, 0)$, where a sum has reached 41\,242. Real hardware does not check: an integer adder wraps, and 41\,242 becomes $-24\,294$, a wrong answer with nothing to show for it. A sum of $K$ products needs 15 bits, plus $\log_2 K$, plus a sign, so 24 bits cover $K$ up to 511 and 32 bits $K$ up to 131\,071 (\cref{exo:hw:tpus-and-other-accelerators:6}). The fix is a wider accumulator, which is why every \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit} with narrow inputs has wide sums: int32 for int8, FP32 for bfloat16.
+\end{failure}
+
+And the chips can be compared on one number from their published figures: how many operations they can do per byte read from their main memory. \Cref{lst:hw:tpus-and-other-accelerators:compare} builds the table from the dated boxes:
+
+\omcode{code/hardware/04-tpus-and-other-accelerators/steps/s12_compare.py}{1}{12}{A new file: the first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}, \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4 and the A100 in one table, with their peak operations per byte of main memory.}\label{lst:hw:tpus-and-other-accelerators:compare}
+\omoutput{code/hardware/04-tpus-and-other-accelerators/outputs/s12_compare.txt}{Arithmetic on published figures: the first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} needed 2,706 operations per byte read to stay busy, its successors about 200 to 230.}
+
+The first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} had to do 2\,706 operations, 1\,353 multiply-adds, for every byte read from its weight memory to keep its array busy, using each weight about 1\,350 times, which only its convolutional networks did; its successors brought the figure down to about 200 operations a byte by buying bandwidth with HBM. A program whose operations per byte fall short of a chip's figure waits on its memory, whatever the chip's peak; chapter~5 makes that comparison its main tool, the roofline. A \omterm{def:hw:gpu-architecture:gpu}{GPU} and a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} of the same years land close together on it, which is why the choice between them is decided less by peak numbers than by software, availability and price, the subjects of chapters~16 and~27.
+
+\section{What the chapter counted}
+
+\textbf{Counted on the chapter's simulator.} Beats, busy and useful cell-beats of the \omterm{def:hw:tpus-and-other-accelerators:systolic}{systolic array} for every shape and option: one pass, tiles, padding, weight loads, \omterm{def:hw:tpus-and-other-accelerators:double-buffering}{double buffering}. The simulator pays the fill and drain of every tile, which a real array partly overlaps.
+
+\textbf{Exact.} The array's products against numpy's, the int32 sums, the overflow of 16-bit ones.
+
+\textbf{Arithmetic on published figures.} The first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s weight-load beats and its bound on utilisation; tensor-core clocks; the comparison table. All come from the dated boxes and the paper file.
+
+\textbf{Not measured here.} Any \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}.
+
+\begin{omsources}
+\item N. P. Jouppi, C. Young, N. Patil, D. Patterson and others, In-Datacenter Performance Analysis of a Tensor Processing Unit, ISCA 2017, arXiv:1704.04760, read in full, accessed 2026-11-27.
+\item Google Cloud, \emph{TPU system architecture} and \emph{TPU v4}, documentation pages, read, accessed 2026-11-27.
+\item NVIDIA, \emph{NVIDIA A100 Tensor Core GPU Architecture} (whitepaper, 2020), sections on the third-generation tensor cores, read, accessed 2026-11-27.
+\item NVIDIA, \emph{Parallel Thread Execution ISA}, section 9.7.16 (warp-level matrix multiply-accumulate instructions), section titles read, accessed 2026-11-27.
+\item Cerebras, chip page, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:tpus-and-other-accelerators:1}
+\texttt{exercises/ex1\_beats.py} counts the beats of one pass of a $4 \times 4$ array for 1 to 8 rows. Run it, derive the formula $M + 2n - 2$ from \cref{fig:hw:tpus-and-other-accelerators:array}, and say at which beat output $(m, j)$ leaves.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:tpus-and-other-accelerators:2}
+\texttt{exercises/ex2\_reads.py} counts the operand reads of a product when every multiply-add fetches both operands, and when a \omterm{def:hw:tpus-and-other-accelerators:weight-stationary}{weight-stationary} array holds the weights and passes the inputs along. Run it. Why is the saving $n$-fold for a square product and only twofold for a matrix-vector one?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:tpus-and-other-accelerators:3}
+\texttt{exercises/ex3\_pad\_both.py} counts the padding of weights of $129 \times 128$, $128 \times 129$, $129 \times 129$ and $127 \times 127$ on a $128 \times 128$ array. Run it. Which is worst, and why is 127 nearly free?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:tpus-and-other-accelerators:4}
+\texttt{exercises/ex4\_jouppi\_table.py} compares \cref{lst:hw:tpus-and-other-accelerators:bandwidth}'s bound with the useful MACs that the first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s counters measured on its six workloads. Run it. Where does the bound predict well, where is it above the measurement and why, and what does the LSTMs' measurement above the bound say about the model?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:tpus-and-other-accelerators:5}
+\texttt{exercises/ex5\_double\_buffer.py} compares two closed forms for $T$ tiles of compute $c$ and load $l$ beats with the simulator. Run it, derive both forms, and say for which $l$ \omterm{def:hw:tpus-and-other-accelerators:double-buffering}{double buffering} saves the most.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:tpus-and-other-accelerators:6}
+\texttt{exercises/ex6\_accumulator\_bits.py} prints the bits a signed accumulator needs for $K$ products of int8 values. Run it. How long a dot product does int24 allow, and why do designers still use int32?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:tpus-and-other-accelerators:7}
+\texttt{exercises/ex7\_bigger\_array.py} replays the first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} paper's argument against a $512 \times 512$ array on a $600 \times 600$ weight matrix. Run it. Explain the result with the words ``internal fragmentation'', and say for which matrix sizes the larger array would win.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:tpus-and-other-accelerators:8}
+\texttt{exercises/ex8\_gemm\_on\_a100.py} counts a $4\,096$-cube matrix product in \texttt{mma.m16n8k16} instructions and its time at the A100's published tensor-core peak, and the time to read its operands once from HBM. Run it. Is this product limited by arithmetic or by memory on that chip, and what must a \omterm{def:hw:gpu-architecture:kernel}{kernel} do to reach the arithmetic bound?
+\end{exercise}
+
+\clearpage\enlargethispage{4\baselineskip}
+\section{Problem: The array and the batch}
+
+\begin{problem}[{Weekend problem --- The array and the batch}]\label{pb:hw:tpus-and-other-accelerators:1}
+How many rows must a \omterm{def:hw:tpus-and-other-accelerators:weight-stationary}{weight-stationary} array of $n \times n$ cells see per tile to be busy 90\,\% of the time, and what does a weight matrix one column too wide do to that answer? \texttt{exercises/pb\_batch.py} prints the simulator's count at the closed-form answer and one row below it, for $n = 8$, 32 and 128, and then with weights of $n \times (n + 1)$.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Write the utilisation of one pass of $M$ rows through an $n \times n$ array with its weights in place.
+\item Solve for the smallest $M$ at which it reaches 0.9.
+\item Evaluate it for $n = 8$, 32, 128 and 256.
+\item With weights of $n \times (n + 1)$, how many tiles are there, how many cells of the second do real work, and what utilisation do you expect at the same $M$?
+\item If each tile's weights take $n$ beats to load and the array waits for them, how does the answer to (2) change?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run \texttt{pb\_batch.py}. Do the counts at your $M$ and one row below it bracket 0.9?
+\item Compare the counts for weights of $n \times (n + 1)$ with your prediction in (4).
+\item Why is that utilisation slightly above one half for $n = 8$, and closer to one half for $n = 128$?
+\item Using \cref{lst:hw:tpus-and-other-accelerators:bandwidth}, what $M$ per tile does the first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} need to be weight-bandwidth-bound at 90\,\% of its peak, and is that the same question as (2)?
+\item What batch did the first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s MLP0 use, and what does that make of its 90\,\% target?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The simulator pays fill and drain per tile. If consecutive tiles overlap them, as the first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} did, what is the utilisation of $T$ tiles of $M$ rows, and what becomes of the 90\,\% answer?
+\item In a transformer's feed-forward layer at training time, what plays the role of $M$, and is it large?
+\item In decoding at batch 8, what is $M$, and what does the answer to (2) say about a $128 \times 128$ MXU?
+\item If you could pad $M$ freely but not $N$, which of the two paddings would you rather pay, and why?
+\item Why does a \omterm{def:hw:gpu-architecture:gpu}{GPU}'s \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor core}, with tiles of 16, face the same question at a much smaller $M$?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the named result: the smallest $M$ at which an $n \times n$ \omterm{def:hw:tpus-and-other-accelerators:weight-stationary}{weight-stationary} array reaches 90\,\% utilisation, in closed form and for $n = 128$, as checked on the simulator.
+\item State what weights one column wider than the array do to the utilisation at that $M$.
+\item Give the rule you would write for a model designer targeting a $128 \times 128$ MXU.
+\item Why does the 90\,\% answer grow with $n$, and what does that say about building larger arrays?
+\item Which number would you measure first on a real \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} to check this answer?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:tpus-and-other-accelerators:1}
+What is a \omterm{def:hw:tpus-and-other-accelerators:systolic}{systolic array}, and why does it suit matrix multiplication?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:tpus-and-other-accelerators:2}
+Why do \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPUs} prefer large, static shapes that are multiples of 128?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:hw:tpus-and-other-accelerators:3}
+How does a \omterm{def:hw:gpu-architecture:gpu}{GPU}'s \omterm{def:hw:tpus-and-other-accelerators:tensor-core}{tensor core} differ from a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}'s \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:hw:tpus-and-other-accelerators:4}
+Why do int8 \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix units} accumulate in 32 bits?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:tpus-and-other-accelerators:5}
+The first \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} had a peak of 92 TOPS but most of its workloads used about a tenth of it. Why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:tpus-and-other-accelerators:6}
+You are designing a \omterm{def:hw:tpus-and-other-accelerators:matrix-unit}{matrix unit}. What decides its size, and what goes wrong if you make it four times larger?
+\end{interviewq}

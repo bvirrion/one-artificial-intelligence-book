@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Many small matrix products: BLAS threads only add overhead (a 12-second model took 6.5 minutes with them).
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}" OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+export TRITON_INTERPRET="${TRITON_INTERPRET:-1}" TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-1}"  # Book 7: Triton on the CPU, as in capture and tests
 # Same floating-point kernels on every x86-64 machine as on the one that wrote the numbers (Haswell-class
 # AVX2, no AVX-512; each pin is what this machine picks anyway): other kernels sum in another order.
 export OPENBLAS_CORETYPE="${OPENBLAS_CORETYPE:-Haswell}" ATEN_CPU_CAPABILITY="${ATEN_CPU_CAPABILITY:-avx2}" \

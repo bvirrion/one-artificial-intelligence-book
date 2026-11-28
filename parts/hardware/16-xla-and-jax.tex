@@ -1,0 +1,328 @@
+\chapter{XLA and JAX}\label{ch:hw:xla-and-jax}
+
+A GELU followed by a sum is nine primitives when JAX traces it, and nineteen operations, ten of them arithmetic, in the \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} program that JAX hands to its compiler. After \omterm{def:hw:xla-and-jax:xla}{XLA} has compiled it for this CPU, the elementwise part is one loop of 18 operations, and the compiler's own cost analysis counts 12.01~MiB of \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:traffic}{memory traffic} where the same primitives run one at a time move 76.01~MiB, 6.3 times more. The compiler says what it did, in text, before anything is timed: this chapter reads it.
+
+The previous chapter captured PyTorch programs and gave the graphs to a compiler. JAX starts from the other end: a program is traced into a graph before it runs at all, and the compiler, \omterm{def:hw:xla-and-jax:xla}{XLA}, is the only way it runs. Book~3 used JAX to write a training loop with \texttt{jit}, \texttt{grad} and \texttt{vmap}, and defined jit compilation and pure functions there; this chapter opens the compiler underneath. Every step runs on the laptop's CPU, pinned to one core: what \omterm{def:hw:xla-and-jax:xla}{XLA} prints about the programs it compiled, the jaxpr, \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO}, the optimised \omterm{def:hw:xla-and-jax:hlo}{HLO}, its \omterm{def:hw:xla-and-jax:fusion}{fusions}, its cost analysis, its memory analysis and its dump files, is \emph{exact}, the same on any machine with this JAX (0.6.2). Two steps time something, on the laptop, and say so. What \omterm{def:hw:xla-and-jax:xla}{XLA} does differently on a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} or a \omterm{def:hw:gpu-architecture:gpu}{GPU} comes from the documentation, in a dated box.
+
+\section{From jaxpr to StableHLO}\label{sec:hw:xla-and-jax:stablehlo}
+
+\begin{definition}[XLA]\label{def:hw:xla-and-jax:xla}
+\emph{XLA}\index{XLA} (accelerated linear algebra) is a compiler for the array programs of machine learning. It receives a whole program from a framework (JAX, and also PyTorch and TensorFlow through their own bridges), optimises it with passes that know nothing of the hardware, then with passes for one target, and generates machine code for that target: CPUs and NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPUs} through LLVM, and Google's \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPUs}.
+\end{definition}
+
+The chapter's function and its helpers live in one file. \texttt{hlo()} prints a compiled program without the metadata \omterm{def:hw:xla-and-jax:xla}{XLA} attaches to every operation (the source file and line it came from), and \texttt{cost()} reads \omterm{def:hw:xla-and-jax:xla}{XLA}'s cost analysis.
+
+\omcode{code/hardware/16-xla-and-jax/steps/xla.py}{1}{28}{A new file, xla.py: GELU then a sum over a $1024 \times 1024$ float32 matrix, the compiled \omterm{def:hw:xla-and-jax:hlo}{HLO} without metadata, and \omterm{def:hw:xla-and-jax:xla}{XLA}'s cost analysis.}\label{lst:hw:xla-and-jax:xla}
+
+JAX traces a function by calling it with tracers in place of arrays: each \texttt{jax.numpy} call records one primitive with the shapes and dtypes of its inputs, and Python runs as usual around them. The result is a jaxpr, JAX's own small typed language.
+
+\omcode{code/hardware/16-xla-and-jax/steps/s01_jaxpr.py}{1}{6}{A new file: the function traced into a jaxpr.}\label{lst:hw:xla-and-jax:jaxpr}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s01_jaxpr.txt}{Exact: nine primitives, every array $1024 \times 1024$ float32 but the sum.}
+
+Nine lines, one per primitive: the cube, a scaling by 0.044715, an addition, a scaling by $\sqrt{2/\pi} \approx 0.79788$, the hyperbolic tangent, $1 + {}$, a halving, the product with $x$, and the sum over both axes. It is the tanh approximation of the GELU, which \texttt{jax.nn.gelu} uses by default. Nothing of Python is left: no loop, no function call, no \texttt{jax.nn} module, only primitives on typed arrays. The jaxpr is what JAX's transformations read; to compile it, JAX lowers it to the language \omterm{def:hw:xla-and-jax:xla}{XLA} takes as input.
+
+\begin{definition}[StableHLO]\label{def:hw:xla-and-jax:stablehlo}
+\emph{StableHLO}\index{StableHLO} is the operation set that machine learning frameworks hand to \omterm{def:hw:xla-and-jax:xla}{XLA} and to other compilers: about a hundred operations on tensors of static shape, written as an MLIR dialect, and versioned so that a program serialised today can still be read by a later compiler. It is the boundary between a framework and a compiler.
+\end{definition}
+
+\omcode{code/hardware/16-xla-and-jax/steps/s02_stablehlo.py}{1}{20}{A new file: \texttt{jax.jit(f).lower(x).as\_text()}, the \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} program \omterm{def:hw:xla-and-jax:xla}{XLA} receives, its operations counted and its type signatures cut.}\label{lst:hw:xla-and-jax:stablehlo}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s02_stablehlo.txt}{Exact: 19 operations, 10 of them arithmetic.}
+
+The lowering is literal. The cube has become two multiplications, every scalar constant is broadcast to the array's shape before it is used, and the sum is a \texttt{reduce} applying \texttt{add} over both dimensions. Read as written, this program makes a $1024 \times 1024$ array at almost every line, about 4~MiB each. Nothing has been optimised yet: that is \omterm{def:hw:xla-and-jax:xla}{XLA}'s work.
+
+\section{What XLA does with it}\label{sec:hw:xla-and-jax:xla}
+
+\begin{definition}[HLO]\label{def:hw:xla-and-jax:hlo}
+\emph{HLO}\index{HLO} (high-level operations) is \omterm{def:hw:xla-and-jax:xla}{XLA}'s internal representation of a program: an entry computation and the computations it calls, each a graph of operations on arrays whose shapes, element types and memory layouts are all known. \omterm{def:hw:xla-and-jax:xla}{XLA}'s passes read and rewrite HLO; the backend generates code from its final form.
+\end{definition}
+
+\omcode{code/hardware/16-xla-and-jax/steps/s03_hlo.py}{1}{18}{A new file: the function compiled for this CPU; the optimised \omterm{def:hw:xla-and-jax:hlo}{HLO}'s entry computation, and what its \omterm{def:hw:xla-and-jax:fusion}{fusion} holds.}\label{lst:hw:xla-and-jax:hlo}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s03_hlo.txt}{Exact: one loop \omterm{def:hw:xla-and-jax:fusion}{fusion} of 18 operations, then a two-stage sum.}
+
+The entry runs three things. The first is a \texttt{fusion} of kind \texttt{kLoop}: one loop over the $1024 \times 1024$ elements that computes the whole GELU, its 18 operations applied to each element in turn, and writes one array. The second, \texttt{reduce-window}, sums that array in $32 \times 32$ \omterm{def:hw:triton:tile}{tiles} into a $32 \times 32$ array of partial sums; the third, \texttt{reduce}, sums those. Each array carries its layout after its shape: \texttt{\{1,0\}} means that dimension 1 varies fastest in memory, row-major order. The two-stage sum was not in the \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO}: a pass of \omterm{def:hw:xla-and-jax:xla}{XLA}'s CPU backend rewrote the one \texttt{reduce} into a tree, which adds float32 values in small groups and so loses less precision than one running sum of a million terms (\cref{exo:hw:xla-and-jax:7} names the pass). It also kept the sum out of the loop: the GELU's array is written to memory, 4~MiB, and read back by \texttt{reduce-window}.
+
+\section{Fusion}\label{sec:hw:xla-and-jax:fusion}
+
+\begin{definition}[Fusion]\label{def:hw:xla-and-jax:fusion}
+\emph{Fusion}\index{fusion} is a compiler's merging of several operations into one \omterm{def:hw:gpu-architecture:kernel}{kernel}, so that the intermediate values between them stay in registers or cache instead of being written to memory and read back. \omterm{def:hw:xla-and-jax:xla}{XLA} marks each fused group as a \texttt{fusion} operation with a kind: \texttt{kLoop} for elementwise operations in one loop, \texttt{kInput} for a reduction together with the elementwise work that feeds it, and \texttt{kOutput} for an operation such as a matrix product together with the elementwise work on its result.
+\end{definition}
+
+A \omterm{def:hw:xla-and-jax:fusion}{fusion} saves \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:traffic}{memory traffic}, which is what chapter~5 found limits elementwise work: a GELU does a few flops per element and every unfused operation reads and writes 4~bytes per element. \Cref{fig:hw:xla-and-jax:pipeline} draws the path from the Python function to the machine code, and where the \omterm{def:hw:xla-and-jax:fusion}{fusion}'s boundary fell.
+
+\begin{omfigure}
+\begin{tikzpicture}[stage/.style={draw,rounded corners=2pt,fill=ocBlue!8,minimum height=0.8cm,text width=4.4cm,align=center,font=\small},
+  lab/.style={font=\scriptsize,text=gray!80!black},stepname/.style={font=\scriptsize,text=gray!80!black,anchor=east},>=stealth]
+\node[stage] (py) at (0,0) {Python: \texttt{gelu\_sum}};
+\node[stage] (jx) at (0,-1.4) {jaxpr: 9 primitives};
+\node[stage] (sh) at (0,-2.8) {StableHLO: 19 operations};
+\node[stage,minimum height=2.3cm] (hl) at (0,-4.95) {};
+\node[font=\small,anchor=north] at (hl.north) {optimised HLO};
+\node[stage,fill=ocRed!10,text width=3.6cm,minimum height=0.5cm] (fu) at (0,-4.65) {kLoop fusion: 18 ops};
+\node[stage,fill=white,text width=3.6cm,minimum height=0.45cm] (rw) at (0,-5.35) {reduce-window};
+\node[stage,fill=white,text width=3.6cm,minimum height=0.45cm] (rd) at (0,-5.85) {reduce};
+\node[stage] (mc) at (0,-7.55) {machine code: LLVM, x86-64};
+\draw[->,thick] (py) -- node[right,lab,xshift=2pt]{traced by JAX} (jx);
+\draw[->,thick] (jx) -- node[right,lab,xshift=2pt]{lowered by \texttt{jax.jit}} (sh);
+\draw[->,thick] (sh) -- node[right,lab,xshift=2pt]{XLA's passes} (hl);
+\draw[->,thick] (hl) -- node[right,lab,xshift=2pt]{code generation} (mc);
+\draw[->,ocRed,thick] (fu.east) to[bend left=60] node[right,font=\scriptsize,text=ocRed,xshift=8pt,align=left]{4 MiB written\\and read back} (rw.east);
+\node[stepname] at (-2.5,0) {xla.py};
+\node[stepname] at (-2.5,-1.4) {s01};
+\node[stepname] at (-2.5,-2.8) {s02};
+\node[stepname] at (-2.5,-4.95) {s03};
+\node[stepname] at (-2.5,-7.55) {s07's dump};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw how the chapter's function becomes machine code: traced to a jaxpr, lowered to \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO}, optimised by \omterm{def:hw:xla-and-jax:xla}{XLA} into one loop \omterm{def:hw:xla-and-jax:fusion}{fusion} and a two-stage sum, compiled through LLVM. The \omterm{def:hw:xla-and-jax:fusion}{fusion}'s boundary falls before the sum: its output goes to memory. A schematic of \cref{lst:hw:xla-and-jax:jaxpr,lst:hw:xla-and-jax:stablehlo,lst:hw:xla-and-jax:hlo}.}\label{fig:hw:xla-and-jax:pipeline}
+\end{omfigure}
+
+Which operations \omterm{def:hw:xla-and-jax:xla}{XLA} fuses depends on the backend. The next step compiles a linear layer with a bias and a GELU, a softmax over rows, and the two chained, and reads off what was fused and what was left alone.
+
+\omcode{code/hardware/16-xla-and-jax/steps/s06_unfusable.py}{1}{32}{A new file: three functions compiled for this CPU; the operations their entry runs, and the contents of each \omterm{def:hw:xla-and-jax:fusion}{fusion}.}\label{lst:hw:xla-and-jax:unfusable}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s06_unfusable.txt}{Exact: the matrix product and every reduction stay outside the \omterm{def:hw:xla-and-jax:fusion}{fusions} on this CPU.}
+
+On this CPU, \omterm{def:hw:xla-and-jax:xla}{XLA} fused the bias and the GELU into one loop, but not into the matrix product: the \texttt{dot} writes its $256 \times 512$ result, and the loop reads it back. The softmax is four pieces: a reduction for each row's maximum, a \omterm{def:hw:xla-and-jax:fusion}{fusion} of the subtraction and the exponential, a reduction for the sum, and a \omterm{def:hw:xla-and-jax:fusion}{fusion} of the division. The reductions break the \omterm{def:hw:xla-and-jax:fusion}{fusions}: what follows a reduction needs all of its result, and \omterm{def:hw:xla-and-jax:xla}{XLA}'s CPU backend generates the reduction as a separate loop. Chained, the layer and the softmax are the same pieces in sequence, and nothing merges across the boundary. On a \omterm{def:hw:gpu-architecture:gpu}{GPU}, \omterm{def:hw:xla-and-jax:xla}{XLA}'s backend does more: it fuses reductions with the elementwise work around them, and often the epilogue of a matrix product, which is where \texttt{kInput} and \texttt{kOutput} \omterm{def:hw:xla-and-jax:fusion}{fusions} are made. The CPU's caches make an unfused intermediate cheaper than a \omterm{def:hw:gpu-architecture:gpu}{GPU}'s memory does, and \omterm{def:hw:xla-and-jax:xla}{XLA}'s CPU backend fuses less.
+
+\section{Measuring a fusion}\label{sec:hw:xla-and-jax:measure}
+
+\omterm{def:hw:xla-and-jax:xla}{XLA}'s cost analysis counts, for a compiled program, its flops and the bytes it reads and writes, operation by operation. It is the compiler's own model, not a measurement: it adds the sizes of each operation's inputs and outputs. Comparing it with the same primitives compiled one at a time, as an eager framework runs them, gives the bytes the \omterm{def:hw:xla-and-jax:fusion}{fusion} saved.
+
+\omcode{code/hardware/16-xla-and-jax/steps/s04_cost.py}{1}{18}{A new file: \omterm{def:hw:xla-and-jax:xla}{XLA}'s cost analysis of the compiled function, against each primitive of its jaxpr compiled alone.}\label{lst:hw:xla-and-jax:cost}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s04_cost.txt}{Exact: the same 9.44 Mflop, and 6.3 times fewer bytes compiled whole.}
+
+The flops are the same both ways: \omterm{def:hw:xla-and-jax:fusion}{fusion} removes no arithmetic. The bytes are not. Alone, each elementwise primitive reads 4~MiB and writes 4~MiB, the two that also take $x$ again move 12~MiB, and the sum reads 4~MiB: 76.01~MiB in all. Compiled whole, the program reads $x$ once (4~MiB), writes the GELU's array (4~MiB), and \texttt{reduce-window} reads it back (4~MiB): 12.01~MiB. A single pass that summed as it went would move 4~MiB; the CPU backend's choice to leave the sum outside the loop costs the difference.
+
+Saved bytes are a prediction; the next step measures what they buy. It takes a chain of eight elementwise operations, compiles it whole with \texttt{jax.jit}, and runs it op by op, each operation compiled alone and called in turn, at three sizes.
+
+\omcode{code/hardware/16-xla-and-jax/steps/s05_chain.py}{1}{25}{A new file: a chain of eight elementwise operations, as one function and op by op, each operation compiled alone.}
+
+\omcode{code/hardware/16-xla-and-jax/steps/s05_chain.py}{28}{42}{The end of the file: \omterm{def:hw:xla-and-jax:fusion}{fusions} and bytes from \omterm{def:hw:xla-and-jax:xla}{XLA}, and the two timed in interleaved rounds at 1,000, 1 million and 16 million floats.}\label{lst:hw:xla-and-jax:chain}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s05_chain.txt}{Measured on the laptop, one core: \omterm{def:hw:xla-and-jax:xla}{XLA} counts 8.5 times fewer bytes at every size; the compiled chain is 5.37, 2.00 and 3.10 times faster than op by op.}
+
+The bytes ratio is the same at every size, 8.5: eight operations alone each read and write the array, and \texttt{x * x} is charged two reads of it, 17 transfers of the array against the compiled chain's 2, one read and one write. The time ratio is not 8.5 at any size, and it is not even monotonic. At 1,000 floats the work is nothing and each call is overhead: op by op is eight dispatches of about 6~$\mu$s, compiled is one, 5.37 times faster, a ratio of calls, not of bytes. At 1 million floats, 4~MB an array, the intermediate arrays fit in the laptop's last-level cache, so the unfused version's extra traffic mostly stays out of memory, and the gain is 2.00. At 16 million floats, 64~MB an array, every unfused pass goes to memory, and the gain rises to 3.10.
+
+It stops at 3.10 because the fused loop is no longer limited by memory. It takes 63.25~ms for 16 million elements, about 4~ns each on one core, while one pass that read and wrote 128~MB at this laptop's few GB/s would take 10 to 30~ms: the sine, the tanh and the exponential cost more than the bytes. \omterm{def:hw:xla-and-jax:fusion}{Fusion} removed the \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:traffic}{memory traffic} and left the arithmetic, which is now what the loop's time is made of. The bytes ratio is a ceiling on the gain, reached only when the fused program is still \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound}.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.82\textwidth,height=5.2cm,xmode=log,xmin=500,xmax=3.2e7,ymin=0,ymax=12,
+  xtick={1000,1000000,16000000},xticklabels={{1,000},{1 million},{16 million}},
+  xlabel={floats in the array},ylabel={op by op / jit},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.5,0.97)},anchor=north,fill=white},
+  legend columns=2,legend cell align=left]
+\addplot[ocBlue,thick,mark=square*,mark size=1.6pt,error bars/.cd,y dir=both,y explicit]
+  table[x=n,y=time,y error plus expr=\thisrow{hi}-\thisrow{time},y error minus expr=\thisrow{time}-\thisrow{lo}]{figdata/hardware/16-xla-and-jax/chain.csv};
+\addlegendentry{time, measured}
+\addplot[ocRed,thick,dashed,mark=*,mark size=1.4pt] table[x=n,y=bytes]{figdata/hardware/16-xla-and-jax/chain.csv};
+\addlegendentry{bytes, XLA's cost analysis}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot how much the compiled chain gains over op by op, in bytes and in time, at three sizes: the bytes ratio from \omterm{def:hw:xla-and-jax:xla}{XLA}'s cost analysis (exact) and the time ratio with its 95\,\% interval (measured on the laptop, one core). The time gain stays well under the bytes gain (\cref{lst:hw:xla-and-jax:chain}, \texttt{fig\_chain.py}).}\label{fig:hw:xla-and-jax:chain}
+\end{omfigure}
+
+\Cref{fig:hw:xla-and-jax:chain} draws both ratios.
+
+\section{Reading the dumps}\label{sec:hw:xla-and-jax:dumps}
+
+\texttt{.as\_text()} shows the final \omterm{def:hw:xla-and-jax:hlo}{HLO}. To see what came before it, and what \omterm{def:hw:xla-and-jax:xla}{XLA} produced from it, the environment variable \texttt{XLA\_FLAGS} asks \omterm{def:hw:xla-and-jax:xla}{XLA} to write its intermediate files to a directory.
+
+\omcode{code/hardware/16-xla-and-jax/steps/s07_dump.py}{1}{22}{A new file: \texttt{XLA\_FLAGS=-{}-xla\_dump\_to}, set before JAX starts; the files written for one compilation, and the buffer assignment's total.}\label{lst:hw:xla-and-jax:dump}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s07_dump.txt}{Exact: 14 files for one function; 8~MiB of buffers in 10 allocations.}
+
+Fourteen files for one small function. \texttt{before\_optimizations} is the \omterm{def:hw:xla-and-jax:hlo}{HLO} converted from \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO}, before any pass; \texttt{cpu\_after\_optimizations} is the final \omterm{def:hw:xla-and-jax:hlo}{HLO} that s03 printed. The \texttt{.ll} files are the LLVM IR generated for each piece, before and after LLVM's own optimisations, and the \texttt{.o} files are the machine code: three pieces, the fused loop (\texttt{part\_00}) and the two stages of the sum. The buffer assignment report says where every array lives: 8,392,736 bytes in 10 allocations, which are the input (4~MiB), the GELU's array (4~MiB), the $32 \times 32$ partial sums and the result. The before and after files, diffed, show what \omterm{def:hw:xla-and-jax:xla}{XLA} did; with \texttt{-{}-xla\_dump\_hlo\_pass\_re=.*}, \omterm{def:hw:xla-and-jax:xla}{XLA} also writes the program after every pass that changed it (\cref{exo:hw:xla-and-jax:7}). These dumps are what \omterm{def:hw:xla-and-jax:xla}{XLA}'s developers ask for in a bug report.
+
+\section{Recompilation traps}\label{sec:hw:xla-and-jax:recompile}
+
+\begin{definition}[Compilation cache]\label{def:hw:xla-and-jax:cache}
+A jitted function's \emph{compilation cache}\index{compilation cache} maps a key to the program compiled for it. In JAX, the key holds the function and, for each argument, its shape, its element type, whether that type is weak, and the value of every \omterm{def:hw:xla-and-jax:static}{static argument}. A call whose key is in the cache runs the compiled program; any other call traces, lowers and compiles a new one.
+\end{definition}
+
+The key is the whole story of \omterm{def:hw:graphs-and-tracing:recompile}{recompilation} in JAX: there is no \omterm{def:hw:graphs-and-tracing:guard}{guard} to fail and no fallback to eager, as there was in chapter~15's dynamo, only a new key and a new compilation. Arguments are traced by default: their values are not in the key, only their shapes and types.
+
+\begin{definition}[Static argument]\label{def:hw:xla-and-jax:static}
+A \emph{static argument}\index{static argument} of a jitted function is one whose value is part of the \omterm{def:hw:xla-and-jax:cache}{compilation cache}'s key, given by \texttt{static\_argnums} or \texttt{static\_argnames}. Its value is a Python constant while the function is traced, so Python code can branch on it; each new value compiles a new program, and the value must be hashable.
+\end{definition}
+
+The next step counts compilations, from an empty cache, for a jitted function called on 20 lengths, and with a Python float that changes on each call, traced and static. Then it times a stream of calls whose float never repeats, as a learning-rate schedule's would.
+
+\begin{failure}{wrong}{A jitted function slower than eager}\label{brk:hw:xla-and-jax:recompile}
+\omcode{code/hardware/16-xla-and-jax/steps/s08_recompile.py}{1}{26}{A new file: compilations counted from JAX's monitoring events, from an empty cache.}
+\omcode{code/hardware/16-xla-and-jax/steps/s08_recompile.py}{29}{45}{The end of the file: four ways of calling, counted; then calls with a fresh float each time, eager, traced and static, interleaved.}\label{lst:hw:xla-and-jax:recompile}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s08_recompile.txt}{Measured on the laptop, one core: 20 compilations for 20 lengths or 20 static floats, one for 20 traced floats; with a new static float each call, 1,084 times slower than eager.}
+Twenty lengths give twenty compilations, as the cache key predicts: each length is a new shape. Twenty floats passed as an ordinary argument give one, since a traced value is not in the key; passed as static, twenty. Eager made 3 compilations, one per primitive at this shape, then reused them for every float. With a float that never repeats, the static version compiles at every call: 38.242~ms a call against 0.035~ms for eager, 1,084 times slower, and the traced version is the fastest of the three, 0.015~ms. Nothing fails and every result is right, so nothing but the time shows it. The fix is to trace the value; where it must be static, to give it few distinct values.
+\end{failure}
+
+A \omterm{def:hw:xla-and-jax:static}{static argument} is the right tool for a value that selects code: a mode, a number of layers, a flag. The next step passes a mode string as a \omterm{def:hw:xla-and-jax:static}{static argument}, then a list.
+
+\begin{failure}{crashes}{A \omterm{def:hw:xla-and-jax:static}{static argument} that cannot be hashed}\label{brk:hw:xla-and-jax:static}
+\omcode{code/hardware/16-xla-and-jax/steps/s09_static.py}{1}{28}{A new file: a mode flag passed with \texttt{static\_argnames}, then a list passed with \texttt{static\_argnums}.}\label{lst:hw:xla-and-jax:static}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s09_static.txt}{Exact: two programs for three calls; a list refused.}
+The Python \texttt{if} on \texttt{mode} ran while tracing, so each program holds one branch only: the training program has one more multiplication. The third call, in training mode again, found its program in the cache. A list fails before anything is traced: JAX looks static values up in a hash table, and a list, being mutable, has no hash. The fix is a tuple, or a frozen dataclass, for any static configuration.
+\end{failure}
+
+The key holds one more thing that is easy to miss: whether an argument's type is weak.
+
+\omcode{code/hardware/16-xla-and-jax/steps/s10_weak_types.py}{1}{13}{A new file: a \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} array scaled by Python numbers and by JAX scalars of the same value.}\label{lst:hw:xla-and-jax:weak}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s10_weak_types.txt}{Exact: four programs for six calls; the float32 scalar doubles the result's bytes.}
+
+A Python \texttt{float} is weakly typed: JAX gives it the type \texttt{\textasciitilde float32}, which yields to the array's type, so $x \times 2.0$ stays \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}. That rule, in JAX's type promotion design, exists so that scalars in code do not silently widen arrays. A float32 scalar made with \texttt{jnp.float32(2.0)} is strongly typed: the product is promoted to float32, and every later operation on it reads and writes twice the bytes. Each kind of input is its own key: a Python float, a Python int, a weakly typed JAX array and a strongly typed one compiled four programs for one function, and the dtype of the result changed silently at the fifth call. In a training step, a learning rate stored as \texttt{jnp.float32} and multiplied into \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} weights promotes them.
+
+\section{Donating buffers}\label{sec:hw:xla-and-jax:donate}
+
+An update step reads the weights and writes new weights of the same size. Without help, \omterm{def:hw:xla-and-jax:xla}{XLA} must keep the old weights alive while it writes the new ones, because the caller still holds them: two copies at the peak.
+
+\begin{definition}[Buffer donation]\label{def:hw:xla-and-jax:donation}
+\emph{Buffer donation}\index{buffer donation} gives a compiled function an input's memory to reuse for its outputs: the compiler may alias an output to the donated input and write over it. In JAX, \texttt{donate\_argnums} marks the inputs donated, and the caller's arrays are deleted when the call starts.
+\end{definition}
+
+\begin{failure}{crashes}{Reading an array after donating it}\label{brk:hw:xla-and-jax:donate}
+\omcode{code/hardware/16-xla-and-jax/steps/s11_donate.py}{1}{29}{A new file: an update step compiled without and with \texttt{donate\_argnums=0}; the memory analysis, the buffer, and the donated array read again.}\label{lst:hw:xla-and-jax:donate}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s11_donate.txt}{Exact: 4~MiB aliased; the output in the donated buffer; the old array gone.}
+\omterm{def:hw:xla-and-jax:xla}{XLA}'s memory analysis shows the alias: with donation, the 4~MiB output shares its buffer with the 4~MiB input, and the step needs 8~MiB instead of 12. The new weights sit at the old weights' address, and the old array is deleted: reading it raises \texttt{RuntimeError}, which is the right answer, since its bytes are now the new weights. The rule for a training loop is to rebind the name at once, \texttt{w = step(w, g)}, and never keep a reference to a donated array.
+\end{failure}
+
+For a model whose weights and optimiser state fill most of a device's memory, donation is what lets the update happen in place. \Cref{exo:hw:xla-and-jax:4} donates a small model's parameters and finds that the saving is smaller than their size.
+
+\section{What differs on an accelerator}\label{sec:hw:xla-and-jax:accelerator}
+
+The programs above were compiled for a CPU. The same \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} goes to \omterm{def:hw:xla-and-jax:xla}{XLA}'s \omterm{def:hw:gpu-architecture:gpu}{GPU} or \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} backend, which fuses differently, chooses other layouts, and treats float32 matrix products differently. The last step shows one place where the program already carries an instruction that only an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} reads: the precision of a matrix product.
+
+\omcode{code/hardware/16-xla-and-jax/steps/s12_tpu_view.py}{1}{26}{A new file: a float32 matrix product at \texttt{Precision.DEFAULT} and \texttt{HIGHEST}; what \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} and the compiled \omterm{def:hw:xla-and-jax:hlo}{HLO} record, and the results on this CPU.}\label{lst:hw:xla-and-jax:precision}
+\omoutput{code/hardware/16-xla-and-jax/outputs/s12_tpu_view.txt}{Exact: the precision reaches the \omterm{def:hw:xla-and-jax:hlo}{HLO}; the CPU ignores it.}
+
+The precision travels from \texttt{jnp.dot} into \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO}'s \texttt{dot\_general} and into the compiled \omterm{def:hw:xla-and-jax:hlo}{HLO}'s \texttt{operand\_precision}, and on this CPU the results are equal bit for bit: the CPU backend multiplies float32 in float32 whatever it is told. On a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} or a recent NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPU}, the default is not float32.
+
+\begin{dated}{2026-11}{\omterm{def:hw:xla-and-jax:xla}{XLA}'s targets and the default precision of a float32 matrix product (from the documentation, not run here)}\label{dat:hw:xla-and-jax:precision}
+OpenXLA's architecture page describes \omterm{def:hw:xla-and-jax:xla}{XLA}'s input as \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO}, target-independent passes followed by target-dependent ones, and LLVM for code generation in its CPU backend, which ``supports multiple CPU ISAs'', and its \omterm{def:hw:gpu-architecture:gpu}{GPU} backend, which supports NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPUs} through LLVM's NVPTX backend; \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPUs} have their own backend. JAX's documentation of \texttt{jax.lax.Precision} says the setting ``has no impact on CPU backends'' and only affects float32. On a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}, \texttt{DEFAULT} ``performs float32 computations in \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}'', \texttt{HIGH} in 3 \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} passes and \texttt{HIGHEST} in 6; on a \omterm{def:hw:gpu-architecture:gpu}{GPU}, \texttt{DEFAULT} uses TensorFloat-32 where available (``e.g. on A100 and H100 \omterm{def:hw:gpu-architecture:gpu}{GPUs}'') and \texttt{HIGHEST} uses float32. A float32 model checked on a CPU and run on a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} computes its matrix products with \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} inputs unless told otherwise.
+\end{dated}
+
+So a program that matches a reference to 7 digits on the laptop may match it to 3 on a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU}, with no change to its code. Chapter~6's rounding errors apply to the products, and a test that compares an \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}'s output to a CPU's needs the tolerance of the format the \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator} used, or \texttt{HIGHEST} where float32 is required.
+
+\begin{paperfile}{Frostig, Johnson and Leary, 2018, Compiling machine learning programs via high-level tracing}\label{pap:hw:xla-and-jax:frostig}
+\sfield{The problem} Python and NumPy make machine learning research easy to write, but they are ``too unconstrained to enable optimized code generation'', while \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} need static information about the program. The two goals, programmable and fast, pull apart.
+\sfield{The key idea} Machine learning programs are mostly large pure-and-statically-composed subroutines, functions without side effects whose data flow is a fixed graph of array primitives, orchestrated by arbitrary Python. Mark the subroutine, run it once in Python with its arrays replaced by tracers, record the primitives as a graph, and compile that graph with \omterm{def:hw:xla-and-jax:xla}{XLA}. The name says it: JAX, ``just after execution''. Python control flow runs during the trace and disappears; control flow that must stay in the compiled program is written with primitives such as \texttt{while\_loop} and \texttt{cond}.
+\sfield{The derivation} Each primitive has a translation rule to \omterm{def:hw:xla-and-jax:xla}{XLA} \omterm{def:hw:xla-and-jax:hlo}{HLO}. Compiled traces are cached under a monomorphic signature of their parameters: ``newly encountered array element types, array dimensions, or tuple members trigger a re-compilation''. JAX is compatible with Autograd, so a gradient function is traced and compiled like any other.
+\sfield{What actually mattered} On a CPU, one thread, a truncated Newton-CG optimiser ran 114 times faster compiled than in Python on a convex quadratic (4.12~s against 0.036~s), 153 times on a hidden Markov model fit (as its table prints it; its two times, 7.79~s and 0.057~s, give 137), and 3 times on a logistic regression, with compile times the authors call slow. The paper's figure of a fully connected layer with a SeLU shows all its operations fused into the matrix product.
+\sfield{What superseded it} The decorator became \texttt{jax.jit}, the trace became the jaxpr, and transformations (\texttt{grad}, \texttt{vmap}, sharding) were built on the same tracing; \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} replaced raw \omterm{def:hw:xla-and-jax:hlo}{HLO} as the format handed to \omterm{def:hw:xla-and-jax:xla}{XLA}. The core rule, trace once, compile, cache by signature, is unchanged.
+\sfield{A small reproduction} \Cref{lst:hw:xla-and-jax:jaxpr} is the paper's trace: Python gone, nine primitives left. \Cref{lst:hw:xla-and-jax:recompile} is its caching rule: 20 array lengths, 20 compilations. On this laptop's CPU, \omterm{def:hw:xla-and-jax:xla}{XLA} in 2026 does not fuse the elementwise work into the matrix product (\cref{lst:hw:xla-and-jax:unfusable}): the paper's fused figure is what a backend can do, not what every backend does.
+\end{paperfile}
+
+\section{What the chapter measured}
+
+\textbf{Exact.} s01 to s04, s06, s07 and s09 to s12: JAX 0.6.2's jaxprs, \omterm{def:hw:xla-and-jax:stablehlo}{StableHLO} and compiled \omterm{def:hw:xla-and-jax:hlo}{HLO} for this CPU, \omterm{def:hw:xla-and-jax:xla}{XLA}'s cost and memory analyses, its dump files, its compilation counts, its errors.
+
+\textbf{Measured} on the laptop, one core: the times of s05 and s08, interleaved, with medians and bootstrap intervals of their ratios.
+
+\textbf{Published.} \omterm{def:hw:xla-and-jax:xla}{XLA}'s architecture and its targets (OpenXLA documentation); the default precision of float32 matrix products on \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPUs} and \omterm{def:hw:gpu-architecture:gpu}{GPUs} (JAX documentation); weak types (JAX's type promotion design); the paper's results.
+
+\textbf{Not measured.} Any \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}: no \omterm{def:hw:gpu-architecture:gpu}{GPU} or \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} ran a step. \omterm{def:hw:xla-and-jax:xla}{XLA}'s \omterm{def:hw:gpu-architecture:gpu}{GPU} backend fuses reductions and matrix-product epilogues that the CPU backend leaves apart, so the \omterm{def:hw:xla-and-jax:fusion}{fusions} printed here are the CPU's.
+
+\begin{omsources}
+\item OpenXLA documentation, XLA architecture, read, accessed 2026-11-27.
+\item OpenXLA documentation, HLO dumps (the flags \texttt{-{}-xla\_dump\_to} and \texttt{-{}-xla\_dump\_hlo\_pass\_re}), read, accessed 2026-11-27.
+\item JAX documentation, \texttt{jax.jit} (static arguments, donation) and \texttt{jax.lax.Precision}, read, accessed 2026-11-27.
+\item JAX design note 9407, Design of type promotion semantics for JAX (weak types), read, accessed 2026-11-27.
+\item R. Frostig, M. J. Johnson and C. Leary, Compiling machine learning programs via high-level tracing, SysML 2018, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:xla-and-jax:1}
+\texttt{exercises/ex1\_grad\_jaxpr.py} traces the gradient of \cref{lst:hw:xla-and-jax:jaxpr}'s function and compiles it. Run it. Which primitives did differentiation add, and why does the gradient move fewer bytes than the function itself?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:xla-and-jax:2}
+Before running \texttt{exercises/ex2\_predict\_fusions.py}, predict how many \omterm{def:hw:xla-and-jax:fusion}{fusions} \omterm{def:hw:xla-and-jax:xla}{XLA}'s CPU backend makes for $(2x + 1)$ summed, for $2x$ summed plus the maximum of $x$, and for each row of $x$ divided by its sum. Then run it. Where were you wrong?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:xla-and-jax:3}
+\texttt{exercises/ex3\_matmul\_cost.py} reads \omterm{def:hw:xla-and-jax:xla}{XLA}'s cost analysis of $n \times n$ matrix products at three sizes. Run it. Does \omterm{def:hw:xla-and-jax:xla}{XLA} count what chapter~5 counts, and what does the arithmetic intensity say about which of these products a CPU could run at its peak?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:xla-and-jax:4}
+\texttt{exercises/ex4\_donate\_params.py} compiles an SGD step on a small model's parameters with and without donating them. Run it. How much memory does donation save, and why less than the parameters' size?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:xla-and-jax:5}
+\texttt{exercises/ex5\_buckets.py} pads \cref{lst:hw:xla-and-jax:recompile}'s 20 lengths up to powers of two, with a mask. Run it. How many programs does it compile, what does the padding cost, and why is the sum not exactly the unpadded one?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:xla-and-jax:6}
+\texttt{exercises/ex6\_loops.py} writes 100 steps of $x \mapsto 0.9 \sin x + 0.1$ as a Python loop and as \texttt{lax.fori\_loop}. Run it. What does each look like to \omterm{def:hw:xla-and-jax:xla}{XLA}, and when would you choose each?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:xla-and-jax:7}
+\texttt{exercises/ex7\_passes.py} asks \omterm{def:hw:xla-and-jax:xla}{XLA} to dump the program after every pass that changed it. Run it. Which pass made the two-stage sum of \cref{lst:hw:xla-and-jax:hlo}, which made the \omterm{def:hw:xla-and-jax:fusion}{fusion}, and why do several passes insert copies?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:xla-and-jax:8}
+\texttt{exercises/ex8\_compile\_time.py} compiles chains of 8 to 512 elementwise operations from an empty cache, on the laptop. Run it. How does compile time grow with the program, and for how many calls must a chain run before compiling it pays?
+\end{exercise}
+
+\section{Problem: What the compiler fused}
+
+\begin{problem}[{Weekend problem --- What the compiler fused}]\label{pb:hw:xla-and-jax:1}
+A layer norm over the rows of a $1024 \times 1024$ float32 matrix: how many \omterm{def:hw:xla-and-jax:fusion}{fusions} does \omterm{def:hw:xla-and-jax:xla}{XLA}'s CPU backend make, how many bytes does its cost analysis count, and which operations break the \omterm{def:hw:xla-and-jax:fusion}{fusion}? \texttt{exercises/pb\_fused.py} compiles \texttt{layer\_norm(x, g, b)}, prints the operations of the entry computation and the contents of each \omterm{def:hw:xla-and-jax:fusion}{fusion}, and compares \omterm{def:hw:xla-and-jax:xla}{XLA}'s bytes with one pass over the data.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item How many primitives will the jaxpr have? Count the mean, the variance, the normalisation and the affine map.
+\item Using \cref{lst:hw:xla-and-jax:unfusable}'s softmax, how many \omterm{def:hw:xla-and-jax:fusion}{fusions} and how many reductions do you expect in the entry?
+\item Which intermediate arrays of $1024 \times 1024$ will be written to memory?
+\item How many MiB would a single pass move: read $x$, $g$ and $b$ once, write the result once?
+\item How many MiB do you expect \omterm{def:hw:xla-and-jax:xla}{XLA}'s cost analysis to count?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run the script and record the number of primitives.
+\item Record the entry's operations in order, and what each \omterm{def:hw:xla-and-jax:fusion}{fusion} holds.
+\item Which operation ends each \omterm{def:hw:xla-and-jax:fusion}{fusion}?
+\item Record \omterm{def:hw:xla-and-jax:xla}{XLA}'s bytes and the ratio to one pass.
+\item Which of your predictions were wrong, and why?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The mean and the variance can be computed in one pass, from the sums of $x$ and $x^2$. Would that change the number of reductions, and is it as accurate in float32?
+\item The cost analysis counts bytes per operation. Would the second read of a 4~MiB array come from memory or from this CPU's cache?
+\item What would a \omterm{def:hw:gpu-architecture:gpu}{GPU} backend that fuses reductions with their producers do with this function?
+\item At $1024 \times 64$, would the ratio of \omterm{def:hw:xla-and-jax:xla}{XLA}'s bytes to one pass change?
+\item What does the time of the compiled layer norm against an op-by-op one tell you that the bytes do not?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the number of \omterm{def:hw:xla-and-jax:fusion}{fusions}, and the operations between them.
+\item State \omterm{def:hw:xla-and-jax:xla}{XLA}'s bytes against the least possible.
+\item Name the operation that broke each \omterm{def:hw:xla-and-jax:fusion}{fusion}.
+\item Where would a hand-written \omterm{def:hw:gpu-architecture:kernel}{kernel}, as in chapter~14, save the most?
+\item Write the report's one sentence.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:xla-and-jax:1}
+What does operator \omterm{def:hw:xla-and-jax:fusion}{fusion} save, and why does it matter more for a GELU than for a matrix product?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:xla-and-jax:2}
+How do you find out what \omterm{def:hw:xla-and-jax:xla}{XLA} did to your program?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:xla-and-jax:3}
+Your \texttt{jax.jit}-compiled training step is slower than running the same code without \texttt{jit}. What are the likely causes, and how do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:xla-and-jax:4}
+When should an argument of a jitted function be static, and what goes wrong when it should not be?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:hw:xla-and-jax:5}
+What does \texttt{donate\_argnums} do, and why does a large training job need it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:xla-and-jax:6}
+A float32 model gives slightly different results on a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} than on a CPU, with the same code and weights. Why, and what would you do about it?
+\end{interviewq}

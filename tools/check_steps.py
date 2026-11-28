@@ -58,7 +58,7 @@ def main() -> int:
     for steps_dir in sorted((ROOT / "code").glob("*/*/steps")):
         if sel and sel not in str(steps_dir):
             continue
-        names = sorted(p.name for p in steps_dir.glob("s[0-9]*.*") if p.suffix in (".py", ".sh", ".cpp", ".rs"))
+        names = sorted(p.name for p in steps_dir.glob("s[0-9]*.*") if p.suffix in (".py", ".sh", ".cpp", ".rs", ".cu"))
         if not names:
             continue
         base = sequence(steps_dir, names)

@@ -1,0 +1,264 @@
+\section*{Chapter \ref{ch:iv2:training-runs} --- Training Runs}
+\markboth{\protect\omTocMark{}{Answers: Training Runs}}{\protect\omTocMark{}{Answers: Training Runs}}
+
+\begin{solution}{iq:iv2:training-runs:1}
+At 6.24 the model knows nothing: that is $\ln 512$, a uniform guess. At 5.29 it has learned how often each token occurs, the unigram entropy of the corpus. Near 3.64 it predicts each token from the one before it, the loss of a bigram table. Both levels can be computed from token counts before training.
+
+On the base corpus with the 512-token table, the unigram distribution of the training split gives a cross-entropy of 5.289 on the validation split\index{training runs: plateaus}. A table of next-token counts after each token, smoothed by adding 0.1 to every cell, gives 3.641. Each level is the best a model can do with that much context: none, then one token.
+
+These numbers turn the start of a curve into a check. A run that stays above the unigram level for long has a bug in its targets, its shift or its learning rate. A run that stalls near the bigram level has not yet learned to use attention, which is common for a while in small models and should not last. Compute the two levels once per tokeniser and corpus, and draw them on the loss chart.
+
+\iqfollow{What if the first loss is well above $\ln V$?}{The initial logits are not near zero, usually because the head is scaled too large, so the model starts confidently wrong.}
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:2}
+With independent tokens, the batch loss would vary by $2.5 / \sqrt{10^6} = 0.0025$. A wobble of 0.02 is eight times larger, as if the batch held only $(2.5/0.02)^2 = 15\,625$ independent units. Those units are roughly the documents and passages in the batch: tokens of one document share a topic, a style and a difficulty, so their losses move together.
+
+The standard error of a mean of $n$ independent values is $\sigma / \sqrt{n}$\index{training runs: loss noise}. Solving $2.5 / \sqrt{n} = 0.02$ gives $n = 15\,625$. A batch of $10^6$ tokens drawn as about a thousand documents of a thousand tokens, plus a varying share of each domain, behaves like a sample of about 15\,000 units: more than the thousand documents, so passages within a document are partly independent, but far fewer than the $10^6$ tokens.
+
+Two consequences follow. A change in the batch loss smaller than a few hundredths means nothing on a single step, so chart a rolling mean over enough steps to average the documents out. A sudden rise in the wobble with no change in the mean points at the batches, not the model: a shard of one domain, or a loader serving fewer distinct documents per batch.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:3}
+No. In a single pass each training batch is unseen when its loss is logged, so the training loss is itself a held-out estimate, and a gap between two held-out estimates cannot be overfitting. It means the two sets differ: in their mixture of domains, in how windows are cut, or in how the loss is computed.
+
+The usual causes are three\index{training runs: train against validation}. The validation set may be weighted differently across domains, for example more books and less web. Its windows may start at document boundaries, so the first tokens of every window have no context, while training windows are cut at random positions inside packed documents. Or the two losses may be computed differently, with label smoothing, an auxiliary loss, or padding included in one mean and not the other.
+
+To find which, compute the training loss on a held-out slice of the training stream with the validation code, and the validation loss per domain. If the gap vanishes in the first comparison, the computation differs. If it vanishes per domain, the mixture differs. A gap that appears in a run that was supposed to make one pass is also worth a check for repeated data, which would show the training loss falling below the validation loss over time.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:4}
+At a mean $\log Z$ of 30 the term adds $10^{-4} \times 900 = 0.09$ nats; at 50 it adds 0.25. The term keeps the logits from drifting upwards together. A steadily rising $\log Z$ says the logits are growing without changing the predictions, which is a step towards numerical trouble.
+
+Cross-entropy depends only on differences between logits\index{z-loss}, so nothing in it stops all the logits of a position from rising together. The auxiliary term penalises the size of the normaliser, so the model keeps $\log Z$ near zero at almost no cost to the predictions. Its contribution should be small, a few hundredths of a nat. If it grows to a tenth of a nat or more, the term is not holding the logits and should be looked at, or its coefficient was set without checking its size.
+
+A rising $\log Z$ costs nothing in exact arithmetic but matters in low precision: large logits are rounded coarsely in bfloat16, and the error of the loss grows with them (question \ref{iq:iv2:training-runs:23}). It is also often a sign of a learning rate too high for the output layer. Chart $\log Z$, the largest logit and the term's own value.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:5}
+A full checkpoint takes 98\,GB: 14 bytes per parameter. At 2\,GB per second it takes 49 seconds to write, 2.7\,\% of every 30 minutes.
+
+The bfloat16 weights are 2 bytes per parameter\index{checkpoints: size}, the float32 master weights 4, and each of Adam's moments 4, so $2 + 4 + 4 + 4 = 14$. The bfloat16 weights can be rebuilt from the master copy, so a checkpoint can skip them, saving 14\,GB and writing 84\,GB (12 bytes per parameter). To continue exactly, the run also needs the step, the scheduler state, the data loader's position and every random generator's state, which are small.
+
+A pause of 2.7\,\% is real money on a large run, so most runs copy the state to host memory quickly and write it in the background while training continues. The other choice is how often to save, which trades the cost of saving against the work lost at each failure (question \ref{iq:iv2:training-runs:16}). A saved checkpoint is only worth its bytes once a resume from it has been tested.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:6}
+The run sees $10\,000 \times 4\,194\,304 = 4.19 \times 10^{10}$ tokens twice, 2.1\,\% of the run. The loss curve would dip slightly after the resume, because the replayed batches are not new to the model, and then return to its trend.
+
+The checkpoint restored the model's position in its schedule but not the loader's position in the data\index{resume: replayed data}. For the next 10\,000 steps the run trains on the same batches as its first 10\,000, in the same order. A model that has seen data once finds it slightly easier the second time, so the training loss is a little lower than its trend, while the validation loss shows no gain. Most large models see each token about once, so the dip is small, which is exactly why replay goes unnoticed.
+
+A repeat of 2\,\% costs little in itself. The danger is that it happens at every resume. A run preempted thirty times may train on the same first shards again and again and never reach the last ones. The defence is a log of the shard and offset read at each step, saved in the checkpoint and checked after every resume against the planned order.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:7}
+In bfloat16, 0.02 is stored as 0.020020. After subtracting $3 \times 10^{-4}$ it holds 0.019775, a step of $2.44 \times 10^{-4}$ rather than $3 \times 10^{-4}$. After subtracting $3 \times 10^{-5}$ it holds 0.020020 again: the update is lost. A float32 master copy keeps every small update and rounds only the copy used for computing.
+
+Near 0.02, bfloat16 values are spaced $2^{-13} = 1.22 \times 10^{-4}$ apart\index{bfloat16: weight updates}, since 0.02 lies between $2^{-6}$ and $2^{-5}$ and bfloat16 keeps 8 significant bits. An update of $3 \times 10^{-4}$ is 2.46 spacings, so it rounds to 2, an error of 19\,\%. An update of $3 \times 10^{-5}$ is a quarter of a spacing, below the half spacing that rounding needs, so the result rounds back to where it started.
+
+Late in a run the learning rate is small, and every update of the parameters falls below that threshold. A model kept only in bfloat16 stops learning without any error or warning. The master copy in float32 has 24 significant bits, so it keeps updates 65\,000 times smaller. Optimisers that must save memory use stochastic rounding or keep a compensation term instead, both of which keep the expected update right.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:8}
+The total held-out loss went from 2.320 to 2.318: flat, while code got worse by 0.15. A loss can rise on one domain while the run continues because the mixture changed, because that domain's data was exhausted and is now repeated, or because a filter or extractor stopped supplying it. Chart the held-out loss of every domain, with its share of the mixture.
+
+The total is the weighted mean: $0.2 \times 1.20 + 0.8 \times 2.60 = 2.320$ before and $0.2 \times 1.35 + 0.8 \times 2.56 = 2.318$ after\index{training runs: per-domain losses}. The gain on prose, weighted by four times the share, cancels the loss on code.
+
+The causes leave different traces. If code's share of the training tokens fell, its training loss rises too and the per-domain token counts show it. If code is being repeated, its training loss falls while its held-out loss rises, the signature of memorisation. If the code has changed, for example after a new extraction, the training loss on code jumps at the step where the new shards start. A dashboard needs the per-domain held-out losses, the per-domain token counts, and the per-domain training losses, side by side.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:9}
+At step 60\,000 the run has seen $50\,000 \times 2^{21} + 10\,000 \times 2^{22} = 1.47 \times 10^{11}$ tokens. Plotted against steps, the loss falls faster after the change simply because each step now carries twice the tokens. Compare the two halves against tokens, and against compute, which is proportional to tokens. Whether the learning rate should change depends on where the batch sits relative to its noise scale; a common rule raises it by $\sqrt{2}$.
+
+Per step, the second half trains on $2^{22} = 4.19 \times 10^6$ tokens against $2.10 \times 10^6$\index{batch size: changing it mid-run}. A curve against steps compresses the second half and makes it look better. Against tokens, a batch below the critical size gives almost the same loss per token at twice the batch, and a batch above it gives less. The step count is cheaper, but the tokens are what the budget buys.
+
+With Adam, a larger batch gives a less noisy gradient, so a somewhat larger rate becomes safe. The square root is a heuristic, not a law. If the batch was already above the noise scale (question \ref{iq:iv2:training-runs:21}), the larger batch mostly wastes tokens whatever the rate. Measure the loss against tokens for a few thousand steps at the old and new settings before deciding.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:10}
+The softmax of a row of scores that are all $-\infty$ returns NaN in every position: it computes $e^{-\infty} / \sum e^{-\infty} = 0/0$. Every output of that row is then NaN. Attention and norms do not mix sequences, so the NaN stays in the padded sequence's activations; it reaches the loss through a mask applied by multiplication or a per-sequence mean over no tokens, and in any case the backward pass carries it into every weight gradient. Fix it by masking with a large finite negative number or by skipping fully masked rows, and by keeping all-padding sequences out of batches. Clipping cannot help because a NaN norm makes the scale NaN too.
+
+In a query row whose keys are all padding\index{NaN: fully masked rows}, the mask sets every score to $-\infty$. The usual stable softmax subtracts the row's maximum, $-\infty$, and $-\infty - (-\infty)$ is NaN. The output is a weighted sum with NaN weights. Attention and norms work within a sequence, so the NaN stays in the padded sequence. It reaches the loss if the mask is applied by multiplication ($0 \times \text{NaN}$ is NaN) or the mean is taken per sequence ($0/0$). Even with an ignore index, which keeps the loss finite, each weight gradient sums activation times upstream gradient over all positions, and the padded positions give $\text{NaN} \times 0 = \text{NaN}$: the update is NaN, and the next step's loss with it.
+
+Two fixes work. Replace $-\infty$ by the most negative finite value of the type, so the row becomes uniform over its keys and its output is finite and ignored. Or detect rows with no valid key and set their output to zero. A clipping step computes the gradient norm, which is NaN, and divides by it, so the update is NaN as well. A check that every batch has at least one real token per sequence catches the data side.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:11}
+The mean entropies are 3.69 nats at $s = 1$, 1.82 at $s = 3$, 0.46 at $s = 10$ and 0.14 at $s = 30$, against a maximum of $\ln 64 = 4.16$. A head whose entropy falls towards 0 puts all its weight on one key for every query, whatever the input, often because its scores grew rather than because it learned to point. Bounding the scores, by normalising queries and keys or capping the logits, keeps it from collapsing.
+
+The entropy of a softmax over Gaussian scores falls fast with their spread\index{attention: entropy}. At $s = 10$ the largest of 64 scores usually stands several units above the second, so almost all the weight goes to it. In a seeded simulation with 2\,000 rows, the four values above come out directly.
+
+Low entropy is not always a fault. Some heads should attend to one place, such as the previous token. The warning sign is a fall across many heads at once, during a phase when the loss is not improving, often followed by a loss spike: the gradient through a saturated softmax is tiny except for rare large jumps. Normalising queries and keys before the dot product bounds the scores by a learned scale. A soft cap such as $c \tanh(z / c)$ on the scores does the same. Chart the entropy per head and per block, not only the average.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:12}
+With a median of 0.4, a norm above 1.0 is $\ln 2.5 / 0.5 = 1.83$ standard deviations up, so 3.3\,\% of steps are clipped. With a median of 0.8 the threshold is $\ln 1.25 / 0.5 = 0.45$ standard deviations up, and 32.8\,\% of steps are clipped. The share moves far more than the median does, so it is the sensitive chart.
+
+For a log-normal norm, the share above $c$ is $1 - \Phi(\ln(c/m)/\sigma)$\index{gradient clipping: share clipped}. A doubling of the median moved the share tenfold.
+
+Clipping a few percent of steps tames rare outliers. Clipping a third of them changes the optimiser: the effective learning rate on those steps is smaller, and it depends on the norm, so the run no longer follows its schedule. A median that drifts upwards over a month can come from a learning rate that is now too large for the model's curvature, a rising share of a harder domain, or growing logits. Chart the share of clipped steps and the median norm next to the loss. Then a change in the schedule's effect is visible before it shows in the loss.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:13}
+Independent estimates, each checkpoint on its own documents, need about 80\,000 documents for each. Paired estimates on the same documents need 278. Pairing removes the variation between documents, which is most of the noise.
+
+With independent sets of $n$ documents each, the difference of two means has a standard error of $0.6 \sqrt{2/n}$\index{evaluation: paired comparisons}. Setting it to 0.003 gives $n = 2 \times (0.6/0.003)^2 = 80\,000$. With the same documents for both checkpoints, the standard error is that of the mean difference, $0.05 / \sqrt{n}$, so $n = (0.05/0.003)^2 = 278$.
+
+Documents differ far more from each other than two nearby checkpoints differ on the same document: a code file and a novel differ by a nat, while two checkpoints differ on each by a few hundredths. Evaluating both on the same fixed set and taking differences per document cancels the first. For a run's dashboard, that means a fixed validation set, evaluated at every checkpoint, with differences computed per document. Bootstrap confidence intervals should resample documents, not tokens, because the tokens of a document are not independent.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:14}
+In the seeded test, the loss per token is off by 0.0012 nats on average at a spread of 1, by 0.037 at 10 and by 0.128 at 30. Keep the logits and the log-softmax in float32, even if the rest of the model runs in bfloat16. It matters more as the model learns because trained logits spread out, and errors grow with their size.
+
+Bfloat16 keeps 8 significant bits\index{bfloat16: cross-entropy}, so a logit near 20 is rounded to a multiple of 0.125. The cross-entropy depends on the correct token's logit minus $\log Z$, and both are perturbed by the rounding. The error is a fraction of the spacing at the size of the logits, so it grows with the spread. These are mean absolute errors per token: their signs vary, so in a batch mean they mostly cancel (the signed mean is $-0.0015$ nats at a spread of 10, against a per-token spread of 0.048). The harm is noise in every token's loss and gradient, growing with the logits' size.
+
+An untrained model has small logits and the problem is invisible. As the model becomes confident, the correct token's logit rises far above the others and the rounding adds noise to every token's loss and gradient. The output projection's matrix product can run in bfloat16 with float32 accumulation. Cast its result to float32 before the softmax, and compute the loss there. The cost is small, since it touches only the last layer.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:15}
+After 1\,000 tokens, the accumulator holds 1\,024 instead of 2\,300, and the dashboard prints a mean of 1.024 nats. Once the sum reaches 1\,024, each addition of 2.3 is lost to rounding, so the sum stops growing and the printed mean keeps falling as the count grows. Accumulate in float32, or better in float64, and keep the count as an integer.
+
+Between 1\,024 and 2\,048, bfloat16 numbers are spaced 8 apart\index{bfloat16: accumulation}. Adding 2.3, less than half of 8, rounds back to the same number. Below 1\,024 the sum is already off: 2.3 is stored as 2.296875, and between 256 and 512 each addition adds 2, between 512 and 1\,024 it adds 4, as the spacing grows. The sum reaches 1\,024 at token 374, when the true sum is 860, and then freezes. A seeded loop shows the accumulator stuck at exactly 1\,024 after 1\,000 additions, and still stuck after 100\,000.
+
+The fault is easy to miss because the logged loss looks plausible and falls over time, as a training loss should. It falls only because the count grows while the sum is stuck. The same rounding appears in any reduction done in low precision: means over long sequences, norms of large tensors and averaged metrics across steps. A test that compares a logged metric with the same metric computed in float64 on a few batches catches it.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:16}
+Save about every 24 minutes. Saving then costs 3.4\,\% of the time and recomputing lost work another 3.4\,\%, 6.7\,\% in all. An asynchronous save makes the pause short, so the run can save far more often and lose less work at each failure.
+
+The optimum balances the cost of saving, $\delta / \tau$ for a save of $\delta$ every $\tau$, against the expected loss of half an interval per failure, $\tau / (2M)$ for a mean time between failures $M$\index{checkpoints: how often}. The sum is smallest at $\tau = \sqrt{2 \delta M} = \sqrt{2 \times 49 \times 21\,600} = 1\,455$ seconds. At that point both costs equal $49 / 1\,455 = 3.4\,\%$.
+
+The formula assumes failures at random and a restart that costs nothing, and the real cost adds the time to detect a failure, reschedule and reload, which can be several minutes. Those do not change the interval much but add to the total. With an asynchronous save, $\delta$ becomes the time to copy the state to host memory, a few seconds. For a pause of 5 seconds the optimal interval falls to under 8 minutes and the overhead to 2.2\,\%. The limit becomes storage bandwidth and space for many checkpoints.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:17}
+A threshold of 0.10 is 5 noise standard deviations, which fires by chance with probability $2.9 \times 10^{-7}$ per step: 0.14 false alerts in 500\,000 steps. A threshold of 0.08 is 4 standard deviations, $3.2 \times 10^{-5}$ per step, 16 false alerts. The higher threshold misses spikes between 0.08 and 0.10 and every slow drift.
+
+Assuming Gaussian noise, the probability of exceeding $k$ standard deviations is $1 - \Phi(k)$\index{training runs: alert thresholds}. Times 500\,000 steps, that gives the expected counts. Real batch losses have heavier tails than a Gaussian, with occasional hard batches, so the real false-alert rate is higher, and it should be measured on a past run.
+
+A spike detector on single batches catches sudden events. It cannot see a run that drifts upwards by 0.001 per thousand steps, which never stands out from one step to the next. Pair it with a test on the rolling mean against the run's own trend. Alert on the gradient norm and $\log Z$ as well, since they often move before the loss does. And always log the batch identifiers, so that a spike can be traced to its data.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:18}
+Before the cut the run sat about 0.067 nats above its noise-free level: a drop of 0.05 is three quarters of the excess, and a quarter of it, 0.017, remains. The drop does not mean the model learned 0.05 nats' worth in a few hundred steps. The weights simply stopped bouncing as far around the minimum they were already near.
+
+If the excess is $c\eta$, cutting $\eta$ to a quarter removes $\tfrac{3}{4} c \eta$\index{learning rate: cuts}. Setting that to 0.05 gives $c\eta = 0.0667$. The quick drop is the noise of the iterates shrinking, and it happens on the time scale of the optimiser's memory, a few hundred steps, not on the time scale of learning.
+
+This is why a learning-rate cut always looks like a breakthrough on a chart, and why comparing runs at different points of their schedules misleads. A run with a high constant rate looks worse than it is until it decays. After the cut, the slower decline resumes, at a lower rate, since smaller steps also learn more slowly. Compare configurations only after equal decays, or with schedules that decay to the same end.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:19}
+A step sees $0.93 \times 4\,194\,304 = 3\,900\,703$ real tokens. Over 500\,000 steps the run trains on $1.47 \times 10^{11}$ fewer tokens than planned. About 7\,\% of its compute goes to padding, a little more in attention, whose cost grows with the padded length.
+
+Each step's shortfall is $0.07 \times 4\,194\,304 = 293\,601$ tokens\index{training runs: padding}. Every padded position runs through every layer, so the weight FLOPs are spent in proportion to all positions, real or not.
+
+The dashboard's count is wrong in a way that matters downstream. A scaling-law fit that uses planned tokens assigns the run 7\,\% more data than it had, so its predictions are slightly off. A comparison with a packed run at the same steps favours the packed one by 7\,\% of data. Count real tokens, those whose loss enters the mean, and use that count everywhere. Packing documents into full sequences, with masks or not across boundaries, removes almost all padding.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:20}
+The full restore gives exactly the same losses as the uninterrupted run at every step, to the last bit. The fresh generator gives a different loss at the first step after the resume, by 0.087, because it draws other batches. Over steps 120 to 160 its mean differs by only 0.006, well within the step-to-step noise of 0.058. A correct resume is therefore tested by exact equality, not by curves that look alike.
+
+The tiny run trains on one CPU thread with fixed seeds\index{resume: testing}, so it is deterministic. Saving the weights, the optimiser state and the generator's state, building a fresh model and optimiser and loading them, reproduces the computation exactly. Reseeding the generator changes the data from step 80 on. The losses then follow a different path with the same statistics, which no chart can tell from the original.
+
+That is the trap: a resume that drops the data position, the generator or a scheduler counter produces a plausible curve. The test runs a short job twice, once straight and once with a save and restore in the middle, and compares the losses, or a hash of the weights, for exact equality. Where full determinism is too costly, compare the batches' identifiers after the resume against the plan, and the learning rate at each step against the schedule.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:21}
+Solving $E\,|g_B|^2 = |G|^2 + \operatorname{tr}(\Sigma)/B$ at the two sizes gives $|G|^2 = 0.070$ and $\operatorname{tr}(\Sigma) = 6.13$. Noise and signal are equal at $B = 6.13 / 0.070 = 87$ windows, about 5\,600 tokens. Below that batch the gradient is mostly noise; well above it, more examples barely improve it.
+
+Subtracting the two measurements cancels $|G|^2$: $0.453 - 0.118 = \operatorname{tr}(\Sigma) (1/16 - 1/128)$\index{gradient noise scale}, so $\operatorname{tr}(\Sigma) = 0.335 / 0.0547 = 6.13$. Then $|G|^2 = 0.118 - 6.13 / 128 = 0.070$. Each measurement is a mean over 16 seeded batches at the run's final weights.
+
+The ratio, the noise scale, estimates the batch beyond which doubling it buys less than doubling the steps: training at a batch far below it wastes steps on noise, and far above it wastes examples. It grows as training goes on, because the true gradient shrinks while the noise does not, which is why batch ramps exist. Measure it at several points of a run, at the batch sizes in use, and with the same averaging over batches, since a single measurement of a squared norm is itself noisy.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:22}
+The global norm is $\sqrt{0.3^2 + 0.2^2 + 5.0^2} = 5.01$, so every group is scaled by 0.20. Under SGD, the blocks' update becomes five times smaller because of a large gradient in the embedding table alone. Under Adam the effect is weaker but not nil, since the scaled gradient enters the moments. Clip per group, or find out why the table's gradient is large.
+
+The global clip divides every gradient by $\max(1, \|g\| / c)$\index{gradient clipping: per group}, with $\|g\|$ the norm of all gradients together. One group with a large norm sets the scale for all. Under SGD the update is proportional to the gradient, so the blocks learn at a fifth of their rate on that step.
+
+Adam divides by the root of the second moment, which averages many past steps, so one scaled gradient shrinks that step's update by less than five, and a series of them shrinks the moments too. Either way, the clip punishes the groups that were healthy. Per-group clipping keeps each group's update intact. Still, a norm of 5 on the table is itself a symptom: rare tokens with large gradients, a batch with an unusual token, or a learning rate too high for the table. Log the per-group norms and look at which rows of the table carry the gradient.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:23}
+In the seeded test, the mean error of the bfloat16 cross-entropy is 0.037 nats at offset 0, 0.116 at offset 40 and 0.310 at offset 200. The offset is invisible to the loss in exact arithmetic but not in bfloat16, where larger numbers are rounded more coarsely. The term on $\log Z$ keeps the offset near zero, and so keeps the low-precision loss and its gradient accurate.
+
+Adding a constant to every logit of a position leaves the softmax unchanged\index{z-loss: and precision}. But bfloat16 rounds a logit to a spacing proportional to its size: about 0.25 near 40, and 1 near 200. The differences between logits, which carry the predictions, are lost in that rounding. At an offset of 200, the logits are rounded to whole numbers, and each token's loss is off by 0.31 nats on average in absolute value. The errors mostly cancel in a batch mean ($+0.013$), but the per-token gradients carry that noise.
+
+A model drifts this way when nothing pins its normaliser down: the drift costs nothing in the loss, so it follows the optimiser's noise. The auxiliary term costs little and removes the drift. Computing the loss in float32 from float32 logits also removes the error. Doing both is common. The first protects every other place where the logits are used in low precision, such as sampling and caching.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:24}
+For the first 200\,000 steps the training loss sits near the code level of 1.2, which looks excellent. At step 200\,000 it jumps above the prose level, then falls towards about 2.6 while code is forgotten. The real harm is beyond the chart: the model trains on one domain at a time, forgets code over the following 800\,000 steps, and adapts its learning to whichever domain comes last, so the run is a curriculum nobody chose.
+
+A shuffle within shards mixes only the batches of one domain\index{data order: sorted shards}. The chart shows the domain, not the model. The jump at 200\,000 is the switch to a harder domain, not a failure, and a properly mixed run would have sat near $0.2 \times 1.2 + 0.8 \times 2.6 = 2.32$ at those domain losses, falling smoothly, with no jump.
+
+The model sees no code for the last 80\,\% of training, so its code loss rises as its weights adapt to prose, and the end of the schedule, where the learning rate is low and the model settles, contains only prose. Shuffle across shards: draw each batch from many shards, and write shards in random order to begin with. Then test the loader by counting the domains of a few hundred consecutive batches.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:25}
+The normalisation gains stop changing; the matrix weights keep learning, roughly. Near 1.0, bfloat16 numbers are spaced $2^{-8} = 0.0039$ below 1 and $2^{-7} = 0.0078$ above, so a step of $3 \times 10^{-4}$, less than a tenth of the spacing, rounds back to the same value. Near 0.02 the spacing is $1.2 \times 10^{-4}$, so the same step moves the weight by about two spacings. The logs would show the gains frozen at their initial value of 1.
+
+The rounding threshold is half the spacing at the parameter's magnitude\index{bfloat16: frozen parameters}. Parameters near 1, such as norm gains and some biases, need steps larger than 0.002 to move at all, so they never move at a learning rate of $3 \times 10^{-4}$. Small matrix weights move, though with rounding errors of up to 20\,\% per step, and they freeze in turn as the schedule lowers the rate.
+
+A run like this trains, but its gains never adapt and its late steps are lost, and the loss curve flattens early without any error. The signs in the logs are a per-group update-to-weight ratio of exactly zero for the gains, and a loss that stops improving as the rate decays. Keep a float32 master copy, or use stochastic rounding for the parameters that must stay in bfloat16.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:26}
+In the seeded test, the sequential sum and the tree sum of $10^6$ numbers near 2.3 differ by $2 \times 10^{-7}$ of their value, in the seventh significant digit. Different numbers of accelerators reduce in different orders, so the two runs differ in their last bits from the first step, and training amplifies those bits into a different trajectory. Decide by comparing the gap of 0.01 with the spread of final losses across seeds at a fixed accelerator count.
+
+Floating-point addition is not associative\index{determinism: reduction order}. The sequential float32 sum gives 2\,300\,999.0, the tree sum 2\,300\,998.5, and the float64 value is 2\,300\,998.52. A reduction across 64 or 128 devices adds partial sums in a different order, so the gradients differ in the last bits. Over thousands of steps, small differences in a nonlinear system grow until the two runs are as different as two seeds.
+
+The test: train the configuration with three or four seeds at 64 accelerators and at 128. If the gap of 0.01 lies within the seeds' spread, it is noise. If the 128 runs are consistently worse, something differs: the global batch, the learning-rate scaling, a per-device normalisation or a data split. Bitwise equality across device counts is possible, by fixing the reduction order, at a cost in speed, and is worth having for debugging, not for production.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:27}
+The loader's count is lower when the nominal batch includes padding, when it counts tokens the loss masks or drops, or when steps advance the counter without reading a full batch (skipped bad batches, short final batches). It is higher when work is redone after a preemption (the steps since the last checkpoint are read twice but counted once), when read-ahead buffers are thrown away at a restart, when documents that overflow their window are read and cut, or when the loader counts special tokens the plan does not. Replayed or skipped shards, duplicates and wrap-around change which tokens are read, not how many, so they leave both counts equal. The run's report should give the loader's count of tokens that entered the loss, broken down by source.
+
+The plan multiplies steps by a nominal batch\index{tokens: accounting}. The loader sees what was actually read. Each cause has a different effect. Padding and dropped documents mean less data than planned, which slightly weakens the model and misleads any scaling fit. Skipped shards remove a part of the mixture entirely. Replayed shards and wrap-around mean repetition, which is cheap at small rates but changes what the model memorises; only a log of what was read catches them.
+
+Neither count alone says which cause applies, so the loader should log, per step, the shard and offset it read and the number of real tokens. With that, a gap of 3\,\% becomes a list: so many tokens of padding, so many replayed after the resume at a given step, so many dropped. Scaling laws, data budgets and comparisons between runs should all use the real count.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:28}
+The most likely explanation is a learning rate at the edge of stability for a part of the model, with the logits growing in the background: the gradient norm doubled before the spike, and $\log Z$ had been rising for thousands of steps. A bad batch is less likely, since it would not raise the norm for 300 steps before. A hardware fault is least likely, since it would not recover on its own. Separate them by the per-group gradient norms, the attention entropies, the batch identifiers and a replay of the steps.
+
+The pattern of a slow rise followed by a spike that recovers fits a training dynamic\index{loss spikes: diagnosis}: some weights grow until a part of the model, often attention scores or the output logits, enters a region where small changes give large updates. The loss jumps, the optimiser's moments absorb the shock, and the run recovers. A bad batch causes a spike at one step, with no warning in the norm, and replaying the run from before it without that batch would avoid it.
+
+To separate them, pull the per-group gradient norms over the 300 steps before the spike, the largest attention score and entropy per head, the largest logit and $\log Z$, and the identifiers of the batches at the spike. Then replay from a checkpoint just before it: with the same batches, a dynamic spike recurs, and with different batches it recurs at about the same time. Before the next spike, bound the scores with normalised queries and keys, add or strengthen the term on $\log Z$, and alert on the gradient norm's trend rather than its level.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:29}
+Assuming a run of $2 \times 10^{12}$ tokens at $4.19 \times 10^6$ tokens per step before the doubling, the resume at step 120\,000 replayed about $5.0 \times 10^{11}$ tokens, a quarter of the run, and is the prime suspect. The padding cost a smaller amount, about 0.003 nats under an assumed data term. The batch doubling and the rising $\log Z$ are each worth a check but are unlikely to explain 0.04 alone. I would check them in that order, and fix the resume, the token count and the logit drift for the next run.
+
+\textbf{Replay.} If the shard counter read 0, steps 120\,000 to about 220\,000 (the batch doubles at 200\,000) may have replayed the first $120\,000 \times 4.19 \times 10^6 = 5.0 \times 10^{11}$ tokens\index{training runs: post-mortem}. The run then saw only 75\,\% of its planned unique data, with a quarter of it twice, and never read its last shards. With a data term of 0.15 nats falling as $D^{-0.3}$, losing a quarter of the unique data costs about $0.15 \times (0.75^{-0.3} - 1) = 0.014$ nats, more if the unread shards held a domain the validation set weighs. Check the logged shard identifiers.
+
+\textbf{Padding.} 7\,\% fewer real tokens raise the same data term by $0.15 \times (0.93^{-0.3} - 1) = 0.0033$ nats, and the scaling law was fitted on planned tokens.
+
+\textbf{Batch.} Doubling the batch at a fixed rate may have moved past the noise scale and wasted tokens. Compare the loss per token before and after.
+
+\textbf{Logit drift.} A rise of $\log Z$ to 31 adds bfloat16 rounding to the loss and the gradient if the loss is computed in low precision. Check where the cross-entropy is computed.
+
+\textbf{The sum.} Replay and padding account for about 0.017 of the 0.04. The rest is either the items not quantified here or an interval that was too narrow, which a held-out run at the top of the ladder would show.
+
+\textbf{Next run.} A resume test with exact equality, a per-step log of shards and real tokens, packing, a term on $\log Z$ and a loss in float32.
+\end{solution}
+
+\begin{solution}{iq:iv2:training-runs:30}
+Log, per step, the shard and offset of every batch, the real tokens, the learning rate and the step counter. Log also the global and per-group gradient norms with the clip factor, $\log Z$ and the largest logit, and a hash of a few batch identifiers. At checkpoints, log a weight hash and per-domain held-out losses. Each fault then has its own signature, at a cost of a few kilobytes per step.
+
+\textbf{Replayed or skipped data.} Shard and offset per step (bytes), with an alert when the sequence after a resume differs from the plan\index{training runs: logging design}.
+
+\textbf{Restarted schedule.} The learning rate and step counter per step, with an alert when the rate departs from the planned schedule by more than a rounding error.
+
+\textbf{Padding.} Real tokens per step, alerting below a set share, which also feeds the token accounting.
+
+\textbf{Clipping.} Global norm, per-group norms and the share of clipped steps over 1\,000 steps, alerting on the share's trend.
+
+\textbf{Logit drift.} Mean $\log Z$, largest logit and the auxiliary term's value every 10 steps, alerting on a sustained rise.
+
+\textbf{Precision loss.} Per-group update-to-weight ratio every 100 steps, alerting on a group whose ratio is exactly zero, and a float64 recomputation of the logged loss every 1\,000 steps.
+
+\textbf{Nondeterminism.} A weight hash at each checkpoint and a resume test at launch, comparing a short segment with and without a save and restore.
+
+All of this is a few kilobytes per step, a few gigabytes over the run, and costs a fraction of a percent of step time if written asynchronously. The per-domain evaluations at checkpoints cost the most, and they are the ones that catch what the rest cannot.
+\end{solution}

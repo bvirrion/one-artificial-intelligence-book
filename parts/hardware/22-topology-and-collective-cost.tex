@@ -1,0 +1,329 @@
+\chapter{Topology and Collective Cost}\label{ch:hw:topology-and-collective-cost}
+
+Book~8 priced its collectives with two numbers, a latency and a bandwidth, as if every message had a link to itself. Chapter~21 showed that a message gets the bandwidth of the slowest link on its path, shared with every other flow on that link. This chapter puts the two together. It builds the networks that clusters are made of in \texttt{lab.netsim}: stars, rings, tori and \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat trees}, with and without oversubscribed uplinks, and runs the same all-reduce on each. A ring all-reduce of 1~GB over 64 \omnolink{hosts} takes 19.69~ms on a full \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} in rack order, or in any order if every flow is spread over all paths, 59.06~ms on the same tree with static routes and the ranks in a random order, and 98.44~ms on a tree whose uplinks are four times oversubscribed once the ring is laid across racks at random. The algorithm did not change; the network and the placement did.
+
+Two tiers of evidence, named where they appear. The topologies, routes and times are \emph{counted} in \texttt{lab.netsim} from the rates given to it, exact for its model. One validation, of Book~8's \texttt{lab.collectives} on four processes, is \emph{measured} on the laptop, and the published facts about real clusters are dated. No network of this chapter exists outside the simulator.
+
+\section{Collectives, recalled}\label{sec:hw:topology-and-collective-cost:recall}
+
+Book~8 built its collectives from messages and priced them with the latency-bandwidth model: $\alpha$ per message, $\beta$ per byte. An all-reduce of $n$ bytes over $P$ ranks by a ring takes $2(P-1)$ steps of $n/P$ bytes; by recursive doubling, $\log_2 P$ exchanges of the whole message; and by a binomial tree that reduces to one rank and broadcasts back, $2\log_2 P$ whole messages. The first is bandwidth-optimal and pays a latency linear in $P$; the others pay few latencies and many bytes.
+
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s01_recall.py}{1}{30}{A new file: the three all-reduce costs as functions, and a table at 8 to 1,024 ranks.}\label{lst:hw:topology-and-collective-cost:recall}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s01_recall.txt}{Counted from the model: milliseconds for 4~kB and 1~GB, with $\alpha = 5$~microseconds and 50~GB/s.}
+
+At 1,024 ranks a 4~kB all-reduce costs 10.23~ms by the ring and 0.10 by the tree; a gigabyte costs 50.19~ms by the ring and 400 by the tree. Before the model goes onto networks it deserves one check against the real code it describes. Book~8's \texttt{lab.collectives} runs on four processes of the laptop, joined by loopback sockets whose ports the \omnolink{kernel} chooses.
+
+\omcode{code/hardware/22-topology-and-collective-cost/steps/loopback.py}{1}{24}{A new file, loopback.py: a mesh of loopback sockets for \texttt{lab.collectives}, every listener on port 0.}\label{lst:hw:topology-and-collective-cost:loopback}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/loopback.py}{25}{48}{The end of the file: one process per rank, rank 0's result sent back.}\label{lst:hw:topology-and-collective-cost:run}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s02_validate.py}{1}{29}{A new file: many calls in a row between two \omnolink{barriers}, so that the \omnolink{barriers}' cost is shared out.}\label{lst:hw:topology-and-collective-cost:validate}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s02_validate.py}{30}{53}{The file continued: a ping-pong between ranks 0 and 1, the ring and doubling at four sizes on every rank, and a weighted straight-line fit.}\label{lst:hw:topology-and-collective-cost:work}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s02_validate.py}{54}{67}{The end of the file: the model with the ping-pong's constants, then with constants fitted to the ring's own times.}\label{lst:hw:topology-and-collective-cost:fits}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s02_validate.txt}{Measured on the laptop, four processes: the two all-reduces against the model, with each pair of constants.}
+
+With the ping-pong's constants, $\alpha = 24.4$~microseconds and 1.47~GB/s, the model is eight to twelve times too fast for small messages: 0.15~ms predicted against 1.86 measured for the ring at 4~kB. A step of the ring is not a ping-pong: \texttt{lab.collectives} starts a thread to send while it receives, and each of the four ranks waits for the slowest. Fitted to the ring's own times, $\alpha$ is 294.4~microseconds and the bandwidth 1.04~GB/s, the ring is then within 5\,\% at every size, and the same constants predict recursive doubling's small messages to within a fifth: 0.60 against 0.73~ms at 4~kB, 0.72 against 0.76 at 64~kB. At 16~MB doubling takes 74.42~ms against 32.89 predicted, because its whole-message copies no longer fit in the caches and its cost per byte grows. The model holds when its constants are measured with the algorithm's own step, and for sizes like the ones it was fitted on.
+
+\section{Network topology}\label{sec:hw:topology-and-collective-cost:topology}
+
+\begin{definition}[Network topology]\label{def:hw:topology-and-collective-cost:topology}
+A \emph{network topology}\index{network topology} is the graph of a network: which \omnolink{hosts} and switches exist and which links join them, with each link's bandwidth. Together with the routing, which chooses each flow's path through it, it decides which flows share a link.
+\end{definition}
+
+Two numbers summarise a topology for collectives.
+
+\begin{definition}[Network diameter]\label{def:hw:topology-and-collective-cost:diameter}
+The \emph{network diameter}\index{network diameter} is the largest number of links a message crosses between two \omnolink{hosts}, along the shortest path between them. It bounds the latency a message pays in hops.
+\end{definition}
+
+\begin{definition}[Bisection bandwidth]\label{def:hw:topology-and-collective-cost:bisection}
+The \emph{bisection bandwidth}\index{bisection bandwidth} of a network is the smallest total bandwidth, in one direction, of the links that must be cut to split its \omnolink{hosts} into two equal halves. Any pattern in which one half sends to the other, such as an all-to-all, cannot move bytes across faster.
+\end{definition}
+
+\texttt{topo.py} builds four topologies and measures both numbers. For the bisection it splits the \omnolink{hosts} into their first and second halves, has each \omnolink{host} send to a partner in the other half, both ways, and spreads each pair's bytes over every shortest path, a perfect multipath that fills the cut if anything can.
+
+\omcode{code/hardware/22-topology-and-collective-cost/steps/topo.py}{1}{31}{A new file, topo.py: a star, and a ring of routers with a \omnolink{host} behind each.}\label{lst:hw:topology-and-collective-cost:topo}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/topo.py}{32}{69}{The file continued: a \omterm{def:hw:topology-and-collective-cost:torus}{torus} with wraparound links, and Al-Fares's $k$-ary \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree}.}\label{lst:hw:topology-and-collective-cost:fattree}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/topo.py}{70}{96}{The file continued: the diameter, a flow spread over every equal path, and the bisection measured across the middle.}\label{lst:hw:topology-and-collective-cost:bisect}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s03_topologies.py}{1}{13}{A new file: four topologies of 16 \omnolink{hosts}, every link 100~GB/s.}\label{lst:hw:topology-and-collective-cost:four}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s03_topologies.txt}{Counted on \texttt{lab.netsim}: switches, links, diameter and bisection.}
+
+The star has the shortest paths and a bisection of 800~GB/s, eight \omnolink{hosts}' worth, but one switch with a port per \omnolink{host}, which stops at the largest switch anyone makes. The ring needs only small switches and has a bisection of 200~GB/s, two links, whatever its size. The \omterm{def:hw:topology-and-collective-cost:torus}{torus} and the \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} reach the star's bisection with switches of a few ports each, by different means: the \omterm{def:hw:topology-and-collective-cost:torus}{torus} with many direct links between neighbours, the \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} with layers of switches.
+
+\section{Fat trees}\label{sec:hw:topology-and-collective-cost:fat}
+
+\begin{definition}[Fat tree]\label{def:hw:topology-and-collective-cost:fat-tree}
+A \emph{fat tree}\index{fat tree} is a tree of switches whose links get fatter towards the root, so that each level carries as much traffic as the level below can send. Leiserson introduced it in 1985 as a universal network for supercomputers. In data centres it is built from identical small switches, the extra capacity near the root coming from more switches and more links rather than faster ones: Al-Fares, Loukissas and Vahdat's $k$-ary fat tree has $k$ pods of $k/2$ edge and $k/2$ aggregation switches, $(k/2)^2$ core switches, and $k^3/4$ \omnolink{hosts}.
+\end{definition}
+
+\begin{omfigure}
+\begin{tikzpicture}[sw/.style={draw,rounded corners=1.5pt,minimum width=0.55cm,minimum height=0.38cm,font=\tiny},
+  core/.style={sw,fill=ocRed!15},agg/.style={sw,fill=ocBlue!12},edge/.style={sw,fill=ocMint!18},
+  host/.style={circle,draw,fill=gray!20,inner sep=1.3pt}]
+\foreach \c in {0,...,3} \node[core] (c\c) at (2.6+2.1*\c,3.4) {c\c};
+\foreach \p in {0,...,3} {
+  \begin{scope}[xshift=3.6*\p cm]
+  \foreach \i in {0,1} {
+    \node[agg] (a\p\i) at (0.6+1.2*\i,2.0) {a\i};
+    \node[edge] (e\p\i) at (0.6+1.2*\i,0.9) {e\i};
+    \node[host] (h\p\i0) at (0.3+1.2*\i,0) {};
+    \node[host] (h\p\i1) at (0.9+1.2*\i,0) {};
+    \draw (e\p\i) -- (h\p\i0); \draw (e\p\i) -- (h\p\i1);
+  }
+  \foreach \i in {0,1} \foreach \j in {0,1} \draw (e\p\i) -- (a\p\j);
+  \draw[gray!60,dashed,rounded corners=3pt] (-0.05,-0.3) rectangle (2.45,2.4);
+  \node[font=\scriptsize] at (1.2,-0.55) {pod \p};
+  \end{scope}
+  \draw[thin,ocRed!70!black] (a\p0) -- (c0); \draw[thin,ocRed!70!black] (a\p0) -- (c1);
+  \draw[thin,ocRed!70!black] (a\p1) -- (c2); \draw[thin,ocRed!70!black] (a\p1) -- (c3);
+}
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw a $k = 4$ \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree}: four pods of two edge and two aggregation switches, four core switches, sixteen \omnolink{hosts}. Every switch has four ports, and between any two pods there are four disjoint paths through the core. A schematic of \texttt{fat\_tree(4, \dots)} in \cref{lst:hw:topology-and-collective-cost:fattree}.}\label{fig:hw:topology-and-collective-cost:fattree}
+\end{omfigure}
+
+A \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} has full bisection, but only for flows that use its many paths. Between two \omnolink{hosts} in different pods of a $k = 4$ tree there are four shortest paths, one through each core switch, and a routing that picks the same one for every pair throws three quarters of the core away.
+
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s04_fat_tree.py}{1}{36}{A new file: a permutation across pods, with netsim's single route, with the paper's two-level rule, and spread over every path.}\label{lst:hw:topology-and-collective-cost:permutation}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s04_fat_tree.txt}{Counted on \texttt{lab.netsim}: the same sixteen flows at 25\,\% and at 100\,\% of the \omnolink{hosts}' rate.}
+
+With one route per pair, chosen by the order the links were added, four flows meet on one link and the permutation takes 40~ms instead of 10. Al-Fares's two-level routing tables choose the uplink at each level from the destination's number, offset by the switch's own position in its pod; for this permutation every flow gets its own path and the full rate. Spreading every flow over all four paths does as well. Routing is part of the topology's capacity, and the paper file below reports how far a static rule gets on other patterns.
+
+\begin{paperfile}{Al-Fares, Loukissas and Vahdat, 2008, A Scalable, Commodity Data Center Network Architecture}\label{pap:hw:topology-and-collective-cost:alfares}
+\sfield{The problem} Data centre networks were trees of ever larger, ever more expensive switches near the root, and still oversubscribed: ``typical designs are oversubscribed by a factor of 2.5:1 (400 Mbps) to 8:1 (125 Mbps)'' per \omnolink{host} of 1~Gb/s. Full bisection for thousands of \omnolink{hosts} cost more than the \omnolink{hosts}' traffic was thought to be worth.
+\sfield{The key idea} Build the network from identical commodity switches arranged as a $k$-ary \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree}, which has full bisection, and make its many equal paths usable: static two-level routing tables that spread traffic by the destination \omnolink{host}'s number, plus optional flow classification and a central flow scheduler for large flows.
+\sfield{The derivation} The construction ($k$ pods, $(k/2)^2$ cores, $k^3/4$ \omnolink{hosts}, 27,648 \omnolink{hosts} with 48-port switches), its addressing and table generation, a cost and power comparison with the hierarchical designs of the day, and a $k = 4$ testbed of 20 software switches and 16 \omnolink{hosts}, multiplexed on ten machines. Measured as a share of the ideal \omterm{def:hw:topology-and-collective-cost:bisection}{bisection bandwidth}: a hierarchical tree oversubscribed 3.6:1 reaches about 28\,\% on a stride pattern in which every flow crosses pods, and 53\,\% on random permutations; the two-level tables 100\,\% on stride patterns and about 75\,\% on random permutations, where two flows sometimes pick the same port; the flow scheduler 93.5\,\% on random ones.
+\sfield{What actually mattered} The idea that \omterm{def:hw:topology-and-collective-cost:bisection}{bisection bandwidth} can be bought with many small switches in a Clos arrangement rather than a few big ones, and that the network's paths then have to be balanced by routing. Data-centre fabrics, and the networks that join \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerators} in training clusters, are built this way.
+\sfield{What superseded it} The routing: equal-cost multipath hashing in commodity switches, adaptive routing and congestion control replaced its custom tables. The topology itself is still the reference.
+\sfield{A small reproduction} \Cref{lst:hw:topology-and-collective-cost:fattree,lst:hw:topology-and-collective-cost:permutation}: the $k = 4$ \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} in \texttt{lab.netsim}, full bisection confirmed by a permutation at 100\,\% with the two-level rule, and 25\,\% with a single route. \Cref{exo:hw:topology-and-collective-cost:4} runs 100 random permutations: the two-level rule averages 63.5\,\%, below the paper's 75\,\%, which measured TCP throughput over a minute on a testbed while the simulator gives the flows' fair rates at their start. We did not reproduce the flow classifier, the scheduler, the cost model or the packaging.
+\end{paperfile}
+
+\section{Bisection and oversubscription}\label{sec:hw:topology-and-collective-cost:oversubscription}
+
+A full \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} is expensive, and most traffic in a data centre stays close to where it starts, so most fabrics are built with less capacity at the top than at the bottom.
+
+\begin{definition}[Oversubscription ratio]\label{def:hw:topology-and-collective-cost:oversubscription}
+The \emph{oversubscription ratio}\index{oversubscription ratio} of a switch, or of a level of a network, is the bandwidth its \omnolink{hosts} can send divided by the bandwidth of the links that carry their traffic upwards. At 1:1 every \omnolink{host} can send at its full rate to any other; at 4:1 a pattern in which every \omnolink{host} leaves its rack gets a quarter of that rate.
+\end{definition}
+
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s05_oversubscribed.py}{1}{16}{A new file: s04's tree with every link above the edge at a quarter of the \omnolink{hosts}' rate, and two permutations.}\label{lst:hw:topology-and-collective-cost:oversub}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s05_oversubscribed.txt}{Counted on \texttt{lab.netsim}: a quarter of the bisection, and a pattern that does not notice.}
+
+The bisection falls from 800 to 200~GB/s and the permutation across pods takes 40~ms; the permutation under each edge switch still takes 10. An oversubscribed network is a full one for traffic that stays local, and the collective's job is to keep it local. For a ring all-reduce, that depends only on the order of the ranks.
+
+\omcode{code/hardware/22-topology-and-collective-cost/steps/topo.py}{97}{115}{The end of the file: a two-level \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} of racks and spines, and a static route chosen by the destination's number.}\label{lst:hw:topology-and-collective-cost:leafspine}
+
+\begin{failure}{wrong}{A ring laid out in random order on a tree}\label{brk:hw:topology-and-collective-cost:random}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s06_ring_on_tree.py}{1}{34}{A new file: a ring all-reduce of 1~GB over 64 \omnolink{hosts} in 8 racks, on 8 spines and on 2, in rack order and in a random order.}\label{lst:hw:topology-and-collective-cost:ringtree}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s06_ring_on_tree.txt}{Counted on \texttt{lab.netsim}: the same ring, 19.69 to 98.44~ms.}
+In rack order, each rack sends one flow out and receives one in, and the ring takes 19.69~ms on both networks, the model's time. In a random order nearly every step leaves its rack: on the full tree the static routes collide and the ring takes 59.06~ms, three times the model; on the 4:1 tree it takes 98.44, five times. Spreading every flow over all paths repairs the full tree, 19.69~ms again, and cannot repair the oversubscribed one, 78.75: there the ring needs four times the uplinks it has. Nothing in the algorithm or the model changed. Ranks are numbered by whoever launches the job, and a scheduler that hands out \omnolink{hosts} in the order they became free produces exactly this; the fix is to order the ring by rack, which costs nothing.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=9cm,height=5.4cm,ybar,bar width=10pt,ymin=0,xtick={0,1},xticklabels={1:1 (8 spines),4:1 (2 spines)},
+  enlarge x limits=0.45,ymax=125,ylabel={ms},legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white,legend cell align=left},
+  tick label style={font=\small},label style={font=\small},ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[fill=ocBlue!60,draw=ocBlue] table[x=x,y=rack]{figdata/hardware/22-topology-and-collective-cost/orders.csv};
+\addplot[fill=ocRed!50,draw=ocRed!70!black] table[x=x,y=random]{figdata/hardware/22-topology-and-collective-cost/orders.csv};
+\addplot[fill=ocYellow!70,draw=ocYellow!60!black] table[x=x,y=multipath]{figdata/hardware/22-topology-and-collective-cost/orders.csv};
+\legend{rack order,random order,random order{,} multipath}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the time of a ring all-reduce of 1~GB over 64 \omnolink{hosts} in 8 racks, on a full two-level \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} and on one with 4:1 uplinks, for three \omnolink{layouts} of the ring. Counted on \texttt{lab.netsim} (\cref{lst:hw:topology-and-collective-cost:ringtree}, \texttt{fig\_orders.py}).}\label{fig:hw:topology-and-collective-cost:orders}
+\end{omfigure}
+
+\section{Predicting a collective}\label{sec:hw:topology-and-collective-cost:predicting}
+
+The model prices a collective as if each message were alone on its path. \texttt{algos.py} writes the ring and the tree as phases of flows for \texttt{lab.netsim}, which prices them with whatever sharing the network imposes; the sender's software overhead plays $\alpha$.
+
+\omcode{code/hardware/22-topology-and-collective-cost/steps/algos.py}{1}{36}{A new file, algos.py: a ring step, the ring as $2(P-1)$ such steps, and a binomial reduce and broadcast as phases.}\label{lst:hw:topology-and-collective-cost:algos}
+
+\begin{failure}{wrong}{An all-reduce predicted from per-link bandwidth when the ring crosses oversubscribed uplinks}\label{brk:hw:topology-and-collective-cost:model}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s07_model_vs_sim.py}{1}{35}{A new file: the model against \texttt{lab.netsim} at three sizes, on one switch and on the 4:1 tree with the random \omnolink{layout}.}\label{lst:hw:topology-and-collective-cost:modelsim}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s07_model_vs_sim.txt}{Counted on \texttt{lab.netsim}: exact on one switch; up to 4.6 times too fast on the tree.}
+On one non-blocking switch the model and the simulator agree to the last digit at every size, for both algorithms: no two flows share a link. On the oversubscribed tree they agree for small messages, where $\alpha$ is everything, and part ways as the bytes start to count: at 256~MB the ring takes 27.05~ms against the 5.92 predicted, and the tree 72.54 against 32.27. The model's $\beta$ is a link's; the flow's is the share it gets of the most crowded link it crosses, and on this network that is a quarter or less. A prediction for a real cluster needs the $\beta$ of the path under load, which is what a simulator with the topology gives, or a measurement at the scale of the job.
+\end{failure}
+
+The model is still the right tool to choose between algorithms where it is exact, and its first use is the size at which the ring overtakes the tree.
+
+\begin{failure}{wrong}{A ring chosen for small messages}\label{brk:hw:topology-and-collective-cost:small}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s08_crossover.py}{1}{23}{A new file: both algorithms at 4~KiB, and the crossover by bisection on the simulator and from the formula.}\label{lst:hw:topology-and-collective-cost:crossover}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s08_crossover.txt}{Counted on \texttt{lab.netsim} and from the model: 10.4 times slower, and the same crossover both ways.}
+A library that always uses the ring pays 630~microseconds for a 4~KiB all-reduce over 64 ranks that the tree does in 60: 126 latencies against 12. Setting the two costs equal gives the crossover, $n^* = \alpha\,(2(P-1) - 2\log_2 P) \,/\, \beta\,(2\log_2 P - 2(P-1)/P)$, 5.68~MB here, and the simulator finds the same. Below it the tree wins and above it the ring; and since $n^*$ grows with $\alpha$ and with $P$, a large job's small all-reduces, of norms, losses and flags, are latency-bound and want a tree. Real libraries choose per call: NCCL picks among its algorithms ``based on the node topology and architecture'' unless told otherwise (\cref{dat:hw:topology-and-collective-cost:nccl}).
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{loglogaxis}[width=10cm,height=6cm,xlabel={message size, bytes},ylabel={all-reduce, ms},log basis x=2,
+  xtick={1024,1048576,1073741824},xticklabels={1 Ki,1 Mi,1 Gi},
+  legend style={font=\scriptsize,at={(0.03,0.97)},anchor=north west,draw=none},
+  tick label style={font=\small},label style={font=\small},ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[ocBlue,thick] table[x=n,y=ringmodel]{figdata/hardware/22-topology-and-collective-cost/sizes.csv};
+\addplot[ocRed,thick] table[x=n,y=treemodel]{figdata/hardware/22-topology-and-collective-cost/sizes.csv};
+\addplot[ocBlue,dashed,mark=*,mark size=1.1pt] table[x=n,y=ringsim]{figdata/hardware/22-topology-and-collective-cost/sizes.csv};
+\addplot[ocRed,dashed,mark=square*,mark size=1.1pt] table[x=n,y=treesim]{figdata/hardware/22-topology-and-collective-cost/sizes.csv};
+\legend{ring{,} model,tree{,} model,ring{,} 4:1 random (netsim),tree{,} 4:1 random (netsim)}
+\end{loglogaxis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the all-reduce time over 64 \omnolink{hosts} against the message size, ring and tree, from the model and from \texttt{lab.netsim} on the oversubscribed tree with the random \omnolink{layout}: the lines cross near 6~MB, and contention lifts both curves only where the bytes count. Counted ($\alpha = 5$~microseconds, 100~GB/s; \texttt{fig\_sizes.py}).}\label{fig:hw:topology-and-collective-cost:sizes}
+\end{omfigure}
+
+\begin{dated}{2026-11}{NCCL's algorithms, as its documentation lists them (not used here)}\label{dat:hw:topology-and-collective-cost:nccl}
+NCCL's environment-variable documentation lists the algorithms \texttt{NCCL\_ALGO} accepts, with the version that introduced each: Ring and Tree (2.5), CollnetChain and CollnetDirect (2.14), NVLS (2.17), NVLSTree (2.18) and PAT (2.23); ``NVLS and NVLSTree enable \omterm{def:hw:interconnects:nvlink}{NVLink} SHARP offload''. ``The default is unset, which causes NCCL to automatically choose the available algorithms based on the node topology and architecture.'' The documentation of the variable says it ``should be used with caution''. NCCL is not run in this book.
+\end{dated}
+
+\section{Two levels: inside and between servers}\label{sec:hw:topology-and-collective-cost:two-levels}
+
+A training cluster is not one network but two: \omterm{def:hw:interconnects:nvlink}{NVLink} inside each server, nine times faster than the NIC that leads out of it (chapter~21). A flat ring over all its \omterm{def:hw:gpu-architecture:gpu}{GPUs} runs every step at the speed of its slowest flow, which crosses a server boundary.
+
+\begin{definition}[Hierarchical all-reduce]\label{def:hw:topology-and-collective-cost:hierarchical}
+A \emph{hierarchical all-reduce}\index{hierarchical all-reduce} is an all-reduce done in levels that follow the network: a reduction among the ranks of each server over the fast links, an all-reduce across servers on the slow ones carrying only part of the data, and a distribution back inside each server. Done with a reduce-scatter inside, every \omterm{def:hw:gpu-architecture:gpu}{GPU} carries a different $1/G$ of the data across, over its own NIC, so that all of a server's NICs work at once.
+\end{definition}
+
+\omcode{code/hardware/22-topology-and-collective-cost/steps/cluster.py}{1}{22}{A new file, cluster.py: servers of eight \omterm{def:hw:gpu-architecture:gpu}{GPUs} with chapter~21's published rates, every NIC on one non-blocking switch.}\label{lst:hw:topology-and-collective-cost:cluster}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s09_hierarchical.py}{1}{36}{A new file: a flat ring of 64, a hierarchy through one leader per server, and a hierarchy through every \omterm{def:hw:gpu-architecture:gpu}{GPU}.}\label{lst:hw:topology-and-collective-cost:hier}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s09_hierarchical.txt}{Counted on \texttt{lab.netsim}, from published rates: three ways to all-reduce 1~GB over 64 \omterm{def:hw:gpu-architecture:gpu}{GPUs}.}
+
+The flat ring takes 39.38~ms: every step waits for the eight flows that leave a server, each at the NIC's 50~GB/s. The hierarchy through leaders is worse, 48.33~ms: the reduce inside is fast, but then one \omterm{def:hw:gpu-architecture:gpu}{GPU} per server carries the whole gigabyte across on one NIC while seven NICs idle. The hierarchy through every \omterm{def:hw:gpu-architecture:gpu}{GPU} takes 8.26~ms, 4.8 times less than the flat ring: 3.89~ms of reduce-scatter and all-gather on \omterm{def:hw:interconnects:nvlink}{NVLink}, and 4.38 across, where eight rings of eight run at once, one per local rank, each carrying an eighth of the data on its own NIC. The levels help only if the slow level is used in parallel.
+
+\section{Placement}\label{sec:hw:topology-and-collective-cost:placement}
+
+Which \omnolink{hosts} a job gets, and in what order its ranks are laid on them, is the last decision and often nobody's. The two failures of s06 and s07 came from one random order. \Cref{exo:hw:topology-and-collective-cost:5} places one job of 32 \omnolink{hosts} three ways on the 4:1 tree: in four whole racks, or four \omnolink{hosts} in each of eight racks, the ring takes 19.38~ms; with the same \omnolink{hosts} and the ranks dealt round the racks, 38.75. Schedulers that know the topology hand out whole racks or servers, and launchers number ranks in topology order. Inside a server the same holds one level down: tensor parallelism's heavy, frequent traffic goes within the \omterm{def:hw:interconnects:nvlink}{NVLink} domain, and data parallelism's gradients cross the network once per step, by a \omterm{def:hw:topology-and-collective-cost:hierarchical}{hierarchical all-reduce}.
+
+\section{Tori and other shapes}\label{sec:hw:topology-and-collective-cost:tori}
+
+\omterm{def:hw:topology-and-collective-cost:fat-tree}{Fat trees} put the capacity in switches. A \omterm{def:hw:topology-and-collective-cost:torus}{torus} puts it in the chips.
+
+\begin{definition}[Torus]\label{def:hw:topology-and-collective-cost:torus}
+A \emph{torus}\index{torus (network)} is a network in which the chips sit on a \omnolink{grid} of one or more dimensions and each is linked directly to its neighbours along every dimension, with wraparound links that join the two ends of every row: a $4 \times 4 \times 4$ torus gives each of its 64 chips six links. It needs no switch, and its bisection grows more slowly than its size: as $N^{2/3}$ for a 3-D torus of $N$ chips.
+\end{definition}
+
+An all-reduce on a \omterm{def:hw:topology-and-collective-cost:torus}{torus} goes dimension by dimension: a reduce-scatter along $x$, which leaves each chip with a quarter of the data summed over its row, then along $y$ on that quarter, then along $z$, and an all-gather back. Each step moves data between neighbours only.
+
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s10_torus.py}{1}{37}{A new file: a $4 \times 4 \times 4$ \omterm{def:hw:topology-and-collective-cost:torus}{torus}, and an all-reduce by dimensions with one-way and with two-way rings.}\label{lst:hw:topology-and-collective-cost:torus}
+\omcode{code/hardware/22-topology-and-collective-cost/steps/s10_torus.py}{38}{46}{The end of the file: a flat ring in index order, against both at 4~KiB and 1~GiB.}\label{lst:hw:topology-and-collective-cost:torusrun}
+\omoutput{code/hardware/22-topology-and-collective-cost/outputs/s10_torus.txt}{Counted on \texttt{lab.netsim}: 18 steps against 126, and a factor of two from using both directions.}
+
+At 4~KiB the flat ring pays 126 latencies, 0.630~ms, and the dimensions 18, 0.090~ms. At 1~GiB they move the same bytes per chip, $2(1 - 1/64)$ times the message, and take nearly the same time, 21.77 and 21.23~ms; sending half of each ring's data each way uses two of a chip's six links instead of one and halves the time, 10.66~ms. A \omterm{def:hw:topology-and-collective-cost:torus}{torus} rewards algorithms written for it, and punishes patterns that are not neighbourly: \cref{exo:hw:topology-and-collective-cost:7} runs an all-to-all, the traffic of a mixture of experts, on it.
+
+\begin{dated}{2026-11}{The \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4 interconnect, as published (not measured here)}\label{dat:hw:topology-and-collective-cost:tpu}
+Google Cloud's documentation: a \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4 cube is ``a 4x4x4 topology of 64 interconnected \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} chips''; a v4 pod has 4\,096 chips, in a 3-D mesh, or a 3-D \omterm{def:hw:topology-and-collective-cost:torus}{torus} with wraparound links on full cubes. Jouppi and colleagues (2023): the \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4 supercomputer ``is 4x larger at 4096 chips'' than v3, and ``optical circuit switches (OCSes) dynamically reconfigure its interconnect topology'', at under 5\,\% of the system's cost and under 3\,\% of its power; ``users can pick a twisted 3D \omterm{def:hw:topology-and-collective-cost:torus}{torus} topology if desired''. The \omterm{def:hw:topology-and-collective-cost:torus}{torus} of this section shares only its shape with these machines.
+\end{dated}
+
+\section{What the chapter measured}
+
+\textbf{Measured.} s02: \texttt{lab.collectives} on four processes of the laptop over loopback sockets, medians of six batches. It depends on the CPU, Python and the load of a shared machine.
+
+\textbf{Counted.} s01 and s03 to s10, and every exercise but the sixth: the model's formulas and \texttt{lab.netsim}'s exact consequences of the topologies, routes and rates given to it, with $\alpha$ where it appears an assumption of 5~microseconds.
+
+\textbf{Published.} The rates of \texttt{cluster.py}, from chapter~21's dated boxes; Al-Fares and colleagues' construction and results; NCCL's algorithm list; the \omterm{def:hw:tpus-and-other-accelerators:tpu}{TPU} v4 interconnect.
+
+\textbf{Not measured.} Any real network, switch, NIC or \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}, and any NCCL run.
+
+\begin{omsources}
+\item C. E. Leiserson, Fat-Trees: Universal Networks for Hardware-Efficient Supercomputing, IEEE Transactions on Computers C-34(10), 892--901, 1985, recorded, not read.
+\item M. Al-Fares, A. Loukissas and A. Vahdat, A Scalable, Commodity Data Center Network Architecture, SIGCOMM 2008, author's copy, read, accessed 2026-11-28.
+\item N. P. Jouppi and others, TPU v4: An Optically Reconfigurable Supercomputer for Machine Learning with Hardware Support for Embeddings, ISCA 2023, arXiv 2304.01433, abstract, read, accessed 2026-11-28.
+\item Google Cloud, TPU system architecture and TPU v4 documentation, read, accessed 2026-11-27.
+\item NVIDIA, NCCL user guide, Environment Variables, read, accessed 2026-11-28.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:topology-and-collective-cost:1}
+\texttt{exercises/ex1\_bisection.py} measures the bisection of a ring, a square \omterm{def:hw:topology-and-collective-cost:torus}{torus} and a \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} at 16 and at 64 \omnolink{hosts}. Before running it, predict which keeps the same bisection per \omnolink{host} as it grows; then run it.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:topology-and-collective-cost:2}
+By hand, from s01's functions with $\alpha = 5$~microseconds and 50~GB/s: at 1,024 ranks, which of the ring and the tree is faster for a 1~MB all-reduce, and by how much? At what size do they cross?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:topology-and-collective-cost:3}
+\texttt{exercises/ex3\_patterns.py} runs three patterns of 64~MB per \omnolink{host} on the 4:1 tree: inside racks, a ring in rack order, and an all-to-all. Run it. Which patterns notice the oversubscription, and by how much?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:topology-and-collective-cost:4}
+\texttt{exercises/ex4\_hashing.py} runs 100 random permutations on the $k = 4$ \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} with four routings: one route, a hash over the equal paths, the two-level rule, and every path at once. Run it. Why is hashing no better than the paper's rule, and what does the last row cost a real network?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:topology-and-collective-cost:5}
+\texttt{exercises/ex5\_placement.py} places a job of 32 \omnolink{hosts} on the 4:1 tree three ways and runs a ring all-reduce in rank order. Run it. Which placements are equally good, and why is the third twice as slow?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:topology-and-collective-cost:6}
+\texttt{exercises/ex6\_crossover\_measured.py} times the ring and recursive doubling on four loopback processes from 1 to 16~MiB. Run it. Where does the ring start to win, and where does the model with s02's ring-fitted constants say it should?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:topology-and-collective-cost:7}
+\texttt{exercises/ex7\_all\_to\_all.py} gives 64 \omnolink{hosts} 600~GB/s each, as six \omterm{def:hw:topology-and-collective-cost:torus}{torus} links or as one fat-tree link, and runs an all-to-all and a ring all-reduce on both. Run it. Which network suits which pattern, and what would you ask of a cluster for a mixture-of-experts model?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:topology-and-collective-cost:8}
+\texttt{exercises/ex8\_rails.py} connects NIC $g$ of every server to rail switch $g$, with a 4:1 spine between the rails, and runs s09's flat ring and hierarchy. Run it. Why is the hierarchy unaffected, and what does that say about designing a network for one algorithm?
+\end{exercise}
+
+\section{Problem: The all-reduce budget}
+
+\begin{problem}[{Weekend problem --- The all-reduce budget}]\label{pb:hw:topology-and-collective-cost:1}
+A model of 7 billion parameters trains on 32 servers of 8 \omterm{def:hw:gpu-architecture:gpu}{GPUs} with the published rates of \texttt{cluster.py}. Its gradients, in \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, are 14~GB per step. Budget their all-reduce: the time by a flat ring, by a tree and by the hierarchy through every \omterm{def:hw:gpu-architecture:gpu}{GPU}, the best, and the sizes at which the best algorithm changes. \texttt{exercises/pb\_budget.py} computes them in \texttt{lab.netsim}, with an assumed 5~microseconds of software per message.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Which algorithm will be best for the 14~GB?
+\item How long will the flat ring take, from the model with the NIC's rate?
+\item How will the tree compare at this size?
+\item Which algorithm will be best for 4~KiB?
+\item Will the hierarchy beat the tree at 1~MB?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Record the three times for 14~GB.
+\item Record the best algorithm.
+\item Record the three times at 4~KiB and at 1~MiB.
+\item Record the size from which the hierarchy beats the tree.
+\item Record the size from which the flat ring beats the tree.
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The network is non-blocking. What if it were 4:1 oversubscribed with random placement?
+\item $\alpha$ is assumed. How does the crossover move if it is 20~microseconds?
+\item The gradients are reduced in one call. What changes if they are reduced in buckets during the backward pass?
+\item Every link runs at its published rate. What fraction would you plan for?
+\item The model ignores the arithmetic of the reduction. When would it matter?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the budget for one step's all-reduce.
+\item State the best algorithm and the margin.
+\item State which sizes want which algorithm.
+\item State what the budget is as a share of a step of 2~s.
+\item Write the sentence that goes into the cluster's planning document.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:topology-and-collective-cost:1}
+What is \omterm{def:hw:topology-and-collective-cost:bisection}{bisection bandwidth}, and which training workloads does it limit?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:topology-and-collective-cost:2}
+Why are data-centre networks built as \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat trees} of small switches?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:topology-and-collective-cost:3}
+When does a tree all-reduce beat a ring, and why do libraries use both?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:topology-and-collective-cost:4}
+Your all-reduce is three times slower than the ring formula predicts on a cluster with full bisection. What do you check?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:topology-and-collective-cost:5}
+How does a \omterm{def:hw:topology-and-collective-cost:hierarchical}{hierarchical all-reduce} work, and when is it worse than a flat ring?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:topology-and-collective-cost:6}
+You must choose between a 3-D \omterm{def:hw:topology-and-collective-cost:torus}{torus} and a \omterm{def:hw:topology-and-collective-cost:fat-tree}{fat tree} for a cluster that will train both dense and mixture-of-experts models. How do you decide?
+\end{interviewq}

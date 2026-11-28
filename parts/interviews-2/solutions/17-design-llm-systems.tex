@@ -1,0 +1,450 @@
+\section*{Chapter \ref{ch:iv2:design-llm-systems} --- Designing LLM Systems}
+\markboth{\protect\omTocMark{}{Answers: Designing LLM Systems}}{\protect\omTocMark{}{Answers: Designing LLM Systems}}
+
+\begin{solution}{iq:iv2:design-llm-systems:1}
+Train low-rank adapters, not full copies, on a shared training pool, store them as small files keyed by customer and version, and serve them all on shared replicas of the base model that load adapters on demand. A job costs well under an accelerator-hour, so the hard parts are isolation, queueing at peaks, and evaluation before a version goes live.
+
+\ivround{1} ``What sizes and how many? Say 500 jobs a day, up to 10\,000 examples of 1\,000 tokens, three epochs. Is the turnaround a promise? Say within a day.'' An adapter job costs about 4 FLOPs per parameter per token, forward and backward through frozen weights: $4 \times 8 \times 10^9 \times 10^7 \times 3 = 9.6 \times 10^{17}$ FLOPs, 0.67 accelerator-hours at 40\,\% of a $10^{15}$ FLOP/s peak. Five hundred jobs keep 14 accelerators busy on average, about 42 at a peak three times the average. Rank-16 adapters on the query and value projections of 32 layers of width 4\,096 have 8.4 million parameters, 17\,MB in bf16; ten thousand customers' adapters take 168\,GB.\index{fine-tuning service: design}
+
+The path: upload to per-customer storage, validation (format, size, a scan for credentials and personal data the customer did not mean to send), a queue, training jobs on a shared pool, an automatic evaluation on a held-out split the customer provides or the service carves out, then registration of the adapter with an immutable version. Serving: replicas of the base model with an adapter cache in accelerator memory and the rest in host memory; loading 17\,MB takes under a millisecond over a 25\,GB/s link, so cold adapters cost little.
+
+\ivsays{The day before a holiday, five thousand jobs arrive at once.}
+
+\ivstop
+
+\ivround{2} That is 3\,300 accelerator-hours, 80 hours on a 42-accelerator pool: the promise breaks. Options, in order: borrow the interactive fleet's idle night hours, since training jobs are preemptible and checkpoint cheaply; schedule by tier and by deadline, not arrival; give every job an estimated completion at submission, so that customers can choose; and cap jobs per customer so that one cannot fill the queue. Cutting epochs silently is the wrong lever: it changes what the customer bought.
+
+\ivsays{A customer says their model sometimes produces text from another customer's data.}
+
+\ivstop
+
+\ivround{3} Treat it as an incident first: freeze the adapter, find the request IDs. Likely paths: the wrong adapter applied to a request, a prefix cache shared across adapters (keys and values differ per adapter, so the cache key must include the adapter ID), or training data mixed in a batch across customers. Prevention: the adapter ID travels with the request and is checked at the kernel; per-customer training jobs never batch across tenants; a canary string planted in each customer's data and a nightly test that no other adapter can produce it.
+
+\ivsays{Two thousand customers have live adapters. How many replicas do you need?}
+
+\ivstop
+
+\ivround{4} The number of replicas follows the traffic, not the number of customers, if one batch can mix adapters: a kernel gathers each sequence's low-rank matrices and applies them alongside the shared base product. A batch of 64 that mixes 64 adapters reads the base model's 16\,GB and 64 adapters of 17\,MB, 1.1\,GB, 6.7\,\% more: 5.7\,ms a step instead of 5.3. Their arithmetic is 0.1\,\% of the base model's. A replica per adapter would need 2\,000 replicas, most of them idle. The bottleneck is then the adapter cache: keep the hot adapters in accelerator memory, a few hundred fit beside the cache, and the rest in host memory.
+
+Misuse belongs here too: a customer can fine-tune the base model's refusals away. Screen training data with the same classifiers as the input filter, and run a refusal suite on every new adapter before it goes live; an adapter that refuses clearly less than the base model is held for review.
+
+\ivsays{What fails, and what would you build first?}
+
+\ivstop
+
+\ivround{5} A preempted training job resumes from its last checkpoint, which for an adapter is a few seconds of writing. If the adapter store is unreachable, replicas keep serving the adapters they hold and return a retryable error for the others, never the base model in their place, which would silently be the wrong product. A bad version is caught by the evaluation gate, and the previous version stays live, so rollback is a pointer change.
+
+The first version: one base model, the upload, train and evaluate path for a handful of internal customers, and the mixed-adapter batch on one replica. The riskiest assumption is that mixing adapters costs under 10\,\% of throughput, so measure that first; tiers, quotas and the holiday queue come after.
+
+\textbf{A weak answer} fine-tunes full copies: 16\,GB of weights per customer, 160\,TB for ten thousand, and an accelerator per active customer for serving, which makes the product impossible at this price. Or it forgets evaluation, so customers find out their version is worse from their users.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:2}
+Run batch work in the interactive fleet's spare capacity, at larger batches than interactive traffic allows, behind a queue that orders work by deadline and by customer share, and preempt it within seconds when interactive traffic rises. Larger batches make a batch decode token cost about 40\,\% of an interactive one, but this demand is mostly prompt tokens, whose prefill is compute-bound, so the half price is paid for by the idle hours rather than by batching.
+
+\ivround{1} ``How large is the fleet and how busy? Say 1\,000 accelerators, 50\,\% busy on average, and we never want them above 80\,\%. Batch demand: 2 billion input and 200 million output tokens a day.'' The spare capacity is $1\,000 \times 24 \times (0.8 - 0.5) = 7\,200$ accelerator-hours a day.\index{batch inference: design} For a 34-billion-parameter model on 2 accelerators, each holds 34\,GB of weights, and a decode step reads them and its share of every sequence's cache. Interactive traffic runs at a batch of 64: with 160\,kB of cache per token and 2\,000-token contexts, each accelerator reads 34\,GB plus 10\,GB, 14.7\,ms a step, 4\,340 tokens per second per pair. Batch work has no gap target, so the batch grows until the cache fills: 84\,GB of free memory holds 262 sequences, and a step then reads 34\,GB plus 42\,GB, 25.3\,ms, 10\,350 tokens per second, 2.4 times more. The day's demand needs 76 accelerator-hours of prefill at half of peak and 11 of decoding: about 1\,\% of the spare capacity, and almost all of it prefill, which batching does not speed up.
+
+The design: an upload endpoint that validates the file and returns a job ID, a store for requests and results, a scheduler that feeds work to replicas when their interactive load is below a threshold, and results written per request so that a crash loses nothing. Replicas run a batch mode with a larger batch and no streaming.
+
+\ivsays{A customer submits 50 million requests at nine in the morning, a thousand input and a hundred output tokens each.}
+
+\ivstop
+
+\ivround{2} That is 1\,890 accelerator-hours of prefill and 270 of decoding, under a third of a day's spare capacity, most of it available only at night. Within 24 hours it fits, but not if it is served first: other customers' small jobs would wait behind it. So the scheduler orders by deadline and gives each customer a share of the spare capacity, with a large job using whatever others leave. The customer gets an estimated finish time when the file is accepted, and very large jobs above a quota need a reservation.
+
+\ivsays{Interactive traffic jumps while the fleet is full of batch work.}
+
+\ivstop
+
+\ivround{3} Batch sequences must leave within seconds. Stop admitting batch work on that replica, and evict running batch sequences, dropping their caches; they restart later from their prompts, which costs only recomputed prefill. Since results are written per request, nothing finished is lost. Monitor the interactive latency per replica, not the fleet average, as the trigger.
+
+\ivsays{Where does this break first as batch demand grows?}
+
+\ivstop
+
+\ivround{4} Not in decoding. The day's demand is about 86 accelerator-hours, 76 of them prefill, against 7\,200 spare, so demand can grow about eighty times before the spare runs out. What breaks first is preemption. Evicting a full pair throws away the prefill of 262 contexts of 2\,000 tokens, 36\,s of the pair's work. If 500 pairs are each evicted 20 times a day by interactive surges, that is 200 accelerator-hours, 2.7\,\% of the spare, and it grows with every surge. Evict the sequences with the least work done first, keep evicted caches in host memory when it has room, and admit batch work on a replica only when its interactive load has been low for a few minutes.
+
+\ivsays{What fails, and what would you build first?}
+
+\ivstop
+
+\ivround{5} A replica that dies mid-batch loses only unfinished requests, which are queued again by ID; request IDs are idempotent, so a client's retry never runs or bills twice. A malformed file is rejected at upload with per-line errors, not halfway through. A job whose prompt is broken fails most of its requests: track the error rate per job and pause a job after a few hundred failures, telling the customer. The result store is the one dependency that must not lose data; write results to replicated object storage.
+
+The first version: the endpoint, the store and a deadline queue feeding a fixed set of replicas at night only. Measure how fast batch work can be evicted and how much throughput it gets before letting it share replicas during the day.
+
+\textbf{A weak answer} builds a separate batch fleet, which idles all day and costs as much as the interactive fleet it duplicates, or never notices that the demand is mostly prefill, so it promises a discount from batching that only the decode tokens get.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:3}
+Store metrics as compressed columns per run and metric, keep a downsampled copy for plotting, and precompute per-run summaries for comparisons across many runs. The volume is a few hundred gigabytes a month and tens of thousands of writes a second, so a columnar store or a time-series engine suffices; the design work is in the read paths.
+
+\ivround{1} ``How much? Say 50\,000 runs a month, 200 metrics each, logged every 10 steps over 100\,000 steps, and 2\,000 runs live at once at one step per second.'' That is $50\,000 \times 200 \times 10\,000 = 10^{11}$ points a month. At 16 bytes per point, 1.6\,TB raw, about 320\,GB with columnar compression of five times. Writes peak at $2\,000 \times 200/10 = 40\,000$ points per second.\index{experiment tracking: metrics store}
+
+Writes: the training job batches points locally and sends them every few seconds to an ingestion service that appends to a write-ahead log, so that a slow store never slows training. Points are keyed by run, metric and step, which makes retries idempotent. Storage: columns per run and metric in a columnar format, partitioned by month, with an index from run attributes (team, model size, configuration hash) to run IDs.
+
+\ivsays{The dashboard overlays one metric for a thousand runs. How fast can that be?}
+
+\ivstop
+
+\ivround{2} A thousand runs at 10\,000 points each is 10 million points, too many to send to a browser. Store a second copy downsampled to about 1\,000 points per curve, keeping the minimum, maximum and last value per bucket so that spikes survive: 48\,MB for the plot, 16\,MB at one value per bucket. Read the full resolution only when someone zooms into a range.
+
+\ivsays{A team wants histograms of per-token loss at every step, a million values per step.}
+
+\ivstop
+
+\ivround{3} That would multiply the volume by thousands. Store a fixed-bin histogram, say 64 bins, every 100 steps: 512 bytes per point, a modest addition. Raw values stay in the job's own debug output, kept for a short time. A comparison of a 5\,000-run sweep reads only summary tables of final and best values per run, precomputed when each run ends.
+
+\ivsays{A hundred people keep such dashboards open all day.}
+
+\ivstop
+
+\ivround{4} Each overlay of 1\,000 runs reads 48\,MB from the downsampled store; a hundred users refreshing every minute read 80\,MB/s, and most of it is the same data again. Finished runs never change, and only 2\,000 of 50\,000 runs, 4\,\%, are live. So cache the downsampled curves of finished runs at the read layer, and on refresh read only the new buckets of live runs. The bottleneck moves from storage reads to the cache's memory, which a few gigabytes cover.
+
+\ivsays{What fails, and what would you build first?}
+
+\ivstop
+
+\ivround{5} If ingestion is down, the training job's client buffers to local disk, about 1.2\,MB per hour per run, and replays when the service returns; keys by run, metric and step make the replay idempotent. A run that logs a million metric names, by a bug, is stopped by a quota per run on names and points. A lost storage partition is rebuilt from the write-ahead log kept in object storage. The store must never be able to stall training, which is why the client never writes synchronously.
+
+The first version: the client with local buffering, append-only files per run in object storage, and one columnar query engine over them. Add the downsampled copy when dashboards become slow, and the summary tables when someone compares a sweep.
+
+\textbf{A weak answer} puts one row per point in a relational database with indexes on every column: $10^{11}$ rows a month, slow writes during training, and queries that scan everything. Or it lets the training loop write synchronously, so that a slow store stalls a run of thousands of accelerators.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:4}
+Run the pipeline as a sequence of stages over sharded files: extract text, identify the language, filter by quality, remove near-duplicates with MinHash, scrub personal data, tokenise, and write shards with a manifest that records every document's source and the pipeline version. From ten billion pages, expect about 3.5 trillion tokens. Keep provenance so that any source can be removed and the shards rebuilt without recrawling.
+
+\ivround{1} ``What is the crawl like? Say an average of 50\,kB of HTML and 5\,kB of text per page, and about 4 bytes of text per token.'' The crawl is 500\,TB of HTML and 50\,TB of text, 12.5 trillion tokens before filtering. Assume language identification keeps 60\,\%, the quality filter keeps two thirds of that, and deduplication removes 30\,\% of what remains: 3.5 trillion tokens, 14\,TB as 32-bit IDs.\index{pretraining data: pipeline design}
+
+Compute: extraction at about 20\,ms of processor time per page is 56\,000 core-hours, 2.3 days on 1\,000 cores. A 100-million-parameter quality classifier on the first 512 tokens of the 6 billion pages kept by language takes $2 \times 10^8 \times 512 \times 6 \times 10^9$ FLOPs, about 430 accelerator-hours. Both are small next to training; the design's risk is in what gets removed, not in cost.
+
+\ivsays{How does your deduplication decide two pages are the same?}
+
+\ivstop
+
+\ivround{2} MinHash signatures of word shingles, banded for locality-sensitive hashing: 16 bands of 8 rows flag two pages whose shingle sets overlap at 0.8 (Jaccard) in $1 - (1 - 0.8^8)^{16} = 0.947$ of cases, pages at 0.9 in 0.9999, and pages at 0.5 in only 0.061. So the threshold sits around 0.7, where the probability is 0.61. Candidates are verified exactly, clustered, and one document per cluster is kept, preferring the earliest crawl or the canonical URL. Exact hashing alone misses pages that differ by a date or a menu.
+
+\ivsays{A month after training, a site owner asks you to remove their content.}
+
+\ivstop
+
+\ivround{3} The manifest maps each document to its source, so the site's documents can be listed and dropped, and the affected shards rewritten: at 14\,TB that is hours, not a recrawl. The trained model cannot be edited this way; record which model versions saw the site, and apply the removal to every later run. That is why provenance has to be designed in at the start: adding it afterwards means reprocessing everything.
+
+Also audit the filters: sample what the quality classifier removed by language, topic and dialect, since a classifier trained on curated sources tends to remove informal and minority-language text, and keep a slice of low-scoring documents so that the effect can be measured.
+
+\ivsays{Which stage is hardest to scale, and what is missing from your stages?}
+
+\ivstop
+
+\ivround{4} Deduplication, because it is the only global stage: duplicates span the whole crawl, so it cannot run shard by shard. About 4 billion documents survive the quality filter; 128 hashes of 4 bytes each are 2\,TB of signatures, and 16 band keys per document shuffle about 1\,TB. That is one large sort, done once per pipeline version.
+
+Five stages are missing from the first design. Decontamination: remove every document that shares a 13-token sequence with an evaluation set; $10^8$ tokens of evaluation text in a Bloom filter at 1\,\% false positives take 120\,MB, which every worker holds. Safety filtering: hash matching and classifiers for sexual content involving minors and other illegal material, removed and never sampled for review by ordinary staff. The mixture: weights per domain, set by small ablation runs rather than by what the crawl happens to hold. Personal-data scrubbing as its own stage, with sampled audits. And at crawl time, robots rules, licences and opt-out lists, recorded with each document in the manifest.
+
+\ivsays{What goes wrong, and what would you run first?}
+
+\ivstop
+
+\ivround{5} A worker that dies mid-shard leaves no partial file: shards are written atomically and listed in the manifest only when complete, so the stage reruns idempotently. A filter version that removes most of one language is the quiet failure: report token counts per language and domain for every pipeline version, and alert on a change of more than about 10\,\%. Personal data the scrubber missed is found by audits and removed through the manifest.
+
+The first version runs the whole pipeline on 1\,\% of the crawl, 100 million pages: 560 core-hours and about 4 accelerator-hours of classifier. Then people read samples of what each filter kept and removed, per language, before anything runs at full scale. The riskiest assumption is the quality filter's bias, not the cost.
+
+\textbf{A weak answer} describes the stages without numbers, deduplicates by exact hash only, and keeps no manifest, so neither a removal request nor a question about what the model saw can be answered.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:5}
+Build four parts: a launcher that burns in every machine before the job starts, a health service that watches progress rather than only processes, a checkpoint manager that saves asynchronously about every 12 minutes, and an automatic restarter that removes bad machines and resumes from the last valid checkpoint. Expect a stop about every 7 hours, about 300 over the run, and about 5\,\% of the time lost to failures.
+
+\ivround{1} ``How reliable is each accelerator? Say a mean time between failures of 60\,000 hours.'' The job then stops every $60\,000/8\,192 = 7.3$ hours on average, about 295 times in 90 days.\index{training control plane: design} A checkpoint of 14 bytes per parameter is 1.4\,TB; copying each accelerator's share to host memory takes 7\,ms, and writing it all to storage at 20\,GB/s takes 70\,s in the background. With 10\,s of blocking per save, the square-root interval is $\sqrt{2 \times 10/3\,600 \times 7.3}$ hours, 12 minutes. With a 10-minute restart, the overhead is 5.0\,\% to first order and 5.1\,\% exactly: about 4.4 days of the 90.
+
+The parts: the launcher runs a short burn-in (matrix products with known results, collective bandwidth tests) and refuses machines that fail. The health service tracks step time per rank and the global step counter; a job whose processes are alive but whose step has not advanced in several step times is treated as failed. The checkpoint manager writes shards with a manifest, marks a checkpoint valid only when every shard is present, and keeps the last few plus one a day. The restarter cordons the machine that failed, takes a spare, and resumes.
+
+\ivsays{One accelerator occasionally returns wrong numbers without any error.}
+
+\ivstop
+
+\ivround{2} Silent corruption is caught by redundancy, not by health checks. Cheap signals: gradient-norm and loss anomalies per data-parallel group, and a periodic check that the replicas' weights still match after an update. A stronger one: every thousand steps, replay one step's computation for a sample of ranks on different machines and compare: one step in a thousand, so at most 0.1\,\% of the run. A machine that disagrees twice is cordoned, and the run rolls back to before the first disagreement.
+
+\ivsays{On day 40, the loss spikes and does not come back down.}
+
+\ivstop
+
+\ivround{3} The control plane pages a person here, since the decision is not mechanical. The standard response is to roll back to a checkpoint before the spike, skip the data batches that preceded it, and resume, possibly with a lower learning rate; rolling back two hours costs 0.09\,\% of the run. The control plane makes that cheap: checkpoints every few minutes, a record of which data each step consumed, and a one-command resume from a given step with a given data offset.
+
+Paging rules: a person is paged for spikes that do not recover, repeated failures on new machines, and throughput below a floor for an hour; automatic restarts are logged, not paged.
+
+\ivsays{Which part of the 5\,\% would you attack first?}
+
+\ivstop
+
+\ivround{4} The restarts. Ten minutes at a stop every 7.3 hours is 2.3\,\% of the run, almost half the overhead, and halving it saves about a day of 90. Keep spare nodes burned in and waiting, start the new process group before the old one is torn down, and load the checkpoint from peers' host memory rather than from storage. Saving is smaller: 70\,s of writes every 12 minutes keeps storage busy 10\,\% of the time, and keeping the last 5 checkpoints and one a day for 90 days takes 133\,TB. Spares: 3.3 stops a day, each taking a node away for about 48 hours of repair, leave about 7 nodes out at any time, so keep about 10 spare nodes.
+
+\ivsays{And when the control plane itself fails? Where do you start?}
+
+\ivstop
+
+\ivround{5} The training job must not depend on the control plane to keep running. If the health service dies, training continues and only automatic restarts stop, so run it replicated with leader election and page a person when it is down. A checkpoint that writes but is corrupt is the worst case, since it is found only at the next restart: verify each new checkpoint by loading it on a spare node and comparing one forward pass with the running job. A spare that passes burn-in and then fails in the job is cordoned after its second failure.
+
+The first version: the checkpoint manager and the restarter on a 64-accelerator job, with a failure injected every hour, measuring the time from failure to resumed training. Burn-in, the silent-corruption checks and the paging rules come next.
+
+\textbf{A weak answer} relies on people to notice failures and restart by hand: at three stops a day, that loses hours each time and burns out the people on call.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:6}
+About 140 slots of 8 accelerators, 1\,120 in all, keep the chance that an experiment waits below 5\,\% while the pool is 86\,\% busy; shrinking to 125 slots raises the busy share to 96\,\% but makes more than half of experiments wait. Share it by weighted fair share with borrowing, fill idle slots with preemptible work, and treat a week-long reservation of a sixth as a capacity question, since it would leave the rest of the pool unable to keep up.
+
+\ivround{1} ``How long are experiments, and how variable? Say three hours on average, and treat them as exponential to start.'' Forty an hour for three hours each keep 120 slots busy on average, 960 accelerators.\index{shared cluster: sizing} With $c$ slots, the Erlang C formula gives the chance of waiting: 55\,\% at 125 slots, with a mean wait of 20 minutes; 27\,\% at 130, 5 minutes; 4.8\,\% at 140, under half a minute. Utilisation falls from 96\,\% to 86\,\% across that range. The cost of the extra 15 slots is 120 accelerators; the cost of waiting is researchers' time, which is usually worth more.
+
+Sharing: each team gets a weight proportional to its budget. When a team uses less than its share, others borrow, and borrowed jobs are preemptible with a short notice so that jobs checkpoint. Jobs request 8 accelerators in one node group, so that slots are not fragmented across nodes.
+
+\ivsays{Real experiments are not exponential: a few run for days.}
+
+\ivstop
+
+\ivround{2} Heavy tails make the queue worse than Erlang C predicts, because a long job holds a slot while many short ones wait. Give long jobs a separate quota per team, or a time limit with checkpoints, so that the short jobs' queue stays short. Measure the wait by job size every week, and resize from the measured distribution with a simulation rather than the formula.
+
+\ivsays{A team asks for a sixth of the pool for a week.}
+
+\ivstop
+
+\ivround{3} A sixth of 1\,120 is about 23 slots, which would leave 117 for a load of 120: the queue would grow without bound for a week. Options: add 23 slots of capacity for the week; run the big job only at night and on weekends when load is lower; give it a smaller share for longer; or ask whether 8-accelerator experiments could pause. State the trade-off to the people who own the budget, with the numbers, rather than deciding it inside the scheduler.
+
+\ivsays{At the end of each quarter, arrivals rise by 20\,\%.}
+
+\ivstop
+
+\ivround{4} Forty-eight experiments an hour of three hours each are a load of 144 slots, more than the 140 available, so the queue grows without bound for those weeks. With 150 slots, 51\,\% of experiments wait; with 155, 27\,\%; with 160, 13\,\%. The options and their costs go to the budget owners: rent about 20 slots for the peak weeks, stop lending capacity to preemptible work during them, or ask teams to move sweeps out of the peak. The scheduler cannot fix an overloaded queue by itself; it can only decide who waits.
+
+\ivsays{What fails, and what would you build first?}
+
+\ivstop
+
+\ivround{5} A node that dies under a job takes the job with it, so jobs checkpoint on the preemption notice and the scheduler puts them back at the front of their queue. A team that reserves slots and leaves them idle is charged for reserved time against its share, and idle reservations are released after an hour. If the scheduler itself is down, running jobs continue and only new admissions stop. Fragmentation, single accelerators left free across many nodes, is prevented by allocating whole 8-accelerator groups.
+
+The first version: weighted fair share on the existing cluster scheduler, with each job's wait logged by size and team and a weekly report. After a month, resize from the measured distribution with a simulation, rather than from the exponential assumption.
+
+\textbf{A weak answer} picks a pool size from the average load, 120 slots, and is surprised that the queue never empties, or answers the reservation request with a policy instead of the arithmetic that shows its cost.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:7}
+Run each region active, with enough headroom that the other two can absorb a lost region's traffic: 1.5 times the capacity a single global peak needs with three regions, 1.33 times with four. Roll out new versions region by region, with a small canary in each, and keep the old version deployable until the new one has run a full day.
+
+\ivround{1} ``What load? Say a global peak of 3 million output tokens per second and 2\,000 tokens per second per accelerator at our latency targets.'' Without failover, 1\,500 accelerators. To survive a region's loss, any two regions must carry the whole peak: with equal regions, each holds half the peak, 2\,250 accelerators in all, 1.5 times more.\index{multi-region serving: design} Four regions need 2\,000. If the regions' daily peaks fall at different hours, the needed headroom is lower, since a region rarely fails at the global peak; measure it from the hourly traffic per region.
+
+Routing: users go to the nearest healthy region; a global layer shifts traffic when a region's health fails. Prefix caches are per region and are lost on failover, so the first minutes after a shift have slower first tokens.
+
+\ivsays{A region fails at its peak. What do users see?}
+
+\ivstop
+
+\ivround{2} Traffic moves within a minute; latency rises for users who move, since they are farther away and their caches are cold. If the surviving regions lack capacity, shed work in order: batch and other deferrable traffic first, then long-context requests, then admission limits with a clear error, never a slow timeout for everyone. The failover is tested every quarter by draining a region on purpose.
+
+\ivsays{The new model version is twice the size.}
+
+\ivstop
+
+\ivround{3} Throughput per accelerator halves, so the same traffic needs 3\,000 accelerators without failover and 4\,500 with it. The rollout must then be staged by capacity: bring up the new version in one region while the others run the old one, move a growing share of traffic, and keep failover capacity for whichever version serves most traffic. A conversation cannot move its cache between versions, so sessions finish on the version they started on.
+
+\ivsays{Some traffic must stay in the EU, and you have to ship new weights to all three regions.}
+
+\ivstop
+
+\ivround{4} Residency first, since it changes the capacity. If EU requests may not leave the EU and the EU is a third of the peak, the EU region cannot fail over to the others: it needs two EU zones, each able to carry all EU traffic, about 1\,000 accelerators for a load of 500. The other regions fail over as before.
+
+Weights: for a 70-billion-parameter model, 140\,GB, copying to a region over 10\,Gb/s takes about two minutes; loading 750 accelerators from a regional store at 100\,GB/s takes 17.5 minutes, so broadcast them peer to peer and stage them before the rollout begins. And the headroom: with no region down, 750 accelerators' worth of capacity is idle, 18\,000 accelerator-hours a day. Fill it with preemptible batch and evaluation work, as in question \ref{iq:iv2:design-llm-systems:2}, evicted within seconds when a region fails.
+
+\ivsays{How do you know a release is bad, and what would you build first?}
+
+\ivstop
+
+\ivround{5} A canary per region: 1\,\% of its traffic for an hour on the new version, compared with the old one on error rate, latency and a grader's score of sampled answers. Detecting an error rate that rises from 1\,\% to 1.5\,\% at 80\,\% power needs about 7\,700 requests per arm, minutes at this traffic. A breach rolls back automatically; a pass widens the canary. A failure in the global routing layer is the dangerous one, since it fails every region at once: keep the last good routing table and let regions serve their own users if the global layer is unreachable.
+
+The first version: two regions active-active with one model version, and a failover drill every month. The third region, the residency rule and the automatic canary come next.
+
+\textbf{A weak answer} keeps a passive standby region that does nothing until a failure, paying twice for capacity that is never tested, or upgrades all regions at once, so that a bad release has nowhere to roll back to.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:8}
+Put a fast router in front that scores each request's difficulty and sends the hard ones to the large model. If 60\,\% of requests are easy, a router that sends 90\,\% of hard requests and 20\,\% of easy ones to the large model costs 0.39 dollars per million tokens against 0.70 for the large model alone, 45\,\% less, while 4\,\% of all requests get the small model's weaker answer. Measure that 4\,\% by shadowing a sample through both models.
+
+\ivround{1} ``Prices? Say 0.10 and 0.70 dollars per million tokens. What counts as hard: a request where the large model's answer is preferred?'' Then the large model takes $0.4 \times 0.9 + 0.6 \times 0.2 = 48\,\%$ of traffic.\index{model routing: design} A cascade, the small model first and the large one when a checker rejects, costs $0.10 + 0.48 \times 0.70 = 0.44$ dollars and adds the small model's latency to every escalated request, so a router is better when its score is good enough.
+
+The router is a small classifier on the prompt, trained on requests that both models answered, labelled by a grader's preference. It adds a few milliseconds.
+
+\ivsays{How do you pick the threshold?}
+
+\ivstop
+
+\ivround{2} Sweep it on held-out traffic. In a seeded version where the router's score separates hard from easy by two standard deviations and 40\,\% are hard, thresholds of $-0.5$, 0, 0.5 and 1 send 81, 69, 56 and 43\,\% to the large model, costing 0.59, 0.52, 0.44 and 0.36 dollars, while the share of all requests that are hard but answered by the small model rises from 0.2 to 0.9, 2.7 and 6.4\,\%, that is 0.6, 2.1, 6.7 and 16\,\% of the hard requests. The product chooses the point; the curve makes the trade visible.
+
+\ivsays{An important customer complains that answers got worse.}
+
+\ivstop
+
+\ivround{3} Look at their traffic: their requests may be harder than average, so a global threshold misroutes them more. Allow thresholds per customer or per product surface, and an always-large option for those who pay for it. Keep the shadow evaluation running: 1\,\% of requests answered by both models and graded, reported per customer, so that degradation is seen before the complaint.
+
+\ivsays{The traffic mix changes: half the requests are now hard.}
+
+\ivstop
+
+\ivround{4} With the same router, the large model's share rises from 48\,\% to $0.5 \times 0.9 + 0.5 \times 0.2 = 55\,\%$, 15\,\% more load on the large fleet. So the large fleet is the bottleneck: it must be sized for the router's share plus a margin, and the router's share must be watched as a capacity signal, not only a quality one. If the fleet cannot grow, the threshold moves up and more hard requests stay small, which the shadow evaluation then shows.
+
+\ivsays{The router fails. And what would you build first?}
+
+\ivstop
+
+\ivround{5} If the router is down or slow, send everything to the large model: quality stays safe, but the cost rises from 0.39 to 0.70 dollars, 80\,\% more, and the large fleet suddenly gets all the traffic, so the fallback needs an admission limit. A router that drifts, after a change in traffic or in either model, is caught by the shadow sample's per-customer reports. Retrain it whenever either model changes, since the labels, which model's answer is preferred, change with them.
+
+The first version: a simple rule, short prompts to the small model, plus both models' answers on 1\,\% of traffic graded by preference. After a few weeks that log is the router's training set, and the classifier replaces the rule.
+
+\textbf{A weak answer} routes by prompt length or keywords without measuring, or reports only the cost saving and never the share of requests that got worse.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:9}
+Prefill each document once, keep its cache on host memory or fast local disk, and reload it for every question, on a group of 8 accelerators that holds about 1.8 million tokens of cache. A million-token prefill takes about 5 minutes, mostly attention, so the design pays only if each document gets many questions; for documents with few questions, retrieval of the relevant passages is cheaper and should be offered.
+
+\ivround{1} ``Which model? Say 70 billion parameters, 64 layers, width 8\,192, 8 key-value heads of 128.'' The cache is $2 \times 64 \times 8 \times 128 \times 2 = 262$\,kB per token, 262\,GB for a million tokens.\index{long-context serving: design} Eight accelerators of 80\,GB, after 17.5\,GB of weights and 4\,GB of workspace each, hold 468\,GB, about 1.8 million tokens. The prefill does $2 \times 70 \times 10^9 \times 10^6 = 1.4 \times 10^{17}$ FLOPs in the matrix products and $2 \times 64 \times (10^6)^2 \times 8\,192 = 1.05 \times 10^{18}$ in attention: 297\,s at half of peak on 8 accelerators.
+
+So the cache is the product. After the prefill, it goes to host memory or local disk; a question reloads it at 25\,GB/s per accelerator, 1.3\,s, then decodes. With 500 questions per document, each carries 0.6\,s of prefill.
+
+\ivsays{It turns out customers ask three questions per document on average.}
+
+\ivstop
+
+\ivround{2} Then each question carries 99\,s of prefill, and the first takes five minutes before any answer. Offer retrieval: chunk and embed the document at upload, retrieve 20 passages of 1\,000 tokens for each question, and prefill those, 0.8\,s. Keep the full-context path for documents a customer marks for heavy use, and charge by context length. Measure on the customers' own questions whether retrieval loses accuracy, since legal questions often need distant clauses together.
+
+\ivsays{Where do the caches live, and for how long?}
+
+\ivstop
+
+\ivround{3} A thousand cached documents is 262\,TB at bf16, half in 8-bit floats. Keep caches on local disk next to the group that made them, route a document's questions to that group, and evict by last use and by size. An 8-bit cache also doubles what the group holds, at a quality cost to check on long-range questions.
+
+\ivsays{How many groups do the customers need?}
+
+\ivstop
+
+\ivround{4} Decoding sets it. Each token reads the 262\,GB cache and 140\,GB of weights across the 8 accelerators, 16.8\,ms a token at a batch of one, so a 500-token answer takes 8.4\,s. And the cache fills the group, so a group serves one document at a time. Suppose 200 documents are active at peak, each asked one question a minute; each question holds its group for 1.3\,s of reload and 8.4\,s of decoding, so about 32 groups are busy on average: about 40 groups, 320 accelerators. The reload assumes host memory; from local disk at 60\,GB/s per group it takes 4.4\,s. A node's 2\,TB of host memory holds 7 caches, so keep the hot documents there and the rest on disk.
+
+\ivsays{The documents are confidential. What can go wrong, and where do you start?}
+
+\ivstop
+
+\ivround{5} A cache is the document in another form, so it gets the document's protection: the cache key includes the customer and the document's hash, a cache is reachable only by its owner's requests, and it is deleted with the document. Groups never batch two customers' documents together. If a group fails mid-answer, the cache is still on disk and reloads on another group in 4.4\,s; a cache that is lost everywhere costs a five-minute prefill, which the customer sees as a slow first answer.
+
+The first version: retrieval for every customer, which already serves the documents with three questions, and the full-context path for one pilot customer on one group. Compare the two on that customer's questions before building the cache tier.
+
+\textbf{A weak answer} treats a million tokens as a longer chat, so the first answer arrives after five minutes and the cache is thrown away after each question, or never compares the cost with retrieval.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:10}
+Run every comparison on paired items through a model grader, calibrated each time against people on a sample, and report a win rate with its interval. With 1\,500 items and 30\,\% ties, a comparison detects a win rate about 4 points from even; smaller differences need more items or a stated inconclusive verdict. People rate about 60\,000 items a week, about 17 full-time raters, plus a calibration sample.
+
+\ivround{1} ``What does a comparison contain? Say 1\,500 prompts from the team's traffic, both versions' answers, a preference per item. What can people rate? Say 30 seconds an item.'' Twenty teams, two comparisons a week, 1\,500 items: 60\,000 ratings, 500 rater-hours a week, about 17 raters at 30 hours each, if people rated everything.\index{evaluation service: design}
+
+With a model grader on every item, people rate a calibration sample of 200 per comparison: 67 hours a week. A grader with 80\,\% agreement measured on 200 items has a standard error of 2.8 points on that agreement, enough to catch a grader that has drifted.
+
+Power: for a win rate of $0.5 + \Delta$ among non-tied items, with ties at 30\,\%, detecting $\Delta = 3$ points at 80\,\% power needs about 3\,100 items; 1\,500 items detect about 4.3 points. The verdict says so: ``better'', ``worse'' or ``no difference larger than 4 points found''.
+
+\ivsays{A team's new prompt wins by 10 points, and their users hate it.}
+
+\ivstop
+
+\ivround{2} Suspect the grader: graders prefer longer and more confident answers. Check the human sample for that comparison, which should disagree, and length-control the grader's comparison. Rotate grader prompts, and keep a set of known pairs where people's preference is settled to catch graders that can be gamed.
+
+\ivsays{A team needs its verdict in two hours, not a day.}
+
+\ivstop
+
+\ivround{3} The grader can answer in minutes; people cannot. Offer a fast verdict from the grader alone, labelled provisional, and the calibrated verdict the next day. Keep a reserve of rater capacity for urgent cases, and a priority queue so that urgent work does not starve the rest.
+
+\ivsays{A team runs two comparisons a week on the same 1\,500 items for six months.}
+
+\ivstop
+
+\ivround{4} That is 52 comparisons on one set. A win rate on 1\,050 untied items has a standard error of 1.5 points, and the best of 52 such measurements sits on average 2.27 standard errors above its truth: 3.5 points of optimism, as large as the differences the service can detect. So the fixed set is the bottleneck of the service's honesty. Version every test set, keep a hidden set refreshed each quarter that teams see only as aggregates, and report results per slice, by language and task type, so that a gain in one slice and a loss in another are not averaged away.
+
+\ivsays{What fails, and what would you build first?}
+
+\ivstop
+
+\ivround{5} If the grader's endpoint is down, comparisons queue and nothing provisional is issued from a different grader. A grader updated by its provider shifts every score: pin the grader's version, and rerun the known pairs whenever it must change. Items that leak into training make a model look better on exactly those items: plant canary strings in the hidden set and check training manifests for them.
+
+The first version: one command that runs a paired comparison with a pinned grader and prints the win rate, its interval and the verdict, with a 200-item human calibration, for one team. The service, the queue and the dashboards come after that team trusts the verdicts.
+
+\textbf{A weak answer} counts the grader's verdict as truth with no human calibration, or reports a win rate without an interval, so that differences of a point or two are read as real.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:11}
+Run generation and training on separate pools, stream rollouts from generators to the trainer through a buffer instead of waiting for whole batches, and push new weights to the generators by a pipelined broadcast that takes about a second. Waiting for the longest rollout of each batch would leave the generation pool busy only 14\,\% of the time, so continuous generation, with a bounded staleness and a correction, is the core of the design.
+
+\ivround{1} ``How long are rollouts? Say a median of 800 tokens, a long tail, a cap of 8\,192, and batches of 1\,024.'' In a seeded run with lognormal lengths of spread 0.8, the mean is 1\,100 tokens, but the longest of each batch averages 8\,090. A synchronous design, which starts the next batch only when the slowest rollout ends, uses the generators $1\,100/8\,090 = 14\,\%$ of the time.\index{reinforcement learning: rollout system} A cap of 4\,096 raises that to 26\,\% but truncates 2\,\% of rollouts.
+
+So generators run continuously: each slot that finishes a rollout starts another, and finished rollouts go to a buffer the trainer reads. Rollouts generated with weights one or two versions old are accepted, with an importance ratio in the loss and a limit on staleness.
+
+Weight sync: the 30-billion-parameter policy is 60\,GB in bf16. A tree broadcast in 64 chunks over links of 50\,GB/s takes about 1.35\,s, small against an iteration of a few minutes.
+
+\ivsays{Half the tasks are code, and each needs 30 seconds in a sandbox to be scored.}
+
+\ivstop
+
+\ivround{2} With 1\,024 rollouts per iteration and an iteration every 120 seconds, that is 512 sandbox runs of 30 seconds, about 128 sandboxes busy at all times. They run on a separate processor pool with strict isolation, no network, and limits on time and memory. Scores return asynchronously to the buffer. Separate infrastructure failures (the sandbox crashed, the container did not start) from the program exceeding its time limit. Drop the first, with a counter, so that they teach the policy nothing; score the second as a failure, since a program that does not finish is a wrong answer, and dropping it would teach the policy to escape hard tasks by never finishing.
+
+\ivsays{How would you know the system itself is not biasing training?}
+
+\ivstop
+
+\ivround{3} Log, per rollout, the weight version, the generation time, the length, the reward and the sandbox outcome. Watch for skew: long rollouts arrive later, so a buffer read too early over-represents short ones. Compare reward statistics of on-time and late rollouts, and run a small fully synchronous job periodically as a reference.
+
+\ivsays{How do you split accelerators between generation and training, and where does the reward come from?}
+
+\ivstop
+
+\ivround{4} Per iteration the system makes about 1.13 million tokens. Training the 30-billion-parameter policy on them takes $6 \times 3 \times 10^{10} \times 1.13 \times 10^6 = 2.0 \times 10^{17}$ FLOPs, which keeps 4.2 accelerators busy at 40\,\% through each 120-second iteration. Generation on pairs at a batch of 256, reading a cache of 197\,kB per token, takes 14.6\,ms a step, 17\,500 tokens per second a pair: continuous generation needs about one pair, while the synchronous design, busy 14\,\% of the time, would need about 8 accelerators. A 30-billion-parameter reward model scoring every rollout is prefill, about 1.1 accelerators. So at this size neither generation nor training is the bottleneck: the 128 sandboxes and the weight sync are. Grow the rollouts per iteration and the split shifts toward generation, which is why the pools are separate.
+
+\ivsays{How would you catch reward hacking, and what would you build first?}
+
+\ivstop
+
+\ivround{5} Hacking shows as a reward that rises while something independent does not: a strict grader on a sample of held-out tasks, the share of rollouts that time out or exit early, length, and a weekly sample read by people. Plant tasks with a known exploit, such as a test that can be edited, and alert if the policy finds it. Failures: a generator crash loses its unfinished rollouts, whose prompts are issued again; a trainer crash resumes from its checkpoint; a program that tries to reach the network fails inside a sandbox that has none.
+
+The first version: a synchronous loop at small scale on one node, logging every field above. Then make generation continuous with bounded staleness, and compare its reward curve with the synchronous reference before scaling.
+
+\textbf{A weak answer} draws generate-then-train in lockstep and never computes how idle it leaves the generators, or ignores how scoring scales, so the sandbox pool becomes the bottleneck on the first day.
+\end{solution}
+
+\begin{solution}{iq:iv2:design-llm-systems:12}
+Make the gate a fixed, versioned suite with a decision rule set before the results: hard blocks for safety metrics, non-inferiority margins for capability metrics, and a correction for testing fifty things at once. At 5\,\% per metric, fifty independent tests would raise a false alarm 92\,\% of the time; at a family-wise 5\,\%, each needs about 3\,400 paired items to detect a 2-point drop. The suite runs in about an hour of generation on an evaluation group, plus grading, plus red-teaming that takes days and starts earlier.
+
+\ivround{1} ``What does `pass' mean? Say no metric drops by more than 2 points, and no safety metric gets worse at all.'' Then each metric is a paired non-inferiority test.\index{release gate: design} With 8\,\% of items where the versions disagree, detecting 2 points at 80\,\% power needs $(2.8 \times \sqrt{0.08}/0.02)^2 = 1\,570$ items at 5\,\%, and $(4.13 \times \sqrt{0.08}/0.02)^2 = 3\,410$ at the Bonferroni level of 0.1\,\%.
+
+Time: 50 metrics of 3\,410 items with 600-token answers is $10^8$ tokens. A 70-billion-parameter evaluation group of 8 accelerators, with 8 key-value heads (328\,kB of cache per token), reads 17.5\,GB of weights and 10.5\,GB of cache per accelerator each step at a batch of 256 and contexts of about 1\,000 tokens: 9.3\,ms, about 27\,400 tokens per second, so about an hour. The levels are two-sided, which is conservative for a one-sided test. Grading adds to that. Red-teaming by people and adaptive attacks starts on release candidates days before the gate.
+
+\ivsays{The gate fails one capability metric by 2.5 points. Launch is tomorrow.}
+
+\ivstop
+
+\ivround{2} First, is it beyond noise? With 3\,410 items the standard error of the difference is about 0.5 points: the drop is five standard errors from zero but only one beyond the 2-point margin, so non-inferiority is not shown. Second, is the metric's measurement unchanged, same prompts and graders? Third, which slice dropped? Then the rule says no; a launch needs a written waiver from the owners of that capability, recorded with the reason. The gate should make waivers possible and visible, not silent.
+
+\ivsays{Every safety metric passes, and a red team finds a new kind of jailbreak.}
+
+\ivstop
+
+\ivround{3} The gate measures known failure modes; a new family is not in it. Block if the finding is severe and the current model resists it; then add the family to the suite with planted cases so that every later version is tested. The gate's suite grows from incidents, and its version is recorded with every release.
+
+\ivsays{What takes longest, and what is missing from the suite?}
+
+\ivstop
+
+\ivround{4} Grading every answer twice with a 70-billion-parameter judge is $5.1 \times 10^8$ tokens of prefill, about 5 group-hours, an hour on five groups. Red-teaming by people takes days, so it is the critical path and starts on release candidates, not on the final build.
+
+Two things are missing. Dangerous-capability evaluations reverse the rule: there, a rise in capability past a threshold is what triggers more safeguards before release, so ``no worse is fine'' does not apply, and the gate needs a separate rule for them. And contamination: check the suite's items against the training manifest, 13-token overlap as in question \ref{iq:iv2:design-llm-systems:4}, before trusting any gain.
+
+\ivsays{The gate itself misbehaves. Where do you start?}
+
+\ivstop
+
+\ivround{5} A gate whose result changes when it is rerun is worse than none: fix sampling seeds and temperatures, or run three times and report the spread. A grader whose version changes shifts every metric at once; pin it. Waivers that multiply turn the gate into a formality: count them per quarter and give each an expiry date. And keep the suite's items out of anyone's training data, with canary strings to check it.
+
+The first version: the ten metrics that matter most, each with its written rule, run automatically on every candidate. The other forty and the waiver process come after the first ten have caught or cleared a real release.
+
+\textbf{A weak answer} runs every metric at 5\,\% and stops at the first red one, so almost every release fails at random and the team learns to ignore the gate. Or it has no rule for exceptions, so they happen informally.
+\end{solution}

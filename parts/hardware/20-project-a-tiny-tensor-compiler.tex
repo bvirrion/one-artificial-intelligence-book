@@ -1,0 +1,321 @@
+\chapter{Project: A Tiny Tensor Compiler}\label{ch:hw:project-a-tiny-tensor-compiler}
+
+Chapters 15 to 18 took compilers apart: graphs and passes, \omterm{def:hw:xla-and-jax:fusion}{fusion} and \omterm{def:hw:xla-and-jax:hlo}{HLO}, \omterm{def:hw:mlir-and-lowering:lowering}{lowering}, scheduling and memory. This project builds one, small enough to read in an afternoon. Its language has seven operators and tensors of rank at most 2; its compiler infers shapes, fuses elementwise chains, reductions and the epilogue of a matrix product, lowers each group to loops, writes C++, compiles it with g++ and calls it through ctypes. Its rival is its own naive interpreter, which runs each operation with NumPy and keeps every intermediate array. On the three graphs it is measured on, the compiler moves a sixth to a half of the interpreter's bytes and wins by 1.6 to 2.2 times, but only after one fix the first measurement asked for; on a single operation, it loses.
+
+The results are of two tiers. Everything the compiler decides, the shapes, the groups, the loops, the generated code, the bytes it moves and whether it agrees with the interpreter, is \emph{exact}: the same on any machine with the same g++ and C library. The times are \emph{measured} on the laptop's CPU, on one core.
+
+\section{The goal and the acceptance test}\label{sec:hw:project-a-tiny-tensor-compiler:goal}
+
+The acceptance test comes first. The compiler is done when:
+\begin{enumerate}
+\item it rejects every graph whose shapes do not fit, with a message, before running anything;
+\item its result agrees with the interpreter's, to $10^{-12}$ of the largest value, on 500 random graphs that mix broadcasts, chains, sums and products;
+\item it allocates and moves fewer bytes than the interpreter on each of three graphs of a million elements, by counted ratios;
+\item it is faster than the interpreter on all three, by a measured ratio with its interval, and the chapter says how many calls repay the compile.
+\end{enumerate}
+Its three graphs are the end of a feed-forward layer's first product, a GELU of $x + b$; a chain of eight elementwise operations; and the row sums of an exponential, the shape of a softmax's denominator. \Cref{fig:hw:project-a-tiny-tensor-compiler:stages} shows the stages on the first.
+
+\begin{omfigure}
+\begin{tikzpicture}[st/.style={draw,rounded corners=2pt,fill=ocBlue!8,minimum height=0.62cm,text width=2.5cm,align=center,font=\small},ex/.style={font=\scriptsize\ttfamily,align=left,anchor=west,text width=7.6cm},>=stealth]
+\node[st] (g) at (0,0) {graph};
+\node[st] (s) at (0,-1.05) {shapes};
+\node[st] (f) at (0,-2.1) {fusion};
+\node[st] (l) at (0,-3.15) {loop IR};
+\node[st] (c) at (0,-4.2) {C++ source};
+\node[st,fill=gray!12] (o) at (0,-5.25) {g++ -O2};
+\node[st,fill=ocMint!15] (r) at (0,-6.3) {ctypes call};
+\foreach \a/\b in {g/s,s/f,f/l,l/c,c/o,o/r} \draw[->,thick] (\a) -- (\b);
+\node[ex] at (1.6,0) {x [4,8], b [8]; t2 = add(x, b); t3 = gelu(t2)};
+\node[ex] at (1.6,-1.05) {t2: [4,8] broadcast from [4,8] and [8]};
+\node[ex] at (1.6,-2.1) {one group, root t3: add t2 -> gelu t3};
+\node[ex] at (1.6,-3.15) {for i0, i1: load x[i0*8+i1], b[i1]; add; gelu; store};
+\node[ex] at (1.6,-4.2) {extern C void k\_t3(const double* b\_x, \dots)};
+\node[ex] at (1.6,-5.25) {kernels.so, about 130 ms};
+\node[ex] at (1.6,-6.3) {one call per group on NumPy buffers};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the compiler's stages on the GELU-bias graph, from the graph a user builds to the call of the compiled code; each stage on the right as the chapter's outputs show it. A schematic of \cref{lst:hw:project-a-tiny-tensor-compiler:language} to \cref{lst:hw:project-a-tiny-tensor-compiler:codegen}.}\label{fig:hw:project-a-tiny-tensor-compiler:stages}
+\end{omfigure}
+
+\section{The graph language}\label{sec:hw:project-a-tiny-tensor-compiler:language}
+
+A graph is a list of nodes in an order where every node comes after its inputs. A node has an operator, its inputs and a shape, which is inferred when the node is built, so that a badly shaped graph fails at the line that built it. The operators are \texttt{input}, \texttt{const}, \texttt{add}, \texttt{mul}, \texttt{exp}, \texttt{gelu} (in its tanh form), \texttt{sum} over the last axis, and \texttt{matmul}; broadcasting is implicit in \texttt{add} and \texttt{mul}, as in NumPy.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_graph.py}{1}{33}{A new file, tinycomp\_graph.py: NumPy's broadcasting rule, and nodes that build graphs with \texttt{+} and \texttt{*}.}\label{lst:hw:project-a-tiny-tensor-compiler:graph}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_graph.py}{34}{65}{The file continued: the graph, which builds each node with its shape; constants from Python numbers.}\label{lst:hw:project-a-tiny-tensor-compiler:graph2}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_graph.py}{66}{89}{The end of the file: the sum, the product, the output and each node's users.}\label{lst:hw:project-a-tiny-tensor-compiler:graph3}
+
+The graph is an \omterm{def:hw:graphs-and-tracing:ir}{intermediate representation} in chapter~15's sense: each node a single assignment, its shape known, nothing executed. The first graph is four lines of Python.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s01_language.py}{1}{14}{A new file: the GELU-bias graph, built and printed.}\label{lst:hw:project-a-tiny-tensor-compiler:language}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s01_language.txt}{Exact: two inputs and two operations, each with its shape.}
+
+\section{The naive interpreter}\label{sec:hw:project-a-tiny-tensor-compiler:interpreter}
+
+The interpreter is the reference every later result is compared with, so it is the simplest thing that could work: each node in order, each operator one NumPy call, each result a new array kept to the end. It counts the bytes it allocates and the bytes each operation reads and writes, chapter~5's \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:traffic}{memory traffic} counted at the level of whole arrays.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_interp.py}{1}{39}{A new file, tinycomp\_interp.py: one NumPy \omterm{def:hw:gpu-architecture:kernel}{kernel} per operator, GELU computed into one new array, and the interpreter with its byte counts.}\label{lst:hw:project-a-tiny-tensor-compiler:interp}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s02_interpreter.py}{1}{30}{A new file: the chain of eight operations, and both graphs run at a million elements against one NumPy expression each.}\label{lst:hw:project-a-tiny-tensor-compiler:interpreter}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s02_interpreter.txt}{Exact: the interpreter's results and its bytes.}
+
+At a million elements of 8 bytes, each intermediate is 8~MB. The GELU-bias graph allocates two of them and moves 32~MB; the chain of eight allocates 64~MB and moves 144~MB, eighteen times its output, because every operation reads its inputs from memory and writes its result back. That traffic is what \omterm{def:hw:xla-and-jax:fusion}{fusion} removes.
+
+\section{Shapes and broadcasting}\label{sec:hw:project-a-tiny-tensor-compiler:shapes}
+
+The broadcasting rule aligns shapes on the right; each pair of sizes must be equal or contain a 1, which stretches. A vector of 8 added to a $4 \times 8$ matrix is added to each row; a column of shape $(4, 1)$ to each column; a row and a column make a matrix.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s03_shapes.py}{1}{18}{A new file: five shapes the language infers, and four graphs it rejects.}\label{lst:hw:project-a-tiny-tensor-compiler:shapes}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s03_shapes.txt}{Exact: the inferred shapes, and four messages raised while the graph is built.}
+
+A vector of 4 does not broadcast against $(4, 8)$: aligned on the right, it meets the 8. That is the first acceptance criterion, and it costs nothing at run time: every node knows its shape before any data exists, as chapter~19's \omterm{def:hw:inside-an-ml-framework:fake}{fake tensors} know theirs.
+
+\section{Fusion}\label{sec:hw:project-a-tiny-tensor-compiler:fusion}
+
+The \omterm{def:hw:xla-and-jax:fusion}{fusion} pass decides which results are stored and which are computed inside another loop. The rule is short: a node is fused into its user if it has exactly one user, is not the output, and the user is either an elementwise operation of the same shape or a sum. A node read twice is stored, so that it is computed once; a product's operands are stored, since a product reads each of them many times. Every node not fused is the root of a group, and one group will be one loop nest writing one array.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_fuse.py}{1}{35}{A new file, tinycomp\_fuse.py: which nodes are fused, and the groups, each ending in its root.}\label{lst:hw:project-a-tiny-tensor-compiler:fuse}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s04_fuse.py}{1}{20}{A new file: the pass on four graphs, among them a value read twice and a row sum.}\label{lst:hw:project-a-tiny-tensor-compiler:fusion}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s04_fuse.txt}{Exact: the groups of each graph.}
+
+The chain of eight becomes one group: eight operations, one loop, one array written. The value read twice splits its graph in two groups, the exponential stored and then read by a loop that computes both the GELU and the sum; \cref{exo:hw:project-a-tiny-tensor-compiler:3} prices the other choice, computing it twice. The row sum takes the multiply and the exponential into its own loop, so the exponentials are never stored at all. This is the \omterm{def:hw:xla-and-jax:fusion}{fusion} of chapter~16, done by a rule of five lines on a graph of a few nodes.
+
+\section{Lowering to loops}\label{sec:hw:project-a-tiny-tensor-compiler:loops}
+
+\omterm{def:hw:mlir-and-lowering:lowering}{Lowering} turns a group into a loop IR: a nest of loops over the root's shape, and inside it a list of scalar statements that load, compute and store. Each node of the group emits its code where its value is needed. A stored node or an input becomes a load, at an offset that drops the axes it is broadcast along; a sum or a product opens an inner loop with an \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator}.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_loops.py}{1}{27}{A new file, tinycomp\_loops.py: the offset of a broadcast operand, and the \omterm{def:hw:mlir-and-lowering:lowering}{lowering}'s state.}\label{lst:hw:project-a-tiny-tensor-compiler:index}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_loops.py}{28}{60}{The file continued: the code for one node at one index; loads, inner loops for sums and products, scalar operations.}\label{lst:hw:project-a-tiny-tensor-compiler:value}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_loops.py}{61}{95}{The end of the file: the loop nest around the root, and a printer.}\label{lst:hw:project-a-tiny-tensor-compiler:lower}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s05_loops.py}{1}{15}{A new file: three groups lowered and printed.}\label{lst:hw:project-a-tiny-tensor-compiler:loopsrun}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s05_loops.txt}{Exact: the loop IR of a GELU-bias, a row sum, and a product with its bias and GELU.}
+
+The bias is loaded as \texttt{b[i1]}: the row index has no term, since the bias is the same for every row. The row sum's exponential lives in a register for one iteration of the inner loop. In the third \omterm{def:hw:gpu-architecture:kernel}{kernel}, the product's whole sum over \texttt{k0} runs inside the store loop, and the bias and the GELU are applied to the finished sum before it is stored.
+
+\begin{definition}[Epilogue fusion]\label{def:hw:project-a-tiny-tensor-compiler:epilogue}
+\emph{Epilogue fusion}\index{epilogue fusion} applies the elementwise operations that follow a matrix product, such as a bias, an activation or a scaling, to each output value inside the product's \omterm{def:hw:gpu-architecture:kernel}{kernel}, after its sum is complete and before it is stored, so that the product's result is written once instead of written and read again.
+\end{definition}
+
+Libraries of matrix products offer epilogues for this reason: the product's output is the largest tensor the layer writes, and the bias and the GELU would otherwise each read and write it again.
+
+\section{Generating C}\label{sec:hw:project-a-tiny-tensor-compiler:c}
+
+The code generator prints the loop IR as C++, one function per group with the shapes written in as constants, as chapter~16's \omterm{def:hw:xla-and-jax:xla}{XLA} specialises on shapes. g++ compiles the file into a shared library and ctypes, Python's library for calling C, loads it. The buffers are NumPy arrays, passed as pointers.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_c.py}{1}{33}{A new file, tinycomp\_c.py: GELU in two C forms, the operators, and the prefix every buffer name gets.}\label{lst:hw:project-a-tiny-tensor-compiler:cheader}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_c.py}{34}{61}{The file continued: one C++ function per \omterm{def:hw:gpu-architecture:kernel}{kernel}, statement by statement.}\label{lst:hw:project-a-tiny-tensor-compiler:cfunction}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_c.py}{62}{99}{The file continued: g++ with its errors kept, the byte counts, and the compiled graph, which allocates each group's buffer and calls its function.}\label{lst:hw:project-a-tiny-tensor-compiler:ccompile}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/tinycomp_c.py}{100}{111}{The end of the file: a graph's \omterm{def:hw:gpu-architecture:kernel}{kernels}, its source, and the whole compiler in one call.}\label{lst:hw:project-a-tiny-tensor-compiler:cgraph}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s06_codegen.py}{1}{18}{A new file: the C++ written for the GELU-bias graph, and the compiled graphs against the interpreter.}\label{lst:hw:project-a-tiny-tensor-compiler:codegen}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s06_codegen.txt}{Exact: the generated function, and results within $2 \times 10^{-16}$ of the interpreter's, relative to the largest value.}
+
+The function is the loop IR line for line. Its results differ from NumPy's in the last bit or two, since C's \texttt{tanh} and NumPy's are not the same code. Every buffer is called \texttt{b\_} and its node's name, which looks like caution for its own sake until a first version did without it.
+
+\begin{failure}{crashes}{A buffer named after its node}\label{brk:hw:project-a-tiny-tensor-compiler:clash}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s07_name_clash.py}{1}{16}{A new file: a graph whose input is called \texttt{exp}, compiled with buffers named after their nodes.}\label{lst:hw:project-a-tiny-tensor-compiler:clash}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s07_name_clash.txt}{Exact: g++ refuses the generated file.}
+The input becomes a parameter \texttt{const double* exp}, which hides the C function \texttt{exp} inside the \omterm{def:hw:gpu-architecture:kernel}{kernel}, and the exponential's call no longer compiles. Any name a user may choose, an input called \texttt{gelu}, \texttt{v1} or \texttt{i0}, can collide with something the generator writes. The fix is a namespace of one's own: every buffer gets a prefix that no generated name and no C function uses. \Cref{exo:hw:project-a-tiny-tensor-compiler:5} finds the names the prefix does not save. Compile errors in generated code are the compiler's errors, never the user's, so they must be caught by its tests, as here, before a user meets them.
+\end{failure}
+
+\section{Testing a compiler}\label{sec:hw:project-a-tiny-tensor-compiler:testing}
+
+s06 checked two shapes of bias, and a broadcast bug can pass both.
+
+\begin{failure}{wrong}{A broadcast operand indexed as if it were full size}\label{brk:hw:project-a-tiny-tensor-compiler:broadcast}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s08_broadcast_bug.py}{1}{28}{A new file: an indexing rule that wraps the output's flat offset to the operand's size, compiled and compared on three shapes.}\label{lst:hw:project-a-tiny-tensor-compiler:bug}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s08_broadcast_bug.txt}{Exact: right for equal shapes and for a bias, wrong for a column.}
+The wrapped offset is right whenever the operand's axes are the output's last ones: a bias of 8 read at $i_0 \cdot 8 + i_1$ wraps to $i_1$. A column of $(4, 1)$ is read at $(8 i_0 + i_1) \bmod 4$, which walks down the column as $i_1$ moves along the row: every value is a real element of the column, and most of them the wrong one. Nothing crashes, nothing reads outside a buffer, and every test written with a bias passes.
+\end{failure}
+
+The test that finds it does not know the bug. It is Book~3's differential testing, with the interpreter as the reference: random graphs, built from the language's own operators and shapes, compiled and run on random inputs, and compared with the interpreter's results. All 500 \omterm{def:hw:gpu-architecture:kernel}{kernels} go into one C++ file so that g++ runs once.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s09_random_graphs.py}{1}{34}{A new file: random graphs of up to four inputs of mixed shapes, an optional product, two to seven operations and an optional sum.}\label{lst:hw:project-a-tiny-tensor-compiler:random}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s09_random_graphs.py}{35}{65}{The file continued: one library for all the graphs, the comparison, and which graphs read a column broadcast on the way to their output.}\label{lst:hw:project-a-tiny-tensor-compiler:check}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s09_random_graphs.py}{66}{78}{The end of the file: 500 graphs, with the correct and the wrapped indexing.}\label{lst:hw:project-a-tiny-tensor-compiler:randomrun}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s09_random_graphs.txt}{Exact: the correct compiler agrees on all 500 graphs; the wrapped one disagrees on 69, the first at graph 1.}
+
+The correct compiler agrees with the interpreter on all 500 graphs and 1,851 \omterm{def:hw:gpu-architecture:kernel}{kernels}, the second acceptance criterion. The wrapped one fails on 69 graphs, exactly those where a column is broadcast on the way to the output, and the first is the second graph generated. The other 67 graphs that broadcast a column do it in nodes the output never reads: those nodes are computed and thrown away, which is a bug of another kind, the absence of chapter~15's \omterm{def:hw:graphs-and-tracing:dce}{dead-code elimination} (\cref{exo:hw:project-a-tiny-tensor-compiler:1}). A failing random graph is rarely the smallest one; \cref{exo:hw:project-a-tiny-tensor-compiler:7} shrinks it to two operations.
+
+\section{Reductions and epilogues}\label{sec:hw:project-a-tiny-tensor-compiler:epilogues}
+
+The random graphs included sums and products, so the \omterm{def:hw:mlir-and-lowering:lowering}{lowering} of both is tested already. The product's epilogue, though, deserves its own look.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s10_epilogue.py}{1}{29}{A new file: a product with its bias and GELU, its generated C++, its result against NumPy and its bytes stored.}\label{lst:hw:project-a-tiny-tensor-compiler:epilogue}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s10_epilogue.txt}{Exact: the fused \omterm{def:hw:gpu-architecture:kernel}{kernel}; its result; one array stored instead of three.}
+
+The \omterm{def:hw:gpu-architecture:kernel}{kernel} stores one array of $256 \times 128$ values, 262~kB, where the interpreter stores the product, the sum with the bias and the GELU: 786~kB. The sum over \texttt{k0} is in the order the loop gives it, not the blocked order of a library's product, which is why the result differs from NumPy's by $1.3 \times 10^{-15}$ of the largest value rather than $10^{-16}$. That loop is also a naive product, a triple loop with none of chapter~12's tiling: \cref{exo:hw:project-a-tiny-tensor-compiler:6} measures what that costs.
+
+\section{Measured against the interpreter}\label{sec:hw:project-a-tiny-tensor-compiler:measured}
+
+The compiled code is measured against the interpreter and against the NumPy expression a person would write, at a million elements, interleaved, on one core. g++'s compile time is measured apart.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/graphs3.py}{1}{27}{A new file, graphs3.py: the three graphs, their inputs, and their NumPy expressions.}\label{lst:hw:project-a-tiny-tensor-compiler:three}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s11_measure.py}{1}{24}{A new file: the interpreter, NumPy, and the compiled graphs with each form of GELU, interleaved; compile time apart.}\label{lst:hw:project-a-tiny-tensor-compiler:measure}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s11_measure.txt}{Measured on the laptop, one core: milliseconds per call, and the speedup of the exp form over the interpreter with its interval.}
+
+s06's compiler, with GELU in its tanh form, loses on both graphs that contain a GELU: 17.69~ms against the interpreter's 8.68 on the GELU-bias graph, 30.11 against 23.06 on the chain. It wins on the row sum, which has none: 2.58 against 4.95. The two compiled versions differ in one line, the C function \texttt{gelu}, and on the GELU-bias graph the time falls from 17.69 to 3.76~ms: about 14~ns per element went into the C library's \texttt{tanh}, a scalar function, where the interpreter calls NumPy's, which works on several values per instruction. Written through the identity $\tfrac12(1 + \tanh z) = 1/(1 + e^{-2z})$, the same GELU costs one \texttt{exp} and a division, and the compiler then wins on all three graphs: 2.23 times [2.13, 2.42] on the GELU-bias graph, 1.58 [1.47, 1.62] on the chain and 1.96 [1.89, 2.03] on the row sum, with 95\,\% intervals over 7 rounds. That is the fourth acceptance criterion, and from here on the compiler uses the exp form. The first measurement found what no test of correctness could: both forms are right, and one is nearly five times slower. The NumPy expressions land on either side of the interpreter: the GELU written as one expression makes more temporary arrays than the interpreter's in-place GELU, and the chain fewer.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[name=calls,width=9.2cm,height=5.4cm,ybar,bar width=7pt,ymin=0,
+  xtick={0,1,2},xticklabels={gelu\_bias,chain8,rowsum},enlarge x limits=0.22,
+  ylabel={ms per call},legend style={font=\scriptsize,at={(0.5,1.03)},anchor=south,draw=none},legend columns=4,
+  tick label style={font=\small},label style={font=\small},ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[fill=gray!45,draw=gray!70!black] table[x=x,y=interpreter]{figdata/hardware/20-project-a-tiny-tensor-compiler/times.csv};
+\addplot[fill=ocYellow!70,draw=ocYellow!60!black] table[x=x,y=numpy]{figdata/hardware/20-project-a-tiny-tensor-compiler/times.csv};
+\addplot[fill=ocRed!50,draw=ocRed!70!black] table[x=x,y=tanh]{figdata/hardware/20-project-a-tiny-tensor-compiler/times.csv};
+\addplot[fill=ocBlue!60,draw=ocBlue] table[x=x,y=exp]{figdata/hardware/20-project-a-tiny-tensor-compiler/times.csv};
+\legend{interpreter,NumPy,compiled (tanh),compiled (exp)}
+\end{axis}
+\begin{axis}[at={(calls.east)},anchor=west,xshift=1.4cm,width=4.2cm,height=5.4cm,ybar,bar width=7pt,ymin=0,
+  xtick={0,1,2},xticklabels={gelu\_bias,chain8,rowsum},x tick label style={rotate=45,anchor=east,font=\scriptsize},
+  enlarge x limits=0.3,ylabel={ms, once},title={compile},title style={font=\small},
+  tick label style={font=\small},label style={font=\small},ymajorgrids,grid style={gray!25},table/col sep=comma]
+\addplot[fill=ocInk!40,draw=ocInk] table[x=x,y=compile]{figdata/hardware/20-project-a-tiny-tensor-compiler/times.csv};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the time of one call of each graph at a million elements, four ways, and g++'s compile time, paid once, on its own axis: the compile is worth tens of calls. Measured on the laptop, one core (\cref{lst:hw:project-a-tiny-tensor-compiler:measure}, \texttt{fig\_times.py}).}\label{fig:hw:project-a-tiny-tensor-compiler:times}
+\end{omfigure}
+
+A compile of over a hundred milliseconds against calls of a few milliseconds raises the question of how to report a speedup.
+
+\begin{failure}{wrong}{Compile time counted into every call, or left out of a call made once}\label{brk:hw:project-a-tiny-tensor-compiler:payback}
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s12_payback.py}{1}{24}{A new file: two graphs timed, and their speedup computed both wrong ways and once right.}\label{lst:hw:project-a-tiny-tensor-compiler:payback}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s12_payback.txt}{Measured on the laptop, one core: speedups of 0.06 and 2.39 for the same code.}
+Counting the compile in every call gives the GELU-bias graph a speedup of 0.06, a compiler more than fifteen times slower than its interpreter, which is false for a server that compiles once and calls a million times. Leaving it out for a graph called once gives 2.39, which is false for a script that runs it once: that one call costs 135~ms more than the interpreter's. Neither number belongs to the compiler, because the speedup depends on the number of calls. The report gives both quantities, 3.75~ms against 8.97 per call and 140~ms once, and the call from which compiling pays: the 27th for this graph, the 20th for the chain. Real compilers face the same trade, which is why they cache what they compile and why chapter~16's first call of a jitted function is the slow one.
+\end{failure}
+
+The bytes explain where the gain comes from.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s13_bytes.py}{1}{21}{A new file: bytes allocated and moved by the interpreter and by the compiled \omterm{def:hw:gpu-architecture:kernel}{kernels}, on the three graphs and the product.}\label{lst:hw:project-a-tiny-tensor-compiler:bytes}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s13_bytes.txt}{Exact: the compiled \omterm{def:hw:gpu-architecture:kernel}{kernels} move a sixth to two thirds of the interpreter's bytes.}
+
+The chain of eight moves 24~MB instead of 144, a sixth: its two inputs read once and its output written once. The row sum moves a fifth, and allocates 8~kB instead of 16~MB, since its exponentials never exist as an array. These are the third acceptance criterion, and they are the part of the result that carries to any machine. The times do not carry: the chain of eight moves six times fewer bytes and runs only 1.58 times faster, because at a million elements on this CPU the arrays largely stay in the caches, and the compiled loop pays for three scalar exponentials per element that NumPy computes with vector instructions. \omterm{def:hw:xla-and-jax:fusion}{Fusion} saves \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:traffic}{memory traffic}; it wins in time only where the traffic was the cost.
+
+The last graph is the one \omterm{def:hw:xla-and-jax:fusion}{fusion} has nothing to offer.
+
+\omcode{code/hardware/20-project-a-tiny-tensor-compiler/steps/s14_one_op.py}{1}{34}{A new file: one add at 10 to a million elements, NumPy against the compiled \omterm{def:hw:gpu-architecture:kernel}{kernel}.}\label{lst:hw:project-a-tiny-tensor-compiler:oneop}
+\omoutput{code/hardware/20-project-a-tiny-tensor-compiler/outputs/s14_one_op.txt}{Measured on the laptop, one core: the compiled add loses at every size.}
+
+The compiled add loses at every size: 17.93 times slower than NumPy at 10 elements, 10.61 at a thousand, 1.29 at a million. At small sizes the call is the cost: about 4~microseconds to pass the arguments through ctypes, allocate the output and enter the library, against 0.22 for NumPy's add, chapter~19's fixed cost seen from the other side. At a million elements the loop has nothing to fuse and no traffic to save; NumPy's add is vectorised and the compiled one is not, and both mostly wait for memory. The compile, 136~ms, is the time of 250 NumPy adds of a million elements. A compiler earns its keep on graphs, not on single operators.
+
+\section{What it does not do}\label{sec:hw:project-a-tiny-tensor-compiler:not}
+
+The compiler is a few hundred lines because it leaves out most of a compiler's work. It has no cost model: it fuses whenever its rule allows, and never asks whether a fused loop will be slower, as with the product of \cref{exo:hw:project-a-tiny-tensor-compiler:6}. It chooses no loop order, tiling or vector width; Halide's idea, from Ragan-Kelley and colleagues in 2013, was to write that schedule separately from the algorithm, and TVM, from Chen and colleagues in 2018, searched for it automatically, alongside graph-level optimisations such as operator \omterm{def:hw:xla-and-jax:fusion}{fusion}. It has no \omterm{def:hw:graphs-and-tracing:dce}{dead-code elimination}, \omterm{def:hw:graphs-and-tracing:cse}{common-subexpression elimination} or \omterm{def:hw:graphs-and-tracing:folding}{constant folding} (\cref{exo:hw:project-a-tiny-tensor-compiler:1,exo:hw:project-a-tiny-tensor-compiler:8}), no \omterm{def:hw:scheduling-and-memory-allocation:planning}{memory planning} in chapter~18's sense, since every group gets a new array, no gradients, no dynamic shapes, and one element type. Its loops are scalar C++ at \texttt{-O2}, and \cref{exo:hw:project-a-tiny-tensor-compiler:4} shows what other flags change. What it does have is the structure of the real ones: an IR with shapes, a \omterm{def:hw:xla-and-jax:fusion}{fusion} pass, a \omterm{def:hw:mlir-and-lowering:lowering}{lowering} to loops, a code generator, and a differential test against an interpreter, which is the part to copy first.
+
+\section{What the chapter measured}
+
+\textbf{Exact.} s01 to s10 and s13: shapes, groups, loops, generated C++, compile errors, agreement with the interpreter on 500 random graphs, bytes allocated and moved. g++ 11.4 and the C library of the laptop's Linux; another C library's \texttt{tanh} and \texttt{exp} may change the last bits of the differences printed.
+
+\textbf{Measured.} s11, s12 and s14: times per call and compile times on the laptop, one core, interleaved. They depend on the CPU, its caches, the compiler and the C library.
+
+\textbf{Published.} Halide and TVM for what real compilers add; Python's ctypes and GCC's documentation for the tools.
+
+\textbf{Not measured.} An \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}: the compiler writes C++ for a CPU only.
+
+\begin{omsources}
+\item J. Ragan-Kelley, C. Barnes, A. Adams, S. Paris, F. Durand and S. Amarasinghe, Halide: A Language and Compiler for Optimizing Parallelism, Locality, and Recomputation in Image Processing Pipelines, PLDI 2013, from the project's page, read, accessed 2026-11-28.
+\item T. Chen and others, TVM: An Automated End-to-End Optimizing Compiler for Deep Learning, arXiv 1802.04799 (2018), abstract, read, accessed 2026-11-28.
+\item Python documentation, ctypes, read, accessed 2026-11-28.
+\item GCC 11.4 manual, Options That Control Optimization, read, accessed 2026-11-28.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-a-tiny-tensor-compiler:1}
+\texttt{exercises/ex1\_dead\_code.py} removes from s09's random graphs every node the output does not depend on, then compiles. Run it. How many nodes were dead, and what did removing them save?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-a-tiny-tensor-compiler:2}
+\texttt{exercises/ex2\_shapes.py} builds six small graphs. Before running it, write down which the language accepts and with what shape; then run it and explain each rejection.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-a-tiny-tensor-compiler:3}
+\texttt{exercises/ex3\_shared.py} compiles s04's graph with a value read twice, stored once, and the same graph with the value built twice, so that each copy is fused into its user. Run it. Which moves fewer bytes, and what does it pay instead?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-a-tiny-tensor-compiler:4}
+\texttt{exercises/ex4\_flags.py} compiles the three graphs with \texttt{-O2}, \texttt{-O3} and \texttt{-O3 -ffast-math}. Run it. Which flags change the time, which change the result, and would you ship the fastest?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-a-tiny-tensor-compiler:5}
+\texttt{exercises/ex5\_names.py} compiles a graph whose input has each of six names, with the \texttt{b\_} prefix and with a sanitising rule. Run it. Which names does the prefix not save, and is the sanitising rule safe?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-a-tiny-tensor-compiler:6}
+\texttt{exercises/ex6\_matmul.py} times s10's fused product against NumPy's product, with and without the epilogue. Run it. Was \omterm{def:hw:project-a-tiny-tensor-compiler:epilogue}{epilogue fusion} worth it here, and where would it be?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:project-a-tiny-tensor-compiler:7}
+\texttt{exercises/ex7\_reduce.py} takes the first random graph on which the wrapped indexing fails and removes nodes one at a time while it still fails. Run it. What is left, and how does the smallest graph point at the cause?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:project-a-tiny-tensor-compiler:8}
+\texttt{exercises/ex8\_cse.py} adds \omterm{def:hw:graphs-and-tracing:cse}{common-subexpression elimination} before \omterm{def:hw:xla-and-jax:fusion}{fusion} and runs it on the graph of \cref{exo:hw:project-a-tiny-tensor-compiler:3} and on 100 random graphs. Run it. Why does it make the first graph move more bytes, and what should a compiler do about it?
+\end{exercise}
+
+\section{Problem: The compiler's report}
+
+\begin{problem}[{Weekend problem --- The compiler's report}]\label{pb:hw:project-a-tiny-tensor-compiler:1}
+Write the compiler's report: for each of the three graphs, the speedup over the interpreter with its interval, the bytes saved, and the size from which one call repays the compile. \texttt{exercises/pb\_report.py} measures each graph at four sizes, from $100 \times 100$ to $2{,}000 \times 2{,}000$, fits the time saved per element, and prints the rest.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Which graph will gain the most at a million elements?
+\item Which will gain the most per element at large sizes?
+\item Will the compile time depend on the graph?
+\item From what size will one call of the chain repay its compile?
+\item Will the interval on the speedup be wider for one graph than another?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Record each graph's speedup at a million elements with its interval.
+\item Record the bytes moved each way.
+\item Record the time saved per element and the compile time.
+\item Record the size from which one call repays the compile.
+\item Record the number of calls of a million elements that repay it.
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The time saved is fitted as proportional to the size. When does that fail?
+\item The bytes count every array once per \omterm{def:hw:gpu-architecture:kernel}{kernel}. What does that miss?
+\item Would a compile cache change the report, and how?
+\item Which result would change most on a machine with a smaller cache?
+\item Is the interpreter a fair baseline for a user who writes NumPy?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the speedups with their intervals.
+\item State the bytes saved.
+\item State when compiling pays.
+\item State the one change that would gain the most next.
+\item Write the report's one sentence.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:project-a-tiny-tensor-compiler:1}
+What does operator \omterm{def:hw:xla-and-jax:fusion}{fusion} save, and when does it not help?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:project-a-tiny-tensor-compiler:2}
+Design a \omterm{def:hw:xla-and-jax:fusion}{fusion} pass for elementwise operations. Which nodes can be fused into which?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:project-a-tiny-tensor-compiler:3}
+How do you test a compiler for tensor programs?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:hw:project-a-tiny-tensor-compiler:4}
+What is \omterm{def:hw:project-a-tiny-tensor-compiler:epilogue}{epilogue fusion}, and why do matrix-product libraries offer it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:project-a-tiny-tensor-compiler:5}
+A compiled model is 2 times faster per call but takes 40 seconds to compile. How do you report its speedup?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:hw:project-a-tiny-tensor-compiler:6}
+Your fused \omterm{def:hw:gpu-architecture:kernel}{kernel} moves six times fewer bytes than the unfused code but is only 1.5 times faster. Why, and what do you look at next?
+\end{interviewq}

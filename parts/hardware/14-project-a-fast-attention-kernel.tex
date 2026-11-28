@@ -1,0 +1,283 @@
+\chapter{Project: A Fast Attention Kernel}\label{ch:hw:project-a-fast-attention-kernel}
+
+A \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernel} for BASE's attention, with the mask of rows beyond the sequence written \texttt{rows <= T} instead of \texttt{rows < T}, computes every output right: on 140 shapes its largest difference from the formula is $8.6 \times 10^{-7}$. On 132 of them it also writes one row past the end of its output, into memory it does not own. A test that compares outputs passes it on every shape. The test of this chapter pads every tensor it hands the \omterm{def:hw:gpu-architecture:kernel}{kernel} with a value of its own and checks that value afterwards, and fails the \omterm{def:hw:gpu-architecture:kernel}{kernel} on the same 132 shapes. The eight that pass are those whose length is a multiple of the \omterm{def:hw:triton:tile}{tile}, the lengths a benchmark would choose.
+
+This chapter is a project, like chapter 7, and its rule is written before its \omterm{def:hw:gpu-architecture:kernel}{kernel}. A \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernel} replaces the three lines of BASE's attention that chapter 11 showed to move the most bytes; it is accepted only if it matches the formula on every shape of a sweep, writes nothing outside its output, catches every planted bug in a test of the test, moves fewer bytes than the default by a counted ratio, compiles for an A100-class \omterm{def:hw:gpu-architecture:gpu}{GPU} without spilling, and leaves BASE's loss unchanged. The \omterm{def:hw:gpu-architecture:kernel}{kernel} runs under \omterm{def:hw:triton:triton}{Triton}'s interpreter, so its results are \textbf{interpreted}: exact to rounding, at the speed of numpy. Its traffic is \textbf{counted}, by wrapping the interpreter's loads and stores. It is \textbf{compiled} for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 and never run. No time appears in this chapter, and nothing in it measures or implies a \omterm{def:hw:gpu-architecture:gpu}{GPU}'s speed.
+
+\section{The goal and the acceptance test}\label{sec:hw:project-a-fast-attention-kernel:goal}
+
+The object is the core of lab.gpt's attention, between its projections. For each head it computes \[ O = \mathrm{softmax}\bigl(QK^\top/\sqrt{d} + \text{mask}\bigr)\,V \] with the causal mask, on BASE's shapes, 4 heads of 32 dimensions and windows of 128 tokens. The test comes first.
+
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/acceptance.py}{1}{29}{A new file, acceptance.py: the shapes, the float64 reference, the padded buffers and the check of one shape.}\label{lst:hw:project-a-fast-attention-kernel:acceptance}
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/acceptance.py}{32}{59}{The end of the file: every shape checked, and a one-line summary.}\label{lst:hw:project-a-fast-attention-kernel:acceptance2}
+
+The shapes are every length from 1 to 130 at BASE's head size, which crosses the \omterm{def:hw:triton:tile}{tile} boundaries of every \omterm{def:hw:triton:tile}{tile} size tried here and the model's window of 128, and five lengths at 16 and 64 dimensions: 140 shapes in all. The reference is computed in float64, so that its own rounding does not count against the \omterm{def:hw:gpu-architecture:kernel}{kernel}. The tolerance, $10^{-5}$, is about ten times the rounding of a float32 attention at these sizes. The padding is the part a comparison of outputs cannot do. A load past the end of $Q$, $K$ or $V$ reads NaN, which poisons any output it reaches; a store past the end of $O$ changes a 7.0 that the test checks. Under the interpreter a stray load or store touches whatever memory lies there; inside a padded buffer it touches the test's own. The padding is 64 rows a head, as many as the largest \omterm{def:hw:triton:tile}{tile} of keys tested, so that even a whole \omterm{def:hw:triton:tile}{tile} of keys read past the end stays inside it.
+
+\section{The reference}\label{sec:hw:project-a-fast-attention-kernel:reference}
+
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s01_reference.py}{1}{25}{A new file: lab.gpt's three lines and torch's \texttt{scaled\_dot\_product\_attention}, each run through the acceptance test.}\label{lst:hw:project-a-fast-attention-kernel:reference}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s01_reference.txt}{Interpreted and exact to rounding: both references pass all 140 shapes, within $9.2 \times 10^{-7}$ of the float64 formula.}
+
+Both pass, so the test can be passed: a test that the reference fails says nothing about a \omterm{def:hw:gpu-architecture:kernel}{kernel}. \texttt{scaled\_dot\_product\_attention} is PyTorch's fused attention, which chooses an implementation by device and inputs; on a \omterm{def:hw:gpu-architecture:gpu}{GPU} it would be a different code path from the one tested here. The two differ from float64 by the rounding of float32, $8.7$ and $9.2 \times 10^{-7}$; the \omterm{def:hw:gpu-architecture:kernel}{kernel} must do as well.
+
+\section{A first kernel}\label{sec:hw:project-a-fast-attention-kernel:first}
+
+The \omterm{def:hw:gpu-architecture:kernel}{kernel} follows FlashAttention-2's loop order, which chapter 11 counted on the simulator: one program for each head and each \omterm{def:hw:triton:tile}{tile} of $Q$, which keeps its rows of $O$, $m$ and $\ell$ in registers for the whole loop over the \omterm{def:hw:triton:tile}{tiles} of $K$ and $V$, and writes them once at the end (\cref{fig:hw:project-a-fast-attention-kernel:grid}). The first version has no causal mask.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.42cm,y=0.42cm,font=\scriptsize]
+\foreach \i in {0,1,2,3} { \foreach \j in {0,1,2,3} {
+  \ifnum\j>\i \def\c{white}\else\ifnum\j=\i \def\c{ocMint!45}\else\def\c{ocBlue!25}\fi\fi
+  \draw[fill=\c] (2*\j,-2*\i) rectangle ++(2,-2); } }
+\draw[very thick,ocRed] (0,-4) rectangle (8,-6);
+\node[anchor=east,align=right] at (-0.3,-5) {one program:\\ head $h$, third tile of $Q$};
+\foreach \j in {0,1} { \draw[->,thick,ocRed] (2*\j+1.3,-5) -- (2*\j+2.7,-5); }
+\node[anchor=north,text=ocRed] at (4,-8.2) {the red program loops along its row: the tiles of $K$ and $V$};
+\node[anchor=south] at (4,0.2) {keys, in tiles of \texttt{BLOCK\_N}};
+\node[anchor=west,align=left] at (8.8,-1) {computed whole};
+\fill[ocBlue!25] (8.4,-1.25) rectangle ++(0.35,0.5);
+\node[anchor=west,align=left] at (8.8,-2.2) {masked: on the diagonal};
+\fill[ocMint!45] (8.4,-2.45) rectangle ++(0.35,0.5);
+\node[anchor=west,align=left] at (8.8,-3.4) {skipped: never loaded};
+\draw (8.4,-3.65) rectangle ++(0.35,0.5);
+\node[anchor=west,align=left] at (8.8,-5) {grid: (heads, $\lceil T / \texttt{BLOCK\_M}\rceil$)\\ programs, all independent};
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the \omterm{def:hw:gpu-architecture:kernel}{kernel}'s \omterm{def:hw:gpu-architecture:grid}{grid} for one head and four \omterm{def:hw:triton:tile}{tiles} of queries: each row of \omterm{def:hw:triton:tile}{tiles} is one program, which loads its \omterm{def:hw:triton:tile}{tile} of $Q$ once and walks along its row of key \omterm{def:hw:triton:tile}{tiles}; in the causal \omterm{def:hw:gpu-architecture:kernel}{kernel}, the \omterm{def:hw:triton:tile}{tiles} above the diagonal are skipped and only the diagonal ones are masked. A schematic.}\label{fig:hw:project-a-fast-attention-kernel:grid}
+\end{omfigure}
+
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s02_kernel.py}{1}{24}{A new file: the \omterm{def:hw:gpu-architecture:kernel}{kernel}'s arguments, its program's rows, and the load of its \omterm{def:hw:triton:tile}{tile} of $Q$.}\label{lst:hw:project-a-fast-attention-kernel:kernel}
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s02_kernel.py}{25}{52}{The loop over the \omterm{def:hw:triton:tile}{tiles} of $K$ and $V$ with the \omterm{def:hw:flashattention:online}{online softmax}, the store of $O$, and the launch.}\label{lst:hw:project-a-fast-attention-kernel:kernel2}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s02_kernel.txt}{Interpreted: the \omterm{def:hw:gpu-architecture:kernel}{kernel} without a mask passes the non-causal test on all 140 shapes, within $6.6 \times 10^{-7}$.}
+
+Each program loads its \omterm{def:hw:triton:tile}{tile} of $Q$ once and keeps three things for its rows: the running maximum $m$, the running sum $\ell$, and \texttt{acc}, the output not yet divided by $\ell$. For each \omterm{def:hw:triton:tile}{tile} of keys it computes the scores with \texttt{tl.dot}, raises the maximum, rescales $\ell$ and \texttt{acc} by $\alpha = e^{m - m'}$, the \omterm{def:hw:flashattention:online}{online softmax} of chapter 11, and adds the new \omterm{def:hw:triton:tile}{tile}'s contribution. It divides once, at the end. Three masks keep it inside the tensors: rows past $T$ are neither loaded nor stored, keys past $T$ are loaded as zeros, and their scores are set to $-\infty$ so that they weigh nothing. The arguments \texttt{stride\_h} and \texttt{stride\_t} let the \omterm{def:hw:gpu-architecture:kernel}{kernel} read views like the test's, where a head's rows are not followed directly by the next head's.
+
+\section{Causal masking}\label{sec:hw:project-a-fast-attention-kernel:causal}
+
+\omcodes{code/hardware/14-project-a-fast-attention-kernel/steps/s03_causal.py}{1-3,24-25,31-31,51-55}{In the file of \cref{lst:hw:project-a-fast-attention-kernel:kernel}, add the bound of the loop, replace the mask of the scores by the causal one, and run the causal test at five \omterm{def:hw:triton:tile}{tile} sizes.}\label{lst:hw:project-a-fast-attention-kernel:causal}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s03_causal.txt}{Interpreted: the causal \omterm{def:hw:gpu-architecture:kernel}{kernel} passes all 140 shapes at each of five \omterm{def:hw:triton:tile}{tile} sizes, within $8.6 \times 10^{-7}$.}
+
+Two lines change. The loop now stops at \texttt{hi}, the end of the \omterm{def:hw:triton:tile}{tile}'s last query, so the key \omterm{def:hw:triton:tile}{tiles} entirely in the future are never loaded: that is the \omterm{def:hw:flashattention:skip}{block skipping} of chapter 11, worth about half the work at long lengths (\cref{exo:hw:project-a-fast-attention-kernel:1}). And the scores are masked by position, key at or before query, which also masks keys past $T$, since every real query comes before them. The \omterm{def:hw:gpu-architecture:kernel}{kernel} passes at \omterm{def:hw:triton:tile}{tiles} of $16 \times 16$, $32 \times 32$, $64 \times 32$, $32 \times 64$ and $128 \times 64$, the last the size \cref{pb:hw:project-a-fast-attention-kernel:1} will choose; \omterm{def:hw:triton:tile}{tiles} that are not square straddle the diagonal in two ways, which is where a skipping bound is easiest to get wrong. \Cref{fig:hw:project-a-fast-attention-kernel:sweep} draws the largest difference at each length: every one is under $10^{-6}$, ten times below the tolerance.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.9\textwidth,height=5cm,ymode=log,xmin=0,xmax=131,
+  xlabel={sequence length $T$},ylabel={largest $|$difference$|$},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma]
+\addplot[ocBlue,only marks,mark=*,mark size=0.9pt] table[x=T,y=diff]{figdata/hardware/14-project-a-fast-attention-kernel/sweep.csv};
+\addplot[ocRed,dashed,thick,domain=0:131,samples=2] {1e-5};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the largest difference between \cref{lst:hw:project-a-fast-attention-kernel:causal}'s \omterm{def:hw:gpu-architecture:kernel}{kernel} and the float64 reference at every $T$ from 1 to 130, $d = 32$, two heads, with the acceptance tolerance $10^{-5}$ dashed; at $T = 1$ the difference is exactly 0 and is not drawn. Interpreted (\texttt{fig\_traffic.py}).}\label{fig:hw:project-a-fast-attention-kernel:sweep}
+\end{omfigure}
+
+\section{Testing it}\label{sec:hw:project-a-fast-attention-kernel:testing}
+
+A test that the \omterm{def:hw:gpu-architecture:kernel}{kernel} passes is half a result; the other half is whether the test would have failed a wrong \omterm{def:hw:gpu-architecture:kernel}{kernel}. Here are six wrong \omterm{def:hw:gpu-architecture:kernel}{kernels}.
+
+\begin{failure}{wrong}{One row too many}\label{brk:hw:project-a-fast-attention-kernel:offbyone}
+\omcodes{code/hardware/14-project-a-fast-attention-kernel/steps/s04_off_by_one.py}{1-3,19-19,51-57}{In the file of \cref{lst:hw:project-a-fast-attention-kernel:causal}, replace \texttt{<} by \texttt{<=} in the row mask, and run the test on multiples of the \omterm{def:hw:triton:tile}{tile}, then on every shape.}\label{lst:hw:project-a-fast-attention-kernel:offbyone}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s04_off_by_one.txt}{Interpreted: on lengths that are multiples of the \omterm{def:hw:triton:tile}{tile}, the \omterm{def:hw:gpu-architecture:kernel}{kernel} passes; on all shapes, its outputs are right and it writes past the end on 132 of 140.}
+
+The extra row exists only in a \omterm{def:hw:triton:tile}{tile} that has room for it: when $T$ is a multiple of 32, row $T$ belongs to a \omterm{def:hw:triton:tile}{tile} the \omterm{def:hw:gpu-architecture:grid}{grid} never launches, and the \omterm{def:hw:gpu-architecture:kernel}{kernel} is exactly right. Otherwise the last \omterm{def:hw:triton:tile}{tile} loads row $T$ of $Q$, computes an output for it, and stores it one row past the end of $O$. Every output that belongs to the result is right, so a test that compares outputs passes the \omterm{def:hw:gpu-architecture:kernel}{kernel} on every shape; only the padding shows the write. On a \omterm{def:hw:gpu-architecture:gpu}{GPU}, the row past the end of one tensor belongs to whatever the allocator put next: another tensor of the model, whose values change for no visible reason, far from this \omterm{def:hw:gpu-architecture:kernel}{kernel}. Benchmarks tend to use lengths like 512, 1,024 and 2,048; on those, the \omterm{def:hw:gpu-architecture:kernel}{kernel} is right.
+\end{failure}
+
+A test is itself code that can be wrong, and the way to test it is to plant bugs and see whether it fails. Mutation testing makes one plausible edit to the program at a time, runs the tests on each edited copy, a mutant, and counts the mutants that survive. \omterm{def:hw:triton:triton}{Triton} reads a \omterm{def:hw:gpu-architecture:kernel}{kernel}'s source from its file, so each mutant is written to a file of its own.
+
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/mutants.py}{1}{38}{A new file, mutants.py: five edits of \cref{lst:hw:project-a-fast-attention-kernel:causal}'s file, and a function that builds the \omterm{def:hw:gpu-architecture:kernel}{kernel} with one of them.}\label{lst:hw:project-a-fast-attention-kernel:mutants}
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s05_mutants.py}{1}{14}{A new file: every mutant through the acceptance test.}\label{lst:hw:project-a-fast-attention-kernel:mutate}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s05_mutants.txt}{Interpreted: every mutant fails the test on at least 99 of the 140 shapes.}
+
+All five are caught, and the table says how. Without the rescale, the \omterm{def:hw:gpu-architecture:kernel}{kernel} is right whenever a row's maximum never rises after its first key \omterm{def:hw:triton:tile}{tile}, which holds whenever the keys fit in one \omterm{def:hw:triton:tile}{tile} and on a few longer shapes by chance: 41 shapes pass it. The scale $1/d$ fails almost everywhere, by up to 2.2; it is the most dangerous of the five, because a model built on it runs, trains and gives plausible numbers, and the next sections measure what it costs. The missing mask on $V$ passes on the eight lengths that are multiples of the \omterm{def:hw:triton:tile}{tile} and gives NaN elsewhere, through the padding; a \omterm{def:hw:number-formats-and-mixed-precision:float16}{float16} \omterm{def:hw:quantised-and-sparse-operations:accumulator}{accumulator} is wrong everywhere, by up to $1.1 \times 10^{-3}$, a hundred times the tolerance; and the off-by-one row is caught only by the check of the padding. \Cref{exo:hw:project-a-fast-attention-kernel:3} shows which design choice of the test catches which mutant, and \cref{exo:hw:project-a-fast-attention-kernel:8} what a looser tolerance would let through.
+
+\section{Counting the traffic}\label{sec:hw:project-a-fast-attention-kernel:traffic}
+
+The \omterm{def:hw:gpu-architecture:kernel}{kernel} cannot be timed here, but what it asks of memory can be counted. Under the interpreter, every \texttt{tl.load} and \texttt{tl.store} goes through two methods of \omterm{def:hw:triton:triton}{Triton}'s \texttt{InterpreterBuilder}, with the pointers and the mask of the whole \omterm{def:hw:triton:tile}{tile}; wrapping them counts the bytes of the lanes the mask lets through, and the addresses.
+
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s06_count.py}{1}{35}{A new file: the interpreter's load and store wrapped to count bytes and addresses, and the model of the \omterm{def:hw:gpu-architecture:kernel}{kernel}'s traffic.}\label{lst:hw:project-a-fast-attention-kernel:count}
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s06_count.py}{38}{49}{The end of the file: counted against the model at six lengths.}\label{lst:hw:project-a-fast-attention-kernel:count2}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s06_count.txt}{Counted: the interpreter's bytes equal the model's at every length; each byte of the inputs is read from 1.00 to 3.33 times.}
+
+The model is a sentence: $Q$ is read and $O$ written once, and each \omterm{def:hw:triton:tile}{tile} of queries reads every key up to its last query, rounded up to whole key \omterm{def:hw:triton:tile}{tiles} but not past $T$, from both $K$ and $V$. It matches the interpreter's count to the byte at all six lengths, including 50 and 100, which end in partial \omterm{def:hw:triton:tile}{tiles}. The count of distinct addresses shows what the model's repetition means: at $T = 256$ the 98,304 bytes of $Q$, $K$ and $V$ are read 3.33 times each on average, because $K$ and $V$ are read once for every \omterm{def:hw:triton:tile}{tile} of queries that sees them. That repetition is the \omterm{def:hw:gpu-architecture:kernel}{kernel}'s price for never writing $S$; it grows with $T$ divided by the \omterm{def:hw:triton:tile}{tile} size, which is why large \omterm{def:hw:triton:tile}{tiles} matter.
+
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s07_default_traffic.py}{1}{34}{A new file: a dispatch mode that counts the bytes of every operation that writes new memory, and lab.gpt's three lines.}\label{lst:hw:project-a-fast-attention-kernel:default}
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s07_default_traffic.py}{37}{47}{The end of the file: both counts for BASE's four heads from $T = 128$ to 2,048.}\label{lst:hw:project-a-fast-attention-kernel:default2}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s07_default_traffic.txt}{Counted, never timed: lab.gpt's lines move 520.0~MiB at $T = 2{,}048$, the \omterm{def:hw:gpu-architecture:kernel}{kernel} 67.00; the ratio grows from 5.2 at $T = 128$ to 7.8.}
+
+Eager PyTorch runs lab.gpt's three lines as five operations, each a pass over memory: the product that writes $S$, the division by $\sqrt{d}$, the mask, the softmax and the product with $V$. All five read or write a $T \times T$ tensor a head, so their bytes grow with $T^2$, while the \omterm{def:hw:gpu-architecture:kernel}{kernel}'s grow with $T^2$ divided by the \omterm{def:hw:triton:tile}{tile}. The count charges every operation for all its inputs and outputs, as if nothing stayed in a cache between them, which is how chapter 11 counted standard attention; on a \omterm{def:hw:gpu-architecture:gpu}{GPU} with a large L2 cache, small $T$ would cost less. With \omterm{def:hw:triton:tile}{tiles} of 32, the ratio tends to $32b/4d = 8$ (\cref{exo:hw:project-a-fast-attention-kernel:4}); \cref{fig:hw:project-a-fast-attention-kernel:traffic} draws both counts, and larger \omterm{def:hw:triton:tile}{tiles}.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.9\textwidth,height=5.8cm,xmode=log,log basis x=2,ymode=log,
+  xtick={64,128,256,512,1024,2048},xticklabels={64,128,256,512,1024,2048},
+  xlabel={sequence length $T$},ylabel={MiB a forward pass},
+  tick label style={font=\small},label style={font=\small},grid=major,grid style={gray!25},
+  table/col sep=comma,legend style={font=\small,at={(0.03,0.97)},anchor=north west,fill=white},
+  legend cell align=left]
+\addplot[ocRed,thick,mark=*,mark size=1.3pt] table[x=T,y=default]{figdata/hardware/14-project-a-fast-attention-kernel/traffic.csv};
+\addlegendentry{lab.gpt's lines (dispatch count)}
+\addplot[ocBlue,thick,mark=square*,mark size=1.3pt] table[x=T,y=kernel32]{figdata/hardware/14-project-a-fast-attention-kernel/traffic.csv};
+\addlegendentry{kernel, tiles $32 \times 32$}
+\addplot[ocMint!70!black,thick,mark=triangle*,mark size=1.6pt] table[x=T,y=kernel64]{figdata/hardware/14-project-a-fast-attention-kernel/traffic.csv};
+\addlegendentry{kernel, tiles $64 \times 64$}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the bytes of one forward pass of BASE's attention core, 4 heads of 32, in float32, against $T$, on log scales: lab.gpt's lines as \cref{lst:hw:project-a-fast-attention-kernel:default} counts them, and the \omterm{def:hw:gpu-architecture:kernel}{kernel} by \cref{lst:hw:project-a-fast-attention-kernel:count}'s model at two \omterm{def:hw:triton:tile}{tile} sizes. Counted, never timed (\texttt{fig\_traffic.py}).}\label{fig:hw:project-a-fast-attention-kernel:traffic}
+\end{omfigure}
+
+\section{Compiling for a GPU we do not have}\label{sec:hw:project-a-fast-attention-kernel:compile}
+
+The \omterm{def:hw:triton:tile}{tile} sizes that the traffic model rewards are limited by what one program can hold. Chapter 10's helper compiles a \omterm{def:hw:triton:triton}{Triton} \omterm{def:hw:gpu-architecture:kernel}{kernel} for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 without a \omterm{def:hw:gpu-architecture:gpu}{GPU} and reads the registers, the stack and the shared memory from the binary.
+
+\begin{failure}{crashes}{A \omterm{def:hw:triton:tile}{tile} too big for the chip}\label{brk:hw:project-a-fast-attention-kernel:tile}
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s08_compile.py}{1}{29}{A new file: \cref{lst:hw:project-a-fast-attention-kernel:causal}'s \omterm{def:hw:gpu-architecture:kernel}{kernel} compiled for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 at six sizes, with chapter 10's helper.}\label{lst:hw:project-a-fast-attention-kernel:compile}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s08_compile.txt}{Compiled by \omterm{def:hw:triton:triton}{Triton} 3.8.0 for sm\_80, not run: up to $128 \times 64$ at $d = 32$, no spill; larger \omterm{def:hw:triton:tile}{tiles} spill, and at $d = 128$ the shared memory exceeds the limit.}
+
+At $d = 32$ the register count climbs with the \omterm{def:hw:triton:tile}{tile}, from 156 a thread at $32 \times 32$ to the limit of 255 at $128 \times 64$. One step further, $128 \times 128$, and 744 bytes a thread spill to the stack; at $256 \times 128$ the compiled \omterm{def:hw:gpu-architecture:kernel}{kernel} uses only 32 registers and puts 7,672 bytes a thread on the stack. A spill costs time, not correctness: the \omterm{def:hw:gpu-architecture:kernel}{kernel} would run and be right, slowly, and a test on the interpreter cannot see it. At $d = 128$ with three stages, the compiled \omterm{def:hw:gpu-architecture:kernel}{kernel} asks for 320~KiB of shared memory, almost twice the 163~KiB a block may have on this target: the launch would be refused. Neither failure appears under the interpreter, which has no registers and no shared memory, so the compiled resources are a separate rule of the acceptance test. The \omterm{def:hw:triton:tile}{tiles} that pass it at BASE's size are $32 \times 32$, $64 \times 64$ and $128 \times 64$.
+\end{failure}
+
+\section{In the running model}\label{sec:hw:project-a-fast-attention-kernel:model}
+
+BASE trains, so the \omterm{def:hw:gpu-architecture:kernel}{kernel} needs a backward pass. This chapter keeps the backward in PyTorch: the forward \omterm{def:hw:gpu-architecture:kernel}{kernel} stores, besides $O$, each row's logsumexp $L = m + \log \ell$, and the backward recomputes $P = e^{S - L}$ from $Q$, $K$ and $L$ instead of keeping $P$ from the forward, as chapter 11 did in numpy.
+
+\omcodes{code/hardware/14-project-a-fast-attention-kernel/steps/s09_backward.py}{1-3,13-13,40-40,43-43,47-48}{In the file of \cref{lst:hw:project-a-fast-attention-kernel:causal}, add an argument for $L$ and its store, and pass $L$ from the launch.}\label{lst:hw:project-a-fast-attention-kernel:backward}
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s09_backward.py}{53}{88}{Add the autograd function, whose backward recomputes $P$ from $L$, and replace the test by a check of its gradients against autograd's.}\label{lst:hw:project-a-fast-attention-kernel:autograd}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s09_backward.txt}{Interpreted: the forward still passes all 140 shapes; the gradients differ from autograd's by at most $2.4 \times 10^{-6}$.}
+
+The gradients agree with autograd through lab.gpt's lines to float32 rounding at all four lengths, including 1 and 130. What the forward keeps for the backward is $O$ and $L$, which grow with $T$; lab.gpt's lines keep $P$, which grows with $T^2$ (\cref{exo:hw:project-a-fast-attention-kernel:5}). The backward itself still builds $S$ and $P$ for every head at once, in memory: it saves nothing at run time and would not be accepted on a \omterm{def:hw:gpu-architecture:gpu}{GPU}, where \omterm{def:hw:flashattention:flash}{FlashAttention}'s backward is a \omterm{def:hw:gpu-architecture:kernel}{kernel} of its own that recomputes $P$ \omterm{def:hw:triton:tile}{tile} by \omterm{def:hw:triton:tile}{tile}.
+
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s10_in_model.py}{1}{28}{A new file: BASE with its attention's three lines replaced by the \omterm{def:hw:gpu-architecture:kernel}{kernel}.}\label{lst:hw:project-a-fast-attention-kernel:model}
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s10_in_model.py}{31}{47}{The end of the file: loss and gradients against lab.gpt's, and the loss of the 1/d mutant.}\label{lst:hw:project-a-fast-attention-kernel:model2}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s10_in_model.txt}{Interpreted: BASE's loss with the \omterm{def:hw:gpu-architecture:kernel}{kernel} equals lab.gpt's to $2.4 \times 10^{-7}$; with the $1/d$ mutant, it is 1.383 nats a token higher.}
+
+With the \omterm{def:hw:gpu-architecture:kernel}{kernel} in all four layers, BASE's loss on 8 validation windows is 2.436545, as with lab.gpt's lines, and the gradients of every parameter agree to $1.5 \times 10^{-7}$. It is a check of correctness, never a timing. The mutant with the scale $1/d$, which the acceptance test failed by up to 2.2 on random inputs, gives a loss of 3.82: on a model trained with $1/\sqrt{d}$, it flattens every attention row and costs 1.383 nats a token, more than half the loss again.
+
+\section{The report}\label{sec:hw:project-a-fast-attention-kernel:report}
+
+\omcode{code/hardware/14-project-a-fast-attention-kernel/steps/s11_report.py}{1}{34}{A new file: the acceptance report, read from the captured outputs of this chapter's steps.}\label{lst:hw:project-a-fast-attention-kernel:report}
+\omoutput{code/hardware/14-project-a-fast-attention-kernel/outputs/s11_report.txt}{Exact, from the captured outputs: all six rules hold, and the \omterm{def:hw:gpu-architecture:kernel}{kernel} is accepted.}
+
+The report reads the captured outputs rather than rerunning the steps, so it cannot disagree with them, and a rule that fails names its evidence.
+
+\section{What this does not prove}\label{sec:hw:project-a-fast-attention-kernel:proves}
+
+\textbf{Interpreted, exact to rounding.} That the \omterm{def:hw:gpu-architecture:kernel}{kernel} computes causal attention within $10^{-6}$ on 140 shapes and five \omterm{def:hw:triton:tile}{tile} sizes, writes nothing outside its output, and leaves BASE's loss and gradients unchanged; that every one of five planted bugs fails the test.
+
+\textbf{Counted.} That the forward pass moves 7.8 times fewer bytes than lab.gpt's lines at $T = 2{,}048$ with \omterm{def:hw:triton:tile}{tiles} of 32, by a model that matches the interpreter's count to the byte where it was checked, and up to 27.4 times fewer at the \omterm{def:hw:triton:tile}{tile} a model would choose (\cref{pb:hw:project-a-fast-attention-kernel:1}).
+
+\textbf{Compiled, not run.} That the \omterm{def:hw:gpu-architecture:kernel}{kernel} compiles for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 at $d = 32$ up to $128 \times 64$ without spilling, and which larger \omterm{def:hw:triton:tile}{tiles} would spill or not launch.
+
+\textbf{Not shown here.} Any time. Fewer bytes make a \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:memory-bound}{memory-bound} \omterm{def:hw:gpu-architecture:kernel}{kernel} faster only if it reaches the memory's bandwidth, and nothing here shows that this one would: a \omterm{def:hw:gpu-architecture:kernel}{kernel} at 255 registers runs few programs at once on each multiprocessor, and its float32 \texttt{tl.dot} would run as TF32 on the device, as chapter 10 warned, so its tolerance would have to be renegotiated before it could be accepted there. Nor is the backward a \omterm{def:hw:gpu-architecture:kernel}{kernel}. The published comparison in \cref{dat:hw:project-a-fast-attention-kernel:published} says what a mature \omterm{def:hw:triton:triton}{Triton} attention reaches; this one has not been measured against anything.
+
+\begin{dated}{2026-11}{A \omterm{def:hw:triton:triton}{Triton} attention \omterm{def:hw:gpu-architecture:kernel}{kernel} against a hand-written one (as published, not reproduced here)}\label{dat:hw:project-a-fast-attention-kernel:published}
+PyTorch's FlexAttention, which lowers attention variants written in a few lines of PyTorch into one fused \omterm{def:hw:gpu-architecture:kernel}{kernel} generated from \omterm{def:hw:triton:triton}{Triton} templates, was published in 2024 with these numbers for causal attention on an A100: ``FlexAttention achieves 90\% of FlashAttention2's performance in the forward pass and 85\% in the backward pass.'' The same post reports that applying a mask to every element costs ``about a 15-20\% degradation in performance'', that a causal mask ``has about 50\% sparsity, so not taking advantage of the sparsity would result in a 2x slowdown'', and that at the time ``FlexAttention requires that all sequence lengths be a multiple of 128''. \omterm{def:hw:triton:triton}{Triton}'s own fused-attention tutorial implements FlashAttention-2 and searches \omterm{def:hw:triton:tile}{tiles} of 64 or 128 queries by 32 to 128 keys; it does not name the \omterm{def:hw:gpu-architecture:gpu}{GPU} of its benchmark plots.
+\end{dated}
+
+\begin{omsources}
+\item Triton documentation, Fused Attention tutorial (06-fused-attention), read as a reference design, accessed 2026-11-27.
+\item PyTorch blog, FlexAttention: The Flexibility of PyTorch with the Performance of FlashAttention, 2024, read, accessed 2026-11-27.
+\item NVIDIA, Ampere GPU Architecture Tuning Guide, section on shared memory, read.
+\item PyTorch 2.15 documentation, torch.nn.functional.scaled\_dot\_product\_attention, read.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-a-fast-attention-kernel:1}
+\texttt{exercises/ex1\_tiles\_visited.py} counts, from the bounds of \cref{lst:hw:project-a-fast-attention-kernel:causal}'s loop, the pairs of \omterm{def:hw:triton:tile}{tiles} a causal attention visits and the ones that need the mask, for square \omterm{def:hw:triton:tile}{tiles} of 32 and 64 and $T$ from 128 to 4,096. Run it. What share of the work does \omterm{def:hw:flashattention:skip}{block skipping} save as $T$ grows, and what share of the visited \omterm{def:hw:triton:tile}{tiles} still pays for the mask?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-a-fast-attention-kernel:2}
+\texttt{exercises/ex2\_scale.py} measures the entropy and the largest weight of each row of attention with the scales $1/\sqrt{d}$ and $1/d$, on random queries and keys and on those of BASE's first layer. Run it. Why does the $1/d$ \omterm{def:hw:gpu-architecture:kernel}{kernel}'s output look plausible, and what would it do to a model trained with $1/\sqrt{d}$?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:project-a-fast-attention-kernel:3}
+\texttt{exercises/ex3\_padding.py} runs two mutants through three versions of the acceptance test: outputs compared only, inputs padded with zeros instead of NaN, and the test as written. Run it. Which design choice of \cref{lst:hw:project-a-fast-attention-kernel:acceptance} catches each mutant?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-a-fast-attention-kernel:4}
+\texttt{exercises/ex4\_closed\_form.py} checks closed forms of both counts, for $T$ a multiple of square \omterm{def:hw:triton:tile}{tiles} of side $b$, against \cref{lst:hw:project-a-fast-attention-kernel:count}'s model and \cref{lst:hw:project-a-fast-attention-kernel:default}'s count. Run it. Derive both forms and the limit of their ratio as $T$ grows. Why does the ratio's limit depend on $b$ and $d$ but not on $T$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-a-fast-attention-kernel:5}
+\texttt{exercises/ex5\_saved.py} counts the bytes each attention keeps for its backward pass, besides $Q$, $K$ and $V$, through PyTorch's saved-tensor hooks. Run it. Where do the bytes of lab.gpt's lines come from, and why does the \omterm{def:hw:gpu-architecture:kernel}{kernel}'s count grow only in proportion to $T$?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:project-a-fast-attention-kernel:6}
+\texttt{exercises/ex6\_tile\_sweep.py} compiles \cref{lst:hw:project-a-fast-attention-kernel:causal}'s \omterm{def:hw:gpu-architecture:kernel}{kernel} for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0 at every pair of \omterm{def:hw:triton:tile}{tile} sizes from 32 to 256, $d = 32$, 4 \omterm{def:hw:gpu-architecture:warp}{warps}. Run it. Which \omterm{def:hw:triton:tile}{tiles} spill, which exceed the shared memory, and what in the \omterm{def:hw:gpu-architecture:kernel}{kernel} sets each limit?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:project-a-fast-attention-kernel:7}
+\texttt{exercises/ex7\_decode.py} counts what \cref{lst:hw:project-a-fast-attention-kernel:causal}'s \omterm{def:hw:gpu-architecture:grid}{grid} does when decoding: one new query against a cache of $T$ keys, and the same work split along the keys into $S$ chunks. Run it. Why is the \omterm{def:hw:gpu-architecture:grid}{grid} wrong for decoding even though the \omterm{def:hw:gpu-architecture:kernel}{kernel} would compute the right answer, and what does splitting the keys cost in bytes?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:project-a-fast-attention-kernel:8}
+\texttt{exercises/ex8\_tolerance.py} counts, for the correct \omterm{def:hw:gpu-architecture:kernel}{kernel} and each mutant, the shapes whose largest difference exceeds tolerances from $10^{-5}$ to $10^{-1}$. Run it. Which mutant would survive the tolerance a \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} \omterm{def:hw:gpu-architecture:kernel}{kernel} needs, and how would you test a low-precision \omterm{def:hw:gpu-architecture:kernel}{kernel} without letting it through?
+\end{exercise}
+
+\section{Problem: The kernel's report}
+
+\begin{problem}[{Weekend problem --- The kernel's report}]\label{pb:hw:project-a-fast-attention-kernel:1}
+How many times fewer bytes does the \omterm{def:hw:gpu-architecture:kernel}{kernel} move than lab.gpt's lines for BASE's attention at $T = 128$ to 2,048, at the \omterm{def:hw:triton:tile}{tile} size a traffic model would choose among those that compile for an A100-class \omterm{def:hw:gpu-architecture:gpu}{GPU} without spilling? \texttt{exercises/pb\_report.py} compiles \cref{lst:hw:project-a-fast-attention-kernel:causal}'s \omterm{def:hw:gpu-architecture:kernel}{kernel} at seven \omterm{def:hw:triton:tile}{tile} sizes for \omterm{def:hw:cuda-basics:cc}{compute capability} 8.0, keeps those with no spill stack and at most 163~KiB of shared memory, chooses the one with the fewest bytes at $T = 2{,}048$ by \cref{lst:hw:project-a-fast-attention-kernel:count}'s model, and prints the counted ratios at that \omterm{def:hw:triton:tile}{tile} and at $32 \times 32$.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item From \cref{exo:hw:project-a-fast-attention-kernel:4}'s closed forms, what ratio do you expect at $T = 2{,}048$ for \omterm{def:hw:triton:tile}{tiles} of 32, and for \omterm{def:hw:triton:tile}{tiles} of 64?
+\item Which dimension of the \omterm{def:hw:triton:tile}{tile} does the model reward, \texttt{BLOCK\_M} or \texttt{BLOCK\_N}, and why?
+\item Which resource will rule out the largest \omterm{def:hw:triton:tile}{tiles} first, registers or shared memory, at $d = 32$?
+\item At $T = 128$, how many \omterm{def:hw:triton:tile}{tiles} of 64 queries does a head have, and what does that leave of \omterm{def:hw:flashattention:skip}{block skipping}?
+\item Does the ratio grow without bound as $T$ grows?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run the script. Which \omterm{def:hw:triton:tile}{tiles} are usable, and which is chosen?
+\item Record the ratio at each $T$ for both \omterm{def:hw:triton:tile}{tiles}.
+\item How close is the ratio at $T = 2{,}048$ to the limit of \cref{exo:hw:project-a-fast-attention-kernel:4}?
+\item How many registers does the chosen \omterm{def:hw:triton:tile}{tile} use, and how many would a 4-warp program have on an A100 at most?
+\item Is the chosen \omterm{def:hw:triton:tile}{tile} one that \cref{lst:hw:project-a-fast-attention-kernel:causal}'s acceptance run tested?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The dispatch count charges every operation for reading all its inputs from memory. On a \omterm{def:hw:gpu-architecture:gpu}{GPU}, which of lab.gpt's operations might find their inputs in the \omterm{def:hw:gpu-architecture:gpu}{GPU}'s L2 cache at $T = 128$, and what would that do to the ratio?
+\item The \omterm{def:hw:gpu-architecture:kernel}{kernel}'s model charges every \omterm{def:hw:triton:tile}{tile} of $K$ and $V$ to memory each time it is loaded. Is that an upper or a lower bound on what the \omterm{def:hw:gpu-architecture:gpu}{GPU}'s memory serves, and why?
+\item A spill is only a cost; a \omterm{def:hw:triton:tile}{tile} that exceeds the shared memory does not launch at all. Which failure would a test on the interpreter catch?
+\item In \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, both counts halve. Does the ratio change?
+\item The chosen \omterm{def:hw:triton:tile}{tile} was compiled with 2 stages. What would more stages cost, and what do they buy on a real \omterm{def:hw:gpu-architecture:gpu}{GPU}?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the ratio at $T = 2{,}048$, with its \omterm{def:hw:triton:tile}{tile} and the \omterm{def:hw:triton:tile}{tile}'s compile resources.
+\item State what the ratio rests on: which counts were checked against the interpreter, and which were modelled.
+\item What would you need to turn the ratio into a speedup?
+\item Which of the acceptance rules would you keep for a \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16} version, and with what tolerance?
+\item Write the report's one sentence.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:project-a-fast-attention-kernel:1}
+You have written an attention \omterm{def:hw:gpu-architecture:kernel}{kernel} and no \omterm{def:hw:gpu-architecture:gpu}{GPU} is free for a week. What can you establish about it before then, and how?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra, inference}]\label{iq:hw:project-a-fast-attention-kernel:2}
+Your \omterm{def:hw:gpu-architecture:kernel}{kernel} passes its tests at sequence lengths 512, 1,024 and 2,048 and corrupts memory in production. What would you suspect first, and how would you change the tests?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:project-a-fast-attention-kernel:3}
+What is mutation testing, and why is it worth doing for a numerical \omterm{def:hw:gpu-architecture:kernel}{kernel}'s test suite in particular?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:project-a-fast-attention-kernel:4}
+A traffic count says your \omterm{def:hw:gpu-architecture:kernel}{kernel} moves 8 times fewer bytes than the default attention. What does that prove about its speed, and what does it not?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{research, infra}]\label{iq:hw:project-a-fast-attention-kernel:5}
+Someone scales attention scores by $1/d$ instead of $1/\sqrt{d}$. The model still trains. Should you care, and how would a test catch it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:hw:project-a-fast-attention-kernel:6}
+How would you choose the \omterm{def:hw:triton:tile}{tile} sizes of a \omterm{def:hw:flashattention:flash}{FlashAttention} \omterm{def:hw:gpu-architecture:kernel}{kernel} for a \omterm{def:hw:gpu-architecture:gpu}{GPU} you can compile for but not run on?
+\end{interviewq}

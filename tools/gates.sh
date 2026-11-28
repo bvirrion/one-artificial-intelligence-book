@@ -8,7 +8,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 # slug -> book number; the entry file is found from the number.
-declare -A BOOKNO=([mathematics]=1 [classical-ml]=2 [deep-learning]=3 [reinforcement-learning]=4 [language-models]=5 [pretraining]=6 [distributed]=8 [post-training]=9 [inference]=10 [evaluation]=11 [agents]=16 [alignment]=17 [safeguards]=18 [industry]=19 [generative-images]=12 [generative-media]=13 [vision-robotics-science]=14 [production-ml]=15 [interviews-1]=20)
+declare -A BOOKNO=([mathematics]=1 [classical-ml]=2 [deep-learning]=3 [reinforcement-learning]=4 [language-models]=5 [pretraining]=6 [distributed]=8 [post-training]=9 [inference]=10 [evaluation]=11 [agents]=16 [alignment]=17 [safeguards]=18 [industry]=19 [generative-images]=12 [generative-media]=13 [vision-robotics-science]=14 [production-ml]=15 [interviews-1]=20 [hardware]=7 [interviews-2]=21 [interviews-3]=22)
 entry(){ local f; for f in one_ai_book_"$(printf %02d "${BOOKNO[$1]}")"_*.tex; do echo "${f%.tex}"; return; done; }
 fail=0
 bad(){ echo "  FAIL: $*"; fail=1; }

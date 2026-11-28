@@ -1,0 +1,292 @@
+\section*{Chapter \ref{ch:iv2:inference} --- Inference}
+\markboth{\protect\omTocMark{}{Answers: Inference}}{\protect\omTocMark{}{Answers: Inference}}
+
+\begin{solution}{iq:iv2:inference:1}
+Each step must read the 16\,GB of weights, which takes at least 8\,ms at 2\,TB/s: at most 125 tokens per second for one sequence. Sixty-four sequences share the same read, so the accelerator produces up to 8\,000 tokens per second, still at 8\,ms a step.
+
+A decode step multiplies every weight by one vector per sequence\index{decoding: memory bound}, so its time is the weight read as long as compute keeps up.
+
+The single sequence wastes almost all of the compute: 125 tokens per second use $2 \times 8 \times 10^9 \times 125 = 2 \times 10^{12}$ FLOP/s of 800 trillion. Batching is what makes decoding economical, and its limit is the KV cache, whose size is the batch times the context (question \ref{iq:iv2:inference:18}). Measure it: a profile whose achieved memory bandwidth is near 2\,TB/s confirms the bound, and one far below it points at kernel launch gaps or small reads instead.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:2}
+The accelerator with more bandwidth is cheaper for chat, by about 14\,\%: 0.071 accelerator-seconds per request against 0.083. The one with more compute is cheaper for summaries, at about half the cost: 0.43 against 0.81 accelerator-seconds.
+
+Prefill at half of peak runs 25\,000 tokens per second on the first and 50\,000 on the second\index{roofline: choosing hardware}. A decode step at batch 64 reads the 16\,GB of weights, 4\,ms on the first and 8\,ms on the second, shared by 64 sequences. Chat costs $0.04 + 500 \times 0.004/64 = 0.071$\,s against $0.02 + 0.0625$; summaries $0.8 + 0.0125$ against $0.4 + 0.025$.
+
+Decoding is limited by memory and prefill by compute, so the right hardware follows the ratio of input to output tokens. The cache read, ignored here, adds to decoding and favours bandwidth further for long contexts. A fleet serving both can split them: prefill on compute-rich accelerators, decode on bandwidth-rich ones.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:3}
+The prefill takes $2 \times 8 \times 10^9 \times 4\,000 / (400 \times 10^{12}) = 0.16$\,s. Generating 4\,000 tokens at 8\,ms each takes 32\,s, 200 times as long for the same number of tokens. Prompt tokens are cheap because they are processed in parallel; output tokens are expensive because each one waits for the last.
+
+Prefill does $2N$ FLOPs per token, all tokens at once, at half of peak here\index{prefill: time}.
+
+That ratio is why input tokens are usually priced below output tokens, and why the time to the first token grows with the prompt while the gaps between tokens do not. Attention over long prompts adds a term that grows with the square of the length (question \ref{iq:iv2:inference:31}). In a server, the first-token time also includes the wait before the prefill starts, which under load is often longer than the prefill itself.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:4}
+That leaves $80 - 16 - 4 = 60$\,GB, which holds $60 \times 10^9 / 131\,072 = 457\,764$ tokens, enough for 152 conversations of 3\,000 tokens.
+
+Each token's cache is $2 \times 32 \times 8 \times 128 \times 2$ bytes\index{KV cache: capacity}: one key and one value vector per layer and key-value head, in bf16.
+
+The batch that memory allows is far below the 400 at which decoding would stop being limited by memory ($2 \times 8 \times 10^9 \times B / (800 \times 10^{12}) = 8$\,ms gives $B = 400$; question \ref{iq:iv2:inference:26}), so the cache, not compute, sets throughput for this model at these lengths. Grouped-query attention is what keeps the per-token size this small; with 32 key-value heads it would be four times larger and the server would hold 38 conversations. Paging, prefix sharing and an 8-bit cache each raise this number, and each is worth more the longer the conversations run.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:5}
+Reserving 8\,192 tokens each, the server holds $60 \times 10^9 / (8\,192 \times 131\,072) = 55$ conversations. Paging holds 152, with an average waste of half a block, 8 tokens, per conversation: 0.27\,\% of the memory instead of 63\,\%.
+
+The reservation wastes the difference between the maximum and the actual length\index{KV cache: paging}; paging wastes only the unfilled part of each sequence's last block.
+
+Paging nearly triples the batch, and since decoding is memory-bound below a batch of 400, nearly triples throughput. It costs an indirection in the attention kernel, which must gather blocks through a table, and it introduces a new failure: the pool can run out while sequences grow, so the server needs a policy for preemption (question \ref{iq:iv2:inference:12}). Reservation also hurts the users it turns away: requests wait in the queue while reserved memory sits empty.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:6}
+Without sharing, the 150 copies take 300\,000 tokens, 39\,GB of the 60. Shared, the prompt takes 2\,000 tokens once. Each request also skips $2\,000 \times 2 \times 8 \times 10^9 / (400 \times 10^{12}) = 0.08$\,s of prefill.
+
+Sharing works because the prompt's keys and values are the same for every request\index{prefix caching: shared system prompt}, as long as the prompt is a prefix: same tokens, same positions.
+
+The saving in memory raises the batch the cache allows, and the saving in prefill cuts the time to the first token. Both depend on the prefix being identical: a timestamp or a user name placed before the shared part breaks it for every request. Put variable content after the shared part. Sharing also needs a key that includes the model version and any adapter, since the same tokens give different keys and values under different weights.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:7}
+At batch 1 the step is the weight read: 8\,ms in bf16, 4\,ms in int8, and about 2.25\,ms in 4 bits with a 16-bit scale per group of 32 weights, which adds half a bit per weight. Weight-only quantisation helps when the step is limited by memory, which it is at small batches.
+
+The floor is bytes over bandwidth\index{quantisation: weight-only}: 16, 8 and 4.5\,GB at 2\,TB/s.
+
+At large batches the step becomes limited by compute, and weights stored in fewer bits must still be expanded to bf16 for the products, so the gain shrinks and can turn into a loss (question \ref{iq:iv2:inference:14}). The quality cost must be checked on tasks, not only on perplexity (question \ref{iq:iv2:inference:15}). Group scales matter at 4 bits because one scale per row would be set by the largest weight and would round many small ones to zero.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:8}
+The expected number is $(1 - 0.8^5)/(1 - 0.8) = 3.36$ tokens per target call.
+
+The call yields $1 + j$ tokens when the first $j$ drafted tokens are accepted\index{speculative decoding: expected tokens}, so the expectation is $1 + 0.8 + 0.8^2 + 0.8^3 + 0.8^4$.
+
+That is the speed-up only if the draft were free and verifying five tokens cost the same as decoding one. The draft's cost and the verification's cost at larger batches both cut it (questions \ref{iq:iv2:inference:16} and \ref{iq:iv2:inference:26}). Acceptance is rarely independent across positions: easy stretches accept long runs, hard ones reject early, which changes the expectation. Measure acceptance on the service's own traffic: it falls on creative text and rises on code, extraction and repetitive formats, where a draft guesses well.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:9}
+The prompts finish at 0.16, 0.32, \ldots, 1.6\,s, so the mean time to the first token is 0.88\,s and the worst 1.6\,s. Every sequence already decoding waits 1.6\,s for its next token.
+
+A queue served one prompt at a time adds the earlier prompts' prefills to each later one\index{scheduling: prefill bursts}.
+
+Users who are already reading see their text freeze for more than a second, which is usually worse than a slower first token. Interleaving prefill pieces with decode steps spreads the cost (question \ref{iq:iv2:inference:10}). Limiting how much prefill runs at once, and serving short prompts first when lengths differ, lowers the mean. The worst case grows with the size of the burst, so a cap on prefill tokens per step bounds both the stall and the first-token tail.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:10}
+Whole, the prompt's first token comes after 0.16\,s, and the 64 running sequences see one gap of about 0.18\,s. In pieces, it takes 8 steps of 40\,ms, 0.32\,s to the first token, and the running sequences see eight gaps of 40\,ms instead of 20\,ms.
+
+The prompt needs $\lceil 4\,000/512 \rceil = 8$ pieces\index{chunked prefill: trade-off}, each adding 20\,ms to a step.
+
+Chunking doubles the new request's first-token time and keeps every running sequence's gap bounded. Which is better depends on the targets: if the gap target is 50\,ms, only chunking meets it. The chunk size trades the two: smaller chunks keep gaps short but stretch the first token and add per-step overhead (question \ref{iq:iv2:inference:25}). Servers usually give prefill pieces a token budget per step, so that a burst of new prompts cannot take whole steps for itself.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:11}
+The gaps are 8.1, 14.4 and 33.6\,ms, and throughputs 123, 4\,444 and 7\,619 tokens per second at batches 1, 64 and 256. A 25\,ms gap allows a batch of 170, for 6\,800 tokens per second.
+
+Throughput is $B$ over the step time\index{batching: latency and throughput}; the gap is the step time.
+
+The fixed 8\,ms is the weight read, shared by the batch; the 0.1\,ms per sequence is the part that grows. Throughput rises steeply at first, then approaches $1/0.1\,\text{ms} = 10\,000$ tokens per second, while the gap keeps growing. The gap target, not the hardware, sets the batch, and so the cost per token (question \ref{iq:iv2:inference:19}). Fit the two coefficients on the real server, since attention over the cache adds a term per token of context that this model leaves out.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:12}
+Recomputing costs $3\,000 \times 2 \times 8 \times 10^9 / (400 \times 10^{12}) = 0.12$\,s of compute. Copying moves $3\,000 \times 131\,072 = 393$\,MB, about 16\,ms each way. Under heavy decode load, copying is usually better: decoding leaves the host link idle, while a recomputation occupies the accelerator and stalls the batch unless it is chunked.
+
+The two costs scale the same way with the context\index{preemption: recompute or swap}, so the ratio holds for any length: here 0.12\,s against 32\,ms.
+
+Copying needs host memory and a link that is not shared with other transfers, and it must be timed so that the sequence's blocks are back before it resumes. Recomputing needs nothing stored, is simple, and is the better choice for short contexts or when host memory is scarce. A sampled sequence must keep its random state, whichever is chosen.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:13}
+Without the cache, the first token takes $6\,000 \times 40\,\mu\text{s} = 0.24$\,s; with it, the 1\,800 uncached tokens take 0.072\,s. The cache saves 70\,\% of prefill compute.
+
+Only the uncached tokens are computed\index{prefix caching: agents}; the cached ones are read from memory.
+
+For agents, whose prompts grow by a tool result at each turn and repeat everything before it, the hit rate can be high. It depends on routing requests of one session to the server that holds its prefix, and on the prefix being kept long enough between turns. A tool that runs for minutes may outlast the cache, which then misses exactly the long prompts. Count the hit rate in tokens, not requests: a request that hits on a short prefix and misses on a long document saves little.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:14}
+At batch 512, bf16 takes 10.24\,ms, limited by compute; 4-bit weights also take 10.24\,ms, since only the memory term shrinks; int8 weights and activations take 5.12\,ms, half. At batch 1, 4-bit weights are best: 2\,ms (about 2.25\,ms counting the group scales, as in question \ref{iq:iv2:inference:7}) against 4\,ms for int8 and 8\,ms for bf16.
+
+The roofline step is the larger of bytes over bandwidth and FLOPs over compute\index{quantisation: weights and activations}: $2 \times 8 \times 10^9 \times 512 = 8.2 \times 10^{12}$ FLOPs.
+
+Weight-only quantisation is a cure for memory-bound decoding; quantising activations too is a cure for compute-bound batches and prefill. Activation quantisation is harder for quality, because activations have outlier channels, and needs calibration. Choose by the batch the service actually runs at. Check the int8 kernel's real speed as well: hardware that can run int8 twice as fast reaches that rate only on large matrices with good kernels.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:15}
+Paired, about 3\,140 items: the drop is $0.01$ against a standard error of $\sqrt{0.04/N}$, so $N = (2.8 \times 0.2/0.01)^2 = 3\,136$. Separate sets need $2 \times 0.7 \times 0.3 \times (2.8/0.01)^2 = 32\,928$ items each, 65\,856 in all, 21 times more.
+
+With 80\,\% power at a two-sided 5\,\% level, the effect must be 2.8 standard errors\index{quantisation: accuracy checks}. Pairing removes the variance of items both models get right or wrong, leaving only the 4\,\% where they disagree.
+
+Always compare the quantised model with the original on the same items, and look at the disagreements themselves: a drop concentrated in one task, language or long inputs matters more than the average. Agreement of greedy outputs is a sensitive complement (question \ref{iq:iv2:inference:27}). Report the number of items with the result, so that a reader can tell a real absence of a drop from a test too small to see one.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:16}
+The speed-ups for 1 to 8 drafted tokens are 1.64, 2.03, 2.27, 2.40, 2.46, 2.47, 2.45 and 2.40. Six is best, at 2.47, with four already at 2.40. Past six, each extra drafted token is accepted too rarely to pay for its draft cost.
+
+The speed-up is the expected tokens per call over the cost of a call, $(1 - 0.8^{k+1})/0.2$ over $1 + 0.1k$\index{speculative decoding: draft length}.
+
+The curve is flat near its top, so a shorter draft loses little and wastes less when acceptance falls. Acceptance varies by request and by stretch of text, which is why adaptive lengths, chosen from recent acceptance, beat a fixed one. At larger batches, verification is no longer free, and the best length shrinks (question \ref{iq:iv2:inference:26}). Measure the draft's cost on the same hardware: a small model is not proportionally cheaper when it, too, is limited by reading its weights.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:17}
+The drafted token is kept with probability $\sum_x \min(p_x, q_x) = 0.4 + 0.3 + 0.1 + 0.05 = 0.85$, which is one minus the total variation distance between the two distributions. A draft should be trained to match the target's distribution, not only its top token.
+
+A drafted token $x$ is kept with probability $\min(1, p_x/q_x)$\index{speculative decoding: acceptance}; summing over $q$ gives $\sum_x \min(p_x, q_x)$.
+
+Distillation from the target's full probabilities, rather than from text, minimises a divergence and raises acceptance. At temperature 0 both distributions are one-hot and acceptance is the rate at which the top tokens agree, so the right training target depends on how the service samples. Acceptance also falls when the two sample at different temperatures, so the draft must be run with the request's own sampling settings.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:18}
+The step reads $12 \times 32\,768 \times 131\,072 = 51.5$\,GB of cache plus 16\,GB of weights, 33.8\,ms. That is 355 tokens per second, against 1\,500 for twelve short sequences at 8\,ms a step.
+
+The cache read is per sequence and is not shared across the batch\index{long context: decoding}, so at long contexts it dominates the step.
+
+At 32k tokens the cache is three times the weights, and adding sequences adds cache read in proportion: the batch no longer amortises anything. Grouped-query attention, a cache in 8-bit floats (question \ref{iq:iv2:inference:21}) and attention that reads only part of the context are the levers. Long-context traffic should be priced and scheduled separately from short chat. Sequences of very different lengths in one batch also make steps uneven, so long-context requests are often batched together on servers of their own.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:19}
+At a 25\,ms gap, the batch is 170 and throughput 6\,800 tokens per second: $2.50/(6\,800 \times 3\,600 \times 0.6) \times 10^6 = 0.17$ dollars per million. At 50\,ms, the batch is 420 and throughput 8\,400: 0.14 dollars. The gap target limits the batch; at 50\,ms the memory nearly does too, since 60\,GB hold 457 conversations of 1\,000 tokens.
+
+Cost per token is price per hour over useful tokens per hour\index{cost per token: latency target}.
+
+Doubling the gap target saves 19\,\%, not half, because throughput is already near its ceiling of 10\,000. Longer contexts make memory the limit: at 3\,000 tokens, only 152 fit, whatever the target. Utilisation is the other lever: 60\,\% to 75\,\% saves 20\,\% by itself. A fleet sized for its peak runs well below it at night, which is where cheaper batch jobs can fill the idle capacity.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:20}
+Prefill needs $20 \times 4\,000 = 80\,000$ tokens per second at 25\,000 per accelerator: 3.2, so 4 accelerators. Decode has $20 \times 400 \times 0.025 = 200$ sequences in flight, each with about 4\,200 tokens of cache on average, 110\,GB in all, so 2 accelerators by memory, each at a batch of 100.
+
+Prefill at half of peak runs $400 \times 10^{12}/(2 \times 8 \times 10^9) = 25\,000$ tokens per second\index{disaggregated serving: sizing}. Sequences in flight are the arrival rate times the time each spends decoding.
+
+The cache moves from prefill to decode once per request: $4\,000 \times 131\,072 = 524$\,MB, about 10\,GB/s in all, which the link between the pools must carry. The two pools scale with different quantities, prompt tokens and output tokens with context, which is the case for splitting them; a ratio of 4 to 2 here would shift with the traffic mix. Size both pools at peak with headroom, and watch the transfer's tail, since a slow transfer delays the first token as much as a slow prefill does.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:21}
+At 64\,KiB per token, 60\,GB hold 915\,000 tokens: 305 conversations of 3\,000 tokens, twice as many. For twelve 32k sequences, the cache read halves to 25.8\,GB and the step falls from 33.8\,ms to 20.9\,ms.
+
+Halving the cache's bytes halves both its memory and its read time\index{KV cache: 8-bit}.
+
+Check quality on long-context tasks, where errors in keys accumulate over many positions, and on the tasks with the longest outputs. Keys are usually more sensitive than values because they enter the softmax; per-head or per-token scales help. Measure on the real serving kernel: a cache stored in 8 bits but expanded slowly can lose the gain. An 8-bit cache also halves the bytes moved when a cache is copied to the host or from a prefill pool to a decode pool.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:22}
+An expert is skipped by one token with probability $21/28 = 0.75$, so a batch touches 25\,\% of experts with 1 token, $1 - 0.75^8 = 90\,\%$ with 8, and essentially all with 64. Past a few tokens, a decode step reads almost every expert's weights, and the memory saving of experts disappears.
+
+Two experts out of 8 leave $\binom{7}{2}/\binom{8}{2}$ chance of missing a given one\index{mixture of experts: decoding}.
+
+Experts still save compute per token, which matters for prefill and for compute-bound batches. For memory-bound decoding, a mixture of experts reads its full size each step at ordinary batches, so it decodes like a dense model of its total size. Expert parallelism over several accelerators spreads that read, and routing that groups tokens by expert helps only when experts are unequally popular. At batch 64 the experts read per step are four times what a single token needs, so the model is best served at batches large enough to make compute the limit.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:23}
+Copying the prompt, the 8 samples hold $8 \times 3\,500 = 28\,000$ tokens; sharing its blocks, $3\,000 + 8 \times 500 = 7\,000$, four times less. A shared block is copied when a sample must write into it: here the prompt's last block is half full, so each sample copies it before writing its first token.
+
+With 16-token blocks, the prompt fills 187 blocks and half of one more\index{KV cache: copy on write}.
+
+Sharing needs reference counts per block and a copy at the first write into a shared block. It also makes prefill run once for all samples. The same mechanism serves beam search and tree search, where branches share long prefixes and diverge often, so copies are frequent there and block size matters more. The memory saved can go to a larger batch, so parallel samples cost much less than eight separate requests.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:24}
+In the seeded simulation, static batching serves 1\,159 tokens per second and continuous batching 1\,204, almost the same, since both keep up with the arrivals. But the median time to the first token is 5.4\,s against 0.075\,s, the 99th percentile 9.9\,s against 0.20\,s, and the share meeting both targets 0.8\,\% against 100\,\%. Static batching's 99th-percentile gap is lower, 17\,ms against 84\,ms, because its prefills never interrupt decoding.
+
+The simulation is \texttt{lab.servesim.simulate} on a \texttt{lab.trace.poisson\_trace}\index{continuous batching: simulation}, with the cache read at $131\,072$ bytes per token over 2\,TB/s and prefill at 40\,$\mu$s per token.
+
+Static batching makes new requests wait for the whole batch's longest output. Continuous batching admits them at the next step, which is why its first-token times are short. Its tail gaps come from whole prefills inserted between steps, which chunking fixes (question \ref{iq:iv2:inference:25}). At this load throughput hides the difference; only latency shows it.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:25}
+With whole prefills, the first-token time is 0.079\,s at the median and 1.10\,s at the 99th percentile, and the gaps 15 and 90\,ms. Chunks of 256 give 0.22 and 1.51\,s, and gaps of 23 and 30\,ms. Chunks of 512 give 0.12 and 0.78\,s, and gaps of 15 and 41\,ms. Chunks of 2\,048 give 0.084 and 0.71\,s, and gaps of 14 and 95\,ms. Pick 512: the gap tail is at the target and the first-token tail is the second best.
+
+Each step carries at most the chunk's worth of prompt tokens\index{chunked prefill: chunk size}, in the same simulated server as question \ref{iq:iv2:inference:24}, at 5 requests per second.
+
+The smallest chunk keeps gaps shortest but spreads each prompt over many steps, so first tokens arrive late and the share meeting both targets falls to 96\,\%, against 99.4\,\% at 512. The largest chunk behaves almost like whole prefills for long prompts. The right size depends on the prompt mix and the targets, so it is chosen in a simulation like this one, then confirmed on the server.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:26}
+Without speculation a sequence gets 125 tokens per second up to a batch of 400, and 98 at 512. With it, 336 at batches 1 and 64, 227 at 128, 122 at 256 and 63 at 512. Speculation slows decoding beyond a batch of about 250.
+
+Verifying 5 positions per sequence makes the step compute-bound five times sooner\index{speculative decoding: batch size}: at 256 the step takes 25.6\,ms instead of 8. The crossover is where $3.36/(t + 2\,\text{ms}) = 125$, a step of 24.9\,ms, at a batch of 249.
+
+Speculation spends spare compute to save memory reads, so it pays only while compute is spare. A server with variable load should speculate when its batch is small and stop when it is large, and shorten the draft as the batch grows. Long contexts move the crossover up, since the cache read keeps the step memory-bound longer.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:27}
+In the seeded run, int8 per channel has 1.9\,\% weight error and changes 1.7\,\% of greedy tokens; int8 per tensor 20.7\,\% and 5.7\,\%; 4 bits per group of 32 13.1\,\% and 3.9\,\%; 4 bits per channel 32\,\% and 11\,\%; 4 bits per tensor 97.5\,\% and 92\,\%. On the half of positions with the widest margin, every scheme but 4 bits per tensor changes almost nothing (at most 0.2\,\%). Accuracy checks must look at the uncertain positions, where the changes are.
+
+Heavy-tailed weights make one scale per tensor coarse\index{quantisation: greedy agreement}: the largest weight sets the step, and most weights round to zero at 4 bits. Groups track local ranges.
+
+Average metrics on confident positions hide the damage, so measure agreement on positions with small margins and on tasks that need precise outputs, such as arithmetic and code. The sensitivity also depends on the model: a random head with near-ties exaggerates the flips, which is why the check has to run on the model and data being served.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:28}
+In the seeded run through \texttt{lab.speculative.verify}, the acceptance rate is 0.851 against 0.85 expected, and the emitted tokens follow (0.502, 0.299, 0.149, 0.050) against the target's (0.5, 0.3, 0.15, 0.05).
+
+Each trial draws a token from the draft and lets the verifier keep it or resample from the normalised residual $\max(p - q, 0)$\index{speculative decoding: testing}.
+
+As a test: compare the emitted frequencies with the target by a chi-square test at a fixed seed, and the acceptance with $1 - \text{TV}$ within a few standard errors, here $\sqrt{0.85 \times 0.15/20\,000} = 0.0025$. A verifier that resamples from the target instead of the residual still accepts at 0.85 but emits the first token with probability 0.475 and the second with 0.345, so the test must check the distribution, not only the rate. Choose $p$ and $q$ that differ in both directions so that every branch runs.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:29}
+At 4.5 requests per second, all requests meet both targets with and without chunks. At 5, 98.6\,\% do with whole prefills and 99.4\,\% with chunks of 512; at 5.5, 82.7\,\% and 84.3\,\%. So the highest rate is about 4.5 without chunks and 5 with them. Past it, goodput collapses: 3.65 requests per second at 6, 0.52 at 8 and 0.37 at 10, while throughput stays near 1\,900 tokens per second.
+
+Goodput counts only requests that meet the targets\index{goodput: overload}, from \texttt{lab.servesim.latency\_report}.
+
+Beyond capacity the queue grows without bound, so first-token times grow with the length of the test and almost no request meets the target, though the server is as busy as it can be. A server should refuse or shed load before that point, and capacity plans should be set at the knee, with headroom for bursts.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:30}
+Reserving 5\,000 tokens per request fits 91 requests; allocating as needed, with contexts averaging 3\,150 tokens while decoding, fits 145. Throughput rises from 5\,322 to 6\,444 tokens per second, 21\,\% more. The second server can run out of memory when many outputs run long together, and must then preempt someone.
+
+The pool holds 457\,764 tokens\index{KV cache: admission}, divided by the tokens each request holds; throughput is $B/(8 + 0.1 B)$\,ms.
+
+The risk is managed by admitting a little less than the memory allows, by preempting the newest request first, by copying its cache to the host or recomputing it later (question \ref{iq:iv2:inference:12}), and by watching preemption rates. A service with long, predictable outputs gains less, since actual lengths are close to the maximum. Prefer the second with a modest margin: the gain is large, and rare, fast preemptions cost less than reserved memory that sits idle.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:31}
+The matrix products take $2 \times 8 \times 10^9 \times 10^5 = 1.6 \times 10^{15}$ FLOPs and the causal attention $2 \times 32 \times (10^5)^2 \times 4\,096 = 2.6 \times 10^{15}$, so the prefill takes 10.6\,s at half of peak. Decoding four such requests reads 52\,GB of cache per step, 34\,ms, so each request's 1\,000 tokens take 34\,s. Long prompts cost more per input token, and occupy memory for the whole answer.
+
+Causal attention costs about $2 s^2 d$ per layer for queries against keys and the weighted sum together\index{long context: cost}.
+
+At 100k tokens, attention costs more than the rest of the prefill, so input tokens cost 2.6 times what they cost in a short prompt. The cache also caps the batch at 4, against 152 for 3\,000-token chats. That is why providers often charge more beyond a length threshold, and why caching a long document across questions pays.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:32}
+In the seeded run, the hit rate is 30\,\% at a capacity of 10, 57\,\% at 50 and 78\,\% at 200, against 48\,\%, 69\,\% and 84\,\% for keeping the most popular prefixes fixed. Least-recently-used eviction wastes much of a small cache on prefixes seen once.
+
+The fixed cache holds the top prefixes by true popularity\index{prefix caching: eviction}, which no online policy knows, so it is an upper bound.
+
+Under skewed popularity, a policy that counts frequency, or admits a prefix only on its second sighting, keeps one-off prefixes out and comes closer to the bound. Weight eviction by size and by the prefill time a hit saves, since a long prefix saves more. Routing requests with the same prefix to the same server raises every server's hit rate more than a better policy.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:33}
+Each accelerator reads 8\,GB of weights, 4\,ms, and each of the 64 all-reduces takes about 15\,$\mu$s (10\,$\mu$s of latency and 524\,kB at 100\,GB/s), about 1\,ms in all. The step takes 5.0\,ms instead of 8\,ms: 1.6 times faster per token, but 6\,430 tokens per second per accelerator against 8\,000, 20\,\% less.
+
+The all-reduce of activations $64 \times 4\,096 \times 2$ bytes is dominated by latency\index{tensor parallelism: serving}; at 64 of them per step it is a fifth of the step.
+
+The split is worth it for latency, when a gap target cannot be met on one accelerator, and for memory, when the cache needs more room: each accelerator now has 68\,GB for it. It costs throughput per accelerator. Faster links, fewer synchronisations per layer, and overlapping the all-reduce with compute reduce the cost. Measure the split on the real interconnect, since the latency per collective, not the bandwidth, sets its cost at these batch sizes.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:34}
+About 9 prefill accelerators and 17 decode accelerators, with an 8-bit cache and a decode batch of 187, at about 0.30 dollars per million output tokens at peak and 0.60 at half the peak on average.
+
+\textbf{Prefill.}\index{serving: fleet sizing} Uncached prompt tokens are $200 \times 800 = 160\,000$ per second; at 25\,000 per accelerator that is 6.4, so 9 with 30\,\% headroom for bursts and the first-token target.
+
+\textbf{Decode.} A step costs $8 + 0.1 B$\,ms for the weights and the per-sequence work, plus the read of the cache: at an average context of 2\,150 tokens and 64\,KiB per token in 8 bits, $B \times 2\,150 \times 65\,536 / (2 \times 10^{12})$\,s, 0.07\,ms per sequence (twice that in bf16). The step is then about $8 + 0.17 B$\,ms, and the 40\,ms gap target allows a batch of 187, at 39.9\,ms. In bf16 the cache fits only 213 sequences of 2\,150 tokens; in 8 bits, 426, so the batch is set by latency, and the 8-bit cache pays twice, in capacity and in a halved read. Each accelerator then gives 4\,690 tokens per second, and 60\,000 per second need 12.8, so 17 with headroom. Sequences in flight: $200 \times 300 \times 0.0399 = 2\,392$.
+
+\textbf{Cost.} Twenty-six accelerators at 2.50 dollars cost 65 dollars an hour, against 216 million output tokens an hour at peak.
+
+\textbf{Checks.} Simulate the mix with chunked prefill to confirm the first-token tail, and check the 8-bit cache's quality before relying on its capacity.
+\end{solution}
+
+\begin{solution}{iq:iv2:inference:35}
+Try, in order: raise utilisation and the batch within the targets, store the cache in 8 bits, allocate it on demand, cache prefixes, then quantise weights and activations; keep speculation for low-load hours. Together these can halve the cost; check each step against the original on paired items.
+
+\textbf{Utilisation and batch.}\index{cost per token: levers} From 60\,\% to 75\,\% utilisation saves 20\,\%. Using the full gap target, for example 25 to 50\,ms, saves 19\,\% (question \ref{iq:iv2:inference:19}).
+
+\textbf{Cache.} When memory caps the batch, an 8-bit cache doubles it, and on-demand allocation adds about 21\,\% (question \ref{iq:iv2:inference:30}). Prefix caching cuts prefill compute in proportion to the hit rate.
+
+\textbf{Quantisation.} At compute-bound batches, int8 weights and activations halve the step (question \ref{iq:iv2:inference:14}); 4-bit weights help only small batches.
+
+\textbf{Speculation.} Worth 2 to 2.5 times at low batches, harmful above about 250 (question \ref{iq:iv2:inference:26}).
+
+\textbf{Quality.} Paired evaluations of a few thousand items per change, greedy agreement on uncertain positions, and a canary on live traffic before each step ships.
+\end{solution}

@@ -21,6 +21,9 @@ $out_dir = 'build';
     'one_ai_book_18_safeguards.tex',
     'one_ai_book_19_industry.tex',
     'one_ai_book_20_interviews_1.tex',
+    'one_ai_book_07_hardware.tex',
+    'one_ai_book_21_interviews_2.tex',
+    'one_ai_book_22_interviews_3.tex',
 );
 # Many TikZ/pgfplots figures exceed pdfTeX's default main memory.
 $pdflatex = 'pdflatex -cnf-line=main_memory=12000000 -cnf-line=extra_mem_top=6000000 -cnf-line=extra_mem_bot=6000000 -interaction=nonstopmode -halt-on-error %O %S';

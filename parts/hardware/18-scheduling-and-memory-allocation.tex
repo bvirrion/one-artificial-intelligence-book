@@ -1,0 +1,335 @@
+\chapter{Scheduling and Memory Allocation}\label{ch:hw:scheduling-and-memory-allocation}
+
+A graph of four branches on one input can be run in two orders that are both correct. Run as it was written, every branch's expansion before any branch's reduction, it needs 1,280~KiB at its peak; run one branch at a time, it needs 640~KiB, exactly half. Nothing about the arithmetic changed: the same operations, the same results, in another order. A compiler that has the whole graph, as chapters~15 and~16's compilers do, can choose the order. It can also choose not to keep a value at all and compute it again when it is needed, trading FLOPs for bytes, and it can decide before the run where in memory every tensor will live. This chapter counts all three decisions, and then looks at the allocator that serves a framework's requests while it runs, and at the way it runs out of memory with memory to spare.
+
+Almost everything here is \emph{exact}: bytes and FLOPs counted on graphs, true on any machine. One step is measured, PyTorch's checkpointing on the laptop's CPU, and one result is published, the gains of \omterm{def:hw:scheduling-and-memory-allocation:selective}{selective recomputation} on \omterm{def:hw:gpu-architecture:gpu}{GPUs}.
+
+\section{Tensor lifetimes}\label{sec:hw:scheduling-and-memory-allocation:lifetimes}
+
+\begin{definition}[Operation schedule]\label{def:hw:scheduling-and-memory-allocation:schedule}
+An \emph{operation schedule}\index{operation schedule} of a graph is the order in which its operations run. Any topological order is valid: each operation after the operations that write its inputs.
+\end{definition}
+
+\begin{definition}[Tensor lifetime]\label{def:hw:scheduling-and-memory-allocation:lifetime}
+Under a schedule, a tensor's \emph{lifetime}\index{tensor lifetime} runs from the operation that writes it to the last operation that reads it, or to the end for a tensor the caller keeps. Its bytes must stay allocated for the whole lifetime and can be reused after it.
+\end{definition}
+
+\begin{definition}[Peak live memory]\label{def:hw:scheduling-and-memory-allocation:peak}
+The \emph{peak live memory}\index{peak live memory} of a schedule is the largest total, over its operations, of the bytes of the tensors alive while that operation runs: its inputs, its output, and every tensor written earlier and read later.
+\end{definition}
+
+The chapter's first helper holds a graph as a dictionary of nodes and computes \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetimes} and live bytes for any order.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/liveness.py}{1}{32}{A new file, liveness.py: a node's bytes and inputs, each tensor's last reader, the live bytes at every operation and their peak.}\label{lst:hw:scheduling-and-memory-allocation:liveness}
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s01_lifetimes.py}{1}{31}{A new file: an MLP block, and a graph traced with torch.fx whose shapes are propagated, turned into nodes.}\label{lst:hw:scheduling-and-memory-allocation:traced}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s01_lifetimes.py}{33}{45}{The end of the file: four blocks traced; every tensor's bytes, birth, last reader and the live bytes at its birth.}\label{lst:hw:scheduling-and-memory-allocation:lifetimes}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s01_lifetimes.txt}{Exact: 17 tensors, 2,624~KiB written, never more than 576~KiB alive.}
+
+The tensors add up to 2,624~KiB, but no more than 576~KiB are alive at once: each block's 256~KiB expansion dies as soon as the GELU has read it, and the GELU's output as soon as the down projection has. The peak is reached while a GELU runs, with its input and its output both alive, and the block's input kept for the residual sum. An inference engine that freed nothing would need 2,624~KiB; one that frees each tensor after its last reader needs 576. That is the first thing a framework's memory management does, and PyTorch's eager mode does it with reference counts.
+
+\section{Choosing an order}\label{sec:hw:scheduling-and-memory-allocation:order}
+
+A chain has one valid order. A graph with branches has many, and they do not all have the same peak.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s02_two_orders.py}{1}{25}{A new file: four branches on one input, each an expansion, a GELU and a reduction, written the natural way: every expansion first.}\label{lst:hw:scheduling-and-memory-allocation:branches}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s02_two_orders.py}{26}{50}{The end of the file: the same operations reordered to finish each branch before starting the next; both orders checked and their live bytes printed.}\label{lst:hw:scheduling-and-memory-allocation:orders}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s02_two_orders.txt}{Exact: both orders valid, peaks of 1,280 and 640~KiB.}
+
+As traced, the four 256~KiB GELU outputs are all alive before the first reduction reads one of them: the peak is the four of them and the last expansion, 1,280~KiB. Branch by branch, each GELU output is read and dropped before the next branch starts, and the peak is 640~KiB, while the second branch's GELU runs with its input, its output, the first branch's result and the graph's input alive. \Cref{fig:hw:scheduling-and-memory-allocation:orders} draws the two curves.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.9\linewidth,height=5.2cm,xlabel={operation, in the order run},ylabel={live KiB},ytick={0,640,1280},xmin=0.5,xmax=16.5,ymin=0,ymax=1900,
+  table/col sep=comma,legend style={font=\small,at={(0.98,0.97)},anchor=north east,fill=white},legend cell align=left,xtick={1,4,8,12,16}]
+\addplot[ocRed,thick,const plot mark mid] table[x=step,y=traced]{figdata/hardware/18-scheduling-and-memory-allocation/orders.csv};
+\addlegendentry{as traced: every expansion first}
+\addplot[ocBlue,thick,const plot mark mid] table[x=step,y=branch]{figdata/hardware/18-scheduling-and-memory-allocation/orders.csv};
+\addlegendentry{branch by branch}
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the bytes alive while each of the 16 operations of \cref{lst:hw:scheduling-and-memory-allocation:branches}'s graph runs, in two valid orders. Same operations, same results; the peaks are 1,280 and 640~KiB. Exact (\cref{lst:hw:scheduling-and-memory-allocation:orders}, \texttt{fig\_orders.py}).}\label{fig:hw:scheduling-and-memory-allocation:orders}
+\end{omfigure}
+
+Finding the order with the smallest peak is a hard problem in general: the number of valid orders grows factorially with the graph. Compilers use heuristics. The simplest is greedy: among the operations whose inputs are ready, run the one that adds the fewest bytes, its output less the inputs it is the last to read.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/liveness.py}{33}{68}{The end of liveness.py: a check that an order is valid, every valid order of a small graph, and the greedy order.}\label{lst:hw:scheduling-and-memory-allocation:greedy}
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s03_greedy.py}{1}{34}{A new file: 200 random graphs of 8 operations; the order as generated and the greedy order against the best of every valid order.}\label{lst:hw:scheduling-and-memory-allocation:random}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s03_greedy.txt}{Exact: greedy finds the best peak in 114 of 200 graphs and is at worst 1.5 times it.}
+
+The order the graph was generated in is the best in 60 graphs of 200; the greedy order in 114, and at worst it needs one and a half times the best peak. Greedy looks one step ahead: it runs small operations first and can leave a large tensor alive longer than a better order would (\cref{exo:hw:scheduling-and-memory-allocation:3} prints the worst case). Exact search is possible for small graphs, and for larger ones as an integer program, which is what Checkmate does for \omterm{def:hw:scheduling-and-memory-allocation:remat}{rematerialisation} below; production compilers mostly use heuristics like this one, with the graph's own order as a reasonable start.
+
+\section{Rematerialisation}\label{sec:hw:scheduling-and-memory-allocation:remat}
+
+Training changes the picture. The backward pass reads the forward's activations in reverse order, so every activation lives from its forward operation to its backward one: the first block's live longest, and at the start of the backward everything is alive. No order helps, since the backward of block~$i$ needs block~$i$'s activations. What helps is not to keep them.
+
+\begin{definition}[Rematerialisation]\label{def:hw:scheduling-and-memory-allocation:remat}
+\emph{Rematerialisation}\index{rematerialisation} frees a tensor before its last reader and computes it again, from tensors still alive, when that reader runs. It trades the FLOPs of the recomputation for the bytes of the tensor's \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetime}.
+\end{definition}
+
+Activation checkpointing, as Book~8, chapter~4 defined it, is the case where a whole segment of the network is rematerialised: it ``runs a segment of the network in the forward pass without saving its intermediate results, keeping only the segment's input, and runs the segment's forward pass again during the backward pass to recompute them.'' The next helper builds the graph of a training step of $n$ blocks, $a_i = W_2\,\mathrm{gelu}(W_1 a_{i-1})$, with any set of segments checkpointed, so that \cref{lst:hw:scheduling-and-memory-allocation:liveness} can count its peak.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/chain.py}{1}{38}{A new file, chain.py: one training step as a graph and an order: the forward, the loss's gradient, then each block's backward, preceded by the recomputation of its segment.}\label{lst:hw:scheduling-and-memory-allocation:chain}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/chain.py}{40}{47}{The end of chain.py: the recomputed FLOPs, and segments of $k$ blocks.}\label{lst:hw:scheduling-and-memory-allocation:every}
+
+A block's output $a_i$ is 64~KiB, written $S$ below, and its hidden tensor $u_i$ four times that. Recomputed tensors carry a prime. The backward of block~$i$ reads $u_i$ (for the GELU's derivative) and $a_{i-1}$ (for $W_1$'s gradient); if they were dropped, it reads their recomputed copies.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s04_remat.py}{1}{20}{A new file: 16 blocks, keeping everything or checkpointing segments of 1 to 16 blocks; the peak and the recomputed FLOPs.}\label{lst:hw:scheduling-and-memory-allocation:remat}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s04_remat.txt}{Exact: the peak falls from 5.31 to 1.38~MiB with segments of 2 blocks, for a quarter more FLOPs.}
+
+Keeping everything costs 5.31~MiB at the start of the backward. Checkpointing every block drops the 16 hidden tensors and keeps the 16 outputs: 1.56~MiB, for 16.7\,\% more FLOPs, one of the block's two products recomputed per block. Segments of 2 blocks also drop every other output, and the peak falls to 1.38~MiB, for 25\,\% more. Longer segments save less, not more: a segment's whole interior is recomputed at once before its backward, so a segment of 8 blocks rematerialises 8 blocks' activations together, and a single segment of 16 rebuilds everything and peaks exactly where keeping everything did, for a third more FLOPs. The memory is the checkpoints kept plus one segment's interior, and the best segment balances the two.
+
+\begin{failure}{wrong}{Checkpointing the last block}\label{brk:hw:scheduling-and-memory-allocation:last}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s05_last_block.py}{1}{13}{A new file: the 16-block step with only block 16 checkpointed, with only block 1, and with every block; the peak and where it occurs.}\label{lst:hw:scheduling-and-memory-allocation:last}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s05_last_block.txt}{Exact: checkpointing block 16 recomputes a product and saves nothing.}
+Checkpointing the last block runs without error, recomputes one product and saves no byte: the peak is at the first backward operation, \texttt{du16}, and the backward needs block 16's hidden tensor right there, so it is recomputed just after it was dropped. Block 1's hidden tensor, by contrast, would have lived through the whole step: checkpointing block 1 alone saves its 256~KiB. A checkpoint saves memory only if the tensors it drops would have been alive at the peak, and the activations of the last layers never are. PyTorch's \texttt{checkpoint\_sequential} documents the same choice: ``All segments except the last will not store the intermediate activations.''
+\end{failure}
+
+How should the segment length grow with the depth? Chen, Xu, Zhang and Guestrin's answer is $\sqrt{n}$: $\sqrt{n}$ checkpoints and one segment of $\sqrt{n}$ blocks alive at a time.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s06_sqrt.py}{1}{14}{A new file: segments of $\sqrt{n}$ blocks for 4 to 256 blocks, against keeping everything, in units of $S$.}\label{lst:hw:scheduling-and-memory-allocation:sqrt}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s06_sqrt.txt}{Exact: at 256 blocks, 100$S$ against 1,285$S$, for a third more FLOPs.}
+
+Keeping everything grows linearly with the depth, $5n + 5$ units of $S$; segments of $\sqrt{n}$ grow as $\sqrt{n}$, so the ratio grows too: 1.6 at 4 blocks, 12.8 at 256. The FLOPs grow toward one extra forward pass, a third of a step whose backward costs twice its forward. That is the paper's result, memory $O(\sqrt{n})$ ``with the cost of one extra forward computation per mini-batch''; in the extreme, it notes, ``the memory consumption can be reduced to $O(\log n)$ with as little as $O(n \log n)$ extra cost for forward computation''. Its experiment brought a 1,000-layer residual network's memory ``from 48G to 7G'' for about 30\,\% more running time, and it planned on the computation graph, with ``automatic in-place operation and memory sharing optimizations'', the planning of this chapter's arena section. \Cref{fig:hw:scheduling-and-memory-allocation:remat} places every segment length of the 16-block step on one chart.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=0.85\linewidth,height=5.4cm,xlabel={recomputed FLOPs, \% of the step},ylabel={peak, in block outputs $S$},xmin=-2,xmax=36,ymin=0,ymax=95,
+  table/col sep=comma,nodes near coords,point meta=explicit symbolic,every node near coord/.append style={font=\scriptsize,anchor=south west}]
+\addplot[ocBlue,only marks,mark=*,mark size=1.6pt] table[x=recomputed,y=peak,meta=label]{figdata/hardware/18-scheduling-and-memory-allocation/remat.csv};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the peak of the 16-block training step against the FLOPs recomputed, for segments of $k = 1$ to 16 blocks and for keeping everything ($k = 0$). Exact (\cref{lst:hw:scheduling-and-memory-allocation:remat}, \texttt{fig\_remat.py}). Points are labelled with $k$ where space allows. The lowest peak is at $k = 2$; past it, longer segments cost more memory and save no FLOPs: the recomputed share stays between 27 and 32\,\%.}\label{fig:hw:scheduling-and-memory-allocation:remat}
+\end{omfigure}
+
+The counts so far are of a graph. PyTorch's \texttt{torch.utils.checkpoint} does the same in a real training step, and the profiler, asked to record memory, reports every allocation and free.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s07_torch_checkpoint.py}{1}{28}{A new file: the same 16 blocks in PyTorch, at a batch of 512, with segments run under \texttt{checkpoint}.}\label{lst:hw:scheduling-and-memory-allocation:torch}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s07_torch_checkpoint.py}{29}{55}{The end of the file: the peak from the profiler's allocation events, and the time of a step for four plans, interleaved.}\label{lst:hw:scheduling-and-memory-allocation:torchpeak}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s07_torch_checkpoint.txt}{Measured on the laptop, one core: the peaks are counts of bytes, the times are not.}
+
+The profiler attributes each allocation to the operator that made it, so the step adds up, in time order, what each operator allocated less what it freed. The peaks are byte counts and come out the same on every run; only the times are measured. They follow the graph's counts. Keeping everything peaks at 73.00~MiB, activations and gradients together; checkpointing every block halves that, 35.58~MiB, for a step 1.20 times as long, close to the 16.7\,\% more FLOPs counted above; segments of 4 save less memory, 43.06~MiB, and cost more time, 1.30 times. Checkpointing only the last block peaks at 73.01~MiB, a few kilobytes above keeping everything, and is 1.03 times as long: the failure above, now in PyTorch. On the laptop's CPU, time tracks FLOPs because the products dominate the step; on a \omterm{def:hw:gpu-architecture:gpu}{GPU}, where the elementwise parts of a recomputation are bound by memory, it need not.
+
+Recomputing draws again on anything random the forward drew, and dropout draws a mask.
+
+\begin{failure}{wrong}{Recomputation that draws new dropout masks}\label{brk:hw:scheduling-and-memory-allocation:rng}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s08_rng.py}{1}{31}{A new file: four blocks with dropout, the gradient without checkpointing and with it, preserving the random state or not.}\label{lst:hw:scheduling-and-memory-allocation:rng}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s08_rng.txt}{Exact: without the saved state, the gradient differs by 0.0104 and no error is raised.}
+With \texttt{preserve\_rng\_state=False}, the recomputed forward draws new dropout masks, so the backward differentiates a network with different units dropped from the one whose loss was computed. The gradient is of no network that ran, it differs by up to 0.0104, and training goes on with it: nothing fails, the loss just learns more slowly or worse. The default, \texttt{True}, saves the random state at the segment's start and restores it for the recomputation, and the gradient is bit for bit the one without checkpointing. PyTorch's documentation offers \texttt{False} only when ``deterministic output compared to non-checkpointed passes is not required''; with dropout, it always is.
+\end{failure}
+
+\section{Choosing what to recompute}\label{sec:hw:scheduling-and-memory-allocation:selective}
+
+Checkpointing a whole block recomputes its two products, its most expensive operations, along with everything else. The tensors of a block are not equally expensive to recompute per byte they free.
+
+\begin{definition}[Selective recomputation]\label{def:hw:scheduling-and-memory-allocation:selective}
+\emph{Selective recomputation}\index{selective recomputation} chooses which tensors of a block to drop and recompute, one by one, by the bytes each frees against the FLOPs it costs, instead of dropping a block's every activation.
+\end{definition}
+
+The next helper lists the tensors that lab.accounting counts for a transformer block, as Book~5, chapter~12 counted them, each with the FLOPs that recompute it from the tensors it is computed from, and checks the bytes against lab.accounting.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/block.py}{1}{38}{A new file, block.py: a block's kept tensors with their bytes and recomputation FLOPs, checked against lab.accounting; a greedy choice by bytes per FLOP under a budget.}\label{lst:hw:scheduling-and-memory-allocation:block}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s09_selective.py}{1}{25}{A new file: a block of width 512 with 8 heads at 1,024 and 128 tokens, its tensors by bytes per FLOP, and the selective plans for budgets of a half and a tenth.}\label{lst:hw:scheduling-and-memory-allocation:selective}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s09_selective.txt}{Exact: at 1,024 tokens, keeping a fifth of the bytes costs 12.9\,\% of a forward.}
+
+At 1,024 tokens, the attention scores and their softmax are 512 of the block's 800~MiB: they grow with the square of the length. The softmax is cheap to recompute, 3 FLOPs per element, and the scores cost one product of the queries and keys, 8.7~GFLOP at this length: twice one projection and half a feed-forward layer. They grow as $T^2$, where the projections grow as $T$. Dropping the elementwise tensors, the norms, the softmax and the scores keeps 160~MiB, a fifth, for 12.9\,\% of a forward, where recomputing the whole block would cost 100\,\%. Below that, only products are left, and a tenth of the bytes costs 62.7\,\%. At 128 tokens the scores matter less and the same tensors are 55\,\% of the bytes. A FLOP count is not a time: the elementwise tensors at the top of the list are free in FLOPs and cost a full pass over memory each, so a real plan ranks by measured time, which is what Checkmate's cost model does.
+
+\begin{dated}{2026-11}{\omterm{def:hw:scheduling-and-memory-allocation:selective}{Selective recomputation} on \omterm{def:hw:gpu-architecture:gpu}{GPUs} (published, not run here)}\label{dat:hw:scheduling-and-memory-allocation:selective}
+Korthikanti and colleagues at NVIDIA (2022) recompute only the attention's $QK^T$ product, softmax, softmax dropout and attention over the values, operations that ``have large input sizes and thus large activations'' but few FLOPs per element. For GPT-3's shape they compute that this saves 70\,\% of the activation memory for 2.7\,\% more FLOPs. With sequence parallelism, they report that this ``reduces activation memory by 5x'' and cuts the time spent on recomputation ``by over 90\%''. On 2,240 A100 \omterm{def:hw:gpu-architecture:gpu}{GPUs}, a 530-billion-parameter model trained at 54.2\,\% model FLOPs utilisation, against 42.1\,\% with full recomputation. Jain and colleagues' Checkmate (2020) solves the choice of what to recompute exactly, as an integer program over the graph with costs profiled on the \omterm{def:hw:tpus-and-other-accelerators:accelerator}{accelerator}, in under an hour, and reports training on inputs up to 5.1 times larger.
+\end{dated}
+
+\section{Planning memory ahead of time}\label{sec:hw:scheduling-and-memory-allocation:planning}
+
+Knowing every \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetime} before the run, a compiler can also decide where each tensor lives.
+
+\begin{definition}[Memory planning]\label{def:hw:scheduling-and-memory-allocation:planning}
+\emph{Memory planning}\index{memory planning} assigns every tensor of a scheduled graph an offset in one preallocated buffer, an arena, before the run, so that tensors whose \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetimes} overlap never overlap in the arena. The run then allocates nothing.
+\end{definition}
+
+Two tensors whose \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetimes} do not overlap can share bytes. Finding the smallest arena is again a hard packing problem; first fit is the usual heuristic: place each tensor at the lowest offset free during its whole \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetime}, largest tensors first.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s10_arena.py}{1}{28}{A new file: first fit on \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetimes}, in birth order or largest first.}\label{lst:hw:scheduling-and-memory-allocation:firstfit}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s10_arena.py}{29}{42}{The end of the file: arenas for s02's graph in its two orders, and the offsets of the second.}\label{lst:hw:scheduling-and-memory-allocation:arena}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s10_arena.txt}{Exact: the arena reaches the peak for one order and comes within 64~KiB of it for the other.}
+
+The peak of live bytes is a lower bound for any arena, and the sum of the sizes an upper one, 2,560~KiB here. Largest first reaches the bound, 1,280~KiB, for the order as traced, and comes to 704~KiB against 640 for the branch-by-branch order: the 64~KiB tensors find no hole of the right shape in time and address at once (\cref{fig:hw:scheduling-and-memory-allocation:arena}). Placing tensors in birth order does worse in both. The arena is not the peak because a tensor's bytes must be contiguous, and the holes that \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetimes} leave are not.
+
+\begin{omfigure}
+\begin{tikzpicture}[x=0.56cm,y=0.42cm]
+\foreach \n/\b/\l/\o/\s/\c in {x/0/12/512/64/ocRed, ups\_0/1/2/0/256/ocBlue, gelu/2/3/256/256/ocBlue, downs\_0/3/7/576/64/ocRed, ups\_1/4/5/0/256/ocBlue, gelu\_1/5/6/256/256/ocBlue, downs\_1/6/7/0/64/ocRed, add/7/11/640/64/ocRed, ups\_2/8/9/0/256/ocBlue, gelu\_2/9/10/256/256/ocBlue, downs\_2/10/11/0/64/ocRed, add\_1/11/15/576/64/ocRed, ups\_3/12/13/0/256/ocBlue, gelu\_3/13/14/256/256/ocBlue, downs\_3/14/15/0/64/ocRed, add\_2/15/15/64/64/ocRed} {
+  \pgfmathsetmacro{\y}{\o/64}\pgfmathsetmacro{\h}{\s/64}
+  \fill[\c!18] (\b,\y) rectangle (\l+1,\y+\h);
+  \draw[\c!70!black] (\b,\y) rectangle (\l+1,\y+\h);
+  \node[font=\tiny,inner sep=0pt] at ({(\b+\l+1)/2},{\y+\h/2}) {\n};
+}
+\draw[->] (0,-0.6) -- (16.6,-0.6) node[right,font=\scriptsize] {operation};
+\foreach \t in {0,4,8,12,16} \node[font=\scriptsize,below] at (\t,-0.6) {\t};
+\draw[->] (-0.4,0) -- (-0.4,11.6) node[above,font=\scriptsize] {offset, KiB};
+\foreach \k in {0,256,512,704} \node[font=\scriptsize,left] at (-0.4,\k/64) {\k};
+\draw[dashed,gray] (0,11) -- (16,11);
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw each tensor of \cref{lst:hw:scheduling-and-memory-allocation:branches}'s graph, run branch by branch, as a rectangle: its \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetime} across, its place in the arena up, as first fit placed it, largest first. Rectangles never overlap; the arena is 704~KiB (dashed) against a peak of 640. Exact, from \cref{lst:hw:scheduling-and-memory-allocation:arena}'s offsets.}\label{fig:hw:scheduling-and-memory-allocation:arena}
+\end{omfigure}
+
+Chapter~16's \omterm{def:hw:xla-and-jax:xla}{XLA} plans this way. Its buffer assignment report, written when \texttt{XLA\_FLAGS} asks for a dump, lists every allocation and which values share it.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s11_xla_buffers.py}{1}{34}{A new file: a 4-block MLP in JAX; its jaxpr's equations as a graph, with our peak and arena.}\label{lst:hw:scheduling-and-memory-allocation:xla}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s11_xla_buffers.py}{35}{48}{The end of the file: \omterm{def:hw:xla-and-jax:xla}{XLA}'s buffer assignment for the same function: its operations after \omterm{def:hw:xla-and-jax:fusion}{fusion}, and the values in its one temporary allocation with their offsets.}\label{lst:hw:scheduling-and-memory-allocation:xlabuf}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s11_xla_buffers.txt}{Exact: 44 equations and an 896~KiB arena for us; 16 operations and 320~KiB of temporaries for \omterm{def:hw:xla-and-jax:xla}{XLA}.}
+
+The jaxpr has 44 equations, since JAX writes the GELU's tanh approximation as eight elementwise operations, and our first fit needs 896~KiB for them, the input and output included. \omterm{def:hw:xla-and-jax:xla}{XLA} needs 320~KiB of temporaries, in one allocation it calls \texttt{preallocated-temp}: an arena. Two things shrink it beyond what our planner can do. \omterm{def:hw:xla-and-jax:fusion}{Fusion} removes the GELU's intermediate tensors altogether, leaving 16 operations. And \omterm{def:hw:xla-and-jax:xla}{XLA} places each GELU \omterm{def:hw:xla-and-jax:fusion}{fusion} at the same offset as the product it reads, offset 0: the \omterm{def:hw:xla-and-jax:fusion}{fusion} reads each element once and writes its result in the same place, so the input's \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetime} may end where the output's begins. Planning memory is one more decision a compiler makes better with the whole graph, after its other decisions.
+
+\section{The caching allocator}\label{sec:hw:scheduling-and-memory-allocation:caching}
+
+Eager PyTorch has no graph to plan from. Every operation asks for memory when it runs and gives it back when the last reference goes. So that operations do not call the device's own allocator for every tensor, frameworks put an allocator in between.
+
+\begin{definition}[Caching allocator]\label{def:hw:scheduling-and-memory-allocation:caching}
+A \emph{caching allocator}\index{caching allocator} reserves large segments of device memory and serves the framework's requests from them. A freed block is kept in its cache, not returned to the device, and reused for a later request of a fitting size, so that the device is called only when the cache has no block large enough.
+\end{definition}
+
+The next helper simulates PyTorch's \omterm{def:hw:gpu-architecture:gpu}{GPU} allocator with the size rules its source sets out. Requests are rounded up to 512 bytes. Requests of up to 1~MiB share 2~MiB segments; requests under 10~MiB split a 20~MiB segment; larger ones get a segment of their size rounded up to 2~MiB. A request takes the smallest free block that fits, and a free block merges with its free neighbours. When the device is full, empty segments are handed back before the allocator gives up.
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/alloc.py}{1}{28}{A new file, alloc.py: the size rules, the segments and the bytes reserved and in use.}\label{lst:hw:scheduling-and-memory-allocation:alloc}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/alloc.py}{29}{65}{The end of alloc.py: \texttt{malloc} takes the best-fitting free block or reserves a segment, splitting what is left; \texttt{free} merges neighbours.}\label{lst:hw:scheduling-and-memory-allocation:malloc}
+
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s12_caching.py}{1}{21}{A new file: 200 steps whose batches vary in length from 64 to 2,048 tokens, each allocating 12 activations and freeing them.}\label{lst:hw:scheduling-and-memory-allocation:steps}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s12_caching.txt}{Counted: 2,400 requests served by 13 reservations; 168~MiB reserved for at most 143.86 in use.}
+
+The 2,400 requests reached the device 13 times: after the first step, almost every request is served from the cache. The price is the difference between what is reserved and what is used: 168~MiB reserved for at most 143.86~MiB in use, 17\,\% more. That is what \texttt{torch.cuda.memory\_reserved} and \texttt{memory\_allocated} report, and the gap between them is the cache. It grows when the lengths grow: each new longest batch needs blocks the cache does not have, so the allocator reserves more and keeps the old, smaller blocks too (\cref{exo:hw:scheduling-and-memory-allocation:8}).
+
+\section{Fragmentation, counted}\label{sec:hw:scheduling-and-memory-allocation:fragmentation}
+
+Book~8, chapter~17 called it external fragmentation when free space is split into pieces too small to use, and Book~10, chapter~10 called it internal when an allocation holds more than it needs. The \omterm{def:hw:scheduling-and-memory-allocation:caching}{caching allocator} has both: the rounding is internal, and the holes inside its segments are external.
+
+\begin{failure}{crashes}{Out of memory with enough bytes free}\label{brk:hw:scheduling-and-memory-allocation:oom}
+\omcode{code/hardware/18-scheduling-and-memory-allocation/steps/s13_oom.py}{1}{12}{A new file: an 80~MiB device, 16 tensors of 5~MiB, every other one freed, then a 12~MiB request.}\label{lst:hw:scheduling-and-memory-allocation:oom}
+\omoutput{code/hardware/18-scheduling-and-memory-allocation/outputs/s13_oom.txt}{Exact: out of memory with 40~MiB free, in blocks of 5~MiB.}
+Half the device is free and a request for less than a third of it fails. The 16 tensors of 5~MiB were cut from four 20~MiB segments, four to a segment; freeing every other one leaves two 5~MiB holes in each segment, never adjacent, so they cannot merge. The 12~MiB request is large, wants a segment of its own, and the device has no room for one; no segment is entirely free to hand back. PyTorch's message on a \omterm{def:hw:gpu-architecture:gpu}{GPU} has the same shape: the bytes asked for, the device's capacity and free bytes, the bytes allocated, and the bytes that are ``reserved by PyTorch but unallocated''. When that last number is large, the message itself suggests a setting ``to avoid fragmentation''. Remedies are what this chapter built: free in the reverse order of allocation, keep sizes regular (chapter~16's buckets), allocate the largest tensors first, or plan the memory ahead.
+\end{failure}
+
+That setting is one of two in the environment variable \texttt{PYTORCH\_CUDA\_ALLOC\_CONF} that act on exactly these mechanisms. \texttt{max\_split\_size\_mb} forbids splitting blocks above a size, which PyTorch's documentation says ``can reduce fragmentation'' at a cost that ranges from none to substantial; \texttt{expandable\_segments}, still experimental, makes segments that grow instead of one segment per large allocation, for workloads whose sizes change, such as varying batch sizes. Neither can be shown on the laptop's CPU; the simulator lets the reader try a change to the segment rules (\cref{exo:hw:scheduling-and-memory-allocation:8}).
+
+\section{What the chapter measured}
+
+\textbf{Exact.} s01 to s06 and s08 to s13: bytes, \omterm{def:hw:scheduling-and-memory-allocation:lifetime}{lifetimes}, peaks, FLOPs and allocator states counted on graphs, the same on any machine; s11's \omterm{def:hw:xla-and-jax:xla}{XLA} buffer assignment is that of JAX~0.6.2 on this CPU; s08's gradients are compared bit for bit.
+
+\textbf{Measured.} s07: PyTorch~2.14's checkpointing on the laptop's CPU, one core. Its peaks are counts of the bytes the profiler saw allocated; its times are medians of interleaved rounds, and only their ratios are worth carrying elsewhere.
+
+\textbf{Published.} The $\sqrt{n}$ results from Chen and colleagues, Checkmate's, and \omterm{def:hw:scheduling-and-memory-allocation:selective}{selective recomputation}'s on \omterm{def:hw:gpu-architecture:gpu}{GPUs}; PyTorch's allocator rules from its source.
+
+\textbf{Not measured.} Any \omterm{def:hw:gpu-architecture:gpu}{GPU}: a \omterm{def:hw:scheduling-and-memory-allocation:caching}{caching allocator}'s cost on a device, and the time a recomputation takes there, which depends on whether the recomputed operations are bound by memory or by arithmetic.
+
+\begin{omsources}
+\item T. Chen, B. Xu, C. Zhang and C. Guestrin, Training Deep Nets with Sublinear Memory Cost, arXiv 1604.06174 (2016), abstract, read, accessed 2026-11-27.
+\item P. Jain, A. Jain, A. Nrusimha, A. Gholami, P. Abbeel, K. Keutzer, I. Stoica and J. E. Gonzalez, Checkmate: Breaking the Memory Wall with Optimal Tensor Rematerialization, MLSys 2020, arXiv 1910.02653, abstract, read, accessed 2026-11-27.
+\item V. Korthikanti, J. Casper, S. Lym, L. McAfee, M. Andersch, M. Shoeybi and B. Catanzaro, Reducing Activation Recomputation in Large Transformer Models, arXiv 2205.05198 (2022), abstract, read, accessed 2026-11-27.
+\item PyTorch documentation, torch.utils.checkpoint (version 2.15), read, accessed 2026-11-27.
+\item PyTorch source, c10/core/AllocatorConfig.h and c10/cuda/CUDACachingAllocator.cpp (main branch), the allocator's constants and its header comment, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:scheduling-and-memory-allocation:1}
+\texttt{exercises/ex1\_batch.py} traces \cref{lst:hw:scheduling-and-memory-allocation:lifetimes}'s MLP at batches of 16, 64 and 256. Run it. How does the peak scale, and which operation is running when it is reached?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:scheduling-and-memory-allocation:2}
+\texttt{exercises/ex2\_all\_orders.py} enumerates every valid order of \cref{lst:hw:scheduling-and-memory-allocation:branches}'s graph with 2 and 3 branches. Run it. How many orders reach the best peak, and how do the traced, branch-by-branch and greedy orders compare?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:scheduling-and-memory-allocation:3}
+\texttt{exercises/ex3\_greedy\_miss.py} prints the graph where the greedy order did worst in \cref{lst:hw:scheduling-and-memory-allocation:random}, with the greedy order and a best one. Run it. What did greedy do first, and why was it a mistake?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:scheduling-and-memory-allocation:4}
+\texttt{exercises/ex4\_every\_k.py} tries every segment length from 1 to 16 on \cref{lst:hw:scheduling-and-memory-allocation:remat}'s step. Run it. Which $k$ gives the lowest peak, how does that compare with $\sqrt{16}$, and why does the peak rise steadily past it?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:scheduling-and-memory-allocation:5}
+Before running \texttt{exercises/ex5\_no\_dropout.py}, predict for dropout rates of 0 and 0.1, with and without the saved random state, whether the gradient equals the one without checkpointing, and whether the next random number drawn after the step is the same. Then run it and explain the one case that differs.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:scheduling-and-memory-allocation:6}
+\texttt{exercises/ex6\_selective\_length.py} runs \cref{lst:hw:scheduling-and-memory-allocation:selective}'s plan for half the bytes at 128 to 4,096 tokens. Run it. Why does its cost grow with the length, and at which length would recomputing the attention's two square tensors stop being cheap?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:scheduling-and-memory-allocation:7}
+\texttt{exercises/ex7\_arena\_graphs.py} runs first fit on \cref{lst:hw:scheduling-and-memory-allocation:random}'s 200 graphs in their greedy orders. Run it. How often does each rule reach the peak, how far off is it at worst, and why does placing the largest first help?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:scheduling-and-memory-allocation:8}
+\texttt{exercises/ex8\_length\_order.py} replays \cref{lst:hw:scheduling-and-memory-allocation:steps}'s 200 lengths in random, increasing and decreasing order, then again with a changed \texttt{segment\_size} that gives requests under 10~MiB a segment of their own size rounded to 2~MiB. Run it. Why does the increasing order reserve 246~MiB, what would a training loop that sorts its batches by length want to do first, and what do the shared 20~MiB segments buy?
+\end{exercise}
+
+\section{Problem: Fit the step}
+
+\begin{problem}[{Weekend problem --- Fit the step}]\label{pb:hw:scheduling-and-memory-allocation:1}
+BASE's training step at a batch of 32 sequences of 128 tokens, in float32 with AdamW, needs the bytes lab.accounting counts. Make it fit in 85\,\% of them with the fewest recomputed FLOPs. \texttt{exercises/pb\_fit\_step.py} compares three plans: checkpoint every block, checkpoint the fewest whole blocks, and recompute single tensors across all blocks by bytes per FLOP.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item Which part of the step's bytes do you expect to dominate at this size: parameters, gradients, optimiser state or activations?
+\item How many whole blocks must be checkpointed to save 15\,\% of the step?
+\item What share of the step's FLOPs would checkpointing every block add?
+\item Which tensors will the selective plan pick first?
+\item Will the selective plan's FLOPs be closer to zero or to the whole-block plans'?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run the script and record the step's bytes by part.
+\item Record what each plan saves and recomputes.
+\item Which tensors did the selective plan drop?
+\item How many tensors, out of the step's 48?
+\item Compare the three plans' recomputed shares of the step.
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The plans count kept bytes, not the peak during the backward. What would the peak add for the whole-block plans?
+\item The selective plan's tensors cost almost no FLOPs. What do they cost in time, and why?
+\item At 1,024 tokens instead of 128, which tensors would the plan pick?
+\item In \omterm{def:hw:number-formats-and-mixed-precision:bfloat16}{bfloat16}, which numbers change and which ratios do not?
+\item If the budget were 50\,\%, what would the selective plan have to recompute?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the fewest recomputed FLOPs that fit, as a share of the step.
+\item State the blocks the whole-block plan recomputes.
+\item State the gain over checkpointing every block.
+\item Which number would you measure on the target device before trusting the plan?
+\item Write the report's one sentence.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, pretraining}]\label{iq:hw:scheduling-and-memory-allocation:1}
+What does activation checkpointing trade, and roughly how much?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:scheduling-and-memory-allocation:2}
+Why can the order of execution change the peak memory of a graph, when it does not change the result?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:hw:scheduling-and-memory-allocation:3}
+You checkpoint the last layer of your model and the memory does not go down. Why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:scheduling-and-memory-allocation:4}
+What does PyTorch's \omterm{def:hw:scheduling-and-memory-allocation:caching}{caching allocator} do, and why does \texttt{memory\_reserved} exceed \texttt{memory\_allocated}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, pretraining}]\label{iq:hw:scheduling-and-memory-allocation:5}
+Your job fails with out of memory, and the message says gigabytes are reserved but unallocated. What is happening, and what do you try?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{pretraining, research}]\label{iq:hw:scheduling-and-memory-allocation:6}
+Which activations of a transformer layer would you recompute first, and why?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:hw:scheduling-and-memory-allocation:7}
+How does a compiler such as \omterm{def:hw:xla-and-jax:xla}{XLA} decide where each tensor lives, and why can it use less memory than an eager framework running the same program?
+\end{interviewq}

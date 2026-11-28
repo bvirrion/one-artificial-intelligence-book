@@ -36,7 +36,7 @@ figdata:
 
 # make gates                 -> every written book
 # make gates BOOK=language-models   -> one book
-BOOK ?= mathematics classical-ml deep-learning reinforcement-learning language-models pretraining distributed post-training inference evaluation agents alignment safeguards industry generative-images generative-media vision-robotics-science production-ml interviews-1
+BOOK ?= mathematics classical-ml deep-learning reinforcement-learning language-models pretraining distributed post-training inference evaluation agents alignment safeguards industry generative-images generative-media vision-robotics-science production-ml interviews-1 hardware interviews-2 interviews-3
 gates:
 	for b in $(BOOK); do tools/gates.sh book $$b || exit 1; done
 

@@ -1,0 +1,345 @@
+\chapter{Profilers}\label{ch:hw:profilers}
+
+Run a small program under Python's built-in profiler and it reports that a third of the time goes into the bookkeeping that calls a small helper a million times. Time the same program with a stopwatch around each part and the bookkeeping's share is 13\,\%. Sample it with a profiler written in 40 lines, and the share comes out at 12\,\%. The built-in profiler was not lying about the time it saw: the bookkeeping really did take a third of the profiled run. It took that time because the profiler was watching it, paying a few tens of nanoseconds on each of a million calls, a cost that the program's other part, one long matrix product, did not pay.
+
+A profiler is a measuring instrument, and like the timer of chapter 1 it disturbs what it measures and has an error. This chapter builds the two kinds from scratch, a \omterm{def:hw:profilers:tracing}{tracing profiler}'s view through cProfile and a \omterm{def:hw:profilers:sampling}{sampling profiler} of our own, and measures what each costs and where each goes wrong. It turns samples into \omterm{def:hw:profilers:flame}{flame graphs}, reads a \omterm{def:hw:profilers:timeline}{timeline} of one training step, writes a trace in the format the \omterm{def:hw:profilers:timeline}{timeline} viewers read, and models how an asynchronous device misleads a host-side stopwatch. Every timing is \textbf{measured} on the laptop's CPU, one thread; the device queue of \cref{sec:hw:profilers:device} is a \textbf{model}, counted in microseconds, and nothing in it is a measurement of any \omterm{def:hw:gpu-architecture:gpu}{GPU}.
+
+\section{Timing by hand, recalled}\label{sec:hw:profilers:hand}
+
+The program is a toy training step with one hot part and one cold part: a product of two $1024 \times 1024$ matrices, and a bookkeeping loop that calls a tiny helper 50,000 times. Chapter 1's stopwatch, around each part, gives the truth this chapter checks every profiler against.
+
+\omcode{code/hardware/08-profilers/steps/s01_program.py}{1}{29}{A new file: the toy step, a matrix product and a loop of 50,000 calls to a helper.}\label{lst:hw:profilers:program}
+\omcode{code/hardware/08-profilers/steps/s01_program.py}{31}{46}{The end of the file: the median of 20 timings of a function after one warm-up call, for the step and for each part.}\label{lst:hw:profilers:stopwatch}
+\omoutput{code/hardware/08-profilers/outputs/s01_program.txt}{Run on the laptop: the step takes 19.12 ms, the product 87\,\% of it and the bookkeeping 13\,\%.}
+
+The stopwatch is cheap and honest, and it answers only the questions it is asked: someone has to choose where to put it. A profiler chooses for you, and that choice has a price.
+
+\section{A tracing profiler}\label{sec:hw:profilers:tracing}
+
+\begin{definition}[Tracing profiler]\label{def:hw:profilers:tracing}
+A \emph{tracing profiler}\index{tracing profiler} records an event at every entry to and exit from every function it can see, with a timestamp, and adds the intervals up per function. Python's cProfile is one: its documentation calls it deterministic, since every call is recorded, as opposed to statistical. Its counts of calls are exact; its times include its own cost.
+\end{definition}
+
+\omcode{code/hardware/08-profilers/steps/s02_cprofile.py}{1}{19}{A new file: 20 steps under cProfile, and the four functions with the most time of their own.}\label{lst:hw:profilers:cprofile}
+
+\begin{failure}{wrong}{The profiler's cost charged to the functions it watches}\label{brk:hw:profilers:overhead-fail}
+\omoutput{code/hardware/08-profilers/outputs/s02_cprofile.txt}{Run on the laptop: under cProfile, the helper, its generator and the sum together take 35\,\% of the profiled time.}
+
+The product's share falls from 87\,\% to 64\,\%, and the bookkeeping's three lines add up to 35\,\%, against the stopwatch's 13\,\%. The call counts are exact, 1,000,000 calls of the helper in 20 steps; the times are not, and the error is not spread evenly. The product is one Python call that runs for 16 ms inside C, and pays the profiler's cost once. The helper is a million calls of a few tens of nanoseconds each, and pays it a million times.
+\end{failure}
+
+\begin{definition}[Profiler overhead]\label{def:hw:profilers:overhead}
+The \emph{profiler overhead}\index{profiler overhead} is the time a profiler adds to the program it measures. A \omterm{def:hw:profilers:tracing}{tracing profiler} adds a roughly fixed cost to every call it records, so its overhead is proportional to the number of calls, not to the work done, and it inflates the share of code made of many short calls.
+\end{definition}
+
+The overhead can be measured, with the stopwatch, the same way as anything else: time each part with and without the profiler running, and divide the difference by the number of calls.
+
+\omcode{code/hardware/08-profilers/steps/s03_overhead.py}{1}{26}{A new file: each part of the step timed without and with cProfile enabled, and the profiler's cost per Python call.}\label{lst:hw:profilers:overhead}
+\omoutput{code/hardware/08-profilers/outputs/s03_overhead.txt}{Run on the laptop: cProfile leaves the product unchanged within noise and makes the bookkeeping 3.73 times slower, 69 ns per call.}
+
+Sixty-nine nanoseconds is little for one call and a lot for a helper whose own work is of the same size. The Python documentation says it outright: the profilers ``introduce overhead for Python code, but not for C-level functions''. \Cref{exo:hw:profilers:1} varies the number of calls and watches the error grow with it: at 200,000 calls a step, cProfile puts the bookkeeping at 70\,\% of the step when it is 37\,\%.
+
+\section{A sampling profiler from scratch}\label{sec:hw:profilers:sampling}
+
+\begin{definition}[Sampling profiler]\label{def:hw:profilers:sampling}
+A \emph{sampling profiler}\index{sampling profiler} interrupts the program at regular intervals, records where it is, usually the whole stack of calls, and estimates each function's share of the time by its share of the samples. Its cost depends on the number of samples, not on the number of calls; its answer is an estimate with a statistical error, which shrinks like one over the square root of the number of samples.
+\end{definition}
+
+The textbook way to build one in Python is a timer signal and a handler that records the frame it interrupted. On CPython that does not work here, for a reason the signal module's documentation states: a Python signal handler runs only between bytecode instructions, so a long calculation in C ``may run uninterrupted'', and the handler runs ``when the calculation finishes''. The ticks that fall inside the 16 ms product arrive as one, after it has returned. \Cref{exo:hw:profilers:4} builds that sampler and watches it give the product, charged to its caller, 26\,\% of the samples. Our sampler is a thread instead, which wakes every millisecond and reads the main thread's stack with \texttt{sys.\_current\_frames}.
+
+\omcode{code/hardware/08-profilers/steps/sampler.py}{1}{36}{A new file, sampler.py: a thread that sleeps for one period, reads the main thread's stack, and counts it as a tuple of function names.}\label{lst:hw:profilers:sampler}
+\omcode{code/hardware/08-profilers/steps/sampler.py}{38}{44}{The end of the file: the samples per innermost function, over the stacks that pass through a given function.}\label{lst:hw:profilers:flat}
+\omcode{code/hardware/08-profilers/steps/s04_sampler.py}{1}{16}{A new file: 50 steps under the sampler, and the share of samples of each of the step's three Python functions.}\label{lst:hw:profilers:sample}
+
+\begin{failure}{wrong}{A sampler that runs only when the program lets it}\label{brk:hw:profilers:switch}
+\omoutput{code/hardware/08-profilers/outputs/s04_sampler.txt}{Run on the laptop: 99.7\,\% of the samples land in the product, and none in the helper.}
+
+The sampler sees the product almost every time and the bookkeeping never. A Python thread needs the interpreter's lock to run, and the main thread hands it over only every 5 ms, its switch interval, or when it calls C code that releases it. The matrix product releases the lock; the bookkeeping, 2.4 ms of pure Python, finishes before its 5 ms are up. So the sampling thread wakes on time, waits for the lock, and gets it only during the next product. A sampler is part of the program it samples, and it can only observe the moments it is allowed to run in.
+\end{failure}
+
+The fix is to let the sampling thread interrupt Python code too: a switch interval of 0.1 ms. Two runs then show the second property of a sampler: its answer changes from run to run, by about the amount its interval predicts.
+
+\omcode{code/hardware/08-profilers/steps/s05_switch.py}{1}{22}{A new file: the switch interval cut to 0.1 ms, two sampled runs of 50 steps, and a 95\,\% interval for each share.}\label{lst:hw:profilers:switch}
+\omoutput{code/hardware/08-profilers/outputs/s05_switch.txt}{Run on the laptop: the product gets 88.2\,\% and 87.7\,\% of the samples in two runs, each interval about two points wide on either side.}
+
+The two runs agree within their intervals, and both agree with the stopwatch's 87\,\% for the product, which a cProfile run put at 64\,\%. With about 900 samples a share of 88\,\% has a half-width of $1.96 \sqrt{0.88 \times 0.12 / 900} \approx 2.1$ points. \Cref{exo:hw:profilers:2} samples at three periods and finds the half-width times $\sqrt{n}$ nearly constant, as the formula says.
+
+\section{Flame graphs}\label{sec:hw:profilers:flame}
+
+Counting only the innermost function loses who called it. A sampler that keeps the whole stack can answer both questions: how much time a function takes itself, and how much happens beneath it.
+
+\omcode{code/hardware/08-profilers/steps/s06_stacks.py}{1}{32}{A new file: the sampled stacks through the step folded into lines of callers joined by semicolons, and each function's inclusive share.}\label{lst:hw:profilers:stacks}
+\omoutput{code/hardware/08-profilers/outputs/s06_stacks.txt}{Run on the laptop: the product is 88.5\,\% of the step's samples, the bookkeeping 11.5\,\%, the helper alone 4.4\,\%.}
+
+The folded format, one line per distinct stack with its count, is the input of most flame-graph tools. The helper's inclusive share, 4.4\,\%, is less than half of the bookkeeping's: the rest is the generator that calls it and the \texttt{sum} that consumes the generator. \texttt{sum} itself never appears, because it is written in C and has no Python frame. Its time is not charged to the line that called it either: the sampler can only see the main thread when it releases the interpreter, between bytecodes, so each sample lands on whatever Python frame is running then, the generator or the helper, and no stack ends at \texttt{bookkeeping} itself.
+
+\begin{definition}[Flame graph]\label{def:hw:profilers:flame}
+A \emph{flame graph}\index{flame graph} draws sampled stacks as boxes: each function on a stack is a box at its depth, as wide as the number of samples in which it appears there, and its callees sit on top of it. Boxes at one level are sorted alphabetically, so the horizontal axis is not time; the width of a box is the function's inclusive share, and the part of it not covered by boxes above is its own time.
+\end{definition}
+
+\omcode{code/hardware/08-profilers/steps/flame.py}{1}{25}{A new file, flame.py: folded stacks to the boxes of a \omterm{def:hw:profilers:flame}{flame graph}, each child placed on its parent in alphabetical order.}\label{lst:hw:profilers:flamepy}
+\omcodes{code/hardware/08-profilers/steps/s07_flame.py}{1-5,25-26}{In the file of \cref{lst:hw:profilers:stacks}, change the docstring, import the boxes function, and print each box in place of the inclusive shares.}\label{lst:hw:profilers:flame}
+\omoutput{code/hardware/08-profilers/outputs/s07_flame.txt}{Run on the laptop: of 866 samples, the product's box is 766 wide, the bookkeeping's 100, the helper's 34.}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=14.8cm,height=5cm,xmin=0,xmax=1,ymin=-0.5,ymax=3.5,
+  xlabel={share of the step's samples},ytick={0,1,2,3},yticklabels={depth 0,depth 1,depth 2,depth 3},
+  tick label style={font=\small},label style={font=\small},xmajorgrids,grid style={gray!25},
+  table/col sep=comma]
+\addplot[only marks,mark=none,ocBlue!60,error bars/.cd,x dir=plus,x explicit,
+  error bar style={line width=16pt,line cap=butt},error mark=none]
+  table[x=start,y=depth,x error expr=\thisrow{width}-0.004]{figdata/hardware/08-profilers/measured_flame.csv};
+\addplot[only marks,mark=none,nodes near coords,point meta=explicit symbolic,
+  nodes near coords style={font=\tiny,anchor=center},y filter/.expression={\thisrow{width} < 0.08 ? nan : y}]
+  table[x expr=\thisrow{start}+\thisrow{width}/2,y=depth,meta=name]{figdata/hardware/08-profilers/measured_flame.csv};
+\addplot[only marks,mark=none,nodes near coords,point meta=explicit symbolic,
+  nodes near coords style={font=\tiny,anchor=west},y filter/.expression={\thisrow{width} < 0.08 ? y : nan}]
+  table[x expr=\thisrow{start}+\thisrow{width},y=depth,meta=name]{figdata/hardware/08-profilers/measured_flame.csv};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the \omterm{def:hw:profilers:flame}{flame graph} of 50 sampled steps of the toy program: the step at the bottom, its two callees above it in alphabetical order, the product on the right taking most of the width; the generator and the helper sit on the bookkeeping. The horizontal axis is a share of samples, not time. Run on the laptop (\texttt{bench\_profilers.py}, the sampler of \cref{lst:hw:profilers:sampler}).}\label{fig:hw:profilers:flame}
+\end{omfigure}
+
+\section{Inside the C code}\label{sec:hw:profilers:inside}
+
+The sampler's resolution stops at the last Python frame. In a training step, almost all the time is spent below that frame, inside the framework's C++ operators, and a Python sampler cannot tell them apart.
+
+\omcode{code/hardware/08-profilers/steps/s08_inside_c.py}{1}{29}{A new file: a layer of four torch operators on one line, under our sampler and under torch.profiler.}\label{lst:hw:profilers:inside}
+\omoutput{code/hardware/08-profilers/outputs/s08_inside_c.txt}{Run on the laptop: the sampler puts every sample in the one Python function; torch.profiler finds the product at 63.6\,\% and the softmax at 31.8\,\%.}
+
+The sampler's answer is correct and useless: all of the time is in \texttt{layer}. torch.profiler records the operators the framework dispatches, a \omterm{def:hw:profilers:tracing}{tracing profiler} at the level of operators rather than Python calls, and it finds what no reading of the source would suggest: the softmax over a $1024 \times 1024$ matrix takes half as long as the product that feeds it. That is chapter 5's lesson seen from the other side: an elementwise operator with an exponential is not free. Chapter 1's attribution was built on this profiler; its cost per operator, about half a microsecond on this laptop, is small next to operators that take milliseconds and large next to ones that take microseconds.
+
+\section{Timelines}\label{sec:hw:profilers:timelines}
+
+A table of totals answers ``where did the time go''. It cannot answer ``what was the program doing at 3.2 ms'', or ``was anything running between these two operators''. A \omterm{def:hw:profilers:timeline}{timeline} can.
+
+\begin{definition}[Timeline]\label{def:hw:profilers:timeline}
+A \emph{timeline}\index{timeline} (or trace view) shows each recorded event as an interval on a time axis, one row per thread or per device queue, nested intervals drawn inside their parents. Gaps between intervals are time in which nothing recorded was running: often the language, the framework or a wait.
+\end{definition}
+
+torch.profiler can export a trace in the Chrome trace event format, a JSON list of events with a phase field, a timestamp and a duration in microseconds, which viewers such as Perfetto open directly. The file is also data: the script below reads it back.
+
+\omcode{code/hardware/08-profilers/steps/s09_timeline.py}{1}{30}{A new file: SMALL's training step, warmed up five times, then one step under torch.profiler.}\label{lst:hw:profilers:timeline}
+\omcode{code/hardware/08-profilers/steps/s09_timeline.py}{31}{52}{The end of the file: the Chrome trace exported and read back, the top-level operators, and the gaps between them.}\label{lst:hw:profilers:timeline2}
+\omoutput{code/hardware/08-profilers/outputs/s09_timeline.txt}{Run on the laptop: 506 top-level operators fill 87\,\% of a 15.52 ms step; the five largest of 505 gaps hold 37\,\% of the time between them.}
+
+Thirteen per cent of the step runs between operators, and most gaps are a microsecond or two: the dispatch and the autograd bookkeeping chapter 1 measured. A few gaps are hundreds of times longer, at the boundaries of the step's phases, where Python code that launches no operator runs: clearing the gradients, or the optimiser setting up its update. \Cref{fig:hw:profilers:timeline} draws the step, one row per phase; \cref{exo:hw:profilers:5} shows the gaps' share falling from 27\,\% at a batch of 2 to 5\,\% at 64 as the operators grow and the gaps do not.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11.5cm,height=4.6cm,xmin=0,xmax=15,ymin=-0.6,ymax=2.6,
+  xlabel={time from the start of the step (ms)},ytick={0,1,2},yticklabels={update,backward,forward},
+  tick label style={font=\small},label style={font=\small},xmajorgrids,grid style={gray!25},
+  table/col sep=comma]
+\addplot[only marks,mark=none,ocBlue,error bars/.cd,x dir=plus,x explicit,
+  error bar style={line width=11pt,line cap=butt},error mark=none]
+  table[x=start,y=row,x error=dur]{figdata/hardware/08-profilers/measured_timeline.csv};
+\end{axis}
+\end{tikzpicture}\par\smallskip
+\omcaption{Plot the top-level operators of one SMALL training step from torch.profiler's trace as bars on a time axis, one row per phase: the forward's 61 operators, the backward's 155, the update's 290 small ones. White space inside a row is time between operators. Run on the laptop (\texttt{bench\_profilers.py}, one step after five of warm-up).}\label{fig:hw:profilers:timeline}
+\end{omfigure}
+
+The format is simple enough that our own code can write it, for the phases a profiler of operators does not know about.
+
+\omcode{code/hardware/08-profilers/steps/tracer.py}{1}{28}{A new file, tracer.py: a context manager that records one complete event per span, and a function that writes them as a Chrome trace.}\label{lst:hw:profilers:tracer}
+\omcode{code/hardware/08-profilers/steps/s10_own_tracer.py}{1}{30}{A new file: three steps of SMALL with a span around each step and each of its phases.}\label{lst:hw:profilers:own}
+\omcode{code/hardware/08-profilers/steps/s10_own_tracer.py}{31}{42}{The end of the file: the trace written, read back, and each step's phases checked to lie inside it.}\label{lst:hw:profilers:own2}
+\omoutput{code/hardware/08-profilers/outputs/s10_own_tracer.txt}{Run on the laptop: the trace holds the fields a Chrome trace needs; the phases cover each step but for 0.05 to 0.08 ms.}
+
+The first step is half again as long as the others, mostly in the forward: the warm-up of chapter 1, now visible on a \omterm{def:hw:profilers:timeline}{timeline} instead of inferred from a median.
+
+\section{Device timelines}\label{sec:hw:profilers:device}
+
+On a \omterm{def:hw:gpu-architecture:gpu}{GPU}, the \omterm{def:hw:gpu-architecture:host}{host} does not wait for a \omterm{def:hw:gpu-architecture:kernel}{kernel} to finish: it puts the \omterm{def:hw:gpu-architecture:kernel}{kernel} on a queue and moves on, as chapter 3 described. A stopwatch on the \omterm{def:hw:gpu-architecture:host}{host} then measures something other than what it seems to.
+
+\begin{definition}[Synchronisation point]\label{def:hw:profilers:sync}
+A \emph{synchronisation point}\index{synchronisation point} is a call at which the \omterm{def:hw:gpu-architecture:host}{host} waits for the device to finish the work queued so far: copying a result to the \omterm{def:hw:gpu-architecture:host}{host}, such as \texttt{loss.item()}, an explicit synchronise, or an operation whose size depends on a result. Host-side timing charges all the queued work to the first synchronisation point after it.
+\end{definition}
+
+No \omterm{def:hw:gpu-architecture:gpu}{GPU} is available for this book's runs, so the chapter models one: a \omterm{def:hw:gpu-architecture:host}{host} that pays a fixed launch cost per \omterm{def:hw:gpu-architecture:kernel}{kernel}, and a device that runs the \omterm{def:hw:gpu-architecture:kernel}{kernels} in order.
+
+\omcode{code/hardware/08-profilers/steps/devicequeue.py}{1}{23}{A new file, devicequeue.py: the model of an asynchronous device, a \omterm{def:hw:gpu-architecture:host}{host} clock and a device clock, with launches and a sync.}\label{lst:hw:profilers:queue}
+\omcode{code/hardware/08-profilers/steps/s11_async_model.py}{1}{27}{A new file: 40 \omterm{def:hw:gpu-architecture:kernel}{kernels} and a sync, with \omterm{def:hw:gpu-architecture:kernel}{kernels} of 50 microseconds and of 2, a launch cost of 5, with and without a sync after each launch.}\label{lst:hw:profilers:async}
+
+\begin{failure}{wrong}{The \omterm{def:hw:gpu-architecture:host}{host}'s time charged to the line that waits}\label{brk:hw:profilers:sync}
+\omoutput{code/hardware/08-profilers/outputs/s11_async_model.txt}{Model: when the \omterm{def:hw:gpu-architecture:kernel}{kernels} are long, the \omterm{def:hw:gpu-architecture:host}{host}'s stopwatch charges 90\,\% of the step to loss.item(), which launches nothing.}
+
+In the \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:compute-bound}{compute-bound} regime, the 40 launch lines take 5 microseconds each on the \omterm{def:hw:gpu-architecture:host}{host} and the line \texttt{loss.item()} takes 1,805: a profile of \omterm{def:hw:gpu-architecture:host}{host} time says the step is spent reading the loss. The device was busy the whole time with the 40 \omterm{def:hw:gpu-architecture:kernel}{kernels}, and none of their time was charged to the lines that launched them. Synchronising after every launch charges each \omterm{def:hw:gpu-architecture:kernel}{kernel} to its own line, 55 microseconds each, and costs 10\,\% more time, because the \omterm{def:hw:gpu-architecture:host}{host} no longer runs ahead. In the launch-bound regime, the opposite holds: the device is idle 60\,\% of the time, waiting for launches, and \texttt{loss.item()} looks free.
+\end{failure}
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=1 by 2,vertical sep=1.3cm},width=11.5cm,height=3.3cm,
+  ymin=-0.6,ymax=1.6,ytick={0,1},yticklabels={device,host},tick label style={font=\small},
+  label style={font=\small},xmajorgrids,grid style={gray!25},table/col sep=comma]
+\nextgroupplot[xmin=0,xmax=520,title={\small compute-bound: kernels of 50~$\mu$s}]
+\addplot[only marks,mark=none,ocBlue,error bars/.cd,x dir=plus,x explicit,
+  error bar style={line width=8pt,line cap=butt},error mark=none]
+  table[x=start,y=row,x error=dur]{figdata/hardware/08-profilers/queue_compute_launch.csv};
+\addplot[only marks,mark=|,mark size=4pt,white,line width=0.6pt,forget plot] table[x=start,y=row]{figdata/hardware/08-profilers/queue_compute_launch.csv};
+\addplot[only marks,mark=none,gray!60,error bars/.cd,x dir=plus,x explicit,
+  error bar style={line width=8pt,line cap=butt},error mark=none]
+  table[x=start,y=row,x error=dur]{figdata/hardware/08-profilers/queue_compute_sync.csv};
+\addplot[only marks,mark=none,ocMint!70!black,error bars/.cd,x dir=plus,x explicit,
+  error bar style={line width=8pt,line cap=butt},error mark=none]
+  table[x=start,y=row,x error=dur]{figdata/hardware/08-profilers/queue_compute_kernel.csv};
+\addplot[only marks,mark=|,mark size=4pt,white,line width=0.6pt,forget plot] table[x=start,y=row]{figdata/hardware/08-profilers/queue_compute_kernel.csv};
+\nextgroupplot[xmin=0,xmax=75,xlabel={time ($\mu$s, model)},title={\small launch-bound: kernels of 2~$\mu$s}]
+\addplot[only marks,mark=none,ocBlue,error bars/.cd,x dir=plus,x explicit,
+  error bar style={line width=8pt,line cap=butt},error mark=none]
+  table[x=start,y=row,x error=dur]{figdata/hardware/08-profilers/queue_launch_launch.csv};
+\addplot[only marks,mark=|,mark size=4pt,white,line width=0.6pt,forget plot] table[x=start,y=row]{figdata/hardware/08-profilers/queue_launch_launch.csv};
+\addplot[only marks,mark=none,gray!60,error bars/.cd,x dir=plus,x explicit,
+  error bar style={line width=8pt,line cap=butt},error mark=none]
+  table[x=start,y=row,x error=dur]{figdata/hardware/08-profilers/queue_launch_sync.csv};
+\addplot[only marks,mark=none,ocMint!70!black,error bars/.cd,x dir=plus,x explicit,
+  error bar style={line width=8pt,line cap=butt},error mark=none]
+  table[x=start,y=row,x error=dur]{figdata/hardware/08-profilers/queue_launch_kernel.csv};
+\addplot[only marks,mark=|,mark size=4pt,white,line width=0.6pt,forget plot] table[x=start,y=row]{figdata/hardware/08-profilers/queue_launch_kernel.csv};
+\end{groupplot}
+\end{tikzpicture}\par\smallskip
+\omcaption{Draw the model's \omterm{def:hw:gpu-architecture:host}{host} and device rows for 10 \omterm{def:hw:gpu-architecture:kernel}{kernels} and a sync, with a launch cost of 5~$\mu$s, each bar its full duration, with thin white lines between adjacent ones. \omterm{def:hw:memory-bandwidth-and-arithmetic-intensity:compute-bound}{Compute-bound}: the \omterm{def:hw:gpu-architecture:host}{host}'s launches end early and its last bar, the sync, waits for the device; the device row has no gaps. Launch-bound: the device row is mostly gaps, each \omterm{def:hw:gpu-architecture:kernel}{kernel} waiting for its launch. A model, counted, not measured (\texttt{fig\_queue.py}, the model of \cref{lst:hw:profilers:queue}).}\label{fig:hw:profilers:queue}
+\end{omfigure}
+
+This is what a device \omterm{def:hw:profilers:timeline}{timeline} is for. It shows the \omterm{def:hw:gpu-architecture:host}{host}'s launches and the device's \omterm{def:hw:gpu-architecture:kernel}{kernels} on separate rows, so that a long \texttt{loss.item()} on the \omterm{def:hw:gpu-architecture:host}{host} is seen against a full device row, and a launch-bound program shows up as a device row full of gaps. \Cref{exo:hw:profilers:6} sweeps the \omterm{def:hw:gpu-architecture:kernel}{kernel} length across the launch cost, and \cref{exo:hw:profilers:7} replaces 40 launches by one launch of a recorded graph.
+
+\begin{dated}{2026-11}{A device \omterm{def:hw:profilers:timeline}{timeline}, from NVIDIA's Nsight Systems documentation (not reproduced here)}\label{dat:hw:profilers:nsight}
+The user guide of Nsight Systems, version 2026.6, describes the \omterm{def:hw:profilers:timeline}{timeline} this section modelled: threads that use the CUDA API get ``additional child rows'' showing the API calls; under the \omterm{def:hw:gpu-architecture:gpu}{GPU} node, ``each CUDA context used within the process will be shown along with its corresponding CUDA streams'', with ``\omterm{def:hw:gpu-architecture:launch}{kernel launches} represented by blue, while memory transfers are displayed in red''. Nothing in this chapter was run with it.
+\end{dated}
+
+\section{Ways to mislead yourself}\label{sec:hw:profilers:mislead}
+
+Every profiler in this chapter gave a wrong answer under some condition: the \omterm{def:hw:profilers:tracing}{tracing profiler} where calls are many and short, the sampler where it could not run, the \omterm{def:hw:gpu-architecture:host}{host} stopwatch where the device runs ahead. One more failure belongs to sampling alone: a sampling period in step with the program.
+
+\omcode{code/hardware/08-profilers/steps/s12_aliasing.py}{1}{31}{A new file: a program that flushes for the first 0.3 ms of every millisecond of the clock and computes for the rest.}\label{lst:hw:profilers:alias}
+\omcode{code/hardware/08-profilers/steps/s12_aliasing.py}{33}{51}{The end of the file: a sampler that wakes on the clock's millisecond \omterm{def:hw:gpu-architecture:grid}{grid}, with no offset and with a random one, and the stopwatch's share.}\label{lst:hw:profilers:alias2}
+
+\begin{failure}{wrong}{A sampling period in step with the program}\label{brk:hw:profilers:alias}
+\omoutput{code/hardware/08-profilers/outputs/s12_aliasing.txt}{Run on the laptop: on the millisecond \omterm{def:hw:gpu-architecture:grid}{grid}, the sampler finds the flush in 98.4\,\% of its samples; at a random phase, 30.6\,\%; the stopwatch says 29.7\,\%.}
+
+A sampler that wakes at the start of every millisecond, in a program that flushes at the start of every millisecond, sees the flush every time: a share of 98\,\% for a function that takes 30\,\%. The samples are not wrong, they are all taken at the same phase of the program's cycle, and the error does not shrink with more samples. Real programs have such cycles: a timer-driven loop, a fixed-rate data feed, a periodic logging thread. A random offset in each period breaks the lock, and the share comes back to 30.6\,\%. The remedies are to jitter the period, as here, or to choose a rate such as 99 samples a second rather than 100, less likely to share a cycle with the program.
+\end{failure}
+
+The list to check before believing a profile, then: how many calls a \omterm{def:hw:profilers:tracing}{tracing profiler} had to record, and whether short ones are inflated; whether a sampler could run when it should and took enough samples for the share to mean something; whether its period could be in step with the program; whether the time it charges to a line is that line's work or a wait for someone else's; and, as in chapter 1, whether the run was warm.
+
+\section{What the chapter measured}
+
+\textbf{Measured on the laptop, one thread.} Every time and every share of s01 to s10 and s12, the \omterm{def:hw:profilers:flame}{flame graph} and the \omterm{def:hw:profilers:timeline}{timeline}. The shares and their agreements are the result; the milliseconds would differ on another machine.
+
+\textbf{Exact.} The call counts of cProfile, the folded-stack arithmetic of \cref{exo:hw:profilers:3}, and the format of the trace files.
+
+\textbf{Model.} The device queue of s11 and its chart: a \omterm{def:hw:gpu-architecture:host}{host} with a fixed launch cost and an in-order device, counted in microseconds. It shows the mechanism, not any \omterm{def:hw:gpu-architecture:gpu}{GPU}'s numbers.
+
+\textbf{Not measured here.} Any \omterm{def:hw:gpu-architecture:gpu}{GPU} \omterm{def:hw:profilers:timeline}{timeline} or \omterm{def:hw:gpu-architecture:kernel}{kernel} time.
+
+\begin{omsources}
+\item Python 3.10 documentation, The Python Profilers, \url{https://docs.python.org/3.10/library/profile.html}, read, accessed 2026-11-27.
+\item Python 3.10 documentation, signal, \url{https://docs.python.org/3.10/library/signal.html}, read, accessed 2026-11-27.
+\item Python 3.10 documentation, sys: the entries for the switch interval and for the current frames of all threads read, \url{https://docs.python.org/3.10/library/sys.html}, accessed 2026-11-27.
+\item B. Gregg, Flame Graphs, \url{https://www.brendangregg.com/flamegraphs.html}, read, accessed 2026-11-27.
+\item Perfetto documentation, Visualising external trace formats, \url{https://perfetto.dev/docs/getting-started/other-formats}, read, accessed 2026-11-27. The Trace Event Format specification it links to could not be fetched; the field names used are the ones torch.profiler writes.
+\item NVIDIA, Nsight Systems User Guide, version 2026.6, \url{https://docs.nvidia.com/nsight-systems/UserGuide/index.html}, sections on the timeline read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:profilers:1}
+\texttt{exercises/ex1\_calls.py} runs the bookkeeping with 10,000, 50,000 and 200,000 calls a step and compares its share under cProfile with the stopwatch's. Run it. Predict, from s03's cost per call, the profiled share at 200,000 calls before you read it.
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:profilers:2}
+\texttt{exercises/ex2\_samples.py} samples the same 50 steps every 8, 2 and 0.5 ms. Run it. How does the half-width of the product's interval change, and what does half-width times $\sqrt{n}$ estimate?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:profilers:3}
+\texttt{exercises/ex3\_folded.py} holds a small profile of a training step as folded stacks. Before running it, compute by hand each function's self and inclusive shares. Which function would a \omterm{def:hw:profilers:flame}{flame graph} show as the widest box at depth 2, and which has the most \omterm{def:hw:what-a-training-step-costs:self-time}{self time}?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:profilers:4}
+\texttt{exercises/ex4\_signal\_sampler.py} is the textbook sampler: \texttt{signal.setitimer} and a handler that records the interrupted frame. Run it. Why are raw counts so wrong, why is the product's time charged to \texttt{step}, and why does weighting each sample by the time since the last one repair the shares?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:profilers:5}
+\texttt{exercises/ex5\_gaps.py} repeats s09's \omterm{def:hw:profilers:timeline}{timeline} at batch sizes 2, 16 and 64. Run it. Explain the trend, and say what it predicts for a small model on a device whose operators are a hundred times faster than this CPU's.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:profilers:6}
+\texttt{exercises/ex6\_regimes.py} sweeps the model's \omterm{def:hw:gpu-architecture:kernel}{kernel} length from 1 to 100 microseconds at a launch cost of 5. Run it. Where does the regime change, and what share of the step does the \omterm{def:hw:gpu-architecture:host}{host} stopwatch charge to \texttt{loss.item()} on either side?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:profilers:7}
+\texttt{exercises/ex7\_graph.py} replays the launch-bound step as one launch of a captured graph, costing 10 microseconds for all 40 \omterm{def:hw:gpu-architecture:kernel}{kernels}. Run it. Why does the step get faster although no \omterm{def:hw:gpu-architecture:kernel}{kernel} does, and when would a captured graph not help?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:profilers:8}
+\texttt{exercises/ex8\_alias\_periods.py} samples s12's program on the clock's \omterm{def:hw:gpu-architecture:grid}{grid} at periods of 1, 2, 0.5 and 0.7 ms. Run it. Predict each share before reading it, from where on the program's 1 ms cycle each \omterm{def:hw:gpu-architecture:grid}{grid}'s samples fall.
+\end{exercise}
+
+\section{Problem: Which profiler to believe}
+
+\begin{problem}[{Weekend problem --- Which profiler to believe}]\label{pb:hw:profilers:1}
+Estimate the true share of the toy step's bookkeeping three ways and decide which to believe. \texttt{exercises/pb\_which\_profiler.py} prints the stopwatch's share, the sampler's share with its 95\,\% interval, cProfile's raw share, and cProfile's share corrected by a cost per call calibrated on 100,000 calls of an empty function.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item From s01, what share should a perfect profiler report for the bookkeeping?
+\item From s03's cost per call and the bookkeeping's 100,001 calls, how much time does cProfile add to one step's bookkeeping?
+\item What share do you then expect cProfile to report?
+\item With about 900 samples, what half-width do you expect for the sampler's interval at a share of 12\,\%?
+\item Should a correction calibrated on an empty function be too large or too small for the bookkeeping's calls? Say why before running.
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run \texttt{pb\_which\_profiler.py}. Record the four estimates.
+\item Does the stopwatch's share lie inside the sampler's interval?
+\item By how many points does the corrected cProfile share miss the stopwatch's?
+\item Compare the calibrated cost per call with s03's 69 ns. Which kind of call costs cProfile more?
+\item Rerun the script. Which of the four estimates moves the most, and by about how much?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The stopwatch timed each part alone, not inside the step. Name one way the parts could cost differently when run together.
+\item The sampler's interval assumes independent samples. Name a way the samples of a 1 ms sampler could fail to be independent, and the chapter's step that shows one.
+\item The correction assumes that every call costs the profiler the same. What in s02's table says it does not?
+\item Set the switch interval back to 5 ms inside the sampler's run. Which estimate breaks, and how?
+\item Change \texttt{CALLS} to 200,000. Which estimate gets worse, and which stays as good?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the bookkeeping's share with the estimate you trust and its uncertainty.
+\item Which profiler would you use to find the bookkeeping in a program you did not write, and why?
+\item Which profiler would you use to count how many times the helper is called?
+\item When is a \omterm{def:hw:profilers:tracing}{tracing profiler}'s time the right number to report?
+\item Write the rule this problem suggests for reading any profile, in one sentence.
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, research}]\label{iq:hw:profilers:1}
+What is the difference between a \omterm{def:hw:profilers:sampling}{sampling profiler} and a \omterm{def:hw:profilers:tracing}{tracing profiler}, and when would you use each?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:profilers:2}
+A profile of a Python training loop says a small utility function takes 30\,\% of the time. How do you check before optimising it?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:profilers:3}
+In a \omterm{def:hw:gpu-architecture:gpu}{GPU} training loop, the line \texttt{loss.item()} takes most of the \omterm{def:hw:what-a-training-step-costs:step-time}{step time} according to a host-side timer. Why, and how do you find where the time really goes?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:profilers:4}
+How does a launch-bound program look on a device \omterm{def:hw:profilers:timeline}{timeline}, and what are the remedies?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:profilers:5}
+How do you read a \omterm{def:hw:profilers:flame}{flame graph}? What does a wide box with nothing above it mean, and what does a wide box covered by narrow ones mean?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra}]\label{iq:hw:profilers:6}
+Your \omterm{def:hw:profilers:sampling}{sampling profiler} reports a share that does not change when you sample twice as often, but disagrees with every other measurement. What could cause it?
+\end{interviewq}

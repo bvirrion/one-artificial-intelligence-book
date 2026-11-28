@@ -1,0 +1,434 @@
+\chapter{GPU Architecture}\label{ch:hw:gpu-architecture}
+
+A graphics processor's data sheet promises arithmetic that dwarfs this laptop's: the A100 of 2020 lists 19.5 trillion 32-bit floating-point operations a second, and 312 trillion in 16-bit formats on its matrix units, against the hundred billion or so that chapter~1 measured for a matrix product on one core here. Yet a \omterm{def:hw:gpu-architecture:kernel}{kernel} that adds one number per thread can run on such a chip and use an eighth of the bytes it moves; another can branch on the thread's number and do part of its work with half its lanes idle. Both give the right answer, and neither is fast.
+
+This chapter explains the machine well enough to see why. It has no \omterm{def:hw:gpu-architecture:gpu}{GPU} to run on, and it times nothing: a \omterm{def:hw:gpu-architecture:gpu}{GPU} is a machine for doing the same thing to many pieces of data at once, and what decides its speed is mostly countable. The chapter counts it on \texttt{lab.gpusim}, a simulator of the programming model written for this book: a \omterm{def:hw:gpu-architecture:kernel}{kernel} is a Python function, it runs one thread at a time, and the simulator counts what a real \omterm{def:hw:gpu-architecture:gpu}{GPU} would issue and move, \omterm{def:hw:gpu-architecture:warp}{warp} by \omterm{def:hw:gpu-architecture:warp}{warp}, sector by sector. Every number here is therefore \textbf{counted} on the simulator or \textbf{published} by the vendor or in a paper, and arithmetic on published numbers is labelled as such. No \omterm{def:hw:gpu-architecture:gpu}{GPU} speed is measured, and none is implied beyond what the published figures say.
+
+\section{Built for throughput}\label{sec:hw:gpu-architecture:throughput}
+
+Chapter~2 showed a CPU core working hard to make one thread fast: three levels of cache to cut the latency of a load, a prefetcher to guess the next one, and eight-wide vector instructions when the compiler can find them. A \omterm{def:hw:gpu-architecture:gpu}{GPU} makes the opposite bet. It keeps each thread simple and slow, and it runs tens of thousands of them, so that while some wait for memory others compute.
+
+\begin{definition}[GPU]\label{def:hw:gpu-architecture:gpu}
+A \emph{GPU}\index{GPU} (graphics processing unit) is a processor built to run very many threads of the same program at once, each thread on its own data, trading the speed of any one thread for the total throughput of all of them. GPUs began as processors for drawing images and are now the most common accelerator for training and serving neural networks.
+\end{definition}
+
+The chip is a set of identical processors, each with its own arithmetic units, registers and a small fast memory, around a shared cache and a large memory of its own.
+
+\begin{definition}[Streaming multiprocessor]\label{def:hw:gpu-architecture:sm}
+A \emph{streaming multiprocessor}\index{streaming multiprocessor} (SM) is one of the identical processors of an NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPU}. It holds a register file, a block of fast on-chip memory, schedulers that pick which group of threads issues next, and the arithmetic units; it runs the threads given to it and no others. Other vendors' chips have the same unit under other names.
+\end{definition}
+
+\begin{definition}[GPU core]\label{def:hw:gpu-architecture:core}
+A \emph{GPU core}\index{GPU core} is, in vendors' counts, one arithmetic lane of an SM: the unit that does one thread's operation of one instruction, such as a 32-bit floating-point multiply-add. It has no instruction stream of its own, so a \omterm{def:hw:gpu-architecture:gpu}{GPU}'s ``cores'' are not comparable to a CPU's cores; they are closer to the lanes of a CPU's \omterm{def:hw:cpus-caches-and-simd:vector-register}{vector registers}.
+\end{definition}
+
+\begin{definition}[GPU memory]\label{def:hw:gpu-architecture:memory}
+\emph{GPU memory}\index{GPU memory} (also device memory, or global memory in CUDA's terms) is the main memory attached to a \omterm{def:hw:gpu-architecture:gpu}{GPU}, separate from the main memory of the computer it sits in: tens of gigabytes of DRAM, which every SM reads and writes through the chip's shared L2 cache. A tensor's device, in PyTorch's sense, names which of these memories holds it.
+\end{definition}
+
+\begin{definition}[High-bandwidth memory]\label{def:hw:gpu-architecture:hbm}
+\emph{High-bandwidth memory}\index{high-bandwidth memory} (HBM) is DRAM built as stacks of dies placed in the same package as the processor and joined to it by a very wide interface, thousands of bits against the 64 bits of a DIMM channel, so that it delivers far more bytes a second than ordinary DRAM, at a higher cost per byte and a smaller capacity.
+\end{definition}
+
+The numbers this chapter uses are those of one part, the A100, chosen because its limits are the ones \texttt{lab.gpusim} carries and because its vendor documents them in detail. Chapter~4 compares other parts.
+
+\begin{dated}{2026-11}{The A100, as its vendor documents it (not measured here)}\label{dat:hw:gpu-architecture:a100}
+NVIDIA's A100 whitepaper lists, for the A100 of 2020, 108 SMs, a boost clock of 1\,410\,MHz, a 5\,120-bit HBM2 interface delivering 1\,555\,GB/s, an L2 cache of 40\,MB, and a peak of 19.5\,TFLOP/s in 32-bit floating point outside the matrix units. Its data sheet adds 312\,TFLOP/s for 16-bit inputs on its tensor cores (624 with structured sparsity), 40 or 80\,GB of memory, 2\,039\,GB/s for the 80\,GB SXM part, and a thermal design power of 250 to 400\,W. The vendor's tuning guide for this generation gives each SM 64\,K 32-bit registers, at most 64 resident \omterm{def:hw:gpu-architecture:warp}{warps} and 32 resident blocks, and 164\,KB of shared memory, of which one block may use 163\,KB. The whitepaper gives PCIe~4.0 31.5\,GB/s for a 16-lane link and NVLink 600\,GB/s in all for one A100. A microbenchmark study (Abdelkhalik and colleagues, 2022) measured a global-memory latency of about 290 cycles on an A100, with caching disabled, and 200 cycles for an L2 hit. Newer parts have more of everything; none of these numbers is reproduced in this book.
+\end{dated}
+
+Two of those numbers already tell the story of the chapter. At 19.5 trillion FLOPs and 1.555 trillion bytes a second, the chip can do 12.5 floating-point operations in the time it reads one byte from its memory, 50 in the time it reads one float. A \omterm{def:hw:gpu-architecture:kernel}{kernel} that reads a float, adds one to it and writes it back moves 8 bytes for one FLOP and uses a hundredth of the arithmetic, at best. Most of what follows is about not making that worse.
+
+\section{The SIMT model on a simulator}\label{sec:hw:gpu-architecture:simt}
+
+A \omterm{def:hw:gpu-architecture:gpu}{GPU} program has two halves. The part on the CPU allocates the \omterm{def:hw:gpu-architecture:gpu}{GPU}'s memory, copies data into it, and asks the \omterm{def:hw:gpu-architecture:gpu}{GPU} to run functions over it; the part on the \omterm{def:hw:gpu-architecture:gpu}{GPU} is those functions.
+
+\begin{definition}[Host (of an accelerator)]\label{def:hw:gpu-architecture:host}
+The \emph{host}\index{host (of an accelerator)} of an accelerator is the CPU, and the main memory, of the computer the accelerator is attached to: it runs the program, owns the accelerator, and tells it what to do. The accelerator is then called the device.
+\end{definition}
+
+\begin{definition}[Kernel (on an accelerator)]\label{def:hw:gpu-architecture:kernel}
+A \emph{kernel}\index{kernel (on an accelerator)} is a function that runs on an accelerator, once for every thread of a launch, each thread with its own indices and the same arguments. An operator of a framework, such as a matrix product or a GELU, is carried out by one or more kernels.
+\end{definition}
+
+\begin{definition}[Kernel launch]\label{def:hw:gpu-architecture:launch}
+A \emph{kernel launch}\index{kernel launch} is the \omterm{def:hw:gpu-architecture:host}{host}'s request that the device run a \omterm{def:hw:gpu-architecture:kernel}{kernel} over a \omterm{def:hw:gpu-architecture:grid}{grid} of threads, with given arguments; it names the \omterm{def:hw:gpu-architecture:kernel}{kernel}, the shape of the \omterm{def:hw:gpu-architecture:grid}{grid} and of its blocks, and the arguments.
+\end{definition}
+
+The threads of a launch come in two levels of grouping, which the programmer chooses, and a third that the hardware imposes.
+
+\begin{definition}[Grid (of a kernel)]\label{def:hw:gpu-architecture:grid}
+The \emph{grid}\index{grid (of a kernel)} of a \omterm{def:hw:gpu-architecture:launch}{kernel launch} is the set of all its \omterm{def:hw:gpu-architecture:block}{thread blocks}, arranged in one, two or three dimensions; each block knows its position in it (\texttt{blockIdx}) and the grid's shape (\texttt{gridDim}).
+\end{definition}
+
+\begin{definition}[Thread block]\label{def:hw:gpu-architecture:block}
+A \emph{thread block}\index{thread block} is a group of threads of one launch, arranged in up to three dimensions, that run on the same SM at the same time and can share that SM's fast memory and wait for each other at a barrier. Each thread knows its position in its block (\texttt{threadIdx}) and the block's shape (\texttt{blockDim}). On current NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPUs} a block has at most 1\,024 threads.
+\end{definition}
+
+\begin{definition}[Warp]\label{def:hw:gpu-architecture:warp}
+A \emph{warp}\index{warp} is a group of 32 consecutive threads of a block, numbered with \texttt{threadIdx.x} varying fastest, then \texttt{y}, then \texttt{z}, that an SM schedules and executes together: one instruction issued for a warp is carried out by all its threads that are active. A thread's place in its warp is its lane.
+\end{definition}
+
+\begin{definition}[SIMT]\label{def:hw:gpu-architecture:simt}
+\emph{SIMT}\index{SIMT} (single instruction, multiple threads) is the execution model of a \omterm{def:hw:gpu-architecture:gpu}{GPU}: the programmer writes the code of one thread, with its own registers and its own control flow, and the hardware runs the threads of a \omterm{def:hw:gpu-architecture:warp}{warp} in lockstep, one instruction for all 32, masking off the lanes whose thread is not at that instruction. It is \omterm{def:hw:cpus-caches-and-simd:simd}{SIMD} hidden under a thread's view of the program.
+\end{definition}
+
+\Cref{fig:hw:gpu-architecture:hierarchy} draws the three levels and where they run. \texttt{lab.gpusim} implements this model: a \omterm{def:hw:gpu-architecture:kernel}{kernel} is a Python function of a thread object \texttt{t}, which carries the four indices, and the simulator calls it once per thread. It is not fast, about 50\,000 simple threads a second, but it counts what each \omterm{def:hw:gpu-architecture:warp}{warp} would issue and every byte it would move. \Cref{lst:hw:gpu-architecture:first} is the first \omterm{def:hw:gpu-architecture:kernel}{kernel} of the book: it adds one to each of 256 floats.
+
+\begin{omfigure}
+\begin{tikzpicture}[blk/.style={draw=ocBlue,fill=ocBlue!8,minimum width=1.5cm,minimum height=0.9cm,font=\scriptsize,align=center},
+  wrp/.style={draw=ocBlue,fill=ocBlue!25,minimum width=2.3cm,minimum height=0.45cm,font=\scriptsize},
+  sm/.style={draw=ocRed,fill=ocRed!6,rounded corners=2pt}]
+\node[font=\small] at (1.6,1.0) {grid of $4 \times 2$ blocks};
+\foreach \i in {0,1,2,3} { \node[blk] at (\i*1.65-0.85,0.2) {block};}
+\node[blk] at (-0.85,-0.85) {block};
+\node[blk] at (0.8,-0.85) {block};
+\node[blk] at (2.45,-0.85) {block};
+\node[blk,fill=ocBlue!30] (b) at (4.1,-0.85) {block (3,1)};
+\node[font=\small] at (8.0,1.0) {block of 128 threads};
+\node[wrp] (w0) at (8.0,0.4) {warp 0: threads 0--31};
+\node[wrp] (w1) at (8.0,-0.15) {warp 1: threads 32--63};
+\node[wrp] (w2) at (8.0,-0.7) {warp 2: threads 64--95};
+\node[wrp] (w3) at (8.0,-1.25) {warp 3: threads 96--127};
+\draw[->,gray] (b.east) -- ++(0.5,0) |- (w3.west);
+\draw[sm] (-1.7,-2.0) rectangle (9.6,-3.7);
+\node[font=\small,anchor=west] at (-1.6,-2.3) {one SM: registers, shared memory, warp schedulers, arithmetic lanes};
+\node[blk,minimum width=1.9cm,minimum height=0.7cm] at (-0.6,-3.05) {resident block};
+\node[blk,minimum width=1.9cm,minimum height=0.7cm] at (1.5,-3.05) {resident block};
+\node[blk,minimum width=1.9cm,minimum height=0.7cm] at (3.6,-3.05) {resident block};
+\node[font=\scriptsize,align=left,anchor=west] at (4.75,-3.05) {each cycle, a scheduler issues one\\instruction for one ready warp};
+\end{tikzpicture}
+\omcaption{Read a launch from the left: a \omterm{def:hw:gpu-architecture:grid}{grid} of blocks, a block of \omterm{def:hw:gpu-architecture:warp}{warps} of 32 threads, and an SM that holds several blocks at once, issuing for whichever \omterm{def:hw:gpu-architecture:warp}{warp} is ready. Schematic; the numbers of blocks per SM are set by the limits of \cref{sec:hw:gpu-architecture:occupancy}.}\label{fig:hw:gpu-architecture:hierarchy}
+\end{omfigure}
+
+\omcode{code/hardware/03-gpu-architecture/steps/s01_first_kernel.py}{1}{16}{A new file: a device, x copied to it, an output y, and a \omterm{def:hw:gpu-architecture:kernel}{kernel} in which each thread computes its global index and handles one element.}\label{lst:hw:gpu-architecture:first-kernel}
+\omcode{code/hardware/03-gpu-architecture/steps/s01_first_kernel.py}{18}{22}{The rest of the file: launch a \omterm{def:hw:gpu-architecture:grid}{grid} of 4 blocks of 64 threads, copy y back, compare it with numpy and print the counters.}\label{lst:hw:gpu-architecture:first}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s01_first_kernel.txt}{Counted on lab.gpusim: 256 threads in 8 \omterm{def:hw:gpu-architecture:warp}{warps}; each \omterm{def:hw:gpu-architecture:warp}{warp} issued 3 instructions and one load and one store of 4 sectors.}
+
+The line \texttt{i = blockIdx.x * blockDim.x + threadIdx.x} is the most common line in \omterm{def:hw:gpu-architecture:gpu}{GPU} programming: block 2's thread 5 handles element $2 \times 64 + 5 = 133$. The test \texttt{i < n} guards against a \omterm{def:hw:gpu-architecture:grid}{grid} larger than the data, which happens whenever the data's length is not a multiple of the block size.
+
+The counters read as a real \omterm{def:hw:gpu-architecture:gpu}{GPU}'s profiler would show them. Eight \omterm{def:hw:gpu-architecture:warp}{warps} each issued three instructions, the index, the test and the addition, for 24 \omterm{def:hw:gpu-architecture:warp}{warp} instructions, which the 256 threads saw as 768 thread instructions. Each \omterm{def:hw:gpu-architecture:warp}{warp} made one load request for its 32 floats, 128 bytes in one piece, and the memory delivered it as 4 sectors of 32 bytes; the same for the store. A sector is the unit in which an NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPU}'s L2 and memory move data, as the \omterm{def:hw:cpus-caches-and-simd:line}{cache line} of 64 bytes was on the CPU. Sectors are the currency of this chapter.
+
+The simulator's rules are those of its documentation, and two matter here: an instruction is a line of the \omterm{def:hw:gpu-architecture:kernel}{kernel}'s source, and there is no cache, so every request goes to memory and a sector read twice is moved twice. The counts are what the hardware would issue and the DRAM traffic it would cause with no reuse at all; a real L1 or L2 would catch some of it.
+
+\Cref{lst:hw:gpu-architecture:ids} launches 2 blocks of 40 threads, a size that does not divide into \omterm{def:hw:gpu-architecture:warp}{warps}, and lets each thread record its \omterm{def:hw:gpu-architecture:warp}{warp} and lane:
+
+\omcode{code/hardware/03-gpu-architecture/steps/s02_ids.py}{1}{24}{A new file: each thread of 2 blocks of 40 writes its \omterm{def:hw:gpu-architecture:warp}{warp} and lane; the \omterm{def:hw:gpu-architecture:host}{host} groups the threads by \omterm{def:hw:gpu-architecture:warp}{warp}.}\label{lst:hw:gpu-architecture:ids}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s02_ids.txt}{Counted on lab.gpusim: a block of 40 threads is a full \omterm{def:hw:gpu-architecture:warp}{warp} and a \omterm{def:hw:gpu-architecture:warp}{warp} of 8; 48 of the 128 lanes do nothing.}
+
+\omterm{def:hw:gpu-architecture:warp}{Warps} never span blocks. A block of 40 threads is one full \omterm{def:hw:gpu-architecture:warp}{warp} and one with 8 threads, whose other 24 lanes are masked off for the whole \omterm{def:hw:gpu-architecture:kernel}{kernel}: the four \omterm{def:hw:gpu-architecture:warp}{warps} occupy 128 lanes for 80 threads. Block sizes are therefore chosen as multiples of 32, usually 128 or 256.
+
+\section{Warps and divergence}\label{sec:hw:gpu-architecture:divergence}
+
+Each thread has its own control flow, but a \omterm{def:hw:gpu-architecture:warp}{warp} issues one instruction at a time. When the threads of a \omterm{def:hw:gpu-architecture:warp}{warp} disagree on a branch, the \omterm{def:hw:gpu-architecture:warp}{warp} runs both sides.
+
+\begin{definition}[Warp divergence]\label{def:hw:gpu-architecture:divergence}
+\emph{Warp divergence}\index{warp divergence} is the case in which the threads of one \omterm{def:hw:gpu-architecture:warp}{warp} take different paths at a branch: the \omterm{def:hw:gpu-architecture:warp}{warp} executes every path that any of its threads takes, one after the other, with the threads not on the path masked off, and the paths' costs add. Threads of different \omterm{def:hw:gpu-architecture:warp}{warps} may take different paths at no such cost.
+\end{definition}
+
+The measure of the waste is the share of lanes doing useful work, averaged over the instructions a \omterm{def:hw:gpu-architecture:kernel}{kernel} issued.
+
+\omcode{code/hardware/03-gpu-architecture/steps/s03_divergence.py}{1}{28}{A new file: two \omterm{def:hw:gpu-architecture:kernel}{kernels} with the same arithmetic, one with a branch on the parity of the thread's index whose two sides do the same work.}\label{lst:hw:gpu-architecture:divergence}
+
+\begin{failure}{wrong}{A branch on the thread's number}\label{brk:hw:gpu-architecture:divergence}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s03_divergence.txt}{Counted on lab.gpusim: the branchy \omterm{def:hw:gpu-architecture:kernel}{kernel} issues twice the \omterm{def:hw:gpu-architecture:warp}{warp} instructions of the straight one for the same result.}
+Both \omterm{def:hw:gpu-architecture:kernel}{kernels} write the same \texttt{y}, and the branchy one issues 128 \omterm{def:hw:gpu-architecture:warp}{warp} instructions to the straight one's 64. Its two sides do the same work, so nothing in the code says that one of them is waste; but in every \omterm{def:hw:gpu-architecture:warp}{warp}, the even lanes want one side and the odd lanes the other, so the \omterm{def:hw:gpu-architecture:warp}{warp} runs the first side with half its lanes masked and then the second with the other half. The lines before the branch, the index and the test, still run with all 32 lanes on, which is why the \omterm{def:hw:gpu-architecture:simt}{SIMT} efficiency, thread instructions divided by 32 times the \omterm{def:hw:gpu-architecture:warp}{warp} instructions, is $3\,072 / (128 \times 32) = 0.75$ rather than one half: the bodies alone run at 0.5. The fix is to make the branch agree within \omterm{def:hw:gpu-architecture:warp}{warps}, by branching on something every thread of a \omterm{def:hw:gpu-architecture:warp}{warp} shares, such as \texttt{i // 32}, or to compute both results and select, which \cref{exo:hw:gpu-architecture:4} counts.
+\end{failure}
+
+Divergence is cheap when a branch is rare, such as the \texttt{i < n} test of \cref{lst:hw:gpu-architecture:first-kernel}, which can split only the last \omterm{def:hw:gpu-architecture:warp}{warp}. It is expensive when it is systematic: per-thread loops of different lengths, a branch on the lane's parity, or a data-dependent test that splits every \omterm{def:hw:gpu-architecture:warp}{warp}.
+
+\section{Memory and coalescing}\label{sec:hw:gpu-architecture:coalescing}
+
+A \omterm{def:hw:gpu-architecture:warp}{warp}'s load is one request on behalf of 32 threads. If their 32 addresses fall in a few sectors, the memory moves those sectors once; if they are scattered, it moves a sector for each.
+
+\begin{definition}[Memory coalescing]\label{def:hw:gpu-architecture:coalescing}
+\emph{Memory coalescing}\index{memory coalescing} is the combining of the loads or stores of the threads of a \omterm{def:hw:gpu-architecture:warp}{warp} into as few memory transactions as their addresses allow: on NVIDIA \omterm{def:hw:gpu-architecture:gpu}{GPUs} of compute capability 6.0 and later, one 32-byte transaction for each sector the \omterm{def:hw:gpu-architecture:warp}{warp}'s addresses touch. An access is called coalesced when its threads read consecutive addresses, so that the transactions carry no byte that no thread asked for.
+\end{definition}
+
+\Cref{lst:hw:gpu-architecture:coalesced} lets each thread read \texttt{x[i * stride]}, for strides from 1 to 32 floats:
+
+\omcode{code/hardware/03-gpu-architecture/steps/s04_coalesced.py}{1}{22}{A new file: a gather at a stride of 1 to 32 floats, and the sectors each \omterm{def:hw:gpu-architecture:warp}{warp} request moves.}\label{lst:hw:gpu-architecture:coalesced}
+
+\begin{failure}{wrong}{A strided load}\label{brk:hw:gpu-architecture:strided}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s04_coalesced.txt}{Counted on lab.gpusim: from a stride of 8 floats, every lane's float costs a whole sector, and an eighth of the bytes moved are used.}
+Every stride gives the right \texttt{y}. At a stride of 1 the 32 floats of a \omterm{def:hw:gpu-architecture:warp}{warp} are 128 consecutive bytes, 4 sectors, all used. At a stride of 2 they span 256 bytes, 8 sectors, and half of each sector is thrown away; at 4, a quarter is used; from 8 floats, 32 bytes, on, every float lies in a sector of its own, and the request moves 32 sectors, 1\,024 bytes, for 128 bytes of data. A \omterm{def:hw:gpu-architecture:kernel}{kernel} limited by its memory traffic slows down by the same factor, up to eight times here, and nothing reports it but the counters. The fix is in the layout, not the \omterm{def:hw:gpu-architecture:kernel}{kernel}: store data so that consecutive threads read consecutive elements. \Cref{exo:hw:gpu-architecture:6} counts the commonest case, an array of structures read one field at a time.
+\end{failure}
+
+\Cref{fig:hw:gpu-architecture:sectors} draws the same count for more strides. The curve stops climbing at 32 sectors, one per lane: beyond a stride of 8 floats, a sparser access costs no more, because it already pays the worst price.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.6cm,xmode=log,log basis x=2,xmin=0.8,xmax=80,ymin=0,ymax=36,
+  xtick={1,2,4,8,16,32,64},xticklabels={1,2,4,8,16,32,64},ytick={0,4,8,16,24,32},
+  xlabel={stride (floats)},ylabel={sectors a warp request},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma]
+\addplot[ocBlue,thick,mark=*,mark size=1.3pt] table[x=stride,y=sectors]{figdata/hardware/03-gpu-architecture/sectors.csv};
+\draw[gray,dashed] (axis cs:0.8,32) -- (axis cs:80,32) node[pos=0.98,below left,font=\scriptsize] {one sector a lane};
+\draw[gray,dashed] (axis cs:0.8,4) -- (axis cs:80,4) node[pos=0.98,above left,font=\scriptsize] {coalesced: 128 bytes in 4 sectors};
+\end{axis}
+\end{tikzpicture}
+\omcaption{Plot the 32-byte sectors a \omterm{def:hw:gpu-architecture:warp}{warp}'s request moves against the stride of a float gather, as \cref{lst:hw:gpu-architecture:coalesced} counts it. The bytes the \omterm{def:hw:gpu-architecture:warp}{warp} uses are 128 throughout; the bytes moved grow eightfold. Counted on lab.gpusim (\texttt{fig\_gpu.py}).}\label{fig:hw:gpu-architecture:sectors}
+\end{omfigure}
+
+Alignment matters too, less. \Cref{lst:hw:gpu-architecture:misaligned} shifts the coalesced read by a few floats:
+
+\omcode{code/hardware/03-gpu-architecture/steps/s05_misaligned.py}{1}{20}{A new file: the coalesced read of \cref{lst:hw:gpu-architecture:coalesced}, started 0, 1, 8 and 32 floats into the array.}\label{lst:hw:gpu-architecture:misaligned}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s05_misaligned.txt}{Counted on lab.gpusim: a \omterm{def:hw:gpu-architecture:warp}{warp}'s 128 bytes that do not start on a sector cost a fifth sector.}
+
+Shifted by one float, a \omterm{def:hw:gpu-architecture:warp}{warp}'s 128 bytes straddle five sectors instead of four, and a fifth of the traffic is waste; shifted by 8 floats, one whole sector, the bytes line up again. Allocations on the device start at multiples of 256 bytes, so the arrays themselves are aligned; an offset such as \texttt{x[i + 1]}, common in stencils and in shifted sequences, is what misaligns them. A fifth is a small price next to the strided load's eight times.
+
+\section{Shared memory and banks}\label{sec:hw:gpu-architecture:shared}
+
+Some access patterns cannot be made coalesced by a layout, because the \omterm{def:hw:gpu-architecture:kernel}{kernel} needs the data both ways. A transpose reads rows and writes columns. The \omterm{def:hw:gpu-architecture:gpu}{GPU}'s answer is a small memory on the SM that the threads of a block share and that the programmer manages by hand.
+
+\begin{definition}[Shared memory (of a GPU)]\label{def:hw:gpu-architecture:shared}
+\emph{Shared memory}\index{shared memory (of a GPU)} is the fast memory on an SM that a \omterm{def:hw:gpu-architecture:kernel}{kernel} allocates per \omterm{def:hw:gpu-architecture:block}{thread block} and that all threads of the block can read and write, at a latency of tens of cycles against hundreds for device memory. Its contents last as long as the block, and threads see each other's writes only after a barrier, \texttt{\_\_syncthreads()} in CUDA. A program uses it as a cache it fills and reads explicitly.
+\end{definition}
+
+\Cref{lst:hw:gpu-architecture:transpose} transposes a $64 \times 64$ matrix twice. The naive \omterm{def:hw:gpu-architecture:kernel}{kernel} reads along rows and writes down columns. The tiled one copies a $32 \times 32$ tile into shared memory along rows, waits at the barrier until the whole tile is there, and writes the result along rows too, reading the tile by columns, which shared memory does not mind, or mostly.
+
+\omcode{code/hardware/03-gpu-architecture/steps/s06_shared_transpose.py}{1}{31}{A new file: a naive transpose, and a tiled one through shared memory, launched on 2 x 2 blocks of 32 x 32 threads.}\label{lst:hw:gpu-architecture:transpose}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s06_shared_transpose.txt}{Counted on lab.gpusim: the tile cuts the stores' sectors eightfold, and creates \omterm{def:hw:gpu-architecture:bank}{bank conflicts} in shared memory.}
+
+Both \omterm{def:hw:gpu-architecture:kernel}{kernels} are correct. The naive one's loads are coalesced, 512 sectors for 16\,KiB, but its stores write 32 floats 256 bytes apart per \omterm{def:hw:gpu-architecture:warp}{warp}, 4\,096 sectors; the tiled one stores along rows, 512 sectors. The traffic to device memory drops from 4\,608 sectors to 1\,024. The counter on the right says that the tile has a cost of its own.
+
+\begin{definition}[Bank conflict]\label{def:hw:gpu-architecture:bank}
+\omterm{def:hw:gpu-architecture:shared}{Shared memory} is divided into 32 \emph{banks}, with successive 4-byte words in successive banks, and each bank serves one word per cycle. A \emph{bank conflict}\index{bank conflict} is a \omterm{def:hw:gpu-architecture:warp}{warp} request in which two or more threads access different words of the same bank: the hardware splits it into as many passes, called wavefronts, as the largest number of distinct words any bank must serve. Threads reading the same word do not conflict.
+\end{definition}
+
+Reading a column of a $32 \times 32$ tile of floats, the 32 threads of a \omterm{def:hw:gpu-architecture:warp}{warp} read words 32 apart: all in the same bank. Each such read takes 32 passes instead of one. The usual fix is one float of padding per row, \cref{lst:hw:gpu-architecture:banks}:
+
+\omcodes{code/hardware/03-gpu-architecture/steps/s07_banks.py}{1-2,12-25}{In the file of \cref{lst:hw:gpu-architecture:transpose}, delete the naive \omterm{def:hw:gpu-architecture:kernel}{kernel}, add the tile's row length as an argument of the tiled one, and replace the loop: rows of 32 floats, then 33.}\label{lst:hw:gpu-architecture:banks}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s07_banks.txt}{Counted on lab.gpusim: one float of padding a row takes the tile's 128 shared reads from 4,224 passes to 256.}
+
+With rows of 33 floats, element $(r, c)$ of the tile is word $33r + c$, and a column's 32 words fall in 32 different \omterm{def:hw:gpu-architecture:bank}{banks}. The 128 shared stores, which fill the tile along rows, take one pass each in both runs. The 128 column reads take 32 passes each with rows of 32 floats, 4\,096 in all, and one each with rows of 33: 4\,224 wavefronts against 256, and 3\,968 conflicts, 31 extra passes per read, against none. The padding costs 128 bytes of shared memory, 3\,\% of the tile. This is the same cure as chapter~2's padded matrix, against the same disease: a power-of-two stride that sends every access to the same place.
+
+\section{Occupancy and latency hiding}\label{sec:hw:gpu-architecture:occupancy}
+
+A \omterm{def:hw:gpu-architecture:gpu}{GPU} thread that loads from device memory waits hundreds of cycles for the data. The SM does not wait with it: it issues an instruction for another \omterm{def:hw:gpu-architecture:warp}{warp} that is ready. The more \omterm{def:hw:gpu-architecture:warp}{warps} an SM holds, the more likely one of them is ready.
+
+\begin{definition}[Latency hiding]\label{def:hw:gpu-architecture:latency-hiding}
+\emph{Latency hiding}\index{latency hiding} is the overlapping of a long-latency operation, such as a load from device memory, with independent work, so that the processor keeps issuing while it waits. A \omterm{def:hw:gpu-architecture:gpu}{GPU} hides latency mainly by switching to another resident \omterm{def:hw:gpu-architecture:warp}{warp} each cycle, at no cost, and also by letting one thread issue several independent loads before using any of them.
+\end{definition}
+
+\begin{definition}[Occupancy]\label{def:hw:gpu-architecture:occupancy}
+The \emph{occupancy}\index{occupancy} of a \omterm{def:hw:gpu-architecture:kernel}{kernel} on an SM is the number of \omterm{def:hw:gpu-architecture:warp}{warps} resident on it at once, divided by the most the SM can hold. It is set by whichever runs out first of the SM's \omterm{def:hw:gpu-architecture:warp}{warp} slots, block slots, registers and shared memory, given what one block of the \omterm{def:hw:gpu-architecture:kernel}{kernel} uses.
+\end{definition}
+
+The registers are the usual limit. An SM of compute capability 8.0 has 65\,536 32-bit registers and 64 \omterm{def:hw:gpu-architecture:warp}{warp} slots: a \omterm{def:hw:gpu-architecture:kernel}{kernel} that uses 32 registers a thread fits all 64 \omterm{def:hw:gpu-architecture:warp}{warps}; one that uses 64 fits half. \Cref{lst:hw:gpu-architecture:occupancy} asks \texttt{lab.gpusim}'s \omterm{def:hw:gpu-architecture:occupancy}{occupancy} function, which applies the published limits and their rounding, for blocks of 256 threads:
+
+\omcode{code/hardware/03-gpu-architecture/steps/s08_occupancy.py}{1}{14}{A new file: resident blocks and \omterm{def:hw:gpu-architecture:warp}{warps} per SM for blocks of 256 threads, against registers per thread and shared memory per block.}\label{lst:hw:gpu-architecture:occupancy}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s08_occupancy.txt}{Counted from the published compute capability 8.0 limits: registers or shared memory cut the resident \omterm{def:hw:gpu-architecture:warp}{warps} from 64 to 8.}
+
+Above 32 registers a thread, every step up costs resident \omterm{def:hw:gpu-architecture:warp}{warps}; at 255, the most a thread may have, one block of 8 \omterm{def:hw:gpu-architecture:warp}{warps} fits. \omterm{def:hw:gpu-architecture:shared}{Shared memory} acts the same way, with a reserved kilobyte per block added to what the \omterm{def:hw:gpu-architecture:kernel}{kernel} asks for: at 32\,KiB a block, 4 blocks fit in 164\,KiB, and at 96\,KiB only one. \Cref{fig:hw:gpu-architecture:occupancy} draws the register limit for three block sizes. The steps are the blocks: residency comes in whole blocks, so a block of 1\,024 threads loses half the SM at once, and above 64 registers a thread it cannot be launched at all, since one block would need more registers than the SM has.
+
+\begin{omfigure}
+\begin{tikzpicture}
+\begin{axis}[width=11cm,height=5.6cm,xmin=16,xmax=248,ymin=0,ymax=68,xtick={32,64,96,128,160,192,224,248},ytick={0,8,16,24,32,48,64},
+  xlabel={registers a thread},ylabel={resident warps per SM},tick label style={font=\small},label style={font=\small},
+  grid=major,grid style={gray!25},table/col sep=comma,
+  legend style={font=\small,at={(0.97,0.97)},anchor=north east,fill=white},legend cell align=left]
+\addplot[ocBlue,thick,const plot] table[x=registers,y=warps128]{figdata/hardware/03-gpu-architecture/occupancy.csv};
+\addlegendentry{blocks of 128}
+\addplot[ocMint!70!black,thick,dashed,const plot] table[x=registers,y=warps256]{figdata/hardware/03-gpu-architecture/occupancy.csv};
+\addlegendentry{blocks of 256}
+\addplot[ocRed,thick,dotted,const plot] table[x=registers,y=warps1024]{figdata/hardware/03-gpu-architecture/occupancy.csv};
+\addlegendentry{blocks of 1\,024}
+\end{axis}
+\end{tikzpicture}
+\omcaption{Plot the \omterm{def:hw:gpu-architecture:warp}{warps} that can reside on one SM against the registers each thread uses, for three block sizes, in steps of 8 registers. Blocks of 1\,024 threads cannot launch above 64 registers. Computed by lab.gpusim's \omterm{def:hw:gpu-architecture:occupancy}{occupancy} function from the published compute capability 8.0 limits (\texttt{fig\_gpu.py}).}\label{fig:hw:gpu-architecture:occupancy}
+\end{omfigure}
+
+How many \omterm{def:hw:gpu-architecture:warp}{warps} are enough? Little's law, which Book~8 used for messages in flight, answers it: to sustain a throughput with a given latency, the work in flight must be the product of the two. \Cref{lst:hw:gpu-architecture:little} applies it to the A100's published bandwidth and latency:
+
+\omcode{code/hardware/03-gpu-architecture/steps/s09_littles_law.py}{1}{18}{A new file: bytes in flight per SM to sustain the A100's bandwidth at its published latency, and the \omterm{def:hw:gpu-architecture:warp}{warps} that keep them in flight.}\label{lst:hw:gpu-architecture:little}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s09_littles_law.txt}{Arithmetic on published figures: about 3 KB in flight per SM, 23 \omterm{def:hw:gpu-architecture:warp}{warps} with one request each, 6 with four.}
+
+At 290 cycles, 206\,ns, and 1\,555\,GB/s, the chip must have 312\,KiB of loads on their way at every moment, about 3\,KB per SM. If each \omterm{def:hw:gpu-architecture:warp}{warp} has one coalesced request of 128 bytes outstanding, an SM needs 23 \omterm{def:hw:gpu-architecture:warp}{warps}, a third of its 64; if each \omterm{def:hw:gpu-architecture:warp}{warp} issues four independent loads before it uses them, 6 \omterm{def:hw:gpu-architecture:warp}{warps} suffice. And the published latency is the unloaded one: a memory system near its peak answers more slowly, and at twice the latency a \omterm{def:hw:gpu-architecture:kernel}{kernel} with one request per \omterm{def:hw:gpu-architecture:warp}{warp} needs 46 \omterm{def:hw:gpu-architecture:warp}{warps}, at three times 69, more than an SM can hold. \omterm{def:hw:gpu-architecture:occupancy}{Occupancy} is thus a means, not a goal: a \omterm{def:hw:gpu-architecture:kernel}{kernel} needs enough bytes in flight, and more \omterm{def:hw:gpu-architecture:warp}{warps} are one way to get them, more independent loads per thread another. A \omterm{def:hw:gpu-architecture:kernel}{kernel} with fewer \omterm{def:hw:gpu-architecture:warp}{warps} and more registers, each thread doing more of the work, is often the faster one, which chapter~12's matrix products exploit.
+
+\section{The GPU in a machine}\label{sec:hw:gpu-architecture:machine}
+
+The \omterm{def:hw:gpu-architecture:gpu}{GPU} is a device on the \omterm{def:hw:gpu-architecture:host}{host}'s bus. \Cref{fig:hw:gpu-architecture:machine} places it: the \omterm{def:hw:gpu-architecture:host}{host}'s CPU and memory, a PCIe link of about 32\,GB/s each way, the \omterm{def:hw:gpu-architecture:gpu}{GPU}'s own memory at about fifty times that, its L2, and its SMs. A second \omterm{def:hw:gpu-architecture:gpu}{GPU} in the same machine is reached over NVLink, which chapter~21 takes apart.
+
+\begin{omfigure}
+\begin{tikzpicture}[box/.style={draw=ocBlue,fill=ocBlue!8,minimum height=0.8cm,font=\small,align=center},
+  lnk/.style={<->,thick,ocRed}]
+\node[box,minimum width=2.2cm] (cpu) at (0,0) {host CPU};
+\node[box,minimum width=2.2cm] (ram) at (0,-1.6) {host memory\\[-2pt]{\scriptsize DRAM}};
+\draw[lnk] (cpu) -- (ram);
+\node[box,minimum width=3.6cm,minimum height=4.0cm,draw=ocRed,fill=ocRed!4] (gpu) at (6.2,-0.9) {};
+\node[font=\small] at (6.2,0.8) {GPU};
+\node[box,minimum width=2.0cm,minimum height=0.5cm] (sms) at (6.2,0.2) {108 SMs};
+\node[box,minimum width=2.0cm,minimum height=0.5cm] (l2) at (6.2,-0.9) {L2, 40 MB};
+\node[box,minimum width=2.0cm,minimum height=0.5cm] (hbm) at (6.2,-2.2) {HBM2, 40 GB};
+\draw[lnk] (sms) -- (l2);
+\draw[lnk] (l2) -- (hbm) node[midway,right,font=\scriptsize] {1\,555 GB/s};
+\draw[lnk] (cpu.east) -- (gpu.west|-cpu.east) node[midway,above,font=\scriptsize] {PCIe 4.0 x16: 31.5 GB/s} node[midway,below,font=\scriptsize] {commands, copies};
+\node[box,minimum width=1.8cm] (gpu2) at (10.4,-0.8) {other GPUs};
+\draw[lnk] (gpu.east) -- (gpu2) node[midway,above,font=\scriptsize] {NVLink};
+\end{tikzpicture}
+\omcaption{Place the \omterm{def:hw:gpu-architecture:gpu}{GPU} in its machine: the \omterm{def:hw:gpu-architecture:host}{host} sends commands and copies over PCIe; the SMs reach the \omterm{def:hw:gpu-architecture:gpu}{GPU}'s own memory through the L2, about fifty times faster than PCIe. Figures are the A100's published ones (\cref{dat:hw:gpu-architecture:a100}); schematic.}\label{fig:hw:gpu-architecture:machine}
+\end{omfigure}
+
+The \omterm{def:hw:gpu-architecture:host}{host} does not wait for the \omterm{def:hw:gpu-architecture:gpu}{GPU}. A launch puts a command in a queue and returns; the \omterm{def:hw:gpu-architecture:gpu}{GPU} takes commands from the queue in order, and the \omterm{def:hw:gpu-architecture:host}{host} goes on to the next line of Python while the \omterm{def:hw:gpu-architecture:kernel}{kernel} runs.
+
+\begin{definition}[Command queue]\label{def:hw:gpu-architecture:queue}
+A \emph{command queue}\index{command queue} is an ordered list of work the \omterm{def:hw:gpu-architecture:host}{host} has submitted to a device, such as \omterm{def:hw:gpu-architecture:launch}{kernel launches}, copies and events, which the device carries out in order; a CUDA stream is one. Work in different queues may overlap.
+\end{definition}
+
+\begin{definition}[Asynchronous execution]\label{def:hw:gpu-architecture:async}
+\emph{Asynchronous execution}\index{asynchronous execution} is the mode in which a call returns to the \omterm{def:hw:gpu-architecture:host}{host} before the device has done the work it requested, as \omterm{def:hw:gpu-architecture:launch}{kernel launches} do: the \omterm{def:hw:gpu-architecture:host}{host} learns that the work is finished only when it synchronises, by waiting on the queue or by copying a result back.
+\end{definition}
+
+Asynchrony is why chapter~1 warned that a stopwatch must synchronise with the device before reading a clock around \omterm{def:hw:gpu-architecture:gpu}{GPU} work, and why a Python loop that launches \omterm{def:hw:gpu-architecture:kernel}{kernels} can stay ahead of the \omterm{def:hw:gpu-architecture:gpu}{GPU}: while the queue is full, the \omterm{def:hw:gpu-architecture:host}{host}'s cost per launch is hidden behind the device's work. When the \omterm{def:hw:gpu-architecture:kernel}{kernels} are tiny, it is not.
+
+\begin{definition}[Kernel launch overhead]\label{def:hw:gpu-architecture:launch-overhead}
+\emph{Kernel launch overhead}\index{kernel launch overhead} is the fixed time a \omterm{def:hw:gpu-architecture:launch}{kernel launch} costs whatever the \omterm{def:hw:gpu-architecture:kernel}{kernel} does: the \omterm{def:hw:gpu-architecture:host}{host}'s work to prepare and submit the command, and the device's work to start the \omterm{def:hw:gpu-architecture:grid}{grid} and finish it. It is paid once per launch, so it dominates when the \omterm{def:hw:gpu-architecture:kernel}{kernels} are small.
+\end{definition}
+
+\Cref{lst:hw:gpu-architecture:launches} does the same work, doubling 25\,600 floats, as 100 launches of one block or one launch of 100 blocks:
+
+\omcode{code/hardware/03-gpu-architecture/steps/s10_launches.py}{1}{31}{A new file: the same doubling as 100 one-block launches and as one launch of 100 blocks; the bytes at the A100's bandwidth and at the laptop's.}\label{lst:hw:gpu-architecture:launches}
+
+\begin{failure}{wrong}{A laptop and a \omterm{def:hw:gpu-architecture:gpu}{GPU} compared on peak numbers alone}\label{brk:hw:gpu-architecture:launches}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s10_launches.txt}{Counted on lab.gpusim, then arithmetic on published and measured bandwidths: 100 launches lose to one laptop core if a launch costs more than about 0.09 microseconds.}
+The simulator counts the same 800 \omterm{def:hw:gpu-architecture:warp}{warps} and 204\,800 bytes either way. Divided by the published bandwidth, the bytes take 0.13 microseconds on the A100, against 8.9 on the laptop at the 23\,GB/s chapter~2 measured; a reader who stops there concludes that the \omterm{def:hw:gpu-architecture:gpu}{GPU} is seventy times faster. But the 100 launches each pay a fixed cost, and they lose to the laptop if that cost exceeds 0.09 microseconds. NVIDIA's guides, which we read, give no figure for it, and we have measured none, so the book states only the break-even. A launch from PyTorch involves a call from Python into the framework, a driver call and a command crossing the PCIe link. The framework's share alone, the overhead Book~10 measured, came to about 2\,ms for some 2\,400 operator calls in chapter~1's training step on this laptop: close to a microsecond a call, ten times the break-even, before any device is involved. The comparison is decided by the launch count, not by the peaks, and the laptop wins it: its 204\,800 bytes fit in its L2, so it would not even pay its DRAM bandwidth. The fixes are the ones the frameworks use: batch the work into fewer, larger launches, fuse consecutive \omterm{def:hw:gpu-architecture:kernel}{kernels} into one (chapter~16), or capture a sequence of launches once and replay it (chapter~15).
+\end{failure}
+
+\section{Why batched matrix work suits it}\label{sec:hw:gpu-architecture:batched}
+
+A \omterm{def:hw:gpu-architecture:gpu}{GPU} is fast when there is enough work per launch to fill 108 SMs, and when that work does enough arithmetic per byte to use them. Book~4's deep Q-learning trained a network of 4 inputs, two hidden layers of 64 and 2 outputs, and its actor-critic chapter quoted a paper whose asynchronous actor-learners, on 16 CPU cores, trained in half the time of earlier agents on a \omterm{def:hw:gpu-architecture:gpu}{GPU}; those agents were convolutional networks for Atari games, larger than this one, and their speed came from running many actors at once. \Cref{lst:hw:gpu-architecture:dqn} counts one learner step of that network:
+
+\omcode{code/hardware/03-gpu-architecture/steps/s11_batched_matmul.py}{1}{21}{A new file: FLOPs and bytes of one training step of a 4-64-64-2 network on a batch of B states, at the A100's published peaks.}\label{lst:hw:gpu-architecture:dqn}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s11_batched_matmul.txt}{Counted, then arithmetic on published peaks: a step of 4,610 parameters is a few hundred nanoseconds of work even at a batch of 256.}
+
+At batch 1 a step is 26\,880 FLOPs: at the published peak, 1.4 nanoseconds of arithmetic, and 36 of memory traffic, spread over 9 matrix products, each a launch at least, forward and backward. Every one of those launches costs more than all the work. At batch 256 the step reaches 21 FLOPs a byte, above the chip's 12.5, and the work is still a third of a microsecond; it takes a batch in the thousands for the work to be a few microseconds. A network this small cannot use a \omterm{def:hw:gpu-architecture:gpu}{GPU} at the batch sizes reinforcement learning uses, tens to hundreds of states: its matrices have 64 columns, and at such batches they give a few \omterm{def:hw:gpu-architecture:warp}{warps} of work against the thousands of \omterm{def:hw:gpu-architecture:warp}{warps} the chip can hold. Only at batches in the thousands does a layer's output reach the hundreds of thousands of elements that keep a \omterm{def:hw:gpu-architecture:gpu}{GPU} busy.
+
+The models of this series are larger, and \cref{lst:hw:gpu-architecture:decode} counts the one step that serving them repeats most: one decode step of Book~5's BASE model, which reads every weight to produce one token per sequence.
+
+\omcode{code/hardware/03-gpu-architecture/steps/s12_decode.py}{1}{17}{A new file: the weights one decode step of BASE reads, and the FLOPs it does on them, for batches of 1 to 512 sequences.}\label{lst:hw:gpu-architecture:decode}
+\omoutput{code/hardware/03-gpu-architecture/outputs/s12_decode.txt}{Counted, then arithmetic on published peaks: at batch 1 a decode step reads 3.4 MB to do 1.7 million FLOPs, half a FLOP a byte.}
+
+At batch 1 each weight is read, multiplied once and added once: 2 FLOPs per 4 bytes, half a FLOP a byte, against the chip's 12.5. Reading the 3.4\,MB takes 2.2 microseconds at the published bandwidth and the arithmetic 88 nanoseconds: the step is a weight read. A batch of $B$ sequences reads the weights once and does $B$ times the arithmetic, so the FLOPs per byte grow with the batch; at 64 sequences the arithmetic takes longer than the read. This is the reason serving systems batch requests, which Book~10 built, and the reason decode is limited by memory bandwidth where training is limited by arithmetic. Two cautions. BASE's 3.4\,MB would sit in the A100's 40\,MB L2 and never touch HBM; the argument is for models of billions of parameters, which do not fit. And each sequence also reads its own KV cache, which grows with its context and is not shared, so batching does less than this count suggests (\cref{exo:hw:gpu-architecture:8}).
+
+Chapter~5 turns the comparison of FLOPs a byte with the chip's ratio into one picture, the roofline, and measures it on this laptop.
+
+\section{What the chapter counted}
+
+\textbf{Counted on lab.gpusim.} The \omterm{def:hw:gpu-architecture:warp}{warps}, instructions, \omterm{def:hw:gpu-architecture:simt}{SIMT} efficiency, sectors and bank-conflict passes of every \omterm{def:hw:gpu-architecture:kernel}{kernel}; the launches and bytes of \cref{lst:hw:gpu-architecture:launches}. They follow the simulator's rules: a line is an instruction, a request moves every 32-byte sector it touches, and there is no cache.
+
+\textbf{Computed from published limits.} The \omterm{def:hw:gpu-architecture:occupancy}{occupancy} table and chart, from the compute capability 8.0 limits; the FLOPs and bytes of the learner step and of a decode step, by hand and with \texttt{lab.accounting}.
+
+\textbf{Arithmetic on published figures.} The bytes in flight, the times at peak bandwidth and peak FLOP/s, all from \cref{dat:hw:gpu-architecture:a100}. They are bounds, not measurements.
+
+\textbf{Not measured here.} Any \omterm{def:hw:gpu-architecture:gpu}{GPU}, its launch overhead, its caches, and its speed on any \omterm{def:hw:gpu-architecture:kernel}{kernel}.
+
+\begin{omsources}
+\item NVIDIA, \emph{CUDA C++ Programming Guide}, release 12.4, sections 2.2 (thread hierarchy), 3.2.8 (asynchronous concurrent execution, streams) and 4.1--4.2 (SIMT architecture, hardware multithreading), read, accessed 2026-11-27.
+\item NVIDIA, \emph{CUDA C++ Best Practices Guide}, sections 10.2.1 (coalesced access to global memory) and 10.2.3.1 (shared memory and memory banks), read, accessed 2026-11-27.
+\item NVIDIA, \emph{NVIDIA Ampere GPU Architecture Tuning Guide}, sections on occupancy, shared memory, HBM2 and L2, read, accessed 2026-11-27.
+\item NVIDIA, \emph{NVIDIA A100 Tensor Core GPU Architecture} (whitepaper, 2020), specification table and sections on PCIe and NVLink, read, accessed 2026-11-27.
+\item NVIDIA, \emph{NVIDIA A100 Tensor Core GPU} data sheet (June 2021), specification table, read, accessed 2026-11-27.
+\item H. Abdelkhalik, Y. Arafa, N. Santhi and A.-H. Badawy, Demystifying the Nvidia Ampere Architecture through Microbenchmarking and Instruction-level Analysis, arXiv:2208.11174, 2022, section V.B and Table IV, read, accessed 2026-11-27.
+\end{omsources}
+
+\section{Exercises}
+
+\begin{exercise}[$\star$]\label{exo:hw:gpu-architecture:1}
+\texttt{exercises/ex1\_warps\_2d.py} launches one block of $16 \times 16$ threads and records each thread's \omterm{def:hw:gpu-architecture:warp}{warp}. Run it. Which threads share a \omterm{def:hw:gpu-architecture:warp}{warp}, and what block shape would give each \omterm{def:hw:gpu-architecture:warp}{warp} a single row?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:gpu-architecture:2}
+\texttt{exercises/ex2\_sectors.py} counts, with \texttt{lab.gpusim.coalescing}, the sectors of seven \omterm{def:hw:gpu-architecture:warp}{warp} requests whose addresses are written by hand. Run it. Why does reversing the lanes cost nothing, what does a ratio of 4.00 mean, and how many bytes can one thread read in a request without wasting any sector?
+\end{exercise}
+
+\begin{exercise}[$\star$]\label{exo:hw:gpu-architecture:3}
+\texttt{exercises/ex3\_block\_size.py} prints the \omterm{def:hw:gpu-architecture:occupancy}{occupancy} of blocks of 32 to 1\,024 threads at 64 and 72 registers a thread. Run it. Why do blocks of 32 threads reach only 32 \omterm{def:hw:gpu-architecture:warp}{warps} at 64 registers, what limits them, and what happens to a block of 1\,024 at 72?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:gpu-architecture:4}
+\texttt{exercises/ex4\_uniform\_branch.py} runs a branch on the thread's parity and a branch on its \omterm{def:hw:gpu-architecture:warp}{warp}'s parity, each with different work on its two sides. Run it. Explain both counts, and say which real \omterm{def:hw:gpu-architecture:kernel}{kernels} branch the second way.
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:gpu-architecture:5}
+\texttt{exercises/ex5\_reduction.py} sums 256 floats in shared memory in three ways that differ only in which thread adds which pair. Run it. Which costs divergence, which costs \omterm{def:hw:gpu-architecture:bank}{bank conflicts}, and why does the third avoid both?
+\end{exercise}
+
+\begin{exercise}[$\star\star$]\label{exo:hw:gpu-architecture:6}
+\texttt{exercises/ex6\_aos\_soa.py} stores 1\,024 particles of four floats either as an array of structures or as a structure of arrays, and reads only the first field. Run it. Explain the sectors, and say which layout a \omterm{def:hw:gpu-architecture:kernel}{kernel} that reads all four fields of each particle should prefer.
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:gpu-architecture:7}
+\texttt{exercises/ex7\_requests\_in\_flight.py} tabulates the \omterm{def:hw:gpu-architecture:warp}{warps} per SM that the A100's bandwidth needs, against the \omterm{def:hw:cpus-caches-and-simd:latency}{memory latency} under load and the requests each \omterm{def:hw:gpu-architecture:warp}{warp} keeps in flight. Run it. Which cells cannot be reached by \omterm{def:hw:gpu-architecture:occupancy}{occupancy} alone, and what must a \omterm{def:hw:gpu-architecture:kernel}{kernel} do to reach them?
+\end{exercise}
+
+\begin{exercise}[$\star\star\star$]\label{exo:hw:gpu-architecture:8}
+\texttt{exercises/ex8\_decode\_cache.py} adds each sequence's KV cache to the bytes of \cref{lst:hw:gpu-architecture:decode}. Run it. Why does a batch of 512 at a context of 16 reach the chip's balance, and why does the same batch at a context of 128 fall back to under 4 FLOPs a byte?
+\end{exercise}
+
+\section{Problem: Sizing the warps}
+
+\begin{problem}[{Weekend problem --- Sizing the warps}]\label{pb:hw:gpu-architecture:1}
+A streaming \omterm{def:hw:gpu-architecture:kernel}{kernel} reads one float per thread, does a few operations on it and writes one float. Size it for an A100 from published figures only: how many resident \omterm{def:hw:gpu-architecture:warp}{warps} per SM it needs to keep the memory busy, and how many registers a thread may use before it can no longer have that many. \texttt{exercises/pb\_warps.py} prints the answer for one to four requests per \omterm{def:hw:gpu-architecture:warp}{warp}, at the published latency and at twice it.
+
+\textbf{Part I --- Predict.}
+\begin{enumerate}
+\item From \cref{dat:hw:gpu-architecture:a100}, convert 290 cycles at 1\,410\,MHz to nanoseconds.
+\item How many bytes must be in flight on the whole chip to sustain 1\,555\,GB/s at that latency? Per SM?
+\item A \omterm{def:hw:gpu-architecture:warp}{warp}'s coalesced request of floats is how many bytes? How many such requests must each SM have outstanding?
+\item If each \omterm{def:hw:gpu-architecture:warp}{warp} keeps one request outstanding, how many \omterm{def:hw:gpu-architecture:warp}{warps} per SM is that, and what \omterm{def:hw:gpu-architecture:occupancy}{occupancy}?
+\item From \cref{lst:hw:gpu-architecture:occupancy}, what is the largest register count a thread may use with blocks of 256 threads and still reach that many \omterm{def:hw:gpu-architecture:warp}{warps}?
+\end{enumerate}
+
+\textbf{Part II --- Run.}
+\begin{enumerate}[resume]
+\item Run \texttt{pb\_warps.py}. Do its numbers match yours for one request a \omterm{def:hw:gpu-architecture:warp}{warp}?
+\item How does the register budget change from one request a \omterm{def:hw:gpu-architecture:warp}{warp} to two, and to four?
+\item Why is the budget at four requests a \omterm{def:hw:gpu-architecture:warp}{warp} the most a thread may have, 255?
+\item At twice the latency, which of the three cases still fits in 64 \omterm{def:hw:gpu-architecture:warp}{warps}, and with how many registers?
+\item Which number of the script is published, which counted, which assumed?
+\end{enumerate}
+
+\textbf{Part III --- Stress the assumptions.}
+\begin{enumerate}[resume]
+\item The latency of \cref{dat:hw:gpu-architecture:a100} was measured with one thread and caching disabled. Why is a loaded memory system slower, and why does that raise the \omterm{def:hw:gpu-architecture:warp}{warps} needed?
+\item The \omterm{def:hw:gpu-architecture:kernel}{kernel} writes as much as it reads. Does a store need to be ``in flight'' in the same sense as a load? What does that change in the count?
+\item Each request of a \omterm{def:hw:gpu-architecture:warp}{warp} needs a register per thread to receive its float. How many registers does a thread with four requests in flight need for them alone, and is that a binding cost?
+\item A real SM has four schedulers, each issuing for its own quarter of the \omterm{def:hw:gpu-architecture:warp}{warps}. Why does that make a resident count of 23 \omterm{def:hw:gpu-architecture:warp}{warps} less comfortable than it looks?
+\item If the data were in L2 instead of HBM, at 200 cycles and a higher bandwidth, would the \omterm{def:hw:gpu-architecture:kernel}{kernel} need more \omterm{def:hw:gpu-architecture:warp}{warps} or fewer? What else would you need to know?
+\end{enumerate}
+
+\textbf{Part IV --- Conclude.}
+\begin{enumerate}[resume]
+\item State the named result: the resident \omterm{def:hw:gpu-architecture:warp}{warps} per SM that hide the \omterm{def:hw:cpus-caches-and-simd:latency}{memory latency} for this streaming \omterm{def:hw:gpu-architecture:kernel}{kernel} at one request a \omterm{def:hw:gpu-architecture:warp}{warp}, and the register budget per thread, with blocks of 256, that still allows them.
+\item Restate it for four requests a \omterm{def:hw:gpu-architecture:warp}{warp}, and say which design you would choose and why.
+\item Why is maximum \omterm{def:hw:gpu-architecture:occupancy}{occupancy} not the goal of this \omterm{def:hw:gpu-architecture:kernel}{kernel}?
+\item What would you measure first on a real A100 to check this answer, and with which counter of \cref{lst:hw:gpu-architecture:first}'s kind?
+\item What is the single number from the published figures that, if wrong by a factor of two, changes the answer most?
+\end{enumerate}
+\end{problem}
+
+\section{Interview questions}
+
+\begin{interviewq}[$\star$ \iqroles{infra, inference}]\label{iq:hw:gpu-architecture:1}
+What is a \omterm{def:hw:gpu-architecture:warp}{warp}, and why should a block's size be a multiple of 32?
+\end{interviewq}
+
+\begin{interviewq}[$\star$ \iqroles{infra}]\label{iq:hw:gpu-architecture:2}
+What is \omterm{def:hw:gpu-architecture:coalescing}{memory coalescing}, and how would you check whether a \omterm{def:hw:gpu-architecture:kernel}{kernel}'s loads are coalesced?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, research}]\label{iq:hw:gpu-architecture:3}
+Why does a branch on \texttt{threadIdx.x \% 2} cost more than a branch on \texttt{threadIdx.x / 32}?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra}]\label{iq:hw:gpu-architecture:4}
+What does \omterm{def:hw:gpu-architecture:occupancy}{occupancy} buy, and when does raising it not help?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star$ \iqroles{infra, inference}]\label{iq:hw:gpu-architecture:5}
+Why is decoding at batch 1 limited by memory bandwidth, and what does batching change?
+\end{interviewq}
+
+\begin{interviewq}[$\star\star\star$ \iqroles{infra, research}]\label{iq:hw:gpu-architecture:6}
+A small reinforcement-learning agent trains faster on CPUs than on a \omterm{def:hw:gpu-architecture:gpu}{GPU}. Explain how that can be, with numbers.
+\end{interviewq}

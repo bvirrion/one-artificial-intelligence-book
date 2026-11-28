@@ -21,7 +21,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
-from capture_output import find_step, mask, mask_verdicts, measured_stems, run_step, verdict_stems  # noqa: E402
+from capture_output import (  # noqa: E402
+    find_step,
+    mask,
+    mask_verdicts,
+    measured_stems,
+    missing_tools,
+    run_step,
+    verdict_stems,
+)
 
 
 def caption_after(src: str, pos: int) -> str:
@@ -68,7 +76,10 @@ def main() -> int:
                 print(f"MISSING  {tex.relative_to(ROOT)}: {m.group(1)} (needs the output file and its step)")
                 bad += 1
                 continue
-            if run:
+            lacking = missing_tools(step) if run else []
+            if lacking:
+                print(f"NOT RERUN {m.group(1)} (no {' '.join(lacking)} on this machine)")
+            elif run:
                 want = run_step(chapter, step)
                 have = path.read_text(encoding="utf8")
                 if measured:
