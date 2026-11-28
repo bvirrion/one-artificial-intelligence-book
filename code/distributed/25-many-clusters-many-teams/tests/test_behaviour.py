@@ -92,9 +92,12 @@ def test_quotas_that_lend_give_the_owner_its_slots_back():
 
 
 def test_the_injected_delay_adds_six_crossings_a_step():
-    """Timed, with a wide tolerance: the ring all-reduce of four ranks has six rounds, each with a crossing message."""
+    """Timed, with a wide tolerance: the ring all-reduce of four ranks has six rounds, each with a crossing message.
+    The delay is large so it dominates: on a loaded runner a sleeping rank frees a core for the others, which hides up
+    to a step's compute (about 54 ms a step on GitHub's ubuntu-24.04, where a 20 ms delay measured 82 ms, not 120)."""
     import wan
 
-    base, _ = wan.run(0.0, steps=8)
-    slow, _ = wan.run(0.02, steps=8)
-    assert 0.8 * 6 * 0.02 < slow - base < 1.6 * 6 * 0.02
+    delay = 0.1
+    base, _ = wan.run(0.0, steps=4)
+    slow, _ = wan.run(delay, steps=4)
+    assert 6 * delay - max(base, 0.1 * 6 * delay) < slow - base < 1.6 * 6 * delay
