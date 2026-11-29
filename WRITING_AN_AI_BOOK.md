@@ -256,6 +256,22 @@ Run every test once against its mutant and see it fail. Keep the mutant in the t
 - **Book 7's pace was about 25–40 minutes a chapter,** faster than Books 12–15. Interview books with no steps finish
   sooner, and so take their readers earlier.
 
+## Text off the page: what the log gates cannot see (2026-11-29)
+
+Every book was 0/0/0 while text sat outside the page on 28 pages (22 covers, six boxes): no log warning covers either fault.
+
+- **The cover title** "One Artificial Intelligence Book N" is about 24 cm at 40 pt, wider than A4. It is a TikZ
+  overlay node, so the "O" of "One" and the book's number were cut off on all 22 covers. It is now set on two centred
+  lines (`frontmatter/titlepage.tex`), as the Earth series does.
+- **Six boxes rose above the top edge**, title bar first (Book 1 p. 91, Book 2 p. 186, Book 3 p. 107, Book 11 p. 446,
+  Book 13 pp. 407 and 478). tcolorbox moves a box that lacks room for its first lines with `\vspace{h}`, an empty line,
+  `\vspace{-h}`. When the page broke at the first skip, the empty line kept the `-h` at the top of the next page.
+  `styles/oneai.sty` now puts a `\pdfsavepos` node in place of the empty line, so TeX drops the `-h` at the top of a
+  page. Every other page breaks where it did: only Book 13 changed, 644 to 645 pages. `\newpage` was tried first and
+  added 8 pages to Book 1, because the trick often keeps the box on a page that can shrink.
+- **How they were found:** `pdftotext -bbox` lists every word's box. A word outside the page, or above the running
+  header line, marks the page. Render the page before deciding.
+
 ## Still open
 
 See "Open points" in `OUTLINE.md`.
